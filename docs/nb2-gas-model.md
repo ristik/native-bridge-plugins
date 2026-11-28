@@ -361,6 +361,8 @@ The checker requires both pinned observation files and validates each populated 
 
 For promotion, the release profile also pins `protocol/calibration/erc20-qualified-release.json`. That record binds the exact deployment and supported authority profile, the semantic profile digest, the SHA-256 of the decoded `gamma` bytes (`gammaSha256`), the SHA-256 of compact key-sorted `qualifiedBounds` JSON, supporting evidence for all three sections, and the reviewed wallet manifest digest. The checker reads the exact pinned bytes of `protocol/calibration/erc20-qualified-wallet-manifest.json` through the wallet's pin and recovery readers. It cross-checks the shared deployment fields, recovery ranges, backlog and signing windows, and requires funding to be enabled in the reviewed manifest. Review establishes that the evidence proves the bounds and authenticates the deployed graph and authority. Release packaging uses the reviewed manifest bytes.
 
+The checker quotes the declared Run ranges with the wallet SDK, including opened pages, the root mint's two claims and the terminal Resume at the predecessor cap. For ordinary settlement, it quotes each range at its full evidence, operation and history limits and checks that quote against every enabled suffix row. The ordinary ranges must include capacity for the observed backlog plus the wallet's 64-segment reserve. The production manifest requires `stateReadOnly: false` and `maxEncodedTxBytes` of 131,072 or 524,288.
+
 ### B1 release admission
 
 An adopting B1 release binds the base v1.1 specification and the standalone
