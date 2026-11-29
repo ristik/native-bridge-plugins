@@ -1214,7 +1214,7 @@ test('a certified alternate archive carries a recovered payment through a pruned
   chain.coldCall = async (vault, to, data) => {
     if (eq(to, deployment.recovery)) {
       assert.deepEqual(data, packet.calldata);
-      if (failFirst) {
+      if (failFirst && !chain.simulating) {
         failFirst = false;
         throw new Nb2Error('PayoutFailed');
       }

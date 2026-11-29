@@ -183,6 +183,8 @@ export class FakeChain implements JsonRpc {
   public readonly vaultCode = ascii('fake vault runtime');
   public calls: string[] = [];
   public autoMine = true;
+  /** True while an eth_call or eth_estimateGas runs: a test's coldCall can tell a simulation from a mined execution. */
+  public simulating = false;
   public certificateAuthority?: { root: Root; epoch: bigint };
   /** Optional cold contract stand-in for wallet journal tests. */
   public coldCall?: (vault: VaultModel, to: Uint8Array, data: Uint8Array) => Promise<Log[] | undefined>;
@@ -446,7 +448,9 @@ export class FakeChain implements JsonRpc {
             return h(concat(u256(s.deposits), u256(s.segment), u256(s.population), u256(s.outstanding), s.head, s.previousHead));
           }
         }
-        const r = await this.run(this.vault.copy(), fromHex((t.from ?? '0x' + '00'.repeat(20)).slice(2))!, to, BigInt(t.value ?? '0x0'), data);
+        this.simulating = true;
+        const r = await this.run(this.vault.copy(), fromHex((t.from ?? '0x' + '00'.repeat(20)).slice(2))!, to, BigInt(t.value ?? '0x0'), data)
+          .finally(() => { this.simulating = false; });
         if (!r.ok) throw new RpcError(200, 3, `execution reverted: ${h(r.revert)}`, h(r.revert));
         return method === 'eth_estimateGas' ? q(120_000n) : '0x';
       }

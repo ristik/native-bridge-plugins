@@ -187,6 +187,11 @@ export interface ReturnRecord extends Base {
   executionPayer?: Hex;
   /** A mined payment hint whose certified proof is still being fetched. */
   paidProof?: { txHash: Hex; reads: number; block?: Dec };
+  /**
+   * A payout simulation the bridge-receipt limit refused (bft-core#1355): the exact inputs' digest, so the same transaction is not tried
+   * again until the caller asks (the burn, its recipient and its checkpoints stay as they are).
+   */
+  receiptLimit?: { key: Hex; length?: number; limit: number; at: Dec };
   /** The head when this return first saw an unproven claim of another party's payment: the start of VANISHED_CLAIM_HORIZON. */
   peerClaimSince?: Dec;
   /** The EVM account that pays the redeem's gas (its funds are checked before the burn). */

@@ -99,6 +99,7 @@ export type WalletReason =
   | 'InsufficientFunds' // the paying EVM account cannot fund the worst-case gas limit of the return
   | 'BadDeployment' // the vault's config(), chain ID or runtime code is not the pinned deployment
   | 'PolicyRequired' // the wallet has no payer policy (explicit limits) but the route needs one: enter it; nothing was read or signed
+  | 'ReceiptLimit' // the payout's receipt would exceed the bridge-receipt limit (bft-core#1355): another recipient before the burn, or wait
   | 'BadInput'; // a caller argument outside the API's contract
 
 export class WalletError extends Error {

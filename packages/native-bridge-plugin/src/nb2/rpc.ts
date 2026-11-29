@@ -786,6 +786,17 @@ export class EvmReader {
     return { baseFee, priority };
   }
 
+  /**
+   * `eth_call` of the exact type-2 transaction a wallet is about to sign (its gas, fees and value), to read a chain rule the block
+   * executor applies to the successful result (ureth's bridge-receipt limit, bft-core#1355). Errors are thrown as received.
+   */
+  public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
+    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<void> {
+    await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
+      value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
+      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, 'latest']);
+  }
+
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */
   public async estimateGas(tx: { from: Uint8Array; to: Uint8Array; data: Uint8Array; value?: bigint }): Promise<{ gas: bigint } | { revert: Uint8Array | null; message: string }> {
     try {

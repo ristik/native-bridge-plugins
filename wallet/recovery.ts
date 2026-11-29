@@ -1222,8 +1222,12 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
-    const tx = await signTx(w.signer, { chainId: limits.chainId, nonce, maxFeePerGas: limits.maxFeePerGas,
-      maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata });
+    const request = { chainId: limits.chainId, nonce, maxFeePerGas: limits.maxFeePerGas,
+      maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata };
+    // the packet's exact type, gas and fees against the bridge-receipt limit (bft-core#1355) before it is signed; the recovery journal
+    // keeps its checkpoints on a refusal
+    await w.bridge.preflightReceiptLimit(current, w.signer.address, request, true, false);
+    const tx = await signTx(w.signer, request);
     if (w.bridge.cfg.erc20) await w.bridge.journal.retainPayerSend(current, tx.raw);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     await w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address });
