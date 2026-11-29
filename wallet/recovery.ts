@@ -1072,7 +1072,11 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         // burn cursor covers its entire sealed suffix independently of that predecessor.
         await checkCheckpointArchive(w, active, session, policy ? readers(w, policy) : [w.bridge.evm]);
       }
-      await w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from });
+      // the durable bridge-receipt guard before the lower-nonce packet goes out again: a recorded refusal is repeated locally, the
+      // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
+      await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
+      await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }));
       if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, lower.raw);
       try { await w.bridge.evm.sendRaw(lower.raw); }
       catch (e) { if (!(e instanceof AmbiguousBroadcast)) throw e; }
@@ -1389,7 +1393,9 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         const expected = pending.cut.kind === 'advance' ? pending.cut.gaps : [];
         await checkCheckpointArchive(w, rec, s, archive, cursor.gap?.cursor, expected);
       }
-      await w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from });
+      // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
+      await recordReceiptRefusal(w, rec, journal, from, request,
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }));
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
     }

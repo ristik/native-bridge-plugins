@@ -673,9 +673,9 @@ export class EvmReader {
       const fees = tx.maxFeePerGas === undefined ? {} : {
         type: '0x2', maxFeePerGas: qty(tx.maxFeePerGas), maxPriorityFeePerGas: qty(tx.maxPriorityFeePerGas ?? 0n),
       };
-      await this.rpc.call('eth_call', [{
+      bytesOf(await this.rpc.call('eth_call', [{
         from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value), gas: qty(tx.gas), ...fees,
-      }, at]);
+      }, at]), 'finalized eth_call');
     } catch (error) {
       const limit = receiptLimitOf(error);
       if (limit) {
@@ -802,9 +802,10 @@ export class EvmReader {
    */
   public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
     maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<void> {
-    await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
+    // a pass is a well-formed hex result; anything else (null, a number, malformed hex) fails closed like any other bad answer
+    bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
       value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
-      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, 'latest']);
+      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, 'latest']), 'exact type-2 eth_call');
   }
 
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */

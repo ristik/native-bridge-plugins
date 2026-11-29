@@ -10,6 +10,7 @@ import { HE } from '../../src/nb2/crypto.js';
 import { Nb2Error, WalletError } from '../../src/nb2/errors.js';
 import { MemoryJournalStore } from '../../src/nb2/journal.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, RECEIPT_LIMIT_RPC_CODE, logLength, payoutReceiptBound, receiptLength, receiptLimitOf, validateLogShapes } from '../../src/nb2/receipt-limit.js';
+import { revertData } from '../../src/nb2/abi.js';
 import { RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { VAULT, evmAccount, key, setup } from './world.js';
@@ -43,6 +44,7 @@ async function planned(seed: string, recipient?: Uint8Array) {
   let refuseAt: bigint | null = null;
   let where: 'latest' | 'finalized' | 'both' = 'both';
   let transport = false;
+  let exact: 'pass' | 'null' | 'revert' = 'pass';
   const calls: string[] = [];
   // a gateway whose node enforces the limit: the exact type-2 payout is refused at gas >= refuseAt (at the latest head, at the finalized
   // head of the post-signing import check, or both); `transport` makes the exact read a retryable 503
@@ -53,6 +55,12 @@ async function planned(seed: string, recipient?: Uint8Array) {
       calls.push(m === 'eth_call' && t?.type === '0x2' ? `simulateSigned:${at}` : m);
       if (m === 'eth_call' && t?.type === '0x2' && at === 'latest' && transport) {
         return Promise.reject(new RpcError(503, 0, 'service unavailable'));
+      }
+      // only the exact latest-state simulation is affected; eth_estimateGas and every other read stay honest
+      if (m === 'eth_call' && t?.type === '0x2' && at === 'latest' && exact === 'null') return Promise.resolve(null as never);
+      if (m === 'eth_call' && t?.type === '0x2' && at === 'latest' && exact === 'revert') {
+        const data = revertData('AlreadyPaid', new Uint8Array(32).fill(7));
+        return Promise.reject(new RpcError(200, 3, 'execution reverted', '0x' + Buffer.from(data).toString('hex')));
       }
       if (m === 'eth_call' && t?.type === '0x2' && refuseAt !== null && BigInt(t.gas ?? '0') >= refuseAt && (where === 'both' || where === at)) {
         return Promise.reject(new RpcError(200, RECEIPT_LIMIT_RPC_CODE, 'bridge receipt limit exceeded: the receipt would be 4127 bytes, the limit is 4083',
@@ -68,7 +76,7 @@ async function planned(seed: string, recipient?: Uint8Array) {
   const to = recipient ?? HE(key(`${seed} r`)).slice(12);
   const rp = await w.planReturn(await w.mint(p.intent), to, payer.address);
   return { ...world, w, store, payer, owner, returnId: rp.returnId, calls, refuse: (gas: bigint | null, at: typeof where = 'both') => { refuseAt = gas; where = at; },
-    failTransport: (on: boolean) => { transport = on; } };
+    failTransport: (on: boolean) => { transport = on; }, exactAnswer: (a: typeof exact) => { exact = a; } };
 }
 
 test('a payout the limit refuses at its final padded gas is not signed; the burn and its record stay, and an unchanged retry is local', async () => {
@@ -178,13 +186,87 @@ test('the same callback bound fits a Paid-only payout but is refused when the pa
   assert.equal(unlock.mock.callCount(), 0, 'the burn was not signed');
 });
 
-test('an exact simulation that reverts refuses signing with its decoded rule', async (t) => {
-  const { chain, w, owner, payer, returnId } = await planned('revert');
+test('an exact simulation that reverts refuses signing with its decoded rule (only the exact call fails)', async (t) => {
+  const { w, owner, payer, returnId, exactAnswer, calls } = await planned('revert');
   await w.burn(returnId, owner);
-  chain.simulateExact = true;
-  // the vault refuses the payout: the exact simulation sees it before anything is signed
-  chain.coldCall = async (_vault, to) => { if (Buffer.from(to).equals(Buffer.from(VAULT))) throw new Nb2Error('PayoutFailed'); return undefined; };
+  exactAnswer('revert');
   const sign = t.mock.method(payer, 'signTransaction');
-  await assert.rejects(w.submitRedeem(returnId, payer));
+  await assert.rejects(w.submitRedeem(returnId, payer), (e: unknown) => e instanceof Nb2Error && e.rule === 'AlreadyPaid');
+  assert.ok(calls.includes('eth_estimateGas'), 'the estimate passed');
+  assert.ok(calls.includes('simulateSigned:latest'), 'the refusal came from the exact call');
   assert.equal(sign.mock.callCount(), 0);
+});
+
+test('an exact simulation without a hex result fails closed: result null is not a pass', async (t) => {
+  const { w, owner, payer, returnId, exactAnswer, calls } = await planned('null');
+  await w.burn(returnId, owner);
+  exactAnswer('null');
+  const sign = t.mock.method(payer, 'signTransaction');
+  const broadcasts = calls.filter((m) => m === 'eth_sendRawTransaction').length;
+  await assert.rejects(w.submitRedeem(returnId, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ProviderFault');
+  assert.equal(sign.mock.callCount(), 0, 'nothing was signed');
+  assert.equal(calls.filter((m) => m === 'eth_sendRawTransaction').length, broadcasts, 'nothing was broadcast');
+  exactAnswer('pass');
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'paid');
+});
+
+test('a resumed signed ordinary payout runs the exact checks before rebroadcast and keeps a finalized refusal', async () => {
+  const { chain, w, owner, payer, returnId, refuse, calls } = await planned('resume');
+  await w.burn(returnId, owner);
+  chain.autoMine = false;
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending', 'signed and broadcast, not mined');
+  // the node now refuses the signed bytes at the finalized head: the resume simulates them exactly and records the refusal
+  refuse(0n, 'finalized');
+  const exact = () => calls.filter((m) => m.startsWith('simulateSigned')).length;
+  const broadcasts = () => calls.filter((m) => m === 'eth_sendRawTransaction').length;
+  const [s0, b0] = [exact(), broadcasts()];
+  await assert.rejects(w.submitRedeem(returnId, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.ok(calls.slice(-8).includes('simulateSigned:latest') && calls.slice(-8).includes('simulateSigned:finalized'));
+  assert.equal(broadcasts(), b0, 'no rebroadcast');
+  const rec = (await w.journal.returns()).find((x) => x.burned)!;
+  assert.equal(rec.receiptLimit?.length, 4127);
+  assert.equal(rec.sends.length, 1, 'the signed payout is kept');
+  // the second resume does not repeat it: refused locally, no simulation, no rebroadcast
+  const s1 = exact();
+  assert.ok(s1 > s0);
+  await assert.rejects(w.submitRedeem(returnId, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(exact(), s1);
+  assert.equal(broadcasts(), b0);
+  // a deliberate retry once the node admits it rebroadcasts the same bytes
+  refuse(null);
+  chain.autoMine = true;
+  assert.notEqual((await w.submitRedeem(returnId, payer, { retryReceiptLimit: true })).state, 'not-paid');
+  assert.ok(broadcasts() > b0);
+});
+
+test('settlement: the same callback logs pay a Paid-only payout and stop the EVM signer when the payout also seals', async (t) => {
+  const world = await setup();
+  const { chain, options, cfg } = world;
+  const store = new MemoryJournalStore();
+  const w = await NativeBridgeV2.open(options('settle', store));
+  const payer = evmAccount(chain, 'settle payer');
+  const owner = localOwner(key('settle owner'));
+  const recipient = HE(key('settle r')).slice(12);
+  const ids: Uint8Array[] = [];
+  for (let i = 0; i < Number(cfg.K); i++) {
+    const p = await w.planDeposit(4n, owner.publicKey);
+    await w.submitDeposit(p, payer);
+    await w.collectDepositProof(p.intent);
+    const rp = await w.planReturn(await w.mint(p.intent), recipient, payer.address);
+    await w.burn(rp.returnId, owner);
+    ids.push(rp.returnId);
+  }
+  // the largest callback log with which a Paid-only payout fits; with SegmentSealed the same log crosses the limit
+  let data = 0;
+  while (payoutReceiptBound(cfg.K, false, [{ topics: 1, dataLength: data + 1 }], false) <= MAX_BRIDGE_RECEIPT_BYTES) data++;
+  const callback = [{ topics: 1, dataLength: data }];
+  assert.ok(payoutReceiptBound(cfg.K, false, callback, true) > MAX_BRIDGE_RECEIPT_BYTES);
+  chain.simulateExact = true;
+  chain.receiptLimitCallbackLogs = callback;
+  for (const id of ids.slice(0, -1)) assert.equal((await w.submitRedeem(id, payer)).state, 'paid', 'a Paid-only payout settles');
+  assert.equal(chain.vault.state().population, cfg.K - 1n, 'the next payout seals the segment');
+  const sign = t.mock.method(payer, 'signTransaction');
+  await assert.rejects(w.submitRedeem(ids.at(-1)!, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(sign.mock.callCount(), 0, 'the sealing payout was not signed');
+  assert.equal(chain.vault.state().population, cfg.K - 1n, 'nothing settled');
 });

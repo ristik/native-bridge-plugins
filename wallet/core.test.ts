@@ -12,12 +12,13 @@ import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/t
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
+import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { framedProof, successor, withSeal, withoutQuorum } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
-import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
+import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -366,5 +367,25 @@ test('connectionOf gives a friendly error for invalid RPC URLs even with an expl
   for (const rpc of ['node/rpc', 'https://host:invalid/rpc', 'file:///rpc', 'ws://host/rpc']) {
     assert.throws(() => connectionOf({ release: 'unused.json', rpc, aggregator: 'https://agg.example.net' }),
       { message: 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.' });
+  }
+});
+
+test('the release loader keeps a qualified ERC20 release\'s payout log policy (bft-core#1355)', () => {
+  const h = (b: string) => `0x${b.repeat(32)}`;
+  const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: h('22'), vaultInitcodeHash: h('33'), recoveryInitcodeHash: h('44'),
+    activationTx: h('55'), fundingQualified: true };
+  const base = { gamma: h('01'), build: 'production', vaultRuntimeCodeHash: h('02'), maxEncodedTxBytes: 524288, userGasLimit: '60000000',
+    gasReserve: '500000', returnReserveSegments: 64, deploymentBlock: 1, stateReadOnly: false };
+  const manifest = (extra: object) => JSON.parse(JSON.stringify({ pins: { ...base, erc20: { ...erc20, ...extra } } }));
+  const policy = [{ topics: 3, dataLength: 32 }, { topics: 1, dataLength: 64, firstByte: 0 }];
+  const parsed = pinsOf(manifest({ payoutLogs: policy }));
+  assert.equal(parsed.erc20?.fundingQualified, true);
+  assert.deepEqual(parsed.erc20?.payoutLogs, policy);
+  // the policy then bounds the sealing payout's receipt in the SDK's pre-burn check
+  assert(payoutReceiptBound(64n, true, parsed.erc20!.payoutLogs) <= MAX_BRIDGE_RECEIPT_BYTES);
+  // a release without a policy has none (the SDK refuses its burn); a malformed policy is a bad manifest, not a dropped field
+  assert.equal(pinsOf(manifest({})).erc20?.payoutLogs, undefined);
+  for (const bad of [{}, [{ topics: '3', dataLength: 32 }], [{ topics: 3 }], [{ topics: 3, dataLength: 1.5 }], [{ topics: 3, dataLength: 32, extra: 1 }]]) {
+    assert.throws(() => pinsOf(manifest({ payoutLogs: bad })), /payoutLogs/);
   }
 });
