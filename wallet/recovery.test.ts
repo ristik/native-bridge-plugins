@@ -3214,3 +3214,47 @@ test('retry waits out a transport burst without spending its not-yet tries, and 
   }, undefined, 0, 1);
   assert.equal(out, 'done');
 });
+
+test('a recovery packet refused by the bridge-receipt limit is recorded for its inputs, kept across resume, and retried only deliberately', async (t) => {
+  const { w, open, chain, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => {
+    if (!eq(to, deployment.recovery)) return;
+    return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+  };
+  let refusing = true;
+  let simulations = 0;
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const tx = params[0] as { type?: string; to?: string };
+    if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(deployment.recovery) && typeof params[1] !== 'object') {
+      simulations++;
+      if (refusing) throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4200 bytes, the limit is 4083', { length: 4200, limit: 4083 });
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const relay = await open('holder', limited);
+  const sign = t.mock.method(relay.signer, 'signTransaction');
+  const record = await relay.returnRecord('coin');
+  await assert.rejects(recoverStep(relay, record, caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(sign.mock.callCount(), 0, 'the refused packet was not signed');
+  assert.equal(simulations, 1);
+  const journal = JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  assert.equal(journal.receiptLimit?.length, 4200);
+  // an unchanged second attempt, even from a reopened wallet, is refused locally without another simulation
+  const resumed = await open('holder', limited);
+  await assert.rejects(recoverStep(resumed, await resumed.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(simulations, 1);
+  assert.equal((await resumed.returnRecord('coin')).burned, rec.burned, 'the signed burn and its recipient are kept');
+  // a deliberate retry after conditions change simulates again, clears the mark and proceeds
+  refusing = false;
+  resumed.retryReceiptLimit = true;
+  const step = await recoverStep(resumed, await resumed.returnRecord('coin'), caps);
+  assert.equal(simulations, 2);
+  assert.notEqual(step.state, 'failed');
+  const after = JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  assert.equal(after.receiptLimit, undefined);
+});

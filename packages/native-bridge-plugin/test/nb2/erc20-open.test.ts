@@ -119,7 +119,7 @@ async function world() {
       vaultRuntimeCodeHash: HE(bytes(deployment.code[a.vault.toLowerCase()])),
       erc20: { factory: bytes(factory), factoryRuntimeHash: HE(bytes(deployment.code[factory])),
         vaultInitcodeHash: bytes(deployment.vaultInitcodeHash), recoveryInitcodeHash: bytes(deployment.recoveryInitcodeHash),
-        activationTx: activation.tx, fundingQualified: true },
+        activationTx: activation.tx, fundingQualified: true, payoutLogs: [{ topics: 3, dataLength: 32 }] },
     } };
   };
   return { agg, a, cfg, call, payer, tip, activationRound, options, blockRecipient: () => { preview = 'blocked'; }, probes: () => probes,
@@ -878,4 +878,18 @@ test('two SDK attempts can both decline without releasing the payer while either
   await second;
   assert.equal((await bridge.journal.ret(a.record.returnId))!.status, 'planned');
   await bridge.burn(b.returnId, owner, admission);
+});
+
+test('a qualified ERC20 release without a pinned payout log policy refuses the burn before signing (bft-core#1355)', async (t) => {
+  const store = new MemoryJournalStore();
+  const { x, bridge, owner, firstHeld } = await heldPair(store);
+  const admission = { erc20Recovery: admissionFor(x) };
+  const first = await bridge.planReturn(firstHeld, recipient, x.payer.address, { admission });
+  const opts = x.options();
+  const unbounded = await NativeBridgeV2.open({ ...opts, journal: store,
+    pins: { ...opts.pins, erc20: { ...opts.pins.erc20!, payoutLogs: undefined } } });
+  const unlock = t.mock.method(owner, 'signUnlock');
+  await assert.rejects(unbounded.burn(first.returnId, owner, admission),
+    (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit' && /payout log policy/.test(e.message));
+  assert.equal(unlock.mock.callCount(), 0);
 });

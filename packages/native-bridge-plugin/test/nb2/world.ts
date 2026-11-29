@@ -185,6 +185,8 @@ export class FakeChain implements JsonRpc {
   public autoMine = true;
   /** True while an eth_call or eth_estimateGas runs: a test's coldCall can tell a simulation from a mined execution. */
   public simulating = false;
+  /** Run the wallet's exact type-2 simulation against the vault model instead of answering it as a pass. */
+  public simulateExact = false;
   public certificateAuthority?: { root: Root; epoch: bigint };
   /** Optional cold contract stand-in for wallet journal tests. */
   public coldCall?: (vault: VaultModel, to: Uint8Array, data: Uint8Array) => Promise<Log[] | undefined>;
@@ -439,6 +441,9 @@ export class FakeChain implements JsonRpc {
       }
       case 'eth_call': case 'eth_estimateGas': {
         const t = p[0];
+        // The wallet's exact type-2 pre-signing simulation (bft-core#1355) is not modelled by default: the scripted vault outcomes and
+        // injected failures stay with the mined execution the tests drive. `simulateExact` runs it like any other call.
+        if (method === 'eth_call' && t.type === '0x2' && typeof p[1] === 'string' && !this.simulateExact) return '0x';
         const to = fromHex(t.to.slice(2))!;
         const data = fromHex(t.data.slice(2))!;
         if (method === 'eth_call' && eq(to, VAULT)) {

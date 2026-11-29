@@ -19,6 +19,24 @@ export const RECEIPT_LIMIT_RPC_CODE = -32055;
 /** A log's shape: its topic count and its data length (the value of a one-byte datum decides its RLP form). */
 export interface LogShape { topics: number; dataLength: number; firstByte?: number }
 
+/** The largest data length a stated log bound may name: a 2^24-byte log cannot occur under any block gas limit. */
+export const MAX_LOG_DATA_BYTES = 1 << 24;
+
+/**
+ * Checks a caller's log bounds before any arithmetic: topic counts 0..4, data lengths whole numbers in 0..2^24, a first byte 0..255.
+ * A negative or fractional entry could otherwise offset another and pass an oversized bound. Returns the bounds or throws.
+ */
+export function validateLogShapes(logs: readonly LogShape[]): readonly LogShape[] {
+  if (!Array.isArray(logs) || logs.length > 1024) throw new RangeError('at most 1,024 log bounds');
+  for (const l of logs) {
+    const ok = Number.isSafeInteger(l?.topics) && l.topics >= 0 && l.topics <= 4
+      && Number.isSafeInteger(l.dataLength) && l.dataLength >= 0 && l.dataLength <= MAX_LOG_DATA_BYTES
+      && (l.firstByte === undefined || (Number.isSafeInteger(l.firstByte) && l.firstByte >= 0 && l.firstByte <= 255));
+    if (!ok) throw new RangeError(`invalid log bound ${JSON.stringify(l)}`);
+  }
+  return logs;
+}
+
 const beLen = (x: number): number => {
   let n = 0;
   for (let v = BigInt(x); v > 0n; v >>= 8n) n++;
@@ -55,10 +73,11 @@ const WORST_CUMULATIVE = (1n << 64n) - 1n;
  * 128 + 32K bytes of data, the token's Transfer (ERC20), and `callbackLogs` the recipient or token emits besides. Logs of a wrapper
  * around the payout are not counted: a direct submission has none.
  */
-export function payoutReceiptBound(K: bigint, erc20: boolean, callbackLogs: readonly LogShape[] = []): number {
+export function payoutReceiptBound(K: bigint, erc20: boolean, callbackLogs: readonly LogShape[] = [], seals = true): number {
+  validateLogShapes(callbackLogs);
   const logs: LogShape[] = [
     { topics: 3, dataLength: 32 },
-    { topics: 2, dataLength: 128 + 32 * Number(K) },
+    ...(seals ? [{ topics: 2, dataLength: 128 + 32 * Number(K) }] : []),
     ...(erc20 ? [{ topics: 3, dataLength: 32 }] : []),
     ...callbackLogs,
   ];

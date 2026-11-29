@@ -356,6 +356,11 @@ export class Wallet {
   public aggregator!: Aggregator;
   public readonly pins: DeploymentPins;
   public readonly release: Record<string, unknown> & { pins: Record<string, unknown> };
+  /**
+   * A deliberate retry of a payout or recovery packet the bridge-receipt limit refused before (bft-core#1355): simulate the same
+   * signed recipient's settlement again even if its inputs are unchanged (`--retry-receipt-limit`).
+   */
+  public retryReceiptLimit = false;
 
   /** A wallet in DIR with SECRET (32 bytes) on CONNECTION. Nothing is written until a step runs. */
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {

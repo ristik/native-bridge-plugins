@@ -8,6 +8,11 @@ export interface Erc20ActivationPins {
   recoveryInitcodeHash: Uint8Array;
   activationTx: Uint8Array;
   fundingQualified?: boolean;
+  /**
+   * The release-bound log policy of the token's payout transfer (bft-core#1355): every log a payout's token call can emit, the
+   * Transfer included. A qualified release must pin it; the wallet bounds the sealing payout receipt with it before a burn.
+   */
+  payoutLogs?: readonly { topics: number; dataLength: number; firstByte?: number }[];
 }
 
 export const ERC20_DEPOSIT_RISKS =
