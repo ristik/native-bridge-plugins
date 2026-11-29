@@ -1214,9 +1214,24 @@ export class NativeBridgeV2 {
       refuse('ReceiptLimit', `the payout's receipt would be ${limit.length ?? 'over'} bytes; the bridge-receipt limit is ${limit.limit}: `
         + 'the transaction would be excluded from every block. The burn and its checkpoints are kept', e);
     }
-    if (persist && record.receiptLimit) {
+    // a recorded refusal is cleared only once the finalized check of this attempt has passed too (clearReceiptLimit): a retry interrupted
+    // between the two checks keeps it
+  }
+
+  /** The checks of an attempt all passed (latest state and finalized head): a recorded refusal no longer applies. */
+  private async clearReceiptLimit(record: ReturnRecord): Promise<void> {
+    if (record.receiptLimit) {
       delete record.receiptLimit;
       await this.journal.putReturn(record);
+    }
+  }
+
+  /** A recorded refusal of exactly these inputs, repeated locally unless the caller retries deliberately. */
+  private knownReceiptRefusal(record: ReturnRecord, from: Uint8Array, request: TxRequest, retry: boolean): void {
+    const known = record.receiptLimit;
+    if (known && !retry && known.key === this.receiptLimitKey(from, request)) {
+      refuse('ReceiptLimit', `this payout was refused by the bridge-receipt limit (${known.length ?? '?'} > ${known.limit} bytes); `
+        + 'it is not retried unchanged');
     }
   }
 
@@ -1838,8 +1853,9 @@ export class NativeBridgeV2 {
       if (this.cfg.erc20) await this.journal.retainPayerSend(fresh, tx.raw);
       // Until the exact call passes preflight it has never been broadcast. Leave
       // the burn rebuildable, including its history and route, on any refusal.
-      // the finalized-head simulation of the signed transaction; a bridge-receipt refusal is recorded there
+      // the finalized-head simulation of the signed transaction; a bridge-receipt refusal is recorded there, a pass clears an old one
       await this.checkOrdinaryImport(fresh, tx.raw);
+      await this.clearReceiptLimit(fresh);
       if (expired && await this.evm.nonce(signer.address, 'latest') !== tx.request.nonce) {
         return { state: 'pending', txHash: unhex(fresh.sends.at(-1)!.hash) };
       }
@@ -2259,6 +2275,8 @@ export class NativeBridgeV2 {
       // exact inputs is repeated locally, the exact latest-state simulation of the signed type and fees runs and records, and so
       // does the finalized check below (bft-core#1355)
       // A decoded vault revert at the latest state is left to the finalized check below, which classifies an expired history.
+      // The read-only handoff check (onExpired, expiredOrdinaryNonce) honours a recorded refusal too: no repeated finalized call.
+      this.knownReceiptRefusal(rec, from, request, retryReceiptLimit);
       if (resubmit) {
         try { await this.preflightReceiptLimit(rec, from, request, retryReceiptLimit); }
         catch (error) { if (!(error instanceof Nb2Error)) throw error; }
@@ -2272,6 +2290,7 @@ export class NativeBridgeV2 {
         }
         return { state: 'pending', txHash };
       }
+      await this.clearReceiptLimit(rec);
       if (resubmit) {
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
         try { await this.evm.sendRaw(raw); }

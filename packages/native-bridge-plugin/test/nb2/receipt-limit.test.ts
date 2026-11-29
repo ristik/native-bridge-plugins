@@ -45,6 +45,7 @@ async function planned(seed: string, recipient?: Uint8Array) {
   let where: 'latest' | 'finalized' | 'both' = 'both';
   let transport = false;
   let exact: 'pass' | 'null' | 'revert' = 'pass';
+  let finalizedTransport = false;
   const calls: string[] = [];
   // a gateway whose node enforces the limit: the exact type-2 payout is refused at gas >= refuseAt (at the latest head, at the finalized
   // head of the post-signing import check, or both); `transport` makes the exact read a retryable 503
@@ -54,6 +55,9 @@ async function planned(seed: string, recipient?: Uint8Array) {
       const at = typeof (p as unknown[])[1] === 'object' ? 'finalized' : 'latest';
       calls.push(m === 'eth_call' && t?.type === '0x2' ? `simulateSigned:${at}` : m);
       if (m === 'eth_call' && t?.type === '0x2' && at === 'latest' && transport) {
+        return Promise.reject(new RpcError(503, 0, 'service unavailable'));
+      }
+      if (m === 'eth_call' && t?.type === '0x2' && at === 'finalized' && finalizedTransport) {
         return Promise.reject(new RpcError(503, 0, 'service unavailable'));
       }
       // only the exact latest-state simulation is affected; eth_estimateGas and every other read stay honest
@@ -76,7 +80,8 @@ async function planned(seed: string, recipient?: Uint8Array) {
   const to = recipient ?? HE(key(`${seed} r`)).slice(12);
   const rp = await w.planReturn(await w.mint(p.intent), to, payer.address);
   return { ...world, w, store, payer, owner, returnId: rp.returnId, calls, refuse: (gas: bigint | null, at: typeof where = 'both') => { refuseAt = gas; where = at; },
-    failTransport: (on: boolean) => { transport = on; }, exactAnswer: (a: typeof exact) => { exact = a; } };
+    failTransport: (on: boolean) => { transport = on; }, exactAnswer: (a: typeof exact) => { exact = a; },
+    failFinalized: (on: boolean) => { finalizedTransport = on; } };
 }
 
 test('a payout the limit refuses at its final padded gas is not signed; the burn and its record stay, and an unchanged retry is local', async () => {
@@ -269,4 +274,49 @@ test('settlement: the same callback logs pay a Paid-only payout and stop the EVM
   await assert.rejects(w.submitRedeem(ids.at(-1)!, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
   assert.equal(sign.mock.callCount(), 0, 'the sealing payout was not signed');
   assert.equal(chain.vault.state().population, cfg.K - 1n, 'nothing settled');
+});
+
+/** A signed ordinary payout, broadcast and not mined, that the node then refuses at the finalized head: refused once, and recorded. */
+async function refusedPending(seed: string) {
+  const x = await planned(seed);
+  await x.w.burn(x.returnId, x.owner);
+  x.chain.autoMine = false;
+  assert.equal((await x.w.submitRedeem(x.returnId, x.payer)).state, 'pending');
+  x.refuse(0n, 'finalized');
+  await assert.rejects(x.w.submitRedeem(x.returnId, x.payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  const marked = async () => (await x.w.journal.returns()).find((r) => r.burned)!.receiptLimit;
+  assert.equal((await marked())?.length, 4127);
+  const finalized = () => x.calls.filter((m) => m === 'simulateSigned:finalized').length;
+  return { ...x, marked, finalized };
+}
+
+test('the ordinary-to-recovery handoff check honours a recorded refusal: a repeated handoff makes no second finalized call', async () => {
+  const { w, payer, returnId, finalized, marked } = await refusedPending('handoff');
+  const before = finalized();
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(w.expiredOrdinaryNonce(returnId, payer.address, [w.evm]),
+      (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  }
+  assert.equal(finalized(), before, 'the known refusal is repeated locally, not by the node');
+  assert.equal((await marked())?.length, 4127);
+});
+
+test('an interrupted deliberate retry keeps the refusal: a failed finalized read clears nothing', async () => {
+  const { w, payer, returnId, refuse, failFinalized, finalized, marked, calls } = await refusedPending('interrupted');
+  // conditions change, the wallet retries deliberately, and the finalized read fails after the latest-state check passed
+  refuse(null);
+  failFinalized(true);
+  const latest = () => calls.filter((m) => m === 'simulateSigned:latest').length;
+  const l0 = latest();
+  await assert.rejects(w.submitRedeem(returnId, payer, { retryReceiptLimit: true }), (e: unknown) => e instanceof RpcError && e.status === 503);
+  assert.ok(latest() > l0, 'the latest-state check ran and passed');
+  assert.equal((await marked())?.length, 4127, 'the marker survives the interrupted retry');
+  // a default attempt after the interruption is still refused locally, without any simulation
+  failFinalized(false);
+  const [f0, l1] = [finalized(), latest()];
+  await assert.rejects(w.submitRedeem(returnId, payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.deepEqual([finalized(), latest()], [f0, l1]);
+  // a deliberate retry whose checks all pass clears it
+  await w.submitRedeem(returnId, payer, { retryReceiptLimit: true });
+  assert.equal(await marked(), undefined);
 });

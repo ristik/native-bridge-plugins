@@ -590,17 +590,19 @@ async function recoveryReceiptPreflight(w: Wallet, rec: ReturnRecord, journal: R
     throw new WalletError('ReceiptLimit', `this packet was refused by the bridge-receipt limit (${journal.receiptLimit.length ?? '?'} > `
       + `${journal.receiptLimit.limit} bytes); it is not retried unchanged: retry deliberately once conditions change`);
   }
+  // the marker stays until the finalized check of this attempt also passes (recordReceiptRefusal(..., final)): an interrupted retry keeps it
   await recordReceiptRefusal(w, rec, journal, from, request, () => w.bridge.preflightReceiptLimit(rec, from, request, true, false));
-  if (journal.receiptLimit) {
-    delete journal.receiptLimit;
-    saveRecovery(w, rec, journal);
-  }
 }
 
 async function recordReceiptRefusal(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, from: Uint8Array, request: TxRequest,
-  check: () => Promise<void>): Promise<void> {
+  check: () => Promise<void>, final = false): Promise<void> {
   try {
     await check();
+    // the last check of an attempt passed: only now is a recorded refusal cleared
+    if (final && journal.receiptLimit) {
+      delete journal.receiptLimit;
+      saveRecovery(w, rec, journal);
+    }
   } catch (e) {
     if (e instanceof WalletError && e.reason === 'ReceiptLimit') {
       const limit = receiptLimitOf(e.cause);
@@ -1076,7 +1078,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
       await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
       await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }));
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
       if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, lower.raw);
       try { await w.bridge.evm.sendRaw(lower.raw); }
       catch (e) { if (!(e instanceof AmbiguousBroadcast)) throw e; }
@@ -1272,7 +1274,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     if (w.bridge.cfg.erc20) await w.bridge.journal.retainPayerSend(current, tx.raw);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     await recordReceiptRefusal(w, rec, journal, w.signer.address, tx.request,
-      () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }));
+      () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }), true);
     if (handoff) {
       const evm = w.bridge.evm;
       if (await evm.nonce(w.signer.address, 'latest') !== nonce || await evm.nonce(w.signer.address) !== nonce) {
@@ -1395,7 +1397,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       }
       // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
       await recordReceiptRefusal(w, rec, journal, from, request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }));
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
     }

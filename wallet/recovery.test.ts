@@ -3308,3 +3308,55 @@ test('a resumed signed recovery packet runs the exact checks before rebroadcast 
   assert.deepEqual(simulations, held);
   assert.equal(broadcasts, sent);
 });
+
+test('an interrupted deliberate retry of a refused recovery packet keeps the refusal marker', async (t) => {
+  const { w, open, chain, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => {
+    if (!eq(to, deployment.recovery)) return;
+    return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+  };
+  let mode: 'pass' | 'refuse' | 'unavailable' = 'pass';
+  const simulations = { latest: 0, finalized: 0 };
+  let broadcasts = 0;
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const tx = params[0] as { type?: string; to?: string };
+    if (method === 'eth_sendRawTransaction') broadcasts++;
+    if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(deployment.recovery)) {
+      const finalized = typeof params[1] === 'object';
+      simulations[finalized ? 'finalized' : 'latest']++;
+      if (finalized && mode === 'refuse') {
+        throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4200 bytes, the limit is 4083', { length: 4200, limit: 4083 });
+      }
+      if (finalized && mode === 'unavailable') throw new RpcError(503, 0, 'service unavailable');
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const journalOf = () => JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  const relay = await open('holder', limited);
+  chain.autoMine = false;
+  assert.equal((await recoverStep(relay, await relay.returnRecord('coin'), caps)).state, 'pending');
+  mode = 'refuse';
+  await assert.rejects(recoverStep(await open('holder', limited), await relay.returnRecord('coin'), caps),
+    (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(journalOf().receiptLimit?.length, 4200);
+  const sent = broadcasts;
+  // a deliberate retry: the latest-state check passes, then the finalized read fails
+  mode = 'unavailable';
+  const retrying = await open('holder', limited);
+  retrying.retryReceiptLimit = true;
+  const before = { ...simulations };
+  await assert.rejects(recoverStep(retrying, await retrying.returnRecord('coin'), caps));
+  assert.ok(simulations.latest > before.latest && simulations.finalized > before.finalized);
+  assert.equal(journalOf().receiptLimit?.length, 4200, 'the marker survives the interrupted retry');
+  assert.equal(broadcasts, sent, 'no rebroadcast');
+  // the next default attempt is still refused locally, without any simulation
+  const again = await open('holder', limited);
+  const held = { ...simulations };
+  await assert.rejects(recoverStep(again, await again.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.deepEqual(simulations, held);
+});
