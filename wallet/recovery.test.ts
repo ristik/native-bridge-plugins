@@ -1214,7 +1214,7 @@ test('a certified alternate archive carries a recovered payment through a pruned
   chain.coldCall = async (vault, to, data) => {
     if (eq(to, deployment.recovery)) {
       assert.deepEqual(data, packet.calldata);
-      if (failFirst) {
+      if (failFirst && !chain.simulating) {
         failFirst = false;
         throw new Nb2Error('PayoutFailed');
       }
@@ -1441,6 +1441,134 @@ test('an ordinary send lost at the gap limit hands its nonce to continuation and
   payer = await open('holder', interrupted);
   await assert.rejects(resumePayout(payer, rec, caps, true), { rule: 'CapacityExceeded' });
   assert.equal(await payer.bridge.evm.nonce(payer.signer.address), BigInt(original.nonce));
+  pooled = true;
+  await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
+  pooled = false;
+  const journal = () => JSON.parse(readFileSync(join(payer.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(payer.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, payer.trust);
+  const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
+    [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+  let completion: Uint8Array | undefined;
+  chain.coldCall = async (vault, to, data) => {
+    if (eq(to, deployment.recovery)) {
+      assert.deepEqual(data, complete.calldata);
+      const pending = journal().pending;
+      assert.equal(pending.nonce, original.nonce);
+      completion = unhex(pending.txHash);
+      return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+    }
+    if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
+      assert.ok(completion);
+      const proof = await recoveryRpcSource(new EvmReader(rpc), completion)(deployment.recovery, complete.event);
+      const gaps = journal().pending.cut.gaps.map((gap: string) => unhex(gap));
+      const settlement = await session.gaps('redeemRecovered', payer.trust, proof, { seq: 1n }, gaps, unhex(rec.startHead));
+      assert.deepEqual(data, settlement.calldata);
+      const history = buildHistory(segments, eta, verdict.minSegment, vault.c, unhex(rec.startHead));
+      vault.redeem(eta, verdict.minSegment, history.history, { ret: verdictAbi(verdict) });
+      return [];
+    }
+    return undefined;
+  };
+  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'checkpoint');
+  assert.equal(journal().ordinaryHandoff, original.hash);
+  payer = await open('holder', interrupted);
+  const holder = payer;
+  const saved = (await holder.bridge.journal.ret(rec.returnId))!;
+  const backup = join(dir, 'resolved-complete.json');
+  await publishReturnBackup(holder, saved, backup);
+  assert.equal(JSON.parse(readFileSync(backup, 'utf8')).handoff, undefined);
+  assert.deepEqual((await holder.bridge.journal.ret(rec.returnId))?.sends, [original]);
+
+  payer = await open('fresh relayer', interrupted);
+  chain.fund(payer.signer.address, 10n ** 18n);
+  const restored = await restoreReturn(payer, backup, caps);
+  assert.equal((await resumePayout(payer, restored, caps)).state, 'paid');
+  const paid = (await payer.bridge.journal.ret(rec.returnId))!;
+  assert.ok(paid.paid?.receipt);
+  assert.equal(paid.burned, rec.burned);
+  assert.equal(await rpc.call('eth_getTransactionReceipt', [original.hash]), null);
+  assert.equal(chain.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, eta)).length, 1);
+});
+
+test('a deliberate retry hands a receipt-refused ordinary send lost at the gap limit to continuation, which pays once', async (t) => {
+  const { w, open, chain, deployment, cfg, rpc, manifest, dir } = await setup(t, true);
+  const release = JSON.parse(readFileSync(manifest, 'utf8'));
+  for (const entry of ['advanceGaps', 'redeemRecovered']) {
+    const last = release.recovery.ranges.filter((range: { max: { entry: string } }) => range.max.entry === entry).at(-1);
+    for (const gaps of [65, 66]) release.recovery.ranges.push({ ...last, max: { ...last.max, gaps } });
+  }
+  writeFileSync(manifest, JSON.stringify(release));
+  const { eta } = await burn(w, 'coin', undefined, undefined, caps);
+  const [rec] = await w.bridge.journal.returns();
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const verdict = await verifyReturn(chain.gamma, evidence, w.trust, TEST_PARAMS);
+  const other = await open('gap-producer');
+  chain.fund(other.signer.address, 10n ** 18n);
+  const owner = firstOwnerOf(w.owner(0).publicKey);
+  const roll = async (count: number) => {
+    chain.coldCall = async (vault, to, data) => {
+      if (!eq(to, deployment.recovery) || data.length !== 0) return undefined;
+      const segment = vault.c;
+      for (let j = 0n; j < cfg.K; j++) {
+        const id = HE(u256(segment * cfg.K + j + 1n));
+        vault.deposit(1n, owner, id);
+        vault.redeem(id, segment, new Uint8Array(), { ret: verdictAbi({
+          ...verdict, eta: id, minSegment: segment, amount: 1n, recipient: other.signer.address,
+        }) });
+      }
+      return [];
+    };
+    for (let i = 0; i < count; i++) {
+      const tx = await signTx(other.signer, { chainId: cfg.chainId, nonce: chain.vault.c, maxFeePerGas: 15n,
+        maxPriorityFeePerGas: 1n, gas: 1_000_000n, to: deployment.recovery, value: 0n, data: new Uint8Array() });
+      await rpc.call('eth_sendRawTransaction', [hx(tx.raw)]);
+    }
+    chain.coldCall = undefined;
+  };
+  await roll(63);
+  let drop = true;
+  let pooled = false;
+  let refuseFinal = false;
+  const interrupted: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
+    if (method === 'eth_sendRawTransaction' && drop) {
+      drop = false;
+      throw new Error('ordinary transport failed before delivery');
+    }
+    if (method === 'eth_getTransactionCount' && params[1] === 'pending' && pooled) {
+      return ('0x' + (BigInt(await rpc.call<string>(method, params)) + 1n).toString(16)) as T;
+    }
+    const call = params[0] as { type?: string; data?: string };
+    if (method === 'eth_call' && refuseFinal && call?.type === '0x2' && typeof params[1] === 'object' && call.data?.startsWith(hx(SELECTOR.redeem))) {
+      throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4300 bytes, the limit is 4083', { length: 4300, limit: 4083 });
+    }
+    if (method === 'eth_call' && (params[0] as { data: string }).data.startsWith(hx(SELECTOR.redeem))) {
+      return chain.call<T>(method, params);
+    }
+    return rpc.call<T>(method, params);
+  } };
+  let payer = await open('holder', interrupted);
+  await assert.rejects(resumePayout(payer, rec, caps, true), /ordinary transport failed before delivery/);
+  const original = (await payer.bridge.journal.ret(rec.returnId))!.sends[0];
+  // the node refuses the signed ordinary send at the finalized head: recorded, nothing rebroadcast
+  refuseFinal = true;
+  payer = await open('holder', interrupted);
+  await assert.rejects(resumePayout(payer, rec, caps, true), { reason: 'ReceiptLimit' });
+  assert.equal((await payer.bridge.journal.ret(rec.returnId))!.receiptLimit?.length, 4300);
+  refuseFinal = false;
+  await roll(2);
+  // the deliberate ordinary retry finds the send stale and the rebuilt payout over capacity
+  payer = await open('holder', interrupted);
+  payer.retryReceiptLimit = true;
+  await assert.rejects(resumePayout(payer, rec, caps, true), { rule: 'CapacityExceeded' });
+  assert.equal(await payer.bridge.evm.nonce(payer.signer.address), BigInt(original.nonce));
+  // a default recovery attempt repeats the recorded refusal locally and hands nothing off
+  payer = await open('holder', interrupted);
+  assert.equal((await payer.bridge.journal.ret(rec.returnId))!.receiptLimit?.length, 4300, 'the stale retry cleared nothing');
+  await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'ReceiptLimit' });
+  // a deliberate recovery retry looks past it: the stale-endpoint and nonce checks hand the nonce to continuation
+  payer = await open('holder', interrupted);
+  payer.retryReceiptLimit = true;
   pooled = true;
   await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
   pooled = false;
@@ -3213,4 +3341,150 @@ test('retry waits out a transport burst without spending its not-yet tries, and 
     return 'done';
   }, undefined, 0, 1);
   assert.equal(out, 'done');
+});
+
+test('a recovery packet refused by the bridge-receipt limit is recorded for its inputs, kept across resume, and retried only deliberately', async (t) => {
+  const { w, open, chain, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => {
+    if (!eq(to, deployment.recovery)) return;
+    return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+  };
+  let refusing = true;
+  let simulations = 0;
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const tx = params[0] as { type?: string; to?: string };
+    if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(deployment.recovery) && typeof params[1] !== 'object') {
+      simulations++;
+      if (refusing) throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4200 bytes, the limit is 4083', { length: 4200, limit: 4083 });
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const relay = await open('holder', limited);
+  const sign = t.mock.method(relay.signer, 'signTransaction');
+  const record = await relay.returnRecord('coin');
+  await assert.rejects(recoverStep(relay, record, caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(sign.mock.callCount(), 0, 'the refused packet was not signed');
+  assert.equal(simulations, 1);
+  const journal = JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  assert.equal(journal.receiptLimit?.length, 4200);
+  // an unchanged second attempt, even from a reopened wallet, is refused locally without another simulation
+  const resumed = await open('holder', limited);
+  await assert.rejects(recoverStep(resumed, await resumed.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(simulations, 1);
+  assert.equal((await resumed.returnRecord('coin')).burned, rec.burned, 'the signed burn and its recipient are kept');
+  // a deliberate retry after conditions change simulates again, clears the mark and proceeds
+  refusing = false;
+  resumed.retryReceiptLimit = true;
+  const step = await recoverStep(resumed, await resumed.returnRecord('coin'), caps);
+  assert.equal(simulations, 2);
+  assert.notEqual(step.state, 'failed');
+  const after = JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  assert.equal(after.receiptLimit, undefined);
+});
+
+test('a resumed signed recovery packet runs the exact checks before rebroadcast and keeps a finalized refusal', async (t) => {
+  const { w, open, chain, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => {
+    if (!eq(to, deployment.recovery)) return;
+    return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+  };
+  let refusing = false;
+  const simulations = { latest: 0, finalized: 0 };
+  let broadcasts = 0;
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const tx = params[0] as { type?: string; to?: string };
+    if (method === 'eth_sendRawTransaction') broadcasts++;
+    if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(deployment.recovery)) {
+      const finalized = typeof params[1] === 'object';
+      simulations[finalized ? 'finalized' : 'latest']++;
+      if (refusing && finalized) {
+        throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4200 bytes, the limit is 4083', { length: 4200, limit: 4083 });
+      }
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const relay = await open('holder', limited);
+  chain.autoMine = false;
+  const first = await recoverStep(relay, await relay.returnRecord('coin'), caps);
+  assert.equal(first.state, 'pending', 'the packet is signed and broadcast, not mined');
+  const sent = broadcasts;
+  // the node now refuses the signed packet at the finalized head
+  refusing = true;
+  const resumed = await open('holder', limited);
+  const before = { ...simulations };
+  await assert.rejects(recoverStep(resumed, await resumed.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.ok(simulations.latest > before.latest, 'the resume simulated the signed packet at the latest state');
+  assert.ok(simulations.finalized > before.finalized, 'and at the finalized head');
+  assert.equal(broadcasts, sent, 'no rebroadcast');
+  const journal = JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  assert.equal(journal.receiptLimit?.length, 4200);
+  assert.ok(journal.pending, 'the signed packet is kept');
+  // the next resume does not repeat the refused read
+  const again = await open('holder', limited);
+  const held = { ...simulations };
+  await assert.rejects(recoverStep(again, await again.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.deepEqual(simulations, held);
+  assert.equal(broadcasts, sent);
+});
+
+test('an interrupted deliberate retry of a refused recovery packet keeps the refusal marker', async (t) => {
+  const { w, open, chain, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const evidence = evidenceOf(unhex(rec.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const complete = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => {
+    if (!eq(to, deployment.recovery)) return;
+    return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
+  };
+  let mode: 'pass' | 'refuse' | 'unavailable' = 'pass';
+  const simulations = { latest: 0, finalized: 0 };
+  let broadcasts = 0;
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const tx = params[0] as { type?: string; to?: string };
+    if (method === 'eth_sendRawTransaction') broadcasts++;
+    if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(deployment.recovery)) {
+      const finalized = typeof params[1] === 'object';
+      simulations[finalized ? 'finalized' : 'latest']++;
+      if (finalized && mode === 'refuse') {
+        throw new RpcError(200, -32055, 'bridge receipt limit exceeded: the receipt would be 4200 bytes, the limit is 4083', { length: 4200, limit: 4083 });
+      }
+      if (finalized && mode === 'unavailable') throw new RpcError(503, 0, 'service unavailable');
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const journalOf = () => JSON.parse(readFileSync(join(relay.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+  const relay = await open('holder', limited);
+  chain.autoMine = false;
+  assert.equal((await recoverStep(relay, await relay.returnRecord('coin'), caps)).state, 'pending');
+  mode = 'refuse';
+  await assert.rejects(recoverStep(await open('holder', limited), await relay.returnRecord('coin'), caps),
+    (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.equal(journalOf().receiptLimit?.length, 4200);
+  const sent = broadcasts;
+  // a deliberate retry: the latest-state check passes, then the finalized read fails
+  mode = 'unavailable';
+  const retrying = await open('holder', limited);
+  retrying.retryReceiptLimit = true;
+  const before = { ...simulations };
+  await assert.rejects(recoverStep(retrying, await retrying.returnRecord('coin'), caps));
+  assert.ok(simulations.latest > before.latest && simulations.finalized > before.finalized);
+  assert.equal(journalOf().receiptLimit?.length, 4200, 'the marker survives the interrupted retry');
+  assert.equal(broadcasts, sent, 'no rebroadcast');
+  // the next default attempt is still refused locally, without any simulation
+  const again = await open('holder', limited);
+  const held = { ...simulations };
+  await assert.rejects(recoverStep(again, await again.returnRecord('coin'), caps), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
+  assert.deepEqual(simulations, held);
 });

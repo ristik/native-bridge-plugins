@@ -127,7 +127,7 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
   }
 }
 
-async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary: boolean, cold: boolean): Promise<void> {
+async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary: boolean, cold: boolean, retryReceiptLimit = false): Promise<void> {
   const release = option(args, '--release');
   const rpc = option(args, '--rpc');
   const payerEnv = option(args, '--payer-env');
@@ -137,6 +137,7 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
     aggregator: option(args, '--aggregator') });
   need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE');
   const w = await new Wallet(dir, unhex(key), conn).open();
+  w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);
   await continueReturn(w, rec, policy, ordinary, cold);
 }
@@ -154,10 +155,11 @@ async function main(): Promise<void> {
   const backup = option(rest, '--backup');
   const ordinary = flag(rest, '--ordinary');
   const cold = flag(rest, '--recover');
+  const retryReceiptLimit = flag(rest, '--retry-receipt-limit');
   if (ordinary && cold) throw new Error('choose one return route');
   if (cmd === 'resume') {
     if (!policy) throw new Error('resume requires --return-policy FILE');
-    return relay(dir, rest, policy, ordinary, cold);
+    return relay(dir, rest, policy, ordinary, cold, retryReceiptLimit);
   }
   const all = flag(rest, '--all');
   const recoverProof = flag(rest, '--recover-proof');
@@ -166,6 +168,7 @@ async function main(): Promise<void> {
   // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
   // another vault behind them, and the saved manifest is then not that deployment's
   const w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
+  w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;
   if (minCreditOpt !== undefined && (!erc20 || cmd !== 'deposit')) throw new Error('--min-credit requires an ERC20 deposit');
   const parseAssetAmount = erc20 ? baseUnits : parseAmount;
@@ -269,7 +272,7 @@ async function main(): Promise<void> {
       return;
     }
     case 'redeem': {
-      need(rest, 1, 'redeem NAME');
+      need(rest, 1, 'redeem NAME [--retry-receipt-limit]');
       const ret = await w.returnRecord(rest[0]);
       if (cold || ret.recovery || w.release.recovery !== undefined || policy) {
         if (policy) await continueReturn(w, ret, policy, ordinary, cold);

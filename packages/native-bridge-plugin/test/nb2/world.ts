@@ -34,6 +34,7 @@ import { Nb2Error } from '../../src/nb2/errors.js';
 import { decodeSignedTx } from '../../src/nb2/evm.js';
 import { EMPTY_TRIE_ROOT, EMPTY_UNCLE_HASH, encodeHeader, type Header } from '../../src/nb2/header.js';
 import { buildTrie } from '../../src/nb2/mpt.js';
+import { MAX_BRIDGE_RECEIPT_BYTES, RECEIPT_LIMIT_RPC_CODE, payoutReceiptBound, type LogShape } from '../../src/nb2/receipt-limit.js';
 import { rlpBytes, rlpIndexKey, rlpList, rlpUintEnc } from '../../src/nb2/rlp.js';
 import { segmentSealedData } from '../../src/nb2/segment.js';
 import { decodeUc, TrustInput } from '../../src/nb2/trust.js';
@@ -183,6 +184,15 @@ export class FakeChain implements JsonRpc {
   public readonly vaultCode = ascii('fake vault runtime');
   public calls: string[] = [];
   public autoMine = true;
+  /** True while an eth_call or eth_estimateGas runs: a test's coldCall can tell a simulation from a mined execution. */
+  public simulating = false;
+  /** Run the wallet's exact type-2 simulation against the vault model instead of answering it as a pass. */
+  public simulateExact = false;
+  /**
+   * A node enforcing the bridge-receipt limit (bft-core#1355) on the exact simulation: a payout's receipt is its vault events (Paid, and
+   * SegmentSealed when the model seals) plus these recipient callback logs; one over the limit answers ureth's -32055 diagnostic.
+   */
+  public receiptLimitCallbackLogs?: LogShape[];
   public certificateAuthority?: { root: Root; epoch: bigint };
   /** Optional cold contract stand-in for wallet journal tests. */
   public coldCall?: (vault: VaultModel, to: Uint8Array, data: Uint8Array) => Promise<Log[] | undefined>;
@@ -437,6 +447,9 @@ export class FakeChain implements JsonRpc {
       }
       case 'eth_call': case 'eth_estimateGas': {
         const t = p[0];
+        // The wallet's exact type-2 pre-signing simulation (bft-core#1355) is not modelled by default: the scripted vault outcomes and
+        // injected failures stay with the mined execution the tests drive. `simulateExact` runs it like any other call.
+        if (method === 'eth_call' && t.type === '0x2' && typeof p[1] === 'string' && !this.simulateExact) return '0x';
         const to = fromHex(t.to.slice(2))!;
         const data = fromHex(t.data.slice(2))!;
         if (method === 'eth_call' && eq(to, VAULT)) {
@@ -446,8 +459,17 @@ export class FakeChain implements JsonRpc {
             return h(concat(u256(s.deposits), u256(s.segment), u256(s.population), u256(s.outstanding), s.head, s.previousHead));
           }
         }
-        const r = await this.run(this.vault.copy(), fromHex((t.from ?? '0x' + '00'.repeat(20)).slice(2))!, to, BigInt(t.value ?? '0x0'), data);
+        this.simulating = true;
+        const r = await this.run(this.vault.copy(), fromHex((t.from ?? '0x' + '00'.repeat(20)).slice(2))!, to, BigInt(t.value ?? '0x0'), data)
+          .finally(() => { this.simulating = false; });
         if (!r.ok) throw new RpcError(200, 3, `execution reverted: ${h(r.revert)}`, h(r.revert));
+        if (method === 'eth_call' && t.type === '0x2' && this.receiptLimitCallbackLogs && r.events.some((e) => e.name === 'Paid')) {
+          const length = payoutReceiptBound(this.cfg.K, false, this.receiptLimitCallbackLogs, r.events.some((e) => e.name === 'SegmentSealed'));
+          if (length > MAX_BRIDGE_RECEIPT_BYTES) {
+            throw new RpcError(200, RECEIPT_LIMIT_RPC_CODE, `bridge receipt limit exceeded: the receipt would be ${length} bytes, the limit is `
+              + `${MAX_BRIDGE_RECEIPT_BYTES}`, { length, limit: MAX_BRIDGE_RECEIPT_BYTES });
+          }
+        }
         return method === 'eth_estimateGas' ? q(120_000n) : '0x';
       }
       case 'eth_getStorageAt': return h(u256(this.importedTipEpoch));

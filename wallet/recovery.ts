@@ -11,6 +11,7 @@ import {
   type OrdinaryCalibrationRange, type GapPrior, type RecoveryBacklog, type RecoveryCalibration,
   type RecoveryDeployment, type RecoveryEvent, type RecoveryLimits, type RecoveryQuote, type RecoveryReceipt,
   type ReturnAdmission, type ReturnRecord, type ReconcileResult, type TrustInput, type SendRecord, type RedeemOptions, type ReturnEvidence,
+  receiptLimitOf, type TxRequest,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { ascii, beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
@@ -181,13 +182,14 @@ function recoveryEmitter(w: Wallet): Uint8Array | undefined {
 
 export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolicy): RedeemOptions {
   const recovery = recoveryEmitter(w);
-  if (!policy) return { recovery };
+  if (!policy) return { recovery, retryReceiptLimit: w.retryReceiptLimit };
   return {
     envelope: ordinaryEnvelope(w, policy),
     erc20Policy: policy,
     erc20Recovery: w.bridge.cfg.erc20 && w.release.recovery !== undefined ? recoveryRelease(w) : undefined,
     archives: readers(w, policy),
     recovery,
+    retryReceiptLimit: w.retryReceiptLimit,
     admit: async (req, prior, remainingFee) => {
       if (w.release.recovery !== undefined) await checkGraph(w, recoveryRelease(w));
       const reserved = await reservedFees(w, rec, w.signer.address, prior, req.nonce);
@@ -559,6 +561,8 @@ interface Location { txHash: string; blockNumber: string; blockHash: string; txI
 interface PortableComplete { seq: string; location: Location }
 interface RecoveryJournal {
   version: 1;
+  /** A packet the bridge-receipt limit refused (bft-core#1355): the digest of its exact simulated inputs, kept across resume. */
+  receiptLimit?: { key: string; length?: number; limit: number };
   session: string; pageRoot: string; evidence: string; evidenceBytes: number; generation: string;
   complete?: PortableComplete;
   fees?: string;
@@ -574,6 +578,41 @@ interface RecoveryJournal {
   pending?: { cut: Cut; raw: string; txHash: string; nonce: string; priorSeq: string; failureProofReads?: number; failureBlock?: string };
   settled?: { paidTx: string; submitted?: RecoveryJournal['pending'] };
 }
+/**
+ * The exact simulation of a recovery packet against the bridge-receipt limit (bft-core#1355). A refusal is recorded for that packet's
+ * inputs in the recovery journal and repeated locally until the inputs change or the wallet retries deliberately
+ * (`Wallet.retryReceiptLimit`); a pass clears it. Any other simulation failure refuses signing too.
+ */
+async function recoveryReceiptPreflight(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, from: Uint8Array,
+  request: TxRequest): Promise<void> {
+  const key = w.bridge.receiptLimitKey(from, request);
+  if (journal.receiptLimit?.key === key && !w.retryReceiptLimit) {
+    throw new WalletError('ReceiptLimit', `this packet was refused by the bridge-receipt limit (${journal.receiptLimit.length ?? '?'} > `
+      + `${journal.receiptLimit.limit} bytes); it is not retried unchanged: retry deliberately once conditions change`);
+  }
+  // the marker stays until the finalized check of this attempt also passes (recordReceiptRefusal(..., final)): an interrupted retry keeps it
+  await recordReceiptRefusal(w, rec, journal, from, request, () => w.bridge.preflightReceiptLimit(rec, from, request, true, false));
+}
+
+async function recordReceiptRefusal(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, from: Uint8Array, request: TxRequest,
+  check: () => Promise<void>, final = false): Promise<void> {
+  try {
+    await check();
+    // the last check of an attempt passed: only now is a recorded refusal cleared
+    if (final && journal.receiptLimit) {
+      delete journal.receiptLimit;
+      saveRecovery(w, rec, journal);
+    }
+  } catch (e) {
+    if (e instanceof WalletError && e.reason === 'ReceiptLimit') {
+      const limit = receiptLimitOf(e.cause);
+      journal.receiptLimit = { key: w.bridge.receiptLimitKey(from, request), length: limit?.length, limit: limit?.limit ?? 4083 };
+      saveRecovery(w, rec, journal);
+    }
+    throw e;
+  }
+}
+
 const pathOf = (w: Wallet, rec: ReturnRecord): string => {
   bytes(rec.returnId, 32);
   return join(w.dir, `recovery-${rec.returnId.slice(2)}.json`);
@@ -993,7 +1032,8 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
   const resumed = localOrdinary && journal?.ordinaryHandoff === hx(ordinary.txHash);
   if (ordinary && route === 'recovery' && !resumed) {
     if (localOrdinary && policy && !journal?.pending) {
-      const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy));
+      // a deliberate retry (--retry-receipt-limit) lets the handoff look past a recorded refusal of the stale ordinary send
+      const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy), w.retryReceiptLimit);
       if (nonce !== undefined) handoff = { hash: ordinary.txHash, nonce };
     }
     if (!handoff) return { record: rec, result: ordinary };
@@ -1035,7 +1075,11 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         // burn cursor covers its entire sealed suffix independently of that predecessor.
         await checkCheckpointArchive(w, active, session, policy ? readers(w, policy) : [w.bridge.evm]);
       }
-      await w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from });
+      // the durable bridge-receipt guard before the lower-nonce packet goes out again: a recorded refusal is repeated locally, the
+      // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
+      await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
+      await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
       if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, lower.raw);
       try { await w.bridge.evm.sendRaw(lower.raw); }
       catch (e) { if (!(e instanceof AmbiguousBroadcast)) throw e; }
@@ -1189,6 +1233,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     if (cut.kind === 'run') {
       await checkCheckpointArchive(w, rec, s, archive);
     }
+    const request = { chainId: limits.chainId, nonce, maxFeePerGas: limits.maxFeePerGas,
+      maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata };
+    // the packet's exact type, gas and fees against the bridge-receipt limit (bft-core#1355), before the ERC20 signing-nonce
+    // reservation and before signing; a refusal is kept in the recovery journal beside its checkpoints
+    await recoveryReceiptPreflight(w, rec, journal, w.signer.address, request);
     if (w.bridge.cfg.erc20) {
       const admittedMaxNonce = uint(current.recovery?.envelope?.maxNonce ?? String(policy.maxNonce));
       const maxNonce = policy.maxNonce < admittedMaxNonce ? policy.maxNonce : admittedMaxNonce;
@@ -1222,11 +1271,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
-    const tx = await signTx(w.signer, { chainId: limits.chainId, nonce, maxFeePerGas: limits.maxFeePerGas,
-      maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata });
+    const tx = await signTx(w.signer, request);
     if (w.bridge.cfg.erc20) await w.bridge.journal.retainPayerSend(current, tx.raw);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
-    await w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address });
+    await recordReceiptRefusal(w, rec, journal, w.signer.address, tx.request,
+      () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }), true);
     if (handoff) {
       const evm = w.bridge.evm;
       if (await evm.nonce(w.signer.address, 'latest') !== nonce || await evm.nonce(w.signer.address) !== nonce) {
@@ -1340,11 +1389,16 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   }
   if (mined === 'missing' && reconcile && pending.failureProofReads === undefined) {
     if (!preflighted) {
+      // a resumed packet is simulated exactly again before any rebroadcast, and a known refusal is not retried unchanged (a packet
+      // signed in this step was just simulated)
+      await recoveryReceiptPreflight(w, rec, journal, from, request);
       if (pending.cut.kind !== 'settle') {
         const expected = pending.cut.kind === 'advance' ? pending.cut.gaps : [];
         await checkCheckpointArchive(w, rec, s, archive, cursor.gap?.cursor, expected);
       }
-      await w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from });
+      // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
+      await recordReceiptRefusal(w, rec, journal, from, request,
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
     }

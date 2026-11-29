@@ -10,6 +10,7 @@ export * from './journal.js';
 export * from './gas.js';
 export * from './evm.js';
 export * from './rpc.js';
+export * from './receipt-limit.js';
 export * from './tokenops.js';
 export * from './aggregator.js';
 export * from './abi.js';

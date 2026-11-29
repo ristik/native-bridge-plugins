@@ -14,6 +14,7 @@
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
 import { concat, eq, toHex } from '../bytes.js';
+import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
 import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
 import { ascii, beInt, cArr, cBytes, u256 } from './cbor.js';
 import { buildParams, configIdentities, decodeConfig, domainOf, log2, type Build, type Config } from './config.js';
@@ -237,6 +238,12 @@ export interface ReturnPlan {
 /** A wallet may admit recovery when the calibrated ordinary route cannot fit. */
 export interface ReturnAdmission {
   ordinaryEnvelope?: { encodedBytes: bigint; gas: bigint; gasFor?: (shape: RedeemShape) => bigint | null };
+  /**
+   * A native recipient with code: the holder's bound on the logs its payout callback emits through the return's horizon (bft-core#1355).
+   * Without it a contract recipient is refused before the burn, since its callback could make every payout receipt exceed the limit.
+   */
+  recipientCallbackLogs?: readonly LogShape[];
+
   checkOrdinary?(record: ReturnRecord, gas: bigint): Promise<void>;
   /** Optional UCT admission policy. ERC20 uses the release inputs below. */
   recover?(record: ReturnRecord): Promise<NonNullable<ReturnRecord['recovery']>>;
@@ -255,6 +262,8 @@ export interface Erc20ReturnRecovery {
 }
 
 export interface RedeemOptions {
+  /** Simulate a payout the bridge-receipt limit refused before, unchanged (bft-core#1355); without it the refusal is repeated locally. */
+  retryReceiptLimit?: boolean;
   recovery?: Uint8Array;
   envelope?: ReturnAdmission['ordinaryEnvelope'];
   archives?: readonly EvmReader[];
@@ -298,6 +307,8 @@ export interface ReturnEvidence {
    */
   own?: readonly Uint8Array[];
   readOnly?: boolean;
+  /** Rebroadcast a pending payout the bridge-receipt limit refused before, after a fresh exact check (bft-core#1355). */
+  retryReceiptLimit?: boolean;
 }
 
 /**
@@ -1133,6 +1144,97 @@ export class NativeBridgeV2 {
     return { operations, bytes, ordinarySegments: pMax };
   }
 
+  /**
+   * Before the irreversible burn: a payout to `recipient` that also seals a segment must fit the bridge-receipt limit (bft-core#1355).
+   * A codeless native recipient emits nothing; a native recipient with code needs the holder's bound on its callback logs; an ERC20
+   * payout counts the approved token's Transfer.
+   */
+  private async checkPayoutReceipt(recipient: Uint8Array, admission?: ReturnAdmission): Promise<void> {
+    let callback: readonly LogShape[] = [];
+    const checked = (logs: readonly LogShape[], what: string): readonly LogShape[] => {
+      try { return validateLogShapes(logs); } catch (e) { return refuse('BadInput', `${what}: ${(e as Error).message}`); }
+    };
+    if (this.cfg.erc20) {
+      // The vault's preview checks balance deltas and rolls back: it bounds no token logs. The release must pin the token's payout log
+      // policy (its Transfer and the logs of any call it makes). Only a test deployment (unsafeTestTrust, never qualified) assumes the
+      // standard single Transfer; any other token without a policy is refused before the burn.
+      const pinned = this.opts.pins.erc20?.payoutLogs;
+      callback = checked(pinned ?? (this.opts.unsafeTestTrust ? [{ topics: 3, dataLength: 32 }] : refuse('ReceiptLimit',
+        'the ERC20 release pins no payout log policy for its token: the payout receipt cannot be bounded under the bridge-receipt '
+        + 'limit, so the burn is refused (the token is unqualified)')), 'the token payout log policy');
+    } else if ((await this.evm.code(recipient)).length !== 0) {
+      callback = checked(admission?.recipientCallbackLogs ?? refuse('ReceiptLimit',
+        'the recipient has code, so its payout callback can make the payout receipt exceed the bridge-receipt limit: choose a recipient '
+        + 'without code, or state a bound on its callback logs, before burning'), 'the recipient callback bound');
+    }
+    // ERC20: the policy names the token's logs, the Transfer included
+    const bound = payoutReceiptBound(this.cfg.K, false, callback);
+    if (bound > MAX_BRIDGE_RECEIPT_BYTES) {
+      refuse('ReceiptLimit', `a payout to this recipient that seals a segment would carry a ${bound}-byte receipt; the limit is `
+        + `${MAX_BRIDGE_RECEIPT_BYTES} bytes: choose another recipient before burning`);
+    }
+  }
+
+  /**
+   * Before signing a payout: simulate the exact type-2 transaction at its final padded gas and read ureth's receipt-limit diagnostic.
+   * A refusal is journaled with the inputs' digest and stops repeated unchanged attempts; the signed burn, its recipient and its
+   * checkpoints stay. With `retry` (or after any input changed) the simulation runs again, and a passing one clears the mark. A caller
+   * that journals the return itself (the recovered route) passes `persist: false`: the refusal is thrown, nothing is written.
+   */
+  /** The digest of every input the exact simulation uses: a refusal is remembered under it. */
+  public receiptLimitKey(from: Uint8Array, request: TxRequest): string {
+    return hex(HE(concat(from, request.to, u256(request.gas), u256(request.value), u256(request.maxFeePerGas),
+      u256(request.maxPriorityFeePerGas), u256(this.cfg.chainId), request.data)));
+  }
+
+  public async preflightReceiptLimit(record: ReturnRecord, from: Uint8Array, request: TxRequest, retry: boolean,
+    persist = true): Promise<void> {
+    const key = this.receiptLimitKey(from, request);
+    const known = record.receiptLimit;
+    if (known && known.key === key && !retry) {
+      refuse('ReceiptLimit', `this payout was refused by the bridge-receipt limit (${known.length ?? '?'} > ${known.limit} bytes); `
+        + 'it is not retried unchanged');
+    }
+    try {
+      await this.evm.simulateSigned(from, request);
+    } catch (e) {
+      const limit = receiptLimitOf(e);
+      if (limit === null) {
+        // fail closed: only a clean pass of the exact transaction admits signing. A revert keeps its classification; a transport
+        // failure goes to the caller's bounded retry
+        const raw = e instanceof RpcError && e.code !== 0 ? revertDataOf(e) : null;
+        const decoded = raw ? decodeRevert(raw) : null;
+        if (decoded) throw redeemRefusal(decoded, 'the exact type-2 simulation refused before signing');
+        throw e;
+      }
+      if (persist) {
+        record.receiptLimit = { key, length: limit.length, limit: limit.limit, at: dec(this.now()) };
+        await this.journal.putReturn(record);
+      }
+      refuse('ReceiptLimit', `the payout's receipt would be ${limit.length ?? 'over'} bytes; the bridge-receipt limit is ${limit.limit}: `
+        + 'the transaction would be excluded from every block. The burn and its checkpoints are kept', e);
+    }
+    // a recorded refusal is cleared only once the finalized check of this attempt has passed too (clearReceiptLimit): a retry interrupted
+    // between the two checks keeps it
+  }
+
+  /** The checks of an attempt all passed (latest state and finalized head): a recorded refusal no longer applies. */
+  private async clearReceiptLimit(record: ReturnRecord): Promise<void> {
+    if (record.receiptLimit) {
+      delete record.receiptLimit;
+      await this.journal.putReturn(record);
+    }
+  }
+
+  /** A recorded refusal of exactly these inputs, repeated locally unless the caller retries deliberately. */
+  private knownReceiptRefusal(record: ReturnRecord, from: Uint8Array, request: TxRequest, retry: boolean): void {
+    const known = record.receiptLimit;
+    if (known && !retry && known.key === this.receiptLimitKey(from, request)) {
+      refuse('ReceiptLimit', `this payout was refused by the bridge-receipt limit (${known.length ?? '?'} > ${known.limit} bytes); `
+        + 'it is not retried unchanged');
+    }
+  }
+
   private checkReturnRecipient(recipient: Uint8Array): void {
     if (recipient.length !== 20) refuse('BadInput', 'an EVM recipient is 20 bytes');
     if (recipient.every((x) => x === 0) || eq(recipient, this.cfg.vault)) refuse('RecipientRefused', 'the zero address and the vault are refused');
@@ -1542,6 +1644,7 @@ export class NativeBridgeV2 {
         ? { ...admission, erc20Recovery: structuredClone(admission.erc20Recovery) } : admission;
       await this.admitReturn(rec, held.amount, admissionSnapshot);
       await previewErc20Recipient(this.evm, this.cfg, recipient, held.amount);
+      await this.checkPayoutReceipt(recipient, admissionSnapshot);
       const R = encodeReturnData({ d: this.domain, asset: this.cfg.asset, recipient, amount: held.amount, minIndex: undec(rec.a) });
       const { cancel, retain } = this.cfg.erc20 ? await this.checkErc20Payer(rec, unhex(rec.payer ?? rec.recipient), true, hex(freshMask())) : {};
       let signing = false;
@@ -1698,7 +1801,8 @@ export class NativeBridgeV2 {
     const pending = { recovery: options.recovery };
     let expired: TxRequest | undefined;
     let pooled = false;
-    const prior = await this.reconcileRecord(fresh, archives, { readOnly: Boolean(different), pending },
+    const prior = await this.reconcileRecord(fresh, archives, { readOnly: Boolean(different), pending,
+      retryReceiptLimit: options.retryReceiptLimit },
       different ? undefined : (request, underpriced) => { expired = request; pooled = underpriced; });
     if (prior.state === 'paid' || prior.state === 'needs-archive' || prior.state === 'vanished') return prior;
     if (different) return { state: 'route-blocked', route: 'ordinary', txHash: first?.hash ?? returnId, payer };
@@ -1720,6 +1824,14 @@ export class NativeBridgeV2 {
       const gas = rtx.gasLimit * gasBump > this.opts.pins.userGasLimit ? this.opts.pins.userGasLimit : rtx.gasLimit * gasBump;
       const tx = await this.signed(signer, this.cfg.vault, rtx.calldata, 0n, gas,
         async (request) => {
+          // the final type and padded gas are fixed here: the receipt preflight runs on exactly them (bft-core#1355)
+          try {
+            await this.preflightReceiptLimit(fresh, signer.address, request, Boolean(options.retryReceiptLimit));
+          } catch (error) {
+            // an exact simulation the verifier refuses may be an import lag: that classification wins
+            if (error instanceof Nb2Error && error.rule === 'VerifierRefused') await this.checkOrdinaryImport(fresh);
+            throw error;
+          }
           if (this.cfg.erc20) {
             const ordinary = fresh.recovery?.ordinary;
             const prior = new Set(fresh.sends.map((send) => undec(send.nonce)));
@@ -1741,7 +1853,9 @@ export class NativeBridgeV2 {
       if (this.cfg.erc20) await this.journal.retainPayerSend(fresh, tx.raw);
       // Until the exact call passes preflight it has never been broadcast. Leave
       // the burn rebuildable, including its history and route, on any refusal.
+      // the finalized-head simulation of the signed transaction; a bridge-receipt refusal is recorded there, a pass clears an old one
       await this.checkOrdinaryImport(fresh, tx.raw);
+      await this.clearReceiptLimit(fresh);
       if (expired && await this.evm.nonce(signer.address, 'latest') !== tx.request.nonce) {
         return { state: 'pending', txHash: unhex(fresh.sends.at(-1)!.hash) };
       }
@@ -1851,14 +1965,18 @@ export class NativeBridgeV2 {
     return this.locked(`return/${toHex(returnId)}`, () => this.reconcileInner(returnId, archives, evidence));
   }
 
-  /** Check whether the same payer can use an expired ordinary send's free nonce for continuation. */
-  public expiredOrdinaryNonce(returnId: Uint8Array, payer: Uint8Array, archives: readonly EvmReader[]): Promise<bigint | undefined> {
+  /**
+   * Check whether the same payer can use an expired ordinary send's free nonce for continuation. A recorded bridge-receipt refusal of the
+   * send is repeated locally unless `retryReceiptLimit` (the caller's deliberate retry): then the stale-endpoint and nonce checks decide.
+   */
+  public expiredOrdinaryNonce(returnId: Uint8Array, payer: Uint8Array, archives: readonly EvmReader[],
+    retryReceiptLimit = false): Promise<bigint | undefined> {
     return this.locked(`return/${toHex(returnId)}`, async () => {
       const rec = await this.returnRecord(returnId);
       const last = rec.sends.at(-1);
       if (!last || !eq(decodeSignedTx(unhex(last.raw)).from, payer)) return;
       let nonce: bigint | undefined;
-      const result = await this.reconcileRecord(rec, archives, { readOnly: true }, (request) => { nonce = request.nonce; });
+      const result = await this.reconcileRecord(rec, archives, { readOnly: true, retryReceiptLimit }, (request) => { nonce = request.nonce; });
       if (result.state === 'not-paid' && nonce !== undefined && await this.evm.nonce(payer) === nonce) return nonce;
     });
   }
@@ -1928,7 +2046,7 @@ export class NativeBridgeV2 {
     }
     if (rec.eta === undefined) return { state: 'not-paid' };
     const paid = await this.findPaid(rec, archives, true, evidence);
-    return paid ?? this.reconcileSend(rec, archives, evidence?.readOnly !== true, onExpired);
+    return paid ?? this.reconcileSend(rec, archives, evidence?.readOnly !== true, onExpired, Boolean(evidence?.retryReceiptLimit));
   }
 
   private async findPaid(rec: ReturnRecord, archives: readonly EvmReader[], persist = true, evidence?: ReturnEvidence): Promise<ReconcileResult | undefined> {
@@ -2095,7 +2213,8 @@ export class NativeBridgeV2 {
   }
 
   /** Before signing again, reconcile the exact send. A finalized stale call may only be replaced at its unused nonce. */
-  private async reconcileSend(rec: ReturnRecord, archives: readonly EvmReader[], resubmit: boolean, onExpired?: (tx: TxRequest, underpriced: boolean) => void): Promise<ReconcileResult> {
+  private async reconcileSend(rec: ReturnRecord, archives: readonly EvmReader[], resubmit: boolean, onExpired?: (tx: TxRequest, underpriced: boolean) => void,
+    retryReceiptLimit = false): Promise<ReconcileResult> {
     const send = rec.sends.at(-1);
     if (!send) return { state: 'not-paid' };
     const raw = unhex(send.raw);
@@ -2156,6 +2275,16 @@ export class NativeBridgeV2 {
     }
     if (pruned) return { state: 'needs-archive', txHash, missing };
     if (!seen && (resubmit || onExpired) && send.failureProofReads === undefined) {
+      // the same durable bridge-receipt guard as a fresh payout before the signed bytes go out again: a recorded refusal of these
+      // exact inputs is repeated locally, the exact latest-state simulation of the signed type and fees runs and records, and so
+      // does the finalized check below (bft-core#1355)
+      // A decoded vault revert at the latest state is left to the finalized check below, which classifies an expired history.
+      // The read-only handoff check (onExpired, expiredOrdinaryNonce) honours a recorded refusal too: no repeated finalized call.
+      this.knownReceiptRefusal(rec, from, request, retryReceiptLimit);
+      if (resubmit) {
+        try { await this.preflightReceiptLimit(rec, from, request, retryReceiptLimit); }
+        catch (error) { if (!(error instanceof Nb2Error)) throw error; }
+      }
       try { await this.checkOrdinaryImport(rec, raw); }
       catch (error) {
         if (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint') throw error;
@@ -2165,6 +2294,7 @@ export class NativeBridgeV2 {
         }
         return { state: 'pending', txHash };
       }
+      await this.clearReceiptLimit(rec);
       if (resubmit) {
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
         try { await this.evm.sendRaw(raw); }
@@ -2195,7 +2325,19 @@ export class NativeBridgeV2 {
           if (signer > epoch) epoch = signer;
         }
       }
-      await this.evm.checkReturnImport(this.cfg, epoch, tx && { ...tx.request, from: tx.from });
+      try {
+        await this.evm.checkReturnImport(this.cfg, epoch, tx && { ...tx.request, from: tx.from });
+      } catch (error) {
+        // the finalized-head simulation of the signed transaction refused it: recorded as the pre-signing check does, so neither a
+        // fresh attempt nor a resume repeats it unchanged
+        if (tx && error instanceof WalletError && error.reason === 'ReceiptLimit') {
+          const limit = receiptLimitOf(error.cause);
+          rec.receiptLimit = { key: this.receiptLimitKey(tx.from, tx.request), length: limit?.length,
+            limit: limit?.limit ?? MAX_BRIDGE_RECEIPT_BYTES, at: dec(this.now()) };
+          await this.journal.putReturn(rec);
+        }
+        throw error;
+      }
     });
   }
 

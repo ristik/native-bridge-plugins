@@ -8,6 +8,7 @@
  * An ambiguous send goes to receipt polling by the locally computed hash.
  */
 import { concat, eq, fromHex, toHex } from '../bytes.js';
+import { receiptLimitOf } from './receipt-limit.js';
 import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawLog, type VaultState } from './abi.js';
 import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
 import { Nb2Error, WalletError, fail, refuse } from './errors.js';
@@ -646,7 +647,7 @@ export class EvmReader {
 
   /** Check imported authority and simulate the exact fee-bearing return at the same finalized block. */
   public async checkReturnImport(cfg: Config, epoch: bigint, tx?: {
-    from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint;
+    from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint;
   }): Promise<void> {
     const [chain, genesis, finalized] = await Promise.all([
       this.chainId(),
@@ -668,10 +669,19 @@ export class EvmReader {
     }
     if (!tx) return;
     try {
-      await this.rpc.call('eth_call', [{
-        from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value), gas: qty(tx.gas),
-      }, at]);
+      // the signed transaction exactly: its type and fees decide its receipt under the bridge-receipt limit (bft-core#1355)
+      const fees = tx.maxFeePerGas === undefined ? {} : {
+        type: '0x2', maxFeePerGas: qty(tx.maxFeePerGas), maxPriorityFeePerGas: qty(tx.maxPriorityFeePerGas ?? 0n),
+      };
+      bytesOf(await this.rpc.call('eth_call', [{
+        from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value), gas: qty(tx.gas), ...fees,
+      }, at]), 'finalized eth_call');
     } catch (error) {
+      const limit = receiptLimitOf(error);
+      if (limit) {
+        refuse('ReceiptLimit', `the payout's receipt would be ${limit.length ?? 'over'} bytes at the finalized head; the bridge-receipt `
+          + `limit is ${limit.limit}`, error);
+      }
       if (error instanceof RpcError) {
         const raw = revertDataOf(error);
         if (raw && decodeRevert(raw)?.rule === 'StaleEndpoint') fail('StaleEndpoint', 'payout history expired at the finalized head');
@@ -784,6 +794,18 @@ export class EvmReader {
       if (!(e instanceof RpcError && e.methodNotFound)) throw e;
     }
     return { baseFee, priority };
+  }
+
+  /**
+   * `eth_call` of the exact type-2 transaction a wallet is about to sign (its gas, fees and value), to read a chain rule the block
+   * executor applies to the successful result (ureth's bridge-receipt limit, bft-core#1355). Errors are thrown as received.
+   */
+  public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
+    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<void> {
+    // a pass is a well-formed hex result; anything else (null, a number, malformed hex) fails closed like any other bad answer
+    bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
+      value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
+      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, 'latest']), 'exact type-2 eth_call');
   }
 
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */

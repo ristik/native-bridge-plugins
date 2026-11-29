@@ -73,10 +73,21 @@ export function uct(wei: bigint | string): string {
 
 // ---- the deployment ------------------------------------------------------------------------------------------------------------------------
 
+/** A release's ERC20 payout log policy as the manifest states it: a list of {topics, dataLength, firstByte?} integers. */
+function payoutLogsOf(v: unknown): { topics: number; dataLength: number; firstByte?: number }[] {
+  const int = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x);
+  if (!Array.isArray(v) || !v.every((e) => e !== null && typeof e === 'object' && int(e.topics) && int(e.dataLength)
+      && (e.firstByte === undefined || int(e.firstByte)) && Object.keys(e).every((k) => ['topics', 'dataLength', 'firstByte'].includes(k)))) {
+    throw new Error('release pins.erc20.payoutLogs is not a list of {topics, dataLength, firstByte?} integers');
+  }
+  return v.map((e) => ({ topics: e.topics, dataLength: e.dataLength, ...(e.firstByte === undefined ? {} : { firstByte: e.firstByte }) }));
+}
+
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
 export function pinsOf(release: { pins: Record<string, unknown> }): DeploymentPins {
   const p = release.pins as Record<string, string | boolean | number>;
-  const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean } | undefined;
+  const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean;
+    payoutLogs?: unknown } | undefined;
   return {
     gamma: unhex(p.gamma as string), build: p.build as 'test' | 'production', vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
@@ -85,6 +96,8 @@ export function pinsOf(release: { pins: Record<string, unknown> }): DeploymentPi
       factory: unhex(erc20.factory), factoryRuntimeHash: unhex(erc20.factoryRuntimeHash),
       vaultInitcodeHash: unhex(erc20.vaultInitcodeHash), recoveryInitcodeHash: unhex(erc20.recoveryInitcodeHash),
       activationTx: unhex(erc20.activationTx), fundingQualified: erc20.fundingQualified === true,
+      // the release's payout log policy (bft-core#1355): the SDK validates its shape and bounds the payout receipt with it
+      ...(erc20.payoutLogs === undefined ? {} : { payoutLogs: payoutLogsOf(erc20.payoutLogs) }),
     } } : {}),
     ...(typeof p.nativeGasSchedule === 'string' ? { nativeGasSchedule: p.nativeGasSchedule } : {}),
   };
@@ -356,6 +369,11 @@ export class Wallet {
   public aggregator!: Aggregator;
   public readonly pins: DeploymentPins;
   public readonly release: Record<string, unknown> & { pins: Record<string, unknown> };
+  /**
+   * A deliberate retry of a payout or recovery packet the bridge-receipt limit refused before (bft-core#1355): simulate the same
+   * signed recipient's settlement again even if its inputs are unchanged (`--retry-receipt-limit`).
+   */
+  public retryReceiptLimit = false;
 
   /** A wallet in DIR with SECRET (32 bytes) on CONNECTION. Nothing is written until a step runs. */
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {
