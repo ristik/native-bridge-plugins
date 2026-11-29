@@ -1965,14 +1965,18 @@ export class NativeBridgeV2 {
     return this.locked(`return/${toHex(returnId)}`, () => this.reconcileInner(returnId, archives, evidence));
   }
 
-  /** Check whether the same payer can use an expired ordinary send's free nonce for continuation. */
-  public expiredOrdinaryNonce(returnId: Uint8Array, payer: Uint8Array, archives: readonly EvmReader[]): Promise<bigint | undefined> {
+  /**
+   * Check whether the same payer can use an expired ordinary send's free nonce for continuation. A recorded bridge-receipt refusal of the
+   * send is repeated locally unless `retryReceiptLimit` (the caller's deliberate retry): then the stale-endpoint and nonce checks decide.
+   */
+  public expiredOrdinaryNonce(returnId: Uint8Array, payer: Uint8Array, archives: readonly EvmReader[],
+    retryReceiptLimit = false): Promise<bigint | undefined> {
     return this.locked(`return/${toHex(returnId)}`, async () => {
       const rec = await this.returnRecord(returnId);
       const last = rec.sends.at(-1);
       if (!last || !eq(decodeSignedTx(unhex(last.raw)).from, payer)) return;
       let nonce: bigint | undefined;
-      const result = await this.reconcileRecord(rec, archives, { readOnly: true }, (request) => { nonce = request.nonce; });
+      const result = await this.reconcileRecord(rec, archives, { readOnly: true, retryReceiptLimit }, (request) => { nonce = request.nonce; });
       if (result.state === 'not-paid' && nonce !== undefined && await this.evm.nonce(payer) === nonce) return nonce;
     });
   }

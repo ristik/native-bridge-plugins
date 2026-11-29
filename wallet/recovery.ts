@@ -1032,7 +1032,8 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
   const resumed = localOrdinary && journal?.ordinaryHandoff === hx(ordinary.txHash);
   if (ordinary && route === 'recovery' && !resumed) {
     if (localOrdinary && policy && !journal?.pending) {
-      const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy));
+      // a deliberate retry (--retry-receipt-limit) lets the handoff look past a recorded refusal of the stale ordinary send
+      const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy), w.retryReceiptLimit);
       if (nonce !== undefined) handoff = { hash: ordinary.txHash, nonce };
     }
     if (!handoff) return { record: rec, result: ordinary };
