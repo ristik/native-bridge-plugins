@@ -3218,6 +3218,7 @@ test('readRetrying waits out 429/503 only on known reads', async () => {
   const inner: JsonRpc = { call: async <T>(method: string): Promise<T> => {
     calls.push(method);
     if (method === 'eth_estimateGas' && busy-- > 0) throw new RpcError(429, 0, 'rate limit');
+    if (method === 'eth_getProof' && calls.filter((m) => m === method).length === 1) throw new RpcError(429, 0, 'rate limit');
     if (method === 'eth_getTransactionReceipt' && calls.filter((m) => m === method).length === 1) throw new RpcError(503, 0, 'RPC unavailable');
     if (method === 'eth_sendRawTransaction') throw new RpcError(503, 0, 'No transaction acknowledgement');
     if (method === 'custom_getOrSubmit') throw new RpcError(429, 0, 'rate limit');
@@ -3227,13 +3228,14 @@ test('readRetrying waits out 429/503 only on known reads', async () => {
   const sleeps: number[] = [];
   const rpc = readRetrying(inner, undefined, { sleep: async (ms) => { sleeps.push(ms); }, random: () => 0 });
   assert.equal(await rpc.call('eth_estimateGas', [{}]), '0x1');
+  assert.equal(await rpc.call('eth_getProof', []), '0x1');
   assert.equal(await rpc.call('eth_getTransactionReceipt', ['0x00']), '0x1');
   await assert.rejects(rpc.call('eth_sendRawTransaction', ['0x00']), (e: unknown) => e instanceof RpcError && e.status === 503);
   await assert.rejects(rpc.call('custom_getOrSubmit', []), (e: unknown) => e instanceof RpcError && e.status === 429);
   await assert.rejects(rpc.call('eth_call', [{}, 'latest']), (e: unknown) => e instanceof RpcError && e.code === 3);
-  assert.deepEqual(calls, ['eth_estimateGas', 'eth_estimateGas', 'eth_estimateGas', 'eth_getTransactionReceipt', 'eth_getTransactionReceipt',
-    'eth_sendRawTransaction', 'custom_getOrSubmit', 'eth_call']);
-  assert.equal(sleeps.length, 3);
+  assert.deepEqual(calls, ['eth_estimateGas', 'eth_estimateGas', 'eth_estimateGas', 'eth_getProof', 'eth_getProof',
+    'eth_getTransactionReceipt', 'eth_getTransactionReceipt', 'eth_sendRawTransaction', 'custom_getOrSubmit', 'eth_call']);
+  assert.deepEqual(sleeps, [1000, 2000, 1000, 1000]);
 });
 
 test('a recovery archive reader rate-limited (HTTP 429) on the payout receipt is waited out, not thrown', async (t) => {
