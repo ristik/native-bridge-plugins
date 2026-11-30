@@ -35,10 +35,17 @@ test('a 429 is retried with jittered backoff and succeeds', async () => {
 });
 
 test('Retry-After is honoured, and one beyond the budget is surfaced instead of waited out', async () => {
-  const short = gateway([reply(429, '{}', { 'retry-after': '2' }), ok('0x1')]);
+  const proof = { accountProof: [], storageProof: [] };
+  const params = [`0x${'12'.repeat(20)}`, ['0x0'], { blockHash: `0x${'34'.repeat(32)}`, requireCanonical: true }];
+  const short = gateway([reply(429, '{}', { 'retry-after': '2' }), ok(proof)]);
   const sleeps: number[] = [];
-  await new HttpJsonRpc('http://x', { fetch: short.fetchFn, sleep: async (ms) => { sleeps.push(ms); } }).call('eth_chainId', []);
+  const rpc = new HttpJsonRpc('http://x', { fetch: short.fetchFn, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.deepEqual(await rpc.call('eth_getProof', params), proof);
   assert.deepEqual(sleeps, [2000]);
+  assert.deepEqual(short.calls.map((body) => {
+    const request = JSON.parse(body);
+    return [request.method, request.params];
+  }), [['eth_getProof', params], ['eth_getProof', params]]);
 
   const long = gateway([reply(503, '{}', { 'retry-after': '120' })]);
   await assert.rejects(new HttpJsonRpc('http://x', { fetch: long.fetchFn, sleep: async () => assert.fail('must not wait') }).call('eth_chainId', []),
