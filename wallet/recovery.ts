@@ -1404,7 +1404,11 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     }
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
     try { await w.bridge.evm.sendRaw(raw); }
-    catch (e) { if (!(e instanceof AmbiguousBroadcast)) throw e; }
+    catch (e) {
+      // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
+      if (e instanceof RpcError && e.status === 429 && e.code === 0) return { state: 'pending', txHash: hash };
+      if (!(e instanceof AmbiguousBroadcast)) throw e;
+    }
     mined = await outcome();
   }
   const unresolved = (): RecoveryResult => {

@@ -3238,6 +3238,46 @@ test('readRetrying waits out 429/503 only on known reads', async () => {
   assert.deepEqual(sleeps, [1000, 2000, 1000, 1000]);
 });
 
+test('cold recovery keeps a rate-limited packet pending across restart', async (t) => {
+  const { w, chain, open, deployment, rpc } = await setup(t);
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const session = await RecoverySession.create(chain.gamma, unhex(rec.burned!),
+    new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
+  const packet = await session.run(0, session.operationCount, w.trust);
+  chain.coldCall = async (_vault, to) => eq(to, deployment.recovery)
+    ? [{ address: to, topics: packet.event.topics, data: packet.event.data }] : undefined;
+
+  const sends: string[] = [];
+  const limited: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') {
+      sends.push(params[0] as string);
+      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const payer = await open('holder', limited);
+  const first = await recoverStep(payer, rec, caps);
+  assert.equal(sends.length, 1, 'one send in the first step');
+  const raw = sends[0];
+  const { hash } = decodeSignedTx(unhex(raw));
+  assert.deepEqual(first, { state: 'pending', txHash: hash });
+  const file = join(payer.dir, `recovery-${rec.returnId.slice(2)}.json`);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).pending.raw, raw);
+
+  const reopened = await open('holder', limited);
+  t.mock.method(reopened.signer, 'signTransaction', async () => { throw new Error('pending packet must not be signed again'); });
+  assert.deepEqual(await recoverStep(reopened, rec, caps), { state: 'pending', txHash: hash });
+  assert.deepEqual(sends, [raw, raw], 'one send of the saved bytes on the next step');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).pending.raw, raw);
+
+  assert.deepEqual(await recoverStep(reopened, rec, caps), { state: 'checkpoint', txHash: hash });
+  assert.deepEqual(sends, [raw, raw, raw]);
+  const journal = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(journal.pending, undefined);
+  assert.deepEqual(journal.attempts, [raw]);
+});
+
 test('a recovery archive reader rate-limited (HTTP 429) on the payout receipt is waited out, not thrown', async (t) => {
   const { createServer } = await import('node:http');
   const { w, chain, open, rpc } = await setup(t, true);
