@@ -1461,8 +1461,7 @@ export class NativeBridgeV2 {
     const payer = unhex(record.payer ?? record.recipient);
     const isDigest = (value: unknown) => typeof value === 'string' && /^0x[0-9a-f]{64}$/.test(value) && !/^0x0+$/.test(value);
     if (!input || !binding || !peakBinding || !binding.ingress || !peakBinding.ingress ||
-      Object.keys(binding).some((k) => k !== 'ingress' && binding[k as keyof typeof binding] !== peakBinding[k as keyof typeof binding]) ||
-      Object.entries(binding.ingress).some(([k, v]) => v !== peakBinding.ingress[k as keyof typeof binding.ingress]) ||
+      b1CalibrationDigest(binding) !== b1CalibrationDigest(peakBinding) ||
       binding.genesis !== hex(this.cfg.executionGenesis) || binding.gammaSha256 !== hex(sha256(pins.gamma)) ||
       binding.vaultRuntime !== hex(pins.vaultRuntimeCodeHash) || binding.verifierRuntime !== hex(this.cfg.verifierCodeHash) ||
       binding.profileSha256 !== hex(this.cfg.semanticProfileHash) || binding.recoveryRuntime !== hex(input.deployment.runtimeHash) ||
@@ -1713,7 +1712,7 @@ export class NativeBridgeV2 {
         inclusionMs: input.ordinaryAttempts?.inclusionMs ?? 0n } };
     const plan = await this.retryingTrust((trust) => preflightRecovery(this.opts.pins.gamma, unhex(record.source), trust,
       buildParams(this.opts.pins.build), deployment, calibration, { ...limits, balance: funds.balance }, backlog,
-      record.sealReceipt ? unhex(record.sealReceipt) : undefined, bounds, record.status !== 'planned'));
+      record.sealReceipt ? unhex(record.sealReceipt) : undefined, bounds));
     const priced = { generation: hex(recoveryGeneration(deployment.salt, this.domain)),
       calls: dec(BigInt(plan.run.length) + plan.advance.calls + 1n + plan.priorAttempts), totalFee: dec(plan.totalFee),
       runCuts: plan.run.map((cut) => cut.shape.operations), advanceGaps: plan.advance.quote.shape.gaps,

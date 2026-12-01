@@ -237,6 +237,7 @@ fn continuation(cfg: &Config, recovery: [u8; 20], fee_budget: u64) -> Erc20Retur
             holder_window_ms: 0,
             holder_window_seals: 0,
             progress_window_ms: 0,
+            advance_batch: None,
         },
         limits: RecoveryLimits {
             signed_bytes: 524_288,
@@ -616,6 +617,19 @@ fn erc20_caps_and_funding_limits_are_inclusive() {
 
 #[test]
 fn shared_funded_holder_window_matches_typescript_admission_and_restore() {
+    let mut specification = HOLDER_COMMITMENT_SPECIFICATION
+        .into_iter()
+        .map(|(path, hash)| (path.to_owned(), hash.to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    assert!(!holder_commitment_binding(None).unwrap());
+    assert!(holder_commitment_binding(Some(&specification)).unwrap());
+    let (path, hash) = HOLDER_COMMITMENT_SPECIFICATION[1];
+    specification.remove(path);
+    assert!(holder_commitment_binding(Some(&specification)).is_err());
+    specification.insert(path.into(), "9".repeat(64));
+    assert!(holder_commitment_binding(Some(&specification)).is_err());
+    specification.insert(path.into(), hash.into());
+    assert!(holder_commitment_binding(Some(&specification)).unwrap());
     let v: Value = serde_json::from_str(include_str!(
         "../../../../tests/erc20-admission/funded-window.json"
     ))
@@ -636,6 +650,7 @@ fn shared_funded_holder_window_matches_typescript_admission_and_restore() {
         holder_window_ms: n("holderWindowMs"),
         holder_window_seals: n("holderWindowSeals"),
         progress_window_ms: n("progressWindowMs"),
+        advance_batch: Some(q),
     };
     assert!(n("q") * backlog.elapsed_ms < 2 * backlog.peak_seals * backlog.receipt_p99_ms);
     let calls = recovery_catch_up_calls(q, &backlog, None).unwrap();
@@ -2010,6 +2025,8 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
                 completed_runs: 0,
                 batch,
                 advances,
+                b1: false,
+                erc20: true,
             },
             bridge.cfg.k,
             &*saved.calibration,
@@ -2162,6 +2179,8 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
             completed_runs: 1,
             batch,
             advances,
+            b1: false,
+            erc20: true,
         },
         bridge.cfg.k,
         &*saved.calibration,

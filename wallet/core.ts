@@ -36,7 +36,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
   HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
-  DEFAULT_KEY_SCHEME, freshMask, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
+  DEFAULT_KEY_SCHEME, freshMask, hasHolderCommitmentBinding, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -105,7 +105,13 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     payoutLogs?: unknown } | undefined;
   const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
   const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
-  const qualifiedAdmission = fee?.schema === 'unicity-nb2-fee-v1' || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  const profile = release.profile as { specification?: unknown } | undefined;
+  const qualifiedAdmission = hasHolderCommitmentBinding(profile?.specification) || fee?.schema === 'unicity-nb2-fee-v1'
+    || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  if (qualifiedAdmission && (!hasHolderCommitmentBinding(profile?.specification) ||
+      !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
+    throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
+  }
   return {
     ...(qualifiedAdmission ? { b1Admission: { fee, peak, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),

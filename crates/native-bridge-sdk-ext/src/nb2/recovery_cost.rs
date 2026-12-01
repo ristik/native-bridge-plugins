@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use num_bigint::BigUint;
 
 use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT};
+use super::deposit::{decode_receipt_backing, encode_deposit_proof};
 use super::errors::{fail_d, Result, Rule};
 use super::recovery::RecoveryDeployment;
 use super::rlp::{rlp_bytes, rlp_list, rlp_u64_enc, rlp_uint_enc};
@@ -17,6 +18,7 @@ use super::verify::verify_held;
 const TX_BYTES: usize = 524_288;
 const CALLDATA_BYTES: usize = 393_216;
 const RECEIPT_BYTES: usize = 65_536;
+pub(crate) const B1_RECEIPT_BYTES: usize = 26_489;
 const SPARSE: usize = 8_224;
 const SEAL_RESERVE: u64 = 500_000;
 const GAS_LIMIT: u64 = 24_000_000;
@@ -239,12 +241,13 @@ fn prospective_run_spans(held: &[u8], token: &Token) -> (Vec<Span>, usize) {
 fn quote_run_cut(
     spans: &[Span],
     n: usize,
-    from: usize,
-    end: usize,
+    cut: core::ops::Range<usize>,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
     erc20: bool,
+    receipt_bytes: usize,
 ) -> Option<RecoveryQuote> {
+    let (from, end) = (cut.start, cut.end);
     let opening = spans[from..end]
         .iter()
         .map(|op| SPARSE + op.claims * (34 + SPARSE))
@@ -254,7 +257,7 @@ fn quote_run_cut(
         from,
         end,
         n,
-        if from == 0 { 0 } else { RECEIPT_BYTES },
+        if from == 0 { 0 } else { receipt_bytes },
         opening,
     )?;
     quote_range(shape, usize::from(from != 0), calibration, limits, erc20)
@@ -266,11 +269,12 @@ fn quote_settlement_suffixes(
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
     erc20: bool,
+    receipt_bytes: usize,
 ) -> Option<RecoveryQuote> {
     let mut best: Option<RecoveryQuote> = None;
     for count in 0..batch {
         let quote = quote_range(
-            gap_shape(RecoveryEntry::RedeemRecovered, count, width),
+            gap_shape(RecoveryEntry::RedeemRecovered, count, width, receipt_bytes),
             1,
             calibration,
             limits,
@@ -299,6 +303,8 @@ pub(crate) struct RecoverySuffix<'a> {
     pub completed_runs: usize,
     pub batch: usize,
     pub advances: u64,
+    pub b1: bool,
+    pub erc20: bool,
 }
 
 /// Reconstruct the exact admission quote for a saved schedule without choosing different cut sizes.
@@ -315,7 +321,10 @@ pub(crate) fn admitted_recovery_gas(
         completed_runs,
         batch,
         advances,
+        b1,
+        erc20,
     } = suffix;
+    let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
     let token = decode_token(held)?;
     let (spans, n) = prospective_run_spans(held, &token);
     let mut from = 0;
@@ -326,7 +335,15 @@ pub(crate) fn admitted_recovery_gas(
             return fail_d(Rule::CapacityPreflight, "invalid admitted Run schedule");
         }
         if index >= completed_runs {
-            let Some(quote) = quote_run_cut(&spans, n, from, end, calibration, limits, true) else {
+            let Some(quote) = quote_run_cut(
+                &spans,
+                n,
+                from..end,
+                calibration,
+                limits,
+                erc20,
+                receipt_bytes,
+            ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "admitted Run cut is outside the release limits",
@@ -346,21 +363,27 @@ pub(crate) fn admitted_recovery_gas(
     let advance = if advances == 0 {
         0
     } else {
-        let Some(quote) = quote_range(
-            gap_shape(RecoveryEntry::AdvanceGaps, batch, width),
-            1,
-            calibration,
-            limits,
-            true,
-        ) else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "admitted gap batch is outside the release limits",
-            );
-        };
-        quote.gas
+        let mut gas = 0;
+        for count in (if b1 { 1 } else { batch })..=batch {
+            let Some(quote) = quote_range(
+                gap_shape(RecoveryEntry::AdvanceGaps, count, width, receipt_bytes),
+                1,
+                calibration,
+                limits,
+                erc20,
+            ) else {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "admitted gap batch is outside the release limits",
+                );
+            };
+            gas = gas.max(quote.gas);
+        }
+        gas
     };
-    let Some(settle) = quote_settlement_suffixes(batch, width, calibration, limits, true) else {
+    let Some(settle) =
+        quote_settlement_suffixes(batch, width, calibration, limits, erc20, receipt_bytes)
+    else {
         return fail_d(
             Rule::CapacityPreflight,
             "admitted settlement suffix is outside the release limits",
@@ -436,16 +459,21 @@ fn run_shape(
     })
 }
 
-fn gap_shape(entry: RecoveryEntry, gaps: usize, width: usize) -> RecoveryShape {
+fn gap_shape(
+    entry: RecoveryEntry,
+    gaps: usize,
+    width: usize,
+    receipt_bytes: usize,
+) -> RecoveryShape {
     RecoveryShape {
         entry,
         operations: 0,
         pages: 0,
         gaps,
-        receipt_bytes: RECEIPT_BYTES,
+        receipt_bytes,
         opening_bytes: 0,
         calldata_bytes: calldata_size(
-            42 + 1 + 4 + RECEIPT_BYTES + 2 + if gaps == 0 { 0 } else { 32 } + gaps * width,
+            42 + 1 + 4 + receipt_bytes + 2 + if gaps == 0 { 0 } else { 32 } + gaps * width,
         ),
     }
 }
@@ -470,6 +498,8 @@ pub struct RecoveryBacklog {
     pub holder_window_ms: u64,
     pub holder_window_seals: u64,
     pub progress_window_ms: u64,
+    /// Full Advance batch qualified for the holder window, when one is bound.
+    pub advance_batch: Option<usize>,
 }
 
 /// Price the initial backlog or only the remaining work from an authenticated checkpoint.
@@ -609,7 +639,12 @@ pub fn erc20_signing_reserve(
             );
         };
         let retries = &fee * attempts;
-        (recovery_fee.max(fee) + retries, attempts)
+        let route = if backlog.holder_window_ms > 0 {
+            recovery_fee
+        } else {
+            recovery_fee.max(fee)
+        };
+        (route + retries, attempts)
     } else {
         (recovery_fee, 0)
     };
@@ -665,15 +700,75 @@ pub fn preflight_recovery_with_signing_bounds(
         return fail_d(Rule::CapacityPreflight, "unauthenticated signed start");
     }
     let (spans, n) = prospective_run_spans(held, &token);
-    let quoted =
-        |from, end| quote_run_cut(&spans, n, from, end, ctx.calibration, ctx.limits, erc20);
+    let b1 = backlog.holder_window_ms > 0;
+    if b1 {
+        let splits = token.ancestors.len();
+        let transfers = token.part.transfers.len()
+            + token
+                .ancestors
+                .iter()
+                .map(|level| level.transfers.len())
+                .sum::<usize>();
+        if (erc20 && spans.len() > 32)
+            || (!erc20
+                && (transfers.saturating_sub(splits) > 600 || splits > 20 || spans.len() > 604))
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "lineage exceeds the qualified asset class",
+            );
+        }
+        let root = token.ancestors.first().unwrap_or(&token.part);
+        let reason = root
+            .mint
+            .justification
+            .as_deref()
+            .filter(|reason| reason.len() <= 26_571);
+        let Some(reason) = reason else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "root receipt reason exceeds the qualified class",
+            );
+        };
+        let proof = decode_receipt_backing(reason)?.proof;
+        if encode_deposit_proof(&proof).len() > B1_RECEIPT_BYTES
+            || proof.header.len() > 637
+            || proof.uc.len() > 16_384
+            || proof.nodes.is_empty()
+            || proof.nodes.len() > 11
+            || proof.nodes.last().is_some_and(|node| node.len() > 4096)
+            || proof
+                .nodes
+                .iter()
+                .take(proof.nodes.len() - 1)
+                .any(|node| node.len() > 532)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "receipt proof exceeds the qualified class",
+            );
+        }
+    }
+    let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
+    let quoted = |from, end| {
+        quote_run_cut(
+            &spans,
+            n,
+            from..end,
+            ctx.calibration,
+            ctx.limits,
+            erc20,
+            receipt_bytes,
+        )
+    };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
         return fail_d(Rule::CapacityPreflight, "indivisible run operation");
     }
     let mut run = Vec::new();
     let mut from = 0;
+    let max_cut = if b1 && erc20 { 1 } else { 16 };
     while from < spans.len() {
-        let (end, quote) = ((from + 1)..=(from + 16).min(spans.len()))
+        let (end, quote) = ((from + 1)..=(from + max_cut).min(spans.len()))
             .rev()
             .find_map(|end| quoted(from, end).map(|quote| (end, quote)))
             .unwrap();
@@ -695,7 +790,7 @@ pub fn preflight_recovery_with_signing_bounds(
     let width = gap_proof_len(cfg.k);
     let gap = |count| {
         quote_range(
-            gap_shape(RecoveryEntry::AdvanceGaps, count, width),
+            gap_shape(RecoveryEntry::AdvanceGaps, count, width, receipt_bytes),
             1,
             ctx.calibration,
             ctx.limits,
@@ -705,7 +800,21 @@ pub fn preflight_recovery_with_signing_bounds(
     if gap(1).is_none() {
         return fail_d(Rule::CapacityPreflight, "indivisible gap operation");
     }
-    let Some((q, advance)) = (1..=need.min(1024) as usize)
+    let max_batch = if b1 {
+        let Some(batch) = backlog
+            .advance_batch
+            .filter(|batch| (1..=1024).contains(batch))
+        else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "missing the qualified Advance batch",
+            );
+        };
+        batch
+    } else {
+        need.min(1024) as usize
+    };
+    let Some((q, mut advance)) = (1..=max_batch)
         .rev()
         .find_map(|q| gap(q).map(|quote| (q, quote)))
     else {
@@ -714,9 +823,23 @@ pub fn preflight_recovery_with_signing_bounds(
             "insufficient certified catch-up rate",
         );
     };
+    if b1 {
+        if q != max_batch || (erc20 && q != 3) {
+            return fail_d(Rule::CapacityPreflight, "unqualified full Advance");
+        }
+        for count in 1..q {
+            let Some(short) = gap(count) else {
+                return fail_d(Rule::CapacityPreflight, "unqualified short Advance");
+            };
+            if short.fee > advance.fee {
+                advance = short;
+            }
+        }
+    }
     let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
-    let Some(settle) = quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20)
+    let Some(settle) =
+        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20, receipt_bytes)
     else {
         return fail_d(Rule::CapacityPreflight, "unqualified settlement suffix");
     };
@@ -724,7 +847,7 @@ pub fn preflight_recovery_with_signing_bounds(
     for quote in &run {
         total_fee += &quote.fee;
     }
-    let (total_fee, prior_attempts) = if erc20 {
+    let (total_fee, prior_attempts) = if erc20 || b1 {
         let Some(bounds) = bounds else {
             return fail_d(
                 Rule::CapacityPreflight,

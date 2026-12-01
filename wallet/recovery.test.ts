@@ -1,4 +1,4 @@
-import { b1CalibrationDigest, MAX_BASE_FEE } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { configIdentities, PRODUCTION_PARAMS } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import assert from 'node:assert/strict';
@@ -165,6 +165,7 @@ test('B1 late second-device restore pays at the original balance and nonce caps'
   const binding = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
+    specification: HOLDER_COMMITMENT_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: [] }), token: null, tokenRuntime: null,
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 } };
@@ -176,6 +177,7 @@ test('B1 late second-device restore pays at the original balance and nonce caps'
     evidenceSha256: word, holderWindowMs: 64_000, observationAgeMs: 2000, serviceHorizonMs: 200_000,
     arrivals: { burst: 0, periodMs: 1000, perPeriod: 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: 0,
     runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: q } };
+  doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
   writeFileSync(manifest, JSON.stringify(doc));
   const holder = await open('holder');
   chain.fund(holder.signer.address, 10n ** 29n);

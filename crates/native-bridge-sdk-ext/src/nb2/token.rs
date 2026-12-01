@@ -363,7 +363,7 @@ pub(crate) fn decode_transfer(it: &Item<'_>) -> Result<TransferTx> {
     })
 }
 
-fn decode_cd(it: &Item<'_>) -> Result<Certification> {
+pub(crate) fn decode_cd(it: &Item<'_>) -> Result<Certification> {
     let k = array(tag_content(it, tag::CERTIFICATION)?, 6)?;
     version(&k[0], CERT_VERSION)?;
     let source = decode_predicate(&k[1])?;

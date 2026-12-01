@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { toHex } from '../../src/bytes.js';
 import {
-  arrivals, b1CalibrationDigest, B1_RECEIPT_BYTES, checkB1Lineage, forwardReserve, maxBaseFeeThrough, wholePathPrice,
+  arrivals, b1CalibrationDigest, B1_RECEIPT_BYTES, checkB1Lineage, forwardReserve, HOLDER_COMMITMENT_SPECIFICATION, maxBaseFeeThrough, wholePathPrice,
   type AdmissionBinding, type FeeEnvelope, type PeakWindowEnvelope,
 } from '../../src/nb2/admission.js';
 import { addressWord } from '../../src/nb2/abi.js';
@@ -142,6 +142,7 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
     genesis: hex(cfg.executionGenesis), gammaSha256: hex(sha256(chain.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
     verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
     receiptRule: digest, emitterDigest: digest, blockPolicySha256: digest, calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
+    specification: HOLDER_COMMITMENT_SPECIFICATION,
     token: null, tokenRuntime: null, walletRevision, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
@@ -165,6 +166,16 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
     calibration: { pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash, ranges: rows },
     limits: { ...bounds, maxFeePerGas: (1n << 62n) + 1n, maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n }, feeWindowMs: 2000n, ordinaryAttempts: 0n };
   const altered = structuredClone(strictOptions.pins.b1Admission!);
+  for (const specification of [{}, { ...HOLDER_COMMITMENT_SPECIFICATION,
+    'docs/design/nb2-continuation-v1.1-holder-commitment.md': '9'.repeat(64) }]) {
+    const fee = { ...altered.fee!, binding: { ...binding, specification } };
+    const peak = { ...altered.peak!, binding: { ...binding, specification } };
+    const unbound = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: {
+      ...altered, fee, peak, expectedBinding: b1CalibrationDigest(fee.binding),
+    } } });
+    await assert.rejects(unbound.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+      { rule: 'CapacityPreflight', message: /bind the approved holder commitment/ });
+  }
   altered.fee!.binding.blockPolicySha256 = '0x' + '66'.repeat(32);
   altered.peak!.binding.blockPolicySha256 = altered.fee!.binding.blockPolicySha256;
   const mismatched = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: altered } });

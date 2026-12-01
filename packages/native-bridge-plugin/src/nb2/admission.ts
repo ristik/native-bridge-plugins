@@ -13,6 +13,17 @@ export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const MAX_BASE_FEE = 1n << 62n;
 
+export const HOLDER_COMMITMENT_SPECIFICATION = Object.freeze({
+  'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',
+  'docs/design/nb2-continuation-v1.1-holder-commitment.md': '67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504',
+});
+
+export function hasHolderCommitmentBinding(specification: unknown): boolean {
+  if (!specification || typeof specification !== 'object') return false;
+  const declared = new Map(Object.entries(specification));
+  return declared.size === 2 && Object.entries(HOLDER_COMMITMENT_SPECIFICATION).every(([path, hash]) => declared.get(path) === hash);
+}
+
 export interface AdmissionBinding {
   genesis: string;
   gammaSha256: string;
@@ -21,6 +32,7 @@ export interface AdmissionBinding {
   recoveryRuntime: string;
   recoveryPins: string;
   profileSha256: string;
+  specification: Readonly<Record<string, string>>;
   calibrationSha256: string;
   blockPolicySha256: string;
   receiptRule: string;
@@ -144,6 +156,9 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   if (fee?.schema !== 'unicity-nb2-fee-v1' || peak?.schema !== 'unicity-nb2-peak-v1' ||
     fee.qualification !== 'qualified' || peak.qualification !== 'qualified' || !fee.bounds || !peak.bounds) {
     fail('CapacityPreflight', 'the release has no qualified B1 fee and service bounds');
+  }
+  if (!hasHolderCommitmentBinding(fee.binding?.specification) || !hasHolderCommitmentBinding(peak.binding?.specification)) {
+    fail('CapacityPreflight', 'the release does not bind the approved holder commitment and base v1.1 specification');
   }
   const f = fee.bounds;
   const p = peak.bounds;

@@ -357,8 +357,13 @@ The ERC20 release calibration profile binds the measurement caps and evidence to
 
 ### B1 release admission
 
-The TypeScript wallet uses the bound `feeEnvelope` and `peakWindowEnvelope`
-for funded burn admission. The native class covers up to 600 transfers and 20
+An adopting B1 release binds the base v1.1 specification and the standalone
+holder commitment amendment in `profile.specification` and in both admission
+envelopes. The TypeScript wallet checks these entries in the manifest. Rust SDK
+callers pass the independently verified entries in `BridgeOptions.release_specification`
+with their qualified recovery policy.
+
+The native class covers up to 600 transfers and 20
 splits, with at most 604 operations including the prospective burn. Its first
 recipient class is an undelegated EOA with a finalized nonzero nonce. The
 ERC20 class requires an approved immutable token runtime and exact payout

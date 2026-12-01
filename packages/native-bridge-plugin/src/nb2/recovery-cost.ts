@@ -437,7 +437,7 @@ export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof d
 /** Price the hypothetical terminal pair at its decoder cap, including its prefix, page alignment and worst later witnesses. */
 export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, trust: TrustInput, params: Params,
   deployment: RecoveryDeployment, calibration: RecoveryCalibration, limits: RecoveryLimits, backlog: RecoveryBacklog, startingSeal?: Uint8Array,
-  bounds?: Erc20SigningBounds, alreadyBurned = false,
+  bounds?: Erc20SigningBounds,
 ): Promise<{ run: RecoveryQuote[]; advance: { quote: RecoveryQuote; calls: bigint }; settle: RecoveryQuote; settlementMaxGaps: number; totalFee: bigint; priorAttempts: bigint }> {
   limits = { ...limits };
   if (!validRecoveryLimits(limits)) fail('CapacityPreflight', 'invalid recovery payer limits');
@@ -454,27 +454,24 @@ export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, tru
   if (burnIndex(cfg, domain, seal).a !== backlog.signedStart) fail('CapacityPreflight', 'unauthenticated signed start');
   const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, cfg.erc20 !== undefined, token);
   const run = scheduleRecoveryRuns(operations, quoted);
-  const target = (backlog.observed > backlog.signedStart ? backlog.observed : backlog.signedStart) + backlog.duringProgress;
-  const resume = alreadyBurned ? { covered: backlog.signedStart, observed: backlog.observed, progressEnd: target } : undefined;
-  const need = resume ? target - backlog.signedStart : recoveryGapNeed(backlog);
+  const need = recoveryGapNeed(backlog);
   const width = gapProofLen(cfg.K);
   const gap = (count: number) => quoteRange(gapShape('advanceGaps', count, width), 1, calibration, limits);
   if (gap(1) === null) fail('CapacityPreflight', 'indivisible gap operation');
-  let q = Math.min(1024, Number(need + (resume ? 64n : 0n)));
+  let q = Math.min(1024, Number(need));
   let advance: RecoveryQuote | null = null;
   for (; q > 0; q--) {
     advance = gap(q);
     if (advance !== null) break;
   }
   if (advance === null) fail('CapacityPreflight', 'insufficient certified catch-up rate');
-  const calls = recoveryCatchUpCalls(q, backlog, resume);
+  const calls = recoveryCatchUpCalls(q, backlog);
   // Once fewer than q gaps remain, settle against the latest proved endpoint. Price
   // every possible terminal suffix: the release need not price it monotonically.
   const settle = quoteSettlementSuffixes(q, width, calibration, limits);
   if (settle === null) fail('CapacityPreflight', 'unqualified settlement suffix');
   const recoveryFee = run.reduce((sum, call) => sum + call.fee, 0n) + advance.fee * calls + settle.fee;
-  const feeBacklog = resume ? { ...backlog, holderWindowMs: 0n } : backlog;
-  const { totalFee, priorAttempts } = cfg.erc20 ? erc20SigningReserve(recoveryFee, run.length, calls, feeBacklog, limits, bounds)
+  const { totalFee, priorAttempts } = cfg.erc20 ? erc20SigningReserve(recoveryFee, run.length, calls, backlog, limits, bounds)
     : { totalFee: recoveryFee, priorAttempts: 0n };
   if (totalFee > limits.feeBudget || totalFee > limits.balance) fail('CapacityPreflight', 'insufficient recovery fee budget');
   return { run, advance: { quote: advance, calls }, settle, settlementMaxGaps: q - 1, totalFee, priorAttempts };
