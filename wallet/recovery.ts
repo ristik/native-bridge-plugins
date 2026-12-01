@@ -1195,8 +1195,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
       await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
-      await w.bridge.checkErc20FeeWindow(rec, false, lower.request, policy?.renewal, policy);
-      await offerRecoveryBytes(w, rec, lower.raw, policy?.renewal);
+      await offerRecoveryBytes(w, rec, lower.raw, policy);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
@@ -1205,10 +1204,11 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
     : first;
 }
 
-async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, renewal?: B1PayerRenewal): Promise<void> {
+async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
   await w.bridge.journal.indexDurableSend(raw);
-  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
+  if (w.bridge.cfg.erc20) await w.bridge.checkErc20FeeWindow(rec, false, decodeSignedTx(raw).request, policy?.renewal, policy);
+  await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1234,16 +1234,20 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
     maxPriorityFeePerGas: cap(policy.maxPriorityFeePerGas, original.maxPriorityFeePerGas), maxNonce: cap(policy.maxNonce, original.maxNonce),
     feeBudget: cap(policy.feeBudget, rec.recovery!.totalFee) };
   const tip = renewal?.firstTip ?? uint(admission.firstTip);
-  const bid = (live: { baseFee: bigint; priority: bigint }) => b1RecoveryBid({
-    maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
-  }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, attempts.map((tx) => tx.request));
-  const request = { ...saved, ...bid(await evm.fees()) };
+  const bid = async (live: { baseFee: bigint; priority: bigint }) => {
+    const previous = cfg.erc20 ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce)
+      : attempts.map(({ request }) => request);
+    return b1RecoveryBid({
+      maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
+    }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, previous);
+  };
+  const request = { ...saved, ...await bid(await evm.fees()) };
   const check = async (other?: PayerCommitments) => {
     if (renewal) await w.bridge.checkB1RenewalNonces(from, nonce, attempts.map((tx) => ({ to: tx.request.to, hash: tx.hash })));
     if (await evm.nonce(from, 'latest') !== nonce) throw new Nb2Error('CapacityPreflight', 'lower recovery nonce changed before signing');
     const reserved = await reservedFees(w, rec, from, undefined, nonce, policy);
     const live = await limitsOf(w, limits, from, reserved, nonce, other, true);
-    const next = bid(live.liveFees);
+    const next = await bid(live.liveFees);
     checkB1RenewedPayout(request, lower.raw.length, live);
     const fee = maxFee(request.gas * request.maxFeePerGas, reserved.replacementFee);
     if (next.maxFeePerGas !== request.maxFeePerGas || next.maxPriorityFeePerGas !== request.maxPriorityFeePerGas ||
@@ -1266,7 +1270,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   await finishStagedRecovery(w, rec);
   await recordReceiptRefusal(w, rec, journal, from, request,
     () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true);
-  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, renewal);
+  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy);
   return tx.hash;
 }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -301,9 +301,13 @@ test('the second deposit in one certified receipt mints and the bridge prices th
   assert.equal(x.agg.calls, before);
 });
 
-for (const replace of [false, true]) {
-test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and certifies one checkpoint' :
-  'B1 recoverStep resumes a signed Run after indexing with zero replacements', async (t) => {
+for (const scenario of ['resume', 'replace', 'peer-complete'] as const) {
+test({
+  resume: 'B1 recoverStep resumes a signed Run after indexing with zero replacements',
+  replace: 'B1 recoverStep replaces a pending Run at the authorized cap and certifies one checkpoint',
+  'peer-complete': 'B1 ERC20 lower Run after peer Complete requires indexed bids and a live tip before broadcasting',
+}[scenario], async (t) => {
+  const replace = scenario !== 'resume';
   const throughBlock = 1579n;
   const firstFee = MAX_BASE_FEE + 1n;
   const replacementFee = replacementBid(firstFee);
@@ -436,10 +440,84 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
     ranges: ranges.map((row) => ({ ...row, execution: String(row.execution), maxGas: String(row.maxGas) })),
     backlog: Object.fromEntries(Object.entries(input.backlog).map(([k, v]) => [k, String(v)])),
   } } };
-  const { recoverStep } = await import(new URL('../../../../wallet/recovery.ts', import.meta.url).href);
+  const { hasPeerComplete, publishReturnBackup, recoverStep, restoreReturn } = await import(new URL('../../../../wallet/recovery.ts', import.meta.url).href);
   const policy = { ...b1.limits, archives: [] };
   const session = await RecoverySession.create(opts.pins.gamma, evidenceOf(burned.burned),
     new RecoveryAuthority(x.tip.trust, async () => undefined), PRODUCTION_PARAMS, input.deployment);
+  if (scenario === 'peer-complete') {
+    const backup = join(dir, 'peer-complete.json');
+    await publishReturnBackup(wallet, saved, backup);
+    const originalRun = await session.run(0, 1, x.tip.trust);
+    const runLogs = (packet: typeof originalRun) => [{ address: input.deployment.recovery, topics: packet.event.topics, data: packet.event.data }];
+    x.chain.coldCall = async () => runLogs(originalRun);
+    const sent = t.mock.method(bridge.evm, 'sendRaw');
+    sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted send'); });
+    assert.equal((await recoverStep(wallet, saved, policy)).state, 'pending');
+    const original = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+    assert.deepEqual(original.request.data, originalRun.calldata);
+
+    // Certify both Run cuts from another payer while the original nonce stays unused.
+    const peer = evmAccount(x.chain, 'ERC20 peer Complete');
+    x.chain.fund(peer.address, 10n ** 29n);
+    const minePeerRun = async (packet: typeof originalRun, nonce: bigint) => {
+      x.chain.coldCall = async () => runLogs(packet);
+      const tx = await signTx(peer, { ...original.request, nonce, data: packet.calldata });
+      await x.chain.mine([tx.raw]);
+      await x.chain.mine([]);
+      return { hash: tx.hash, proof: await recoveryRpcSource(bridge.evm, tx.hash)(input.deployment.recovery, packet.event) };
+    };
+    const progress = await minePeerRun(originalRun, 0n);
+    const terminalRun = await session.run(1, 1, x.tip.trust, { seq: 1n, receipt: progress.proof });
+    const complete = await minePeerRun(terminalRun, 1n);
+    const receipt = await session.verifyComplete(x.tip.trust, complete.proof, 2n);
+    const portable = JSON.parse(readFileSync(backup, 'utf8'));
+    portable.complete = { seq: '2', location: { txHash: hex(complete.hash), blockNumber: String(receipt.blockNumber),
+      blockHash: hex(receipt.blockHash), txIndex: String(receipt.txIndex), logIndex: String(receipt.logIndex), proof: hex(receipt.encoded) } };
+    writeFileSync(backup, JSON.stringify(portable));
+    const restored = await restoreReturn(wallet, backup, policy);
+    assert.ok(hasPeerComplete(wallet, restored));
+    assert.equal(await bridge.evm.nonce(x.payer.address, 'latest'), original.request.nonce);
+
+    let priority = 2n;
+    bridge.evm.fees = async () => ({ baseFee: MAX_BASE_FEE - 1n, priority });
+    x.chain.coldCall = async () => runLogs(originalRun);
+    const signer = t.mock.method(x.payer, 'signTransaction');
+    const bidPrefix = `nb2/payer-bids/v1/${x.cfg.chainId}/${toHex(x.payer.address)}/${restored.domain.slice(2)}/${restored.returnId.slice(2)}/${original.request.nonce}/`;
+    const bidKeys = await store.list(bidPrefix);
+    assert.deepEqual(bidKeys, [bidPrefix + toHex(original.hash)]);
+    const [bidKey] = bidKeys;
+    const bid = store.map.get(bidKey)!;
+    store.map.delete(bidKey);
+    await assert.rejects(recoverStep(wallet, restored, policy), /qualified replacement lacks the signed bid history/);
+    assert.equal(signer.mock.callCount(), 0, 'incomplete indexed bids stop pricing before signing');
+    assert.equal(sent.mock.callCount(), 1);
+    store.map.set(bidKey, bid);
+
+    const preflightReceiptLimit = bridge.preflightReceiptLimit.bind(bridge);
+    const preflight = t.mock.method(bridge, 'preflightReceiptLimit', async (...args: Parameters<typeof preflightReceiptLimit>) => {
+      await preflightReceiptLimit(...args);
+      store.map.delete(bidKey);
+    });
+    await assert.rejects(recoverStep(wallet, restored, policy), /qualified replacement lacks the signed bid history/);
+    assert.equal(signer.mock.callCount(), 0, 'the signer rechecks the index after preflight');
+    assert.equal(sent.mock.callCount(), 1);
+    preflight.mock.restore();
+    store.map.set(bidKey, bid);
+
+    const checkImport = bridge.evm.checkReturnImport.bind(bridge.evm);
+    const imported = t.mock.method(bridge.evm, 'checkReturnImport', async (...args: Parameters<typeof checkImport>) => {
+      await checkImport(...args);
+      priority = 3n;
+    });
+    await assert.rejects(recoverStep(wallet, restored, policy), /B1 bid is outside the authorized limits or cannot cover inclusion/);
+    assert.equal(imported.mock.callCount(), 1);
+    assert.equal(signer.mock.callCount(), 1, 'the replacement was signed while the tip still covered inclusion');
+    assert.deepEqual(signer.mock.calls[0].arguments[0],
+      { ...original.request, maxFeePerGas: replacementFee, maxPriorityFeePerGas: 2n });
+    assert.equal((await store.list(bidPrefix)).length, 2, 'the replacement bid was indexed with its signed bytes');
+    assert.equal(sent.mock.callCount(), 1, 'the fee check refused to broadcast the underpriced replacement');
+    return;
+  }
   const sign = t.mock.method(x.payer, 'signTransaction');
   const initialSend = t.mock.method(bridge.evm, 'sendRaw');
   let priority = 1n;
