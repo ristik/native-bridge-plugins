@@ -1,7 +1,7 @@
 /** B1 release admission. These are policy bounds, outside the NB2 wire protocol. */
 import { sha256 } from '@noble/hashes/sha2.js';
 import { fromHex, toHex } from '../bytes.js';
-import { replacementBid } from './evm.js';
+import { replacementBid, type TxRequest } from './evm.js';
 import { fail, Nb2Error } from './errors.js';
 import { array, ascii, scanNative, tagContent } from './cbor.js';
 import { HU } from './crypto.js';
@@ -121,6 +121,37 @@ export interface PeakWindowEnvelope {
 }
 
 export interface B1Bid { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+
+/** An explicit payer authorization for the remaining work of one existing return. */
+export interface B1PayerRenewal {
+  returnId: string;
+  expiresMs: bigint;
+  throughBlock: bigint;
+  firstTip: bigint;
+  maxReplacementsPerNonce: number;
+}
+
+type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
+
+/** Identify one explicit authorization in the private payout journal. */
+export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
+  return b1CalibrationDigest({
+    returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
+    firstTip: String(renewal.firstTip), maxReplacementsPerNonce: renewal.maxReplacementsPerNonce,
+    maxNonce: String(caps.maxNonce), maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
+    feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
+  });
+}
+
+export function checkB1RenewedPayout(request: TxRequest, signedBytes: number, caps: B1PayerLimits | undefined): asserts caps is B1PayerLimits {
+  const fee = request.gas * request.maxFeePerGas;
+  if (!caps || signedBytes > caps.signedBytes || request.nonce > caps.maxNonce || request.gas > caps.gas ||
+      request.data.length > caps.calldataBytes || request.maxFeePerGas > caps.maxFeePerGas ||
+      request.maxPriorityFeePerGas > caps.maxPriorityFeePerGas || fee > caps.feeBudget ||
+      (caps.maxTransactionFee !== undefined && fee > caps.maxTransactionFee)) {
+    fail('CapacityPreflight', 'payout packet exceeds the renewed B1 payer limits');
+  }
+}
 
 /** One policy for quoting a full horizon, signing and rechecking the exact packet. */
 export function b1RecoveryBid(first: B1Bid, caps: B1Bid, replacementLimit: number,

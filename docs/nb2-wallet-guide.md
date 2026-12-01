@@ -115,6 +115,14 @@ for pending and completed attempts. Ordinary and recovered attempts from the sam
 share a total fee budget in the local return journal. Use a dedicated payer account while
 this flow is active.
 
+To complete an unpaid B1 burn after its holder window, supply updated payer limits and a
+`renewal` object in the same policy file. Use the existing `returnId` and decimal strings
+for `expiresMs` (absolute Unix milliseconds), `throughBlock` (execution block number),
+and `firstTip` (wei). Supply `maxReplacementsPerNonce` as a JSON integer. The wallet checks
+certified payment and reconciles the payer's outstanding nonces before using the renewed
+terms to fund the remaining work. The original signed burn and its admission quote stay in
+the private backup.
+
 Run and Advance checkpoints also need a reader that serves `eth_getProof` by block hash for the
 vault account and its head slots. If the primary RPC does not serve it, include a proof-capable
 execution or archive RPC in `archives`. The wallet verifies this proof against the latest certified

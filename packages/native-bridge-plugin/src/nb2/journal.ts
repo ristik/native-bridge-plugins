@@ -52,6 +52,7 @@ export type Dec = string; // decimal
 
 /** A signed EVM transaction the wallet broadcast (or is about to). */
 export interface SendRecord {
+  renewals?: string[];
   hash: Hex;
   raw: Hex;
   nonce: Dec;
@@ -174,7 +175,8 @@ export interface ReturnRecord extends Base {
     observed: Dec; receiptP99Ms: Dec; finalInclusionMs: Dec; qualifiedForMs: Dec;
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
-    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec };
+    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
+      feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec } };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
@@ -205,6 +207,11 @@ export interface ReturnRecord extends Base {
 
 export type AnyRecord = IntentsRecord | DepositRecord | SplitRecord | ReturnRecord | TransferRecord;
 
+/** A write-ahead record for a signed B1 payout. The raw packet can repair an interrupted index write. */
+export type StagedB1Payout =
+  | { route: 'ordinary'; send: SendRecord; firstSendBlock: Dec; previousSend?: Hex }
+  | { route: 'recovery'; raw: Hex; continuation: unknown };
+
 export const hex = (b: Uint8Array): Hex => `0x${toHex(b)}`;
 export function unhex(s: Hex): Uint8Array {
   if (!/^0x([0-9a-f]{2})*$/.test(s)) refuse('BadInput', `journal field ${s.slice(0, 20)} is not lowercase 0x hex`);
@@ -230,6 +237,7 @@ export interface PayerCheck {
   /** Remaining calls, after replaying verified progress, including the packet about to be signed. */
   remainingCalls?: bigint;
   maxNonce?: bigint;
+  renewedB1?: boolean;
   beforeSigning?: (commitments: PayerCommitments) => Promise<void>;
 }
 
@@ -542,6 +550,29 @@ export class Journal {
     await this.retainPayerMaximum(`nb2/payer-sends/v1/${payer}`, request.nonce);
   }
 
+  private b1PayoutKey(id: Hex): string {
+    return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {
+    const raw = await this.store.get(this.b1PayoutKey(id));
+    return raw ? JSON.parse(raw) as StagedB1Payout : undefined;
+  }
+
+  public async stageB1Payout(id: Hex, payout: StagedB1Payout): Promise<void> {
+    const key = this.b1PayoutKey(id);
+    const before = await this.store.get(key);
+    const after = JSON.stringify(payout);
+    if (before === after) return;
+    if (before || !await this.store.putIf(key, before, after)) {
+      refuse('JournalConflict', 'reconcile the staged B1 payout before signing another packet');
+    }
+  }
+
+  public async clearB1Payout(id: Hex, payout: StagedB1Payout): Promise<void> {
+    await this.store.putIf(this.b1PayoutKey(id), JSON.stringify(payout), '');
+  }
+
   private payerSendPath(chainId: bigint, payer: Uint8Array, record: ReturnRecord): string {
     return `${chainId}/${toHex(payer)}/${record.domain.slice(2)}/${record.returnId.slice(2)}`;
   }
@@ -831,7 +862,7 @@ export class Journal {
         }
         if (nonce !== undefined) requireExecutionPayer(current, payer);
         const admitted = current.recovery?.envelope?.maxNonce;
-        const cap = admitted === undefined ? (1n << 64n) - 1n : undec(admitted);
+        const cap = admitted === undefined || options.renewedB1 ? (1n << 64n) - 1n : undec(admitted);
         const maxNonce = payerNonceLimit(options.maxNonce !== undefined && options.maxNonce < cap ? options.maxNonce : cap, commitment);
         const calls = commitment.contestedDrain
           ? options.remainingCalls ?? remainingRecoveryCalls(current.recovery!,

@@ -159,14 +159,15 @@ impl HolderReleaseAdmission {
         Ok(blocks)
     }
 
-    fn check_horizon(&self, calls: u128, duration_ms: u128) -> Result<()> {
-        if self.check_upper_horizon(calls, duration_ms)? < calls {
+    fn check_horizon(&self, calls: u128, duration_ms: u128) -> Result<u128> {
+        let blocks = self.check_upper_horizon(calls, duration_ms)?;
+        if blocks < calls {
             return fail_d(
                 Rule::CapacityPreflight,
                 "recovery exceeds the release call or block horizon",
             );
         }
-        Ok(())
+        Ok(blocks)
     }
 
     fn first_fee(&self) -> BigUint {
@@ -2327,15 +2328,19 @@ impl NativeBridgeV2 {
                 );
             }
             *observed = segment;
-            Some(json!({
-                "admittedAtMs": dec(now), "block": dec(header.number_u64()), "blockHash": hex(&hash),
-                "holderWindowMs": quote.backlog.holder_window_ms,
-                "advanceArrivals": dec(quote.backlog.advance_peak_seals),
-                "finalArrivals": dec(quote.backlog.final_peak_seals),
-                "binding": hex(&release.binding), "firstFee": dec(release.first_fee()),
-                "firstTip": dec(&release.inclusion_tip), "maxReplacementsPerNonce": release.max_replacements_per_nonce,
-                "receiptBytes": super::recovery_cost::B1_RECEIPT_BYTES,
-            }))
+            Some((
+                header.number_u64(),
+                now,
+                json!({
+                    "admittedAtMs": dec(now), "block": dec(header.number_u64()), "blockHash": hex(&hash),
+                    "holderWindowMs": quote.backlog.holder_window_ms,
+                    "advanceArrivals": dec(quote.backlog.advance_peak_seals),
+                    "finalArrivals": dec(quote.backlog.final_peak_seals),
+                    "binding": hex(&release.binding), "firstFee": dec(release.first_fee()),
+                    "firstTip": dec(&release.inclusion_tip), "maxReplacementsPerNonce": release.max_replacements_per_nonce,
+                    "receiptBytes": super::recovery_cost::B1_RECEIPT_BYTES,
+                }),
+            ))
         } else {
             None
         };
@@ -2408,13 +2413,22 @@ impl NativeBridgeV2 {
             + u128::from(admission.advance_calls)
             + 1
             + u128::from(admission.prior_attempts);
-        if self.holder_commitment {
+        let observation = if let Some((block, admitted_at, mut observation)) = observation {
             let duration = u128::from(backlog.holder_window_ms)
                 + u128::from(backlog.progress_window_ms)
                 + u128::from(admission.advance_calls) * u128::from(backlog.receipt_p99_ms)
                 + u128::from(backlog.final_inclusion_ms);
-            self.holder_release()?.check_horizon(calls, duration)?;
-        }
+            let release = self.holder_release()?;
+            let blocks = release.check_horizon(calls, duration)?;
+            observation["feeWindow"] = json!({
+                "throughBlock": dec(u128::from(block) + u128::from(release.max_blocks)),
+                "expiresMs": dec(u128::from(admitted_at) + u128::from(quote.signing_bounds.fee_window_ms)),
+                "blocks": blocks, "durationMs": dec(duration),
+            });
+            Some(observation)
+        } else {
+            None
+        };
         self.check_erc20_nonce(payer, calls, limits.max_nonce, &other)?;
         let mut schedule = serde_json::json!({
             "generation": hex(&super::recovery::recovery_generation(&quote.deployment.salt, &self.domain)),
