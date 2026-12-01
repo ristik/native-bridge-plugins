@@ -1119,7 +1119,7 @@ impl NativeBridgeV2 {
                 self.journal.put_deposit(rec)?;
                 return refuse(
                     WalletReason::Unconfirmed,
-                    "an earlier token approval is pending",
+                    "an earlier token approval is pending. Call submit_deposit again to reconcile",
                 );
             }
             rec.approval_sends.clear();
@@ -1158,7 +1158,7 @@ impl NativeBridgeV2 {
             let Some(receipt) = self.broadcast_and_wait(&tx)? else {
                 return refuse(
                     WalletReason::Unconfirmed,
-                    "token approval has no receipt yet",
+                    "token approval has no receipt yet. Call submit_deposit again to reconcile",
                 );
             };
             if !status_is_ok(&receipt) || &allowance()? != *target {
@@ -3480,16 +3480,20 @@ impl NativeBridgeV2 {
         }
     }
 
-    fn send_raw_tolerant(&self, raw: &[u8]) -> Result<()> {
+    /// Offer a journaled send, returning whether to poll now instead of waiting for the next invocation.
+    fn send_raw_tolerant(&self, raw: &[u8]) -> Result<bool> {
         match self.evm.send_raw(raw) {
-            Ok(_) | Err(SendError::Ambiguous { .. }) => Ok(()),
+            Ok(_) | Err(SendError::Ambiguous { .. }) => Ok(true),
+            Err(SendError::Failed(e)) if e.reason() == Some(WalletReason::Unconfirmed) => Ok(false),
             Err(SendError::Failed(e)) => Err(e),
         }
     }
 
     /// Broadcast and poll the receipt of the locally computed hash; None when none arrived in time (the send stays journaled).
     fn broadcast_and_wait(&self, tx: &SignedTx) -> Result<Option<ReceiptJson>> {
-        self.send_raw_tolerant(&tx.raw)?;
+        if !self.send_raw_tolerant(&tx.raw)? {
+            return Ok(None);
+        }
         let deadline = self.now_ms() + self.receipt_timeout_ms;
         loop {
             if let Some(r) = self.evm.receipt(&tx.hash)? {

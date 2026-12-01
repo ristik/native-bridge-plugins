@@ -1056,7 +1056,8 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       const result: RouteBlocked = { state: 'route-blocked', route: 'recovery', txHash: lower.hash };
       return { record: rec, result };
     }
-    if (resubmit) {
+    // A lower nonce remains unresolved while the receipt and nonce views disagree.
+    if (resubmit && await w.bridge.evm.receipt(lower.hash) === null) {
       const epoch = journal?.signerEpochs?.[hx(lower.hash)];
       if (!journal || epoch === undefined) throw new WalletError('NotPending', 'retry needs the authenticated cut for the prior signed packet');
       const release = recoveryRelease(w);
@@ -1082,7 +1083,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
       if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, lower.raw);
       try { await w.bridge.evm.sendRaw(lower.raw); }
-      catch (e) { if (!(e instanceof AmbiguousBroadcast)) throw e; }
+      catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
@@ -1406,7 +1407,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
-      if (e instanceof RpcError && e.status === 429 && e.code === 0) return { state: 'pending', txHash: hash };
+      if (e instanceof RpcError && e.rateLimited) return { state: 'pending', txHash: hash };
       if (!(e instanceof AmbiguousBroadcast)) throw e;
     }
     mined = await outcome();
