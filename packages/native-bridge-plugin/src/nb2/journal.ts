@@ -15,7 +15,7 @@
 import { eq as eqBytes, fromHex, toHex } from '../bytes.js';
 import { decodeReceiptBacking, isNativeUctDeposit } from './deposit.js';
 import { fail, refuse } from './errors.js';
-import { decodeSignedTx } from './evm.js';
+import { decodeSignedTx, type TxRequest } from './evm.js';
 import { decodeToken } from './token.js';
 
 export const JOURNAL_FORMAT = 'unicity-nb2-journal';
@@ -176,7 +176,9 @@ export interface ReturnRecord extends Base {
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
-      feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec } };
+      /** Absolute expiry and the full remaining block/time allowance at holder signing. */
+      feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
+    };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
@@ -543,10 +545,18 @@ export class Journal {
 
   /** Record the highest signed nonce before offering an exact transaction to any RPC. */
   public async retainPayerSend(record: ReturnRecord, raw: Uint8Array): Promise<void> {
-    const { from, request } = decodeSignedTx(raw);
+    const { from, hash, request } = decodeSignedTx(raw);
     requireExecutionPayer(record, from);
     const payer = this.payerSendPath(request.chainId, from, record);
-    await this.retainPayerMaximum(`nb2/payer-fees/v1/${payer}/${request.nonce}`, request.gas * request.maxFeePerGas);
+    const exposure = request.gas * request.maxFeePerGas;
+    if (record.recovery?.admission?.feeWindow) {
+      const key = `nb2/payer-bids/v1/${payer}/${request.nonce}/${toHex(hash)}`;
+      const bid = JSON.stringify({ fee: dec(request.maxFeePerGas), tip: dec(request.maxPriorityFeePerGas), exposure: dec(exposure) });
+      if (!await this.store.putIf(key, null, bid) && await this.store.get(key) !== bid) {
+        refuse('JournalNotPersisted', 'signed payer bid changed during retention');
+      }
+    }
+    await this.retainPayerMaximum(`nb2/payer-fees/v1/${payer}/${request.nonce}`, exposure);
     await this.retainPayerMaximum(`nb2/payer-sends/v1/${payer}`, request.nonce);
   }
 
@@ -714,6 +724,24 @@ export class Journal {
     let prior = 0n;
     for (const fee of fees.values()) prior += fee;
     return { prior, atNonce };
+  }
+
+  /** Exact fee caps for every qualified packet that can still compete at this nonce. */
+  public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
+    const fees = await this.payerFeeMaxima(record, chainId, payer);
+    const prefix = `nb2/payer-bids/v1/${this.payerSendPath(chainId, payer, record)}/${nonce}/`;
+    let highest = 0n;
+    const bids = [];
+    for (const key of await this.store.list(prefix)) {
+      const stored = await this.store.get(key);
+      if (!stored) refuse('JournalNotPersisted', 'signed bid disappeared during payer reconciliation');
+      const { fee, tip, exposure } = JSON.parse(stored) as { fee: Dec; tip: Dec; exposure: Dec };
+      const cost = undec(exposure);
+      if (cost > highest) highest = cost;
+      bids.push({ maxFeePerGas: undec(fee), maxPriorityFeePerGas: undec(tip) });
+    }
+    if (highest < (fees.get(nonce) ?? 0n)) fail('CapacityPreflight', 'qualified replacement lacks the signed bid history');
+    return bids;
   }
 
   /** Publish a replayed checkpoint. Readers independently check execution finality before giving credit. */

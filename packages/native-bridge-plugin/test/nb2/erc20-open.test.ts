@@ -304,6 +304,7 @@ test('the second deposit in one certified receipt mints and the bridge prices th
 for (const replace of [false, true]) {
 test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and certifies one checkpoint' :
   'B1 recoverStep resumes a signed Run after indexing with zero replacements', async (t) => {
+  const throughBlock = 1579n;
   const firstFee = MAX_BASE_FEE + 1n;
   const replacementFee = replacementBid(firstFee);
   const store = new MemoryJournalStore();
@@ -332,6 +333,8 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
     fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
       evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: 'd2-protocol-maximum', baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: replace ? String(replacementFee) : '0', maxReplacementsPerNonce: replace ? 1 : 0,
       maxCalls: 200, maxBlocks: 200, maxTimeMs: 200_000, maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
+      erc20Reference: { block: 0, blockHash: hex(x.cfg.executionGenesis), baseFeeWei: String(x.chain.blocks[0].header.baseFeePerGas),
+        throughBlock: Number(throughBlock), ordinaryGasCapacity: 28_000_000, liveFeeWei: '0', liveTipWei: '0' },
     } },
     peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
       evidenceSha256: word, holderWindowMs: 10_000, observationAgeMs: 2000, serviceHorizonMs: 200_000, arrivals: { burst: 0, periodMs: 200, perPeriod: 1 },
@@ -350,6 +353,8 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
   assert.deepEqual(plan.record.recovery?.runCuts, [1, 1]);
   assert.equal(plan.record.recovery?.advanceGaps, 3);
   assert.equal(plan.record.recovery?.ordinary, undefined);
+  assert.equal(plan.price?.maxFeePerGas, replace ? replacementFee : firstFee);
+  assert.equal(plan.price?.maxPriorityFeePerGas, replace ? 2n : 1n);
   const before = x.agg.calls;
   await assert.rejects(bridge.burn(plan.returnId, owner, { b1: { ...b1, limits: { ...b1.limits, feeBudget: plan.price!.totalFee - 1n } } }), { rule: 'CapacityPreflight' });
   x.blockRecipient();
@@ -379,8 +384,29 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
   assert.equal(signerCalls, 0);
   assert.equal(x.agg.calls, before);
   prep.mock.restore();
-  const burned = await bridge.burn(plan.returnId, owner, { b1, showPrice: () => undefined });
+
+  const saneHead = bridge.evm.saneHead.bind(bridge.evm);
+  let head = await saneHead();
+  let marketTip = 2n;
+  const mockHead = t.mock.method(bridge.evm, 'saneHead', async () => head);
+  const mockFees = t.mock.method(bridge.evm, 'fees', async () => ({ baseFee: MAX_BASE_FEE, priority: marketTip }));
+  await assert.rejects(bridge.burn(plan.returnId, watched, { b1, showPrice: () => undefined }), { rule: 'CapacityPreflight' });
+  marketTip = 1n;
+  await assert.rejects(bridge.burn(plan.returnId, watched, {
+    b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks) + 1n; },
+  }), { rule: 'CapacityPreflight' });
+  assert.equal(signerCalls, 0);
+  assert.equal(x.agg.calls, before);
+  head = await saneHead();
+  const burned = await bridge.burn(plan.returnId, watched, { b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks); } });
+  assert.equal(signerCalls, 1);
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
+  head = throughBlock - 1n;
+  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n });
+  head = throughBlock;
+  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n }), { rule: 'CapacityPreflight' });
+  mockHead.mock.restore();
+  mockFees.mock.restore();
   // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.
   bridge.evm.fees = async () => ({ baseFee: MAX_BASE_FEE - 1n, priority: 1n });
   assert.ok(2n * (MAX_BASE_FEE - 1n) + 1n > BigInt(saved.recovery!.envelope!.maxFeePerGas));

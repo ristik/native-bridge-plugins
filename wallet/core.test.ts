@@ -388,4 +388,11 @@ test('the release loader keeps a qualified ERC20 release\'s payout log policy (b
   for (const bad of [{}, [{ topics: '3', dataLength: 32 }], [{ topics: 3 }], [{ topics: 3, dataLength: 1.5 }], [{ topics: 3, dataLength: 32, extra: 1 }]]) {
     assert.throws(() => pinsOf(manifest({ payoutLogs: bad })), /payoutLogs/);
   }
+  const dir = tmp();
+  const release = join(dir, 'release.json');
+  const wallet = join(dir, 'wallet');
+  writeFileSync(release, JSON.stringify(manifest({ payoutLogs: policy })));
+  assert.throws(() => new Wallet(wallet, key('unreviewed ERC20 manifest'), connectionOf({ release, rpc: 'https://pos.example.net/rpc' })),
+    /requires an independent qualification review/);
+  assert(!existsSync(wallet));
 });

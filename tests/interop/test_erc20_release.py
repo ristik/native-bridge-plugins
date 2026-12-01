@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -25,11 +26,20 @@ class Erc20ReleaseTests(unittest.TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.review_key = '302e020100300506032b657004220420' + '11' * 32
+        public = self.review_crypto('return crypto.createPublicKey(key).export({format:"der",type:"spki"});', b'')
+        self.write_bytes('protocol/erc20-qualification-reviewers.json', json.dumps({'test-reviewer': public}).encode())
         for name in self.release['evidence']:
             self.write_bytes(name, (checker.ROOT / name).read_bytes())
         mock = patch.object(checker, 'ROOT', self.root)
         mock.start()
         self.addCleanup(mock.stop)
+
+    def review_crypto(self, operation, data):
+        code = '''const crypto = require('node:crypto');
+const key = crypto.createPrivateKey({key:Buffer.from(process.argv[1],'hex'),format:'der',type:'pkcs8'});
+const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.toString('hex'));'''
+        return subprocess.check_output(['node', '-e', code, self.review_key], input=data).decode()
 
     def write_bytes(self, name, data):
         path = self.root / name
@@ -81,11 +91,12 @@ class Erc20ReleaseTests(unittest.TestCase):
                 'maxRunCalls': 4, 'maxNonce': 255, 'startingNonce': 0, 'feeWindowMs': 500_000,
                 'progressWindowMs': 180_000, 'ordinaryAttempts': 0, 'ordinaryInclusionMs': 0,
                 'maximumFeePerGas': str(checker.MAX_B1_BASE_FEE + 500_000), 'priorityFeePerGas': '500000',
+                'maximumPriorityFeePerGas': '500000', 'maxReplacementsPerNonce': 0,
                 'freeBalance': str(10**30), 'authorizedBudget': str(10**30),
                 'feeHorizon': {'executionCommit': checker.B1_FEE_EXECUTION, 'referenceBlock': 21, 'throughBlock': 1_600,
                                'referenceBlockHash': '0x' + 'eb' * 32, 'referenceBaseFeePerGas': '1000000',
                                'ordinaryGasCapacity': 28_000_000, 'blocks': 1_579, 'minimumTipPerGas': '500000',
-                               'maximumLiveFeePerGas': '0', 'maximumLiveGasLimit': 0},
+                               'maximumLiveFeePerGas': '0', 'maximumLiveTipPerGas': '0', 'maximumLiveGasLimit': 0},
             },
         }
 
@@ -101,6 +112,7 @@ class Erc20ReleaseTests(unittest.TestCase):
             opening = {'start': 24_740, 'resume': 16_482}.get(entry, 0)
             for i, row in enumerate(rows):
                 ranges.append({'minReceiptBytes': 0 if entry == 'start' else 1, 'execution': str(row['executionGas']),
+                               'maxGas': str(row['submittedGas']), 'maxSignedBytes': row['signedBytes'],
                                'max': {'entry': 'run' if run else entry, 'operations': i + 1 if run else 0,
                                        'gaps': 0 if run else i + int(entry == 'advanceGaps'),
                                        'pages': 32 if run else 0, 'openingBytes': opening,
@@ -117,7 +129,6 @@ class Erc20ReleaseTests(unittest.TestCase):
                                'recoveryInitcodeHash': self.fixture['recoveryInitcodeHash'],
                                'activationTx': self.fixture['activation']['transactionHash']}},
             'trust': {'bundle': 'trust-base.bundle.cbor'},
-            'feeEnvelope': {**{name: timing[name] for name in ('feeWindowMs', 'maximumFeePerGas', 'priorityFeePerGas')}, **timing['feeHorizon']},
             'emitterDigest': deployment['emitterDigest'],
             'recovery': {'salt': self.fixture['generation'], 'address': deployment['recovery'],
                          'runtimeHash': deployment['recoveryRuntimeHash'], 'pins': deployment['pins'], 'ranges': ranges,
@@ -128,13 +139,55 @@ class Erc20ReleaseTests(unittest.TestCase):
                                             'ordinaryInclusionMs': str(timing['ordinaryInclusionMs'])}},
         }
 
+    def put_b1(self, manifest):
+        d = self.release['deployment']
+        bounds = self.release['qualifiedBounds']
+        timing = bounds['inclusionAndFunding']
+        for ranges in manifest['recovery'].get('ordinaryRanges', []):
+            ranges.setdefault('maxGas', '24000000')
+            ranges.setdefault('maxSignedBytes', 524_288)
+        calibration = {'ranges': manifest['recovery']['ranges'], 'ordinaryRanges': manifest['recovery'].get('ordinaryRanges', [])}
+        digest = '0x' + 'ac' * 32
+        revision = 'ab' * 20
+        specification = {
+            'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',
+            'docs/design/nb2-continuation-v1.1-holder-commitment.md': '67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504',
+        }
+        binding = {'genesis': d['executionGenesis'], 'gammaSha256': '0x' + hashlib.sha256(self.gamma).hexdigest(),
+                   'vaultRuntime': d['vaultRuntimeHash'], 'verifierRuntime': '0x73d8b6ff84a66d57b2c0ecf92d1ea33c8afa85b8c1d69e1f5cd8ee02eaaf38b0',
+                   'recoveryRuntime': d['recoveryRuntimeHash'],
+                   'recoveryPins': d['pins'], 'profileSha256': '0x' + self.digest, 'calibrationSha256': '0x' + checker.canonical_sha256(calibration),
+                   'blockPolicySha256': digest, 'receiptRule': digest, 'emitterDigest': d['emitterDigest'], 'token': d['token'],
+                   'tokenRuntime': d['tokenRuntimeHash'], 'walletRevision': revision, 'specification': specification,
+                   'receiptCodec': 'cancun-protected-4083', 'authorityCodec': 'b1-16-128-65-256-32',
+                   'ingress': {'gas': 24_000_000, 'calldataBytes': 393_216, 'signedBytes': 524_288, 'peerSignedBytes': 524_288, 'frameBytes': 1_048_576}}
+        manifest['bridge'] = {'sources': {'native-bridge-plugins': revision}}
+        manifest['profile'] = {'specification': specification}
+        manifest['feeEnvelope'] = {'schema': 'unicity-nb2-fee-v1', 'qualification': 'qualified', 'binding': binding,
+                                   'bounds': {**checker.fee_policy(timing), 'evidenceSha256': digest, 'maxCalls': 100, 'maxBlocks': 1579,
+                                              'maxBlocksInWindow': {'burst': 0, 'periodMs': 300, 'perPeriod': 1}}}
+        manifest['peakWindowEnvelope'] = {'schema': 'unicity-nb2-peak-v1', 'qualification': 'qualified', 'binding': binding,
+                                          'bounds': {'evidenceSha256': digest, 'holderWindowMs': 10, 'observationAgeMs': 2000, 'serviceHorizonMs': 300_000,
+                                                     'arrivals': {'burst': 0, 'periodMs': 10_000, 'perPeriod': 1}, 'restoreMs': 0,
+                                                     'burnMs': 1, 'importMs': 0, 'ordinaryMs': timing['ordinaryInclusionMs'],
+                                                     'runMs': 1, 'advanceMs': 8000, 'finalMs': 9000, 'refreshMs': 0,
+                                                     'maxRunCalls': timing['maxRunCalls'], 'advanceBatch': 3}}
+
+    def repin_review(self, record, *, sign=True):
+        if sign:
+            record.pop('signature', None)
+            payload = b'unicity/erc20-funding-review/v1\n' + checker.canonical_bytes(record)
+            record['signature'] = self.review_crypto('return crypto.sign(null, require("node:fs").readFileSync(0), key);', payload)
+        path = checker.QUALIFIED_ERC20_EVIDENCE
+        self.release['evidence'][path] = self.write_bytes(path, json.dumps(record).encode())
+
     def pin_qualification(self, *, manifest=None, **overrides):
         bounds = self.release['qualifiedBounds']
         payload = json.dumps(bounds, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
         if manifest is None:
             manifest = self.make_manifest()
+        self.put_b1(manifest)
         manifest_path = checker.QUALIFIED_ERC20_MANIFEST
-        self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
         support = {}
         for section in bounds:
             path = f'protocol/calibration/input-{section}.json'
@@ -144,17 +197,21 @@ class Erc20ReleaseTests(unittest.TestCase):
                       'boundsSha256': checker.canonical_sha256(bounds[section]), 'verifiedInputs': {path: raw_digest}}
             name = f'protocol/calibration/verified-{section}.json'
             self.release['evidence'][name] = self.write_bytes(name, json.dumps(packet).encode())
-            support[section] = name
+            support[section] = {'path': name, 'sha256': self.release['evidence'][name]}
+        manifest['feeEnvelope']['bounds']['evidenceSha256'] = support['inclusionAndFunding']['sha256']
+        manifest['peakWindowEnvelope']['bounds']['evidenceSha256'] = support['arrivals']['sha256']
+        self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
         record = {
             'deployment': self.release['deployment'],
             'semanticProfileSha256': self.digest,
             'qualifiedBoundsSha256': hashlib.sha256(payload).hexdigest(),
             'walletManifestSha256': self.release['evidence'][manifest_path],
             'supportingEvidence': support,
+            'reviewer': 'test-reviewer',
             **overrides,
         }
-        path = checker.QUALIFIED_ERC20_EVIDENCE
-        self.release['evidence'][path] = self.write_bytes(path, json.dumps(record).encode())
+        self.repin_review(record)
+        return record
 
     def test_observational_profile_is_valid(self):
         self.check()
@@ -173,8 +230,6 @@ class Erc20ReleaseTests(unittest.TestCase):
             self.check()
         fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 500_000)
         self.check()
-        self.assertEqual(checker.worst_b1_base_fee(1, 2), 3)
-        self.assertEqual(checker.worst_b1_base_fee(1_000_000, 2), 1_265_625)
         fee['feeHorizon']['ordinaryGasCapacity'] += 1
         with self.assertRaisesRegex(AssertionError, 'capacity must be divisible by the elasticity'):
             self.check()
@@ -182,23 +237,38 @@ class Erc20ReleaseTests(unittest.TestCase):
     def test_replaces_at_highest_live_fee_and_gas_exposure(self):
         self.complete()
         fee = self.release['qualifiedBounds']['inclusionAndFunding']
-        fee['feeHorizon'].update(maximumLiveFeePerGas=str(checker.MAX_B1_BASE_FEE + 500_001), maximumLiveGasLimit=24_000_000)
-        with self.assertRaisesRegex(AssertionError, 'cannot cover the full block horizon'):
+        prior = checker.MAX_B1_BASE_FEE + 500_001
+        fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas='500002', maximumLiveGasLimit=24_000_000)
+        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(prior))
+        with self.assertRaisesRegex(AssertionError, 'replacement fee cap differs'):
             self.check()
-        fee['maximumFeePerGas'] = fee['feeHorizon']['maximumLiveFeePerGas']
+        fee['maximumFeePerGas'] = str(prior + prior // 10 + 1)
+        fee['maximumPriorityFeePerGas'] = str(500002 + 500002 // 10 + 1)
         fee['authorizedBudget'] = str(10**27)
         with self.assertRaisesRegex(AssertionError, 'insufficient ERC20 funded reserve'):
             self.check()
         fee['authorizedBudget'] = str(10**30)
         self.check()
 
+    def test_qualification_rejects_live_bid_that_the_shared_signer_cannot_include(self):
+        self.complete()
+        fee = self.release['qualifiedBounds']['inclusionAndFunding']
+        prior = 10**19
+        fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas=str(prior), maximumLiveGasLimit=24_000_000)
+        bumped = prior + prior // 10 + 1
+        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(bumped + checker.MAX_B1_BASE_FEE), maximumPriorityFeePerGas=str(bumped))
+        with self.assertRaisesRegex(AssertionError, 'B1 bid is outside the authorized limits or cannot cover inclusion'):
+            self.check()
+
     def test_support_digest_alone_cannot_relabel_a_section(self):
         self.complete()
-        self.pin_qualification()
+        record = self.pin_qualification()
         path = 'protocol/calibration/verified-calls.json'
         evidence = json.loads((self.root / path).read_bytes())
         evidence['section'] = 'arrivals'
         self.release['evidence'][path] = self.write_bytes(path, json.dumps(evidence).encode())
+        record['supportingEvidence']['calls']['sha256'] = self.release['evidence'][path]
+        self.repin_review(record, sign=False)
         with self.assertRaisesRegex(AssertionError, 'supporting evidence deployment or section mismatch'):
             self.check()
 
@@ -236,6 +306,67 @@ class Erc20ReleaseTests(unittest.TestCase):
         self.check()
         self.pin_qualification()
         self.check()
+        candidate = self.make_manifest(funding=False)
+        manifest_path = checker.QUALIFIED_ERC20_MANIFEST
+        self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(candidate).encode())
+        del self.release['evidence'][checker.QUALIFIED_ERC20_EVIDENCE]
+        self.check()
+
+    def test_wallet_funding_flag_requires_independent_review_even_when_outer_flag_is_false(self):
+        self.complete()
+        manifest = self.make_manifest()
+        self.put_b1(manifest)
+        manifest_path = checker.QUALIFIED_ERC20_MANIFEST
+        self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
+        with self.assertRaisesRegex(AssertionError, 'missing deployment-specific'):
+            self.check()
+        record = self.pin_qualification(manifest=manifest)
+        self.check()
+        record['signature'] = '12' * 64
+        self.repin_review(record, sign=False)
+        with self.assertRaisesRegex(AssertionError, 'invalid independent ERC20 qualification review signature'):
+            self.check()
+        record = self.pin_qualification(manifest=manifest)
+        manifest['status'] = 'changed-after-review'
+        pin = self.write_bytes(manifest_path, json.dumps(manifest).encode())
+        self.release['evidence'][manifest_path] = pin
+        record['walletManifestSha256'] = pin
+        self.repin_review(record, sign=False)
+        with self.assertRaisesRegex(AssertionError, 'invalid independent ERC20 qualification review signature'):
+            self.check()
+        self.pin_qualification(manifest=manifest, reviewer='candidate-key')
+        with self.assertRaisesRegex(AssertionError, 'unknown independent ERC20 qualification reviewer'):
+            self.check()
+
+    def test_promotion_requires_complete_run_schedule_within_max_calls(self):
+        self.complete()
+        self.release['qualifiedBounds']['inclusionAndFunding']['maxRunCalls'] = 1
+        self.pin_qualification()
+        with self.assertRaisesRegex(AssertionError, 'no complete Run schedule'):
+            self.check()
+
+    def test_promotion_quotes_each_advance_and_every_terminal_suffix(self):
+        self.complete()
+        envelopes = self.release['qualifiedBounds']['calls']['envelopes']
+        for entry in ['advanceGaps', 'redeemRecovered']:
+            for suffix, row in enumerate(envelopes[entry]):
+                with self.subTest(entry=entry, suffix=suffix):
+                    saved = row.copy()
+                    row.update(calldataBytes=65_667, signedBytes=65_867)
+                    self.pin_qualification()
+                    with self.assertRaisesRegex(AssertionError, f'cannot quote {entry} {suffix + (entry == "advanceGaps")}'):
+                        self.check()
+                    row.update(saved)
+
+    def test_ordinary_covering_backlog_requires_two_operations_in_the_same_range(self):
+        self.complete()
+        manifest = self.enable_ordinary()
+        covering = manifest['recovery']['ordinaryRanges'][0]
+        covering['maxOperations'] = 1
+        manifest['recovery']['ordinaryRanges'].append({**covering, 'maxOperations': 16, 'maxGaps': '66'})
+        self.pin_qualification(manifest=manifest)
+        with self.assertRaisesRegex(AssertionError, 'cannot cover preflight history'):
+            self.check()
 
     def test_promotion_requires_the_exact_wallet_manifest(self):
         self.complete()
@@ -273,7 +404,7 @@ class Erc20ReleaseTests(unittest.TestCase):
         cases = [
             ('recovery', 'pins', '0x' + '01' * 32, 'recovery pins differ from gamma'),
             ('recovery', 'runtimeHash', '0x' + '01' * 32, 'recoveryRuntimeHash mismatch'),
-            ('recovery', 'ranges', [], 'incomplete ERC20 wallet manifest recovery ranges'),
+            ('recovery', 'ranges', [], 'indivisible Run operation'),
             ('pins', 'gamma', '0x1234', 'ConfigShape'),
         ]
         for section, field, value, reason in cases:

@@ -92,7 +92,59 @@ export interface FeeEnvelope {
     ordinaryAttempts: number;
     /** The token and recipient policies are qualified through inclusion, including logs and exact ERC20 balance deltas. */
     assetClass: 'native-eoa' | 'erc20-exact';
+    erc20Reference?: Erc20FeeReference;
   };
+}
+
+export interface Erc20FeeReference {
+  block: number;
+  blockHash: string;
+  baseFeeWei: string;
+  throughBlock: number;
+  ordinaryGasCapacity: number;
+  liveFeeWei: string;
+  liveTipWei: string;
+}
+
+/** Price the first packet and the highest authorized replacement using the same rule as the signer. */
+export function quoteB1BidCeiling(ceiling: bigint, tip: bigint, replacements: number, live?: B1Bid) {
+  const uint256 = (1n << 256n) - 1n;
+  const caps = { maxFeePerGas: uint256, maxPriorityFeePerGas: uint256 };
+  const first = { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip };
+  const market = { baseFee: ceiling, priority: tip };
+  const previous = live ? [{
+    maxFeePerGas: live.maxFeePerGas > first.maxFeePerGas ? live.maxFeePerGas : first.maxFeePerGas,
+    maxPriorityFeePerGas: live.maxPriorityFeePerGas > first.maxPriorityFeePerGas ? live.maxPriorityFeePerGas : first.maxPriorityFeePerGas,
+  }] : [];
+  let maximum = b1RecoveryBid(first, caps, replacements, market, previous);
+  while (previous.length < replacements) {
+    previous.push(maximum);
+    maximum = b1RecoveryBid(first, caps, replacements, market, previous);
+  }
+  return { first, maximum };
+}
+
+export function qualifiedErc20Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
+  const ref = fee.erc20Reference;
+  if (!ref || fee.assetClass !== 'erc20-exact' || fee.baseFeeRule !== 'd2-protocol-maximum' ||
+    fee.baseFeeCeilingWei !== String(MAX_BASE_FEE) || !boundedInt(ref.block, 0) ||
+    !boundedInt(ref.throughBlock, ref.block + 1579) || !/^0x[0-9a-f]{64}$/.test(ref.blockHash) ||
+    !boundedInt(ref.ordinaryGasCapacity, 24_000_000) || ref.ordinaryGasCapacity % 2 !== 0) {
+    fail('CapacityPreflight', 'invalid qualified ERC20 fee reference or block horizon');
+  }
+  const base = boundedWei(ref.baseFeeWei, 1n);
+  const tip = boundedWei(fee.inclusionTipWei, 1n);
+  const liveFee = boundedWei(ref.liveFeeWei);
+  const liveTip = boundedWei(ref.liveTipWei);
+  if ((liveFee === 0n) !== (liveTip === 0n) || liveTip > liveFee || base > MAX_BASE_FEE) {
+    fail('CapacityPreflight', 'ERC20 fee ceiling cannot cover the full block horizon and replacements');
+  }
+  const bids = quoteB1BidCeiling(MAX_BASE_FEE, tip, fee.maxReplacementsPerNonce,
+    liveFee === 0n ? undefined : { maxFeePerGas: liveFee, maxPriorityFeePerGas: liveTip });
+  if (boundedWei(fee.replacementFeeCapWei) !== (fee.maxReplacementsPerNonce === 0 ? 0n : bids.maximum.maxFeePerGas)) {
+    fail('CapacityPreflight', 'ERC20 replacement fee cap differs from the qualified bid');
+  }
+  return { ref, tip, ...bids };
 }
 
 export interface PeakWindowEnvelope {
@@ -248,6 +300,11 @@ export function arrivals(bound: ArrivalBound, ms: bigint): bigint {
   return ms === 0n ? 0n : BigInt(bound.burst) + ceilDiv(ms, BigInt(bound.periodMs)) * BigInt(bound.perPeriod);
 }
 
+export function ordinaryProofs(backlog: bigint, attempts: bigint, peak: NonNullable<PeakWindowEnvelope['bounds']>): bigint {
+  return backlog + 64n + arrivals(peak.arrivals, BigInt(peak.restoreMs) + BigInt(peak.burnMs) + BigInt(peak.importMs) +
+    attempts * BigInt(peak.ordinaryMs) + BigInt(peak.refreshMs));
+}
+
 /** D2 at maximum paid gas. With elasticity two, used-target equals target on every full block. */
 export function maxBaseFeeThrough(base: bigint, floor: bigint, denominator: number, blocks: number): bigint {
   if (floor <= 0n || base < floor || base > MAX_BASE_FEE || !boundedInt(denominator, 1) || !boundedInt(blocks, 1, 100_000)) {
@@ -337,8 +394,9 @@ export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonN
 export function wholePathPrice(run: readonly RecoveryQuote[], advance: RecoveryQuote, settle: RecoveryQuote, ordinaryFee: bigint,
   reserve: ReturnType<typeof forwardReserve>, fee: NonNullable<FeeEnvelope['bounds']>, limits: RecoveryLimits,
   nonce: bigint): bigint {
-  const total = run.reduce((sum, quote) => sum + quote.fee, 0n) + reserve.advances * advance.fee + settle.fee
-    + BigInt(fee.ordinaryAttempts) * ordinaryFee;
+  const continuation = run.reduce((sum, quote) => sum + quote.fee, 0n) + reserve.advances * advance.fee + settle.fee;
+  const route = fee.assetClass === 'erc20-exact' && ordinaryFee > continuation ? ordinaryFee : continuation;
+  const total = route + BigInt(fee.ordinaryAttempts) * ordinaryFee;
   if (nonce < 0n || nonce + reserve.calls - 1n > limits.maxNonce || total > limits.feeBudget || total > limits.balance) {
     fail('CapacityPreflight', 'insufficient payer balance, fee authorization or usable nonces');
   }

@@ -359,25 +359,49 @@ The ERC20 release calibration profile binds the measurement caps and evidence to
 
 The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The checker also validates catch-up, service and fee windows, and the funded nonce and fee reserve.
 
-For promotion, the release profile also pins `protocol/calibration/erc20-qualified-release.json`. That record binds the exact deployment and supported authority profile, the semantic profile digest, the SHA-256 of the decoded `gamma` bytes (`gammaSha256`), the SHA-256 of compact key-sorted `qualifiedBounds` JSON, supporting evidence for all three sections, and the reviewed wallet manifest digest. The checker reads the exact pinned bytes of `protocol/calibration/erc20-qualified-wallet-manifest.json` through the wallet's pin and recovery readers. It cross-checks the shared deployment fields, recovery ranges, backlog and signing windows, and requires funding to be enabled in the reviewed manifest. Review establishes that the evidence proves the bounds and authenticates the deployed graph and authority. Release packaging uses the reviewed manifest bytes.
+When the wallet manifest sets `pins.erc20.fundingQualified`, the release profile
+must pin `protocol/calibration/erc20-qualified-release.json` even if the outer
+calibration flag is false. An independently trusted reviewer signs the exact
+deployment and authority identity, `qualifiedBounds` digest, wallet manifest
+digest, and the hashes of all three section verification outputs. The checker
+reads the pinned manifest through the wallet readers and verifies the review
+against `protocol/erc20-qualification-reviewers.json`. The reviewer signs
+`unicity/erc20-funding-review/v1` followed by a newline and the compact,
+key-sorted JSON record without the `signature` field, using Ed25519. The
+allowlist holds each reviewer's DER SPKI public key in lowercase hex. The
+reference wallet reads the signed `erc20-qualified-release.json` beside the
+funding-enabled manifest and authenticates the exact manifest bytes before
+opening it. The allowlist is empty until a qualified reviewer is enrolled.
+Staging uses a disabled wallet manifest.
 
-Each section's verification output names the section, deployment, semantic
-profile and exact bounds digest, and names its content-pinned verified inputs.
-The deployment includes the factory runtime, activation transaction and
-genesis emitter table digest. The private calibration files remain observations
-of their original deployment.
+Each section verification output binds the claimed bounds to its independently
+verified, content-pinned inputs. The reviewer authenticates the certified fee
+reference and genesis emitter membership for the factory, vault and recovery.
+The signed deployment identity includes the factory runtime, original activation
+transaction and emitter digest. The private observations remain available as
+calibration inputs for their original deployments.
 
 The fee envelope binds a certified reference block and its base fee to the
-pinned B1 execution and ordinary gas capacity. The checker applies the
-full-block update through the declared end block, including the minimum
-one-wei increase and the B1 clamp at `2^62` wei. The block horizon must cover
+pinned B1 execution and ordinary gas capacity. Pricing uses the B1 protocol
+maximum of `2^62` wei per gas throughout, including any VR fee changes. The block horizon must cover
 at least the 1,579 blocks spanned by the archived return, and the time window
 covers progress, catch-up and final inclusion. The bid includes a positive
-inclusion tip. Reserve pricing takes the maximum of the new exposure and the
-highest live replacement exposure at each payable nonce. The exact manifest
-must carry the reviewed fee envelope including fee cap and tip.
+inclusion tip. The production ERC20 path starts with `baseFeeCeiling + tip`.
+Each replacement raises both fields by `floor(previous / 10) + 1`, including
+any still-live same-nonce signed bids. Qualification and admission use the same
+`b1RecoveryBid` helper and price the maximum replacement exposure for each payable nonce. The
+wallet checks that the remaining blocks and time cover the full plan before
+holder signing. EVM signing and rebroadcast check each packet against its
+recorded cap, tip and expiry. Production ERC20 funding uses the reference wallet
+for the deployment-specific signed fee envelope.
 
-The checker quotes the declared Run ranges with the wallet SDK, including opened pages, the root mint's two claims and the terminal Resume at the predecessor cap. For ordinary settlement, it quotes each range at its full evidence, operation and history limits and checks that quote against every enabled suffix row. The ordinary ranges must include capacity for the observed backlog plus the wallet's 64-segment reserve. The production manifest requires `stateReadOnly: false` and `maxEncodedTxBytes` of 131,072 or 524,288.
+The checker uses the SDK's scheduler to quote a complete fresh mint and
+prospective burn within `maxRunCalls`, including opened pages, the mint's two
+claims and the terminal Resume. It quotes each Advance and every settlement
+suffix at the predecessor cap. When ordinary settlement is enabled, one range
+must cover the evidence, both operations and the full observed backlog plus 64
+seals and arrivals through ordinary inclusion. The production manifest requires
+`stateReadOnly: false` and `maxEncodedTxBytes` of 131,072 or 524,288.
 
 ### B1 release admission
 
