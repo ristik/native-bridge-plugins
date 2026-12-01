@@ -182,6 +182,54 @@ test('sendRaw requires the local hash in the acknowledgement and receipt reads a
   assert.equal(g.calls.length, 5);
 });
 
+test('a standalone rate-limited send refuses once with a receipt and retry hint', async () => {
+  const raw = Uint8Array.of(1);
+  const hash = `0x${toHex(HE(raw))}`;
+  const g = gateway([reply(429, '{"error":"rate limit"}', { 'Retry-After': '3' })]);
+  const evm = new EvmReader(new HttpJsonRpc('http://x', { fetch: g.fetchFn, sleep: async () => assert.fail('must not sleep') }));
+  await assert.rejects(evm.sendRaw(raw), (e: unknown) => e instanceof RpcError && e.rateLimited && e.retryAfterMs === 3000
+    && e.message.includes(`Check the receipt for ${hash} and retry later with the same signed bytes`));
+  assert.equal(g.calls.length, 1);
+});
+
+test('a rate-limited deposit preserves the signed send across reopen and deposits once', async (t) => {
+  const { chain, options } = await setup();
+  const signer = evmAccount(chain, 'limited deposit payer');
+  const store = new MemoryJournalStore();
+  const receipts: string[] = [];
+  const sends: string[] = [];
+  const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') {
+      sends.push(String(params[0]));
+      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+    }
+    if (method === 'eth_getTransactionReceipt') receipts.push(String(params[0]));
+    return chain.call<T>(method, params);
+  } };
+  const open = () => NativeBridgeV2.open({ ...options('limited deposit wallet', store), rpc });
+  const first = await open();
+  const plan = await first.planDeposit(4n, localOwner(key('limited deposit owner')).publicKey);
+  await assert.rejects(first.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
+  const pending = await first.journal.deposit(plan.intent);
+  assert.equal(pending?.status, 'submitted');
+  assert.equal(pending.sends.length, 1);
+  const { raw, hash } = pending.sends[0];
+  assert.deepEqual(sends, [raw]);
+
+  const reopened = await open();
+  t.mock.method(signer, 'signTransaction', async () => assert.fail('must reuse the saved transaction'));
+  receipts.length = 0;
+  await assert.rejects(reopened.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
+  assert.deepEqual(receipts, [hash]);
+  assert.deepEqual(sends, [raw, raw]);
+  assert.deepEqual(await reopened.journal.deposit(plan.intent), pending);
+
+  await assert.rejects(reopened.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
+  assert.equal(`0x${toHex((await reopened.submitDeposit(plan, signer)).txHash)}`, hash);
+  assert.deepEqual(sends, [raw, raw, raw]);
+  assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 1);
+});
+
 test('a network failure is a retryable RpcError and is not retried by the transport', async () => {
   const g = gateway([new TypeError('fetch failed')]);
   await assert.rejects(new HttpJsonRpc('http://x', { fetch: g.fetchFn, sleep: async () => assert.fail('no wait') }).call('eth_chainId', []),

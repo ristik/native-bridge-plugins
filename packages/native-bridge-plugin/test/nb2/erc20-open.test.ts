@@ -9,7 +9,7 @@ import { ascii, u256 } from '../../src/nb2/cbor.js';
 import { decodeConfig, domainOf, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { decodeReceiptBacking, depositedData, TOPIC } from '../../src/nb2/deposit.js';
-import { LocalKeySigner, signTx } from '../../src/nb2/evm.js';
+import { LocalKeySigner, decodeSignedTx, signTx } from '../../src/nb2/evm.js';
 import { Journal, MemoryJournalStore, continuationReserve, payerNonceLimit } from '../../src/nb2/journal.js';
 import { WalletError } from '../../src/nb2/errors.js';
 import { quoteErc20Call, quoteRecoveryGapBatch, quoteScheduledRecoveryFee, quoteScheduledRecoveryRuns,
@@ -122,7 +122,7 @@ async function world() {
         activationTx: activation.tx, fundingQualified: true, payoutLogs: [{ topics: 3, dataLength: 32 }] },
     } };
   };
-  return { agg, a, cfg, call, payer, tip, activationRound, options, blockRecipient: () => { preview = 'blocked'; }, probes: () => probes,
+  return { agg, a, cfg, call, chain: w.chain, payer, tip, activationRound, options, blockRecipient: () => { preview = 'blocked'; }, probes: () => probes,
     setBadDependency: (value: number) => { badDependency = value; }, finalized: (nonce: bigint) => { finalNonce = nonce; },
     pending: (nonce?: bigint) => { pendingNonce = nonce; } };
 }
@@ -139,6 +139,61 @@ test('normal ERC20 open authenticates the second deployed activation and refresh
 
   const closed = await nextEpoch(x.tip, x.activationRound, 4, 56);
   await assert.rejects(NativeBridgeV2.open({ ...x.options(), refreshTrust: async () => closed.trust }), { rule: 'DepositUC' });
+});
+
+test('a rate-limited ERC20 approval is reconciled before the deposit can be sent', async () => {
+  const x = await world();
+  const opts = x.options();
+  const journal = new MemoryJournalStore();
+  const token = x.a.token.toLowerCase();
+  const vault = x.a.vault.toLowerCase();
+  const sends: string[] = [];
+  const receiptReads: string[] = [];
+  let allowance = 0n;
+  const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_call') {
+      const { to, data } = params[0] as { to: string; data: string };
+      if (to === token && data.startsWith(selector('allowance(address,address)'))) return hex(u256(allowance)) as T;
+    }
+    if (method === 'eth_getTransactionReceipt') receiptReads.push(String(params[0]));
+    if (method === 'eth_sendRawTransaction') {
+      const raw = String(params[0]);
+      sends.push(raw);
+      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+      const result = await opts.rpc.call<T>(method, params);
+      if (hex(decodeSignedTx(bytes(raw)).request.to) === token) allowance = 10n;
+      return result;
+    }
+    return opts.rpc.call<T>(method, params);
+  } };
+  const open = () => NativeBridgeV2.open({ ...opts, journal, rpc });
+  const first = await open();
+  const plan = await first.planDeposit(10n, localOwner(key('rate-limited approval owner')).publicKey, 10n);
+  x.chain.coldCall = async (_vault, to) => hex(to) === token ? [] : hex(to) === vault ? [{
+    address: to, topics: [TOPIC.ERC20Deposited, u256(1n), addressWord(x.cfg.erc20!.token)],
+    data: depositedData(first.domain, plan.amount, plan.rho, plan.firstOwner),
+  }] : undefined;
+
+  await assert.rejects(first.submitDeposit(plan, x.payer), { reason: 'Unconfirmed', message: /approval.*reconcile/ });
+  const pending = (await first.journal.deposit(plan.intent))!;
+  const approval = pending.approvalSends![0];
+  assert.equal(hex(decodeSignedTx(bytes(approval.raw)).request.to), token);
+  assert.deepEqual(pending.sends, []);
+  assert.deepEqual(sends, [approval.raw]);
+
+  const reopened = await open();
+  receiptReads.length = 0;
+  await assert.rejects(reopened.submitDeposit(plan, x.payer), { reason: 'Unconfirmed' });
+  assert.ok(receiptReads.includes(approval.hash));
+  assert.deepEqual(sends, [approval.raw, approval.raw]);
+  assert.deepEqual(await reopened.journal.deposit(plan.intent), pending);
+
+  await assert.rejects(reopened.submitDeposit(plan, x.payer), { reason: 'Unconfirmed' });
+  assert.deepEqual(sends, [approval.raw, approval.raw, approval.raw]);
+  assert.equal((await reopened.submitDeposit(plan, x.payer)).depositNumber, 1n);
+  assert.equal(sends.length, 4);
+  assert.equal(hex(decodeSignedTx(bytes(sends[3])).request.to), vault);
+  assert.deepEqual((await reopened.journal.deposit(plan.intent))!.approvalSends, []);
 });
 
 async function heldPair(store = new MemoryJournalStore()) {

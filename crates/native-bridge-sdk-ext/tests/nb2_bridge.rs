@@ -6,7 +6,7 @@
 mod nb2_world;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use native_bridge_sdk_ext::nb2::abi::{
     classify_redeem_error, decode_revert, deposit_calldata, revert_data, ErrArg, RedeemAction,
@@ -20,7 +20,9 @@ use native_bridge_sdk_ext::nb2::evm::{
 };
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex, MemoryJournalStore, JOURNAL_FORMAT};
-use native_bridge_sdk_ext::nb2::rpc::{Estimate, EvmReader, JsonRpc, RpcError};
+use native_bridge_sdk_ext::nb2::rpc::{
+    Estimate, EvmReader, HttpJsonRpc, HttpPost, JsonRpc, RpcError, SendError,
+};
 use native_bridge_sdk_ext::nb2::rules::topic_index;
 use native_bridge_sdk_ext::nb2::segment::{build_history, check_segment_log};
 use native_bridge_sdk_ext::nb2::tokenops::{local_owner, LocalOwner, OwnerSigner};
@@ -69,6 +71,106 @@ fn minted(b: &NativeBridgeV2, payer: &LocalKeySigner, owner: &LocalOwner, v: u64
 }
 
 // ---- journal.test.ts ----
+
+#[test]
+fn rate_limited_standalone_send_refuses_without_transport_retries() {
+    struct ThrottledPost(Arc<AtomicUsize>);
+
+    impl HttpPost for ThrottledPost {
+        fn post(&self, _: &str, _: &str, _: u64) -> core::result::Result<(u16, String), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok((429, "rate limited".into()))
+        }
+    }
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let mut rpc = HttpJsonRpc::new("http://gateway.invalid", ThrottledPost(posts.clone()));
+    rpc.sleep = Box::new(|_| panic!("a send must not be retried by the transport"));
+    let evm = EvmReader::new(Arc::new(rpc));
+    let raw = [1, 2, 3];
+    let Err(SendError::Failed(error)) = evm.send_raw(&raw) else {
+        panic!("expected an unconfirmed send");
+    };
+    assert_eq!(error.reason(), Some(WalletReason::Unconfirmed));
+    assert!(error.to_string().contains(&hex0x(&he(&[&raw]))));
+    assert!(error
+        .to_string()
+        .contains("retry later with the same signed bytes"));
+    assert_eq!(posts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rate_limited_deposit_is_reconciled_after_restart() {
+    let w = setup();
+    let payer = w.evm_account("p");
+    let store = World::store();
+    let b = open(&w, "w", store.clone());
+    let plan = b
+        .plan_deposit(&big(7), &local_owner(&key("o")).public_key())
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    w.chain
+        .set_pre(Some(Box::new(move |method, params| match method {
+            "eth_getTransactionReceipt" | "eth_sendRawTransaction" => {
+                let mut observed = observed.lock().unwrap();
+                observed.push((method.to_owned(), params[0].clone()));
+                if method == "eth_sendRawTransaction" && observed.len() <= 3 {
+                    return Some(Err(RpcError {
+                        status: 429,
+                        code: 0,
+                        message: "rate limited".into(),
+                        data: None,
+                    }));
+                }
+                None
+            }
+            _ => None,
+        })));
+
+    assert_eq!(reason(b.submit_deposit(&plan, &payer)), "Unconfirmed");
+    let saved = b.journal.deposit(plan.intent).unwrap().unwrap().sends;
+    assert_eq!(saved.len(), 1);
+    let reopened = open(&w, "w", store);
+    assert_eq!(
+        reason(reopened.submit_deposit(plan.intent, &payer)),
+        "Unconfirmed"
+    );
+    assert_eq!(
+        reopened
+            .journal
+            .deposit(plan.intent)
+            .unwrap()
+            .unwrap()
+            .sends,
+        saved
+    );
+    assert_eq!(
+        reason(reopened.submit_deposit(plan.intent, &payer)),
+        "Unconfirmed"
+    );
+    assert_eq!(
+        reopened
+            .submit_deposit(plan.intent, &payer)
+            .unwrap()
+            .deposit_number,
+        1
+    );
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 1);
+    let send = ("eth_sendRawTransaction".to_owned(), json!(saved[0].raw));
+    let receipt = ("eth_getTransactionReceipt".to_owned(), json!(saved[0].hash));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            send.clone(),
+            receipt.clone(),
+            send.clone(),
+            receipt.clone(),
+            send,
+            receipt
+        ]
+    );
+}
 
 #[test]
 fn secret_before_value_no_deposit_without_a_persisted_backed_up_plan() {

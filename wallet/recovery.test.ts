@@ -1887,9 +1887,20 @@ test('portable Complete restart checks archived history before rebroadcasting th
   assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')).superseded, [raw]);
   chain.faults.hideSegments.clear();
   chain.autoMine = false;
-  assert.equal((await recoverStep(restarted, relayed, caps)).state, 'pending');
+  const receipt = t.mock.method(restarted.bridge.evm, 'receipt');
+  send.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'rate limit'); });
+  assert.deepEqual(await recoverStep(restarted, relayed, caps), { state: 'pending', txHash: originalTx.hash });
   assert.equal(send.mock.callCount(), 1);
+  assert.ok(receipt.mock.calls.some(({ arguments: [hash] }) => eq(hash, originalTx.hash)));
   assert.deepEqual(send.mock.calls[0].arguments[0], unhex(raw), 'replay preserves the exact transaction and nonce');
+  assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')), saved);
+
+  const reopened = await open('unmined-run');
+  t.mock.method(reopened.signer, 'signTransaction', async () => assert.fail('must reuse the saved lower nonce'));
+  const offered = t.mock.method(reopened.bridge.evm, 'sendRaw');
+  assert.deepEqual(await recoverStep(reopened, relayed, caps), { state: 'pending', txHash: originalTx.hash });
+  assert.equal(offered.mock.callCount(), 1);
+  assert.deepEqual(offered.mock.calls[0].arguments[0], unhex(raw));
 });
 
 test('restore reconciles certified Paid before qualifying future packets', async (t) => {

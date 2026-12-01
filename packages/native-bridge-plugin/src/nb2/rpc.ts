@@ -67,6 +67,10 @@ export class RpcError extends Error {
     return this.code === 0 && (this.status === 0 || this.status === 429 || this.status === 502 || this.status === 503 || this.status === 504);
   }
 
+  public get rateLimited(): boolean {
+    return this.status === 429 && this.code === 0;
+  }
+
   /** The node does not implement the method (JSON-RPC -32601), as opposed to a transport failure. */
   public get methodNotFound(): boolean {
     return this.status === 200 && this.code === -32601;
@@ -826,6 +830,12 @@ export class EvmReader {
     try {
       ack = await this.rpc.call('eth_sendRawTransaction', [hexOf(raw)]);
     } catch (e) {
+      if (e instanceof RpcError && e.rateLimited) {
+        const limited = new RpcError(429, 0, `send rate limited. Check the receipt for ${hexOf(hash)} and retry later with the same signed bytes`, e.data);
+        limited.retryAfterMs = e.retryAfterMs;
+        limited.cause = e;
+        throw limited;
+      }
       if (e instanceof RpcError && e.code === 0 && [0, 502, 503, 504].includes(e.status)) throw new AmbiguousBroadcast(hash, e.message);
       if (e instanceof RpcError && /already known|nonce too low/i.test(e.message)) return hash;
       throw e;

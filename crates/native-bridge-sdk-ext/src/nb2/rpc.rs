@@ -3,9 +3,9 @@
 //! Receipt, quorum and lineage checks independently authenticate the evidence.
 //!
 //! Gateway rules honoured here: `eth_getLogs` names one address and an explicit window of at most 10,000 blocks (a result-count
-//! error or the 8 MiB answer cap, HTTP 413, halves the window); 429 and a busy 503 are waited out; an HTTP 503 from
-//! `eth_sendRawTransaction` is ambiguous (the transaction may still land, #1121), so it is reported as such and the caller
-//! polls for the receipt of the locally computed hash.
+//! error or the 8 MiB answer cap, HTTP 413, halves the window); reads retry 429 and a busy 503. On
+//! `eth_sendRawTransaction`, 429 leaves the send pending for receipt-first reconciliation, and 503 is ambiguous
+//! (the transaction may still land, #1121), so the caller polls for the receipt of the locally computed hash.
 //!
 //! This crate has no network capability: the wallet supplies the HTTP transport ([`HttpPost`]) or a whole [`JsonRpc`].
 
@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::abi::{decode_bytes_return, decode_state_return, selector, RawLog, VaultState};
 use super::crypto::he;
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
-use super::errors::{fail_d, refuse, Error, Result, Rule, WalletReason};
+use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
 use super::header::{encode_header, Header};
 use super::mpt::build_trie;
 use super::rlp::{rlp_bytes, rlp_index_key, rlp_list, rlp_uint_enc};
@@ -149,7 +149,7 @@ impl<P: HttpPost> JsonRpc for HttpJsonRpc<P> {
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     let retryable =
-                        e.status == 429 || (e.status == 503 && method != "eth_sendRawTransaction");
+                        matches!(e.status, 429 | 503) && method != "eth_sendRawTransaction";
                     if !retryable || attempt >= self.retries {
                         return Err(e);
                     }
@@ -1132,11 +1132,20 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         }
     }
 
-    /// Submit a signed raw transaction; an HTTP 503 is [`SendError::Ambiguous`].
+    /// Offer a signed raw transaction once. HTTP 429 returns `Unconfirmed` with the hash to reconcile.
     pub fn send_raw(&self, raw: &[u8]) -> core::result::Result<[u8; 32], SendError> {
         let hash = he(&[raw]);
         match self.rpc.call("eth_sendRawTransaction", json!([hex0x(raw)])) {
             Ok(_) => Ok(hash),
+            Err(e) if e.status == 429 && e.code == 0 => Err(SendError::Failed(Error::Wallet(
+                WalletError {
+                    reason: WalletReason::Unconfirmed,
+                    detail: Some(format!(
+                        "gateway HTTP 429: check the receipt for {} and retry later with the same signed bytes",
+                        hex0x(&hash)
+                    )),
+                },
+            ))),
             Err(e) if e.status == 503 => Err(SendError::Ambiguous {
                 tx_hash: hash,
                 detail: e.message,

@@ -39,6 +39,47 @@ test('a payout in a block not certified yet stays pending through many polls, th
   assert.equal((await w.reconcile(returnId)).state, 'paid');
 });
 
+test('a rate-limited ordinary redeem preserves the signed send across reopen and pays once', async (t) => {
+  const { chain, options, store, payer, returnId } = await burned('limited redeem');
+  const reads: string[] = [];
+  const sends: string[] = [];
+  let savedHash: string | undefined;
+  const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_getTransactionReceipt') reads.push(String(params[0]));
+    if (method === 'eth_sendRawTransaction') {
+      if (savedHash) assert.ok(reads.includes(savedHash), 'check the saved receipt before a re-offer');
+      sends.push(String(params[0]));
+      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+    }
+    return chain.call<T>(method, params);
+  } };
+  const open = () => NativeBridgeV2.open({ ...options('limited redeem', store), rpc });
+  const first = await open();
+  const offered = await first.submitRedeem(returnId, payer);
+  assert.equal(offered.state, 'pending');
+  const saved = await first.journal.ret(`0x${toHex(returnId)}`);
+  assert.equal(saved?.status, 'submitted');
+  assert.equal(saved.sends.length, 1);
+  const { raw, hash } = saved.sends[0];
+  savedHash = hash;
+  assert.equal(`0x${toHex(offered.txHash)}`, hash);
+  assert.deepEqual(sends, [raw]);
+
+  const reopened = await open();
+  t.mock.method(payer, 'signTransaction', async () => assert.fail('must reuse the saved transaction'));
+  reads.length = 0;
+  assert.deepEqual(await reopened.submitRedeem(returnId, payer), offered);
+  assert.deepEqual(sends, [raw, raw]);
+  assert.deepEqual((await reopened.journal.ret(`0x${toHex(returnId)}`))!.sends, saved.sends);
+
+  reads.length = 0;
+  await reopened.submitRedeem(returnId, payer);
+  await chain.mine([]);
+  assert.equal((await reopened.submitRedeem(returnId, payer)).state, 'paid');
+  assert.deepEqual(sends, [raw, raw, raw]);
+  assert.equal(chain.vault.events.filter(({ name }) => name === 'Paid').length, 1);
+});
+
 test('a node that answers "pruned" gives needs-archive with what is missing; the same record recovers once a reader serves it', async () => {
   const { chain, options, store, payer, returnId, w } = await burned('pruned');
   chain.autoMine = false;

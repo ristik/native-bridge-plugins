@@ -523,7 +523,7 @@ export class NativeBridgeV2 {
     const save = () => this.journal.putDeposit(rec);
     if (rec.approvalSends?.length) {
       const landed = await this.landedSend(rec.approvalSends, save);
-      if (landed === 'pending') return refuse('Unconfirmed', 'an earlier token approval is pending');
+      if (landed === 'pending') return refuse('Unconfirmed', 'an earlier token approval is pending. Call submitDeposit again to reconcile');
       rec.approvalSends = [];
       await save();
     }
@@ -539,7 +539,7 @@ export class NativeBridgeV2 {
       rec.approvalSends = [this.sendRecord(tx)];
       await save();
       const receipt = await this.broadcastAndWait(tx);
-      if (receipt === null) return refuse('Unconfirmed', 'token approval has no receipt yet');
+      if (receipt === null) return refuse('Unconfirmed', 'token approval has no receipt yet. Call submitDeposit again to reconcile');
       if (BigInt(receipt.status) !== 1n || await allowance() !== target) {
         return refuse('Reverted', 'token approval did not set the exact allowance');
       }
@@ -2299,6 +2299,7 @@ export class NativeBridgeV2 {
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
         try { await this.evm.sendRaw(raw); }
         catch (error) {
+          if (error instanceof RpcError && error.rateLimited) return { state: 'pending', txHash };
           if (onExpired && error instanceof RpcError && /replacement transaction underpriced/i.test(error.message) &&
               await this.evm.nonce(from, 'latest') === request.nonce) {
             onExpired(request, true);
@@ -2511,6 +2512,7 @@ export class NativeBridgeV2 {
     try {
       await this.evm.sendRaw(tx.raw);
     } catch (e) {
+      if (e instanceof RpcError && e.rateLimited) return null;
       if (!(e instanceof AmbiguousBroadcast)) throw e;
     }
     const deadline = this.now() + (this.opts.receiptTimeoutMs ?? 60_000);
@@ -2544,7 +2546,7 @@ export class NativeBridgeV2 {
       try {
         await this.evm.sendRaw(unhex(last.raw));
       } catch (e) {
-        if (!(e instanceof AmbiguousBroadcast)) throw e;
+        if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e;
       }
       return 'pending';
     }
