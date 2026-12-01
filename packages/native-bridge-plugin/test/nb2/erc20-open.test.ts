@@ -332,7 +332,7 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
     walletRevision, expectedBinding: b1CalibrationDigest(binding),
     fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
       evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: 'd2-protocol-maximum', baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: replace ? String(replacementFee) : '0', maxReplacementsPerNonce: replace ? 1 : 0,
-      maxCalls: 200, maxBlocks: 200, maxTimeMs: 200_000, maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
+      maxCalls: 200, maxBlocks: Number(throughBlock), maxTimeMs: 200_000, maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
       erc20Reference: { block: 0, blockHash: hex(x.cfg.executionGenesis), baseFeeWei: String(x.chain.blocks[0].header.baseFeePerGas),
         throughBlock: Number(throughBlock), ordinaryGasCapacity: 28_000_000, liveFeeWei: '0', liveTipWei: '0' },
     } },
@@ -404,7 +404,13 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
   head = throughBlock - 1n;
   await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n });
   head = throughBlock;
-  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n }), { rule: 'CapacityPreflight' });
+  const bid = { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n };
+  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid), { rule: 'CapacityPreflight' });
+  const renewal = { returnId: saved.returnId, throughBlock: throughBlock + 1n,
+    expiresMs: BigInt(saved.recovery!.admission!.feeWindow!.expiresMs), firstTip: 1n, maxReplacementsPerNonce: 0 };
+  await bridge.checkErc20FeeWindow(saved, false, bid, renewal, bid);
+  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid, renewal, { ...bid, maxFeePerGas: firstFee - 1n }),
+    { rule: 'CapacityPreflight' });
   mockHead.mock.restore();
   mockFees.mock.restore();
   // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.

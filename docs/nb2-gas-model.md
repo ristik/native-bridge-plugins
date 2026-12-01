@@ -345,13 +345,17 @@ model can provide a deposit bound for its active deployment.
 
 The owner approved the holder-commitment amendment on 2026-12-01.
 
-For the ERC20 release, the signing policy admits at most 16 operations in Start and eight in Resume. It retains 32 pages per Run, the 65,536-byte predecessor receipt cap, and at most 1,024 gaps per call. The 393,216-byte calldata ceiling, 524,288-byte signed Type 2 envelope ceiling, and 24,000,000 submitted gas ceiling apply alongside tighter chain, node and payer limits. The eight-operation cap is an admission policy. The continuation wire still allows 16 operations in Resume.
+For the ERC20 release, the signing policy admits at most 16 operations in Start and eight in Resume. It retains 32 pages per Run, the 26,489-byte B1 predecessor receipt cap, and at most 1,024 gaps per call. The 393,216-byte calldata ceiling, 524,288-byte signed Type 2 envelope ceiling, and 24,000,000 submitted gas ceiling apply alongside tighter chain, node and payer limits. The eight-operation cap is an admission policy. The continuation wire still allows 16 operations in Resume.
 
 The SDK schedules all cuts before signing. Future predecessor receipts are priced up to the full receipt cap and sparse openings at their maximum width, including the hypothetical terminal burn pair at its decoder cap. The deployment's calibrated execution ranges must cover those shapes, including the ERC20 call caps and worst combination of scan and seal at settlement. The conservative gas quote retains 16 gas per calldata byte, the 20% execution margin, and the recovered settlement seal reserve.
 
 Let `A(t)` bound new seals in any interval of duration `t`. Require `A(W) ≤ 64`. Let `P` bound restore, burn certification, import, allowed ordinary attempts and all Run waits. Set `D = c₀ − a + 64 + A(P)`. For batch `q` and maximum Advance-to-usable-proof time `τ` including retries, require `b = A(τ) < q`. Budget `ceil(D/(q−b))` Advances and every terminal suffix below `q`, including zero. Both service and fee horizons must cover `W + P + ceil(D/(q−b)) × τ` plus bounded final inclusion and refresh. Allow at most one new seal through inclusion from a current endpoint, zero from a previous endpoint.
 
-The reference wallet reads `signingWindows.progressWindowMs`, `signingWindows.maxRunCalls`, `signingWindows.advanceWindowMs`, and, when offering ordinary settlement, `signingWindows.ordinaryInclusionMs` from the release's recovery section. The qualified Run limit covers the burn, sequential Run proofs, covered restores and any pre-fallback attempts. The payer policy supplies `feeWindowMs` over which `maxFeePerGas` covers base fee and tip. It also supplies `ordinaryAttemptsBeforeFallback` when offering ordinary settlement.
+For a B1 release, the wallet takes the holder, restore, burn, import, Run,
+Advance, final inclusion and refresh windows from `peakWindowEnvelope`.
+It uses the same envelope's `maxRunCalls` and `advanceBatch` with the ordinary
+attempt limit in `feeEnvelope`. The payer supplies a fee cap and authorization
+window that must cover the resulting schedule.
 
 Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings. An ordinary call outside the per-call payer limits leaves the continuation route available. At signing the SDK checks the greater route plus the capped fees for ordinary attempts against the spendable balance and authorized budget, and checks nonce capacity for the full schedule. A payer with an outstanding return can spend its reserve on that return. During a Run replay, observed seals consume the arrival allowance already included at signing.
 

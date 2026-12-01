@@ -22,6 +22,7 @@ REQUIRED_ERC20_EVIDENCE = {
 }
 QUALIFIED_ERC20_EVIDENCE = 'protocol/calibration/erc20-qualified-release.json'
 QUALIFIED_ERC20_MANIFEST = 'protocol/calibration/erc20-qualified-wallet-manifest.json'
+B1_PREDECESSOR_RECEIPT_BYTES = 26_489
 
 
 def load(path):
@@ -76,7 +77,7 @@ def check_erc20_release(digest, profile):
     assert release['artifactVersion'] == 1 and release['semanticProfileSha256'] == digest
     assert release['admissionCaps'] == {
         'submittedGas': 24_000_000, 'calldataBytes': 393_216, 'signedBytes': 524_288,
-        'predecessorReceiptBytes': 65_536, 'startOperations': 16, 'resumeOperations': 8,
+        'predecessorReceiptBytes': B1_PREDECESSOR_RECEIPT_BYTES, 'startOperations': 16, 'resumeOperations': 8,
         'pages': 32, 'maxGapsPerCall': 1024, 'balanceProbeGas': profile['gasCaps']['balanceProbe'],
         'tokenTransferGas': profile['gasCaps']['tokenTransfer'], 'reserveSegments': 64,
     }
@@ -134,7 +135,7 @@ def check_erc20_release(digest, profile):
         if wallet_enabled:
             assert manifest['feeEnvelope']['bounds']['evidenceSha256'].removeprefix('0x') == support['inclusionAndFunding']['sha256'], (
                 'wallet fee envelope is missing its verified inclusion and funding evidence')
-            assert manifest['peakEvidenceSha256'].removeprefix('0x') == support['arrivals']['sha256'], (
+            assert manifest['peakBounds']['evidenceSha256'].removeprefix('0x') == support['arrivals']['sha256'], (
                 'wallet peak window is missing its verified arrivals evidence')
         for section, item in support.items():
             name = item['path']
@@ -212,30 +213,30 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps, adva
     for name, actual in manifest['deployment'].items():
         assert actual == deployment[name], f'ERC20 wallet manifest {name} mismatch'
     arrivals, funding = bounds['arrivals'], bounds['inclusionAndFunding']
-    fee_envelope = manifest.get('feeEnvelope')
-    if manifest['fundingQualified'] or (fee_envelope and fee_envelope.get('qualification') == 'qualified'):
-        assert fee_envelope and fee_envelope.get('bounds'), 'missing B1 ERC20 wallet fee envelope'
-        policy = fee_envelope['bounds']
-        assert all(policy.get(k) == v for k, v in fee_policy(funding).items()), 'ERC20 wallet fee envelope mismatch'
-        binding = fee_envelope['binding']
-        for manifest_key, release_key in {'genesis': 'executionGenesis', 'vaultRuntime': 'vaultRuntimeHash', 'recoveryRuntime': 'recoveryRuntimeHash',
-                                          'recoveryPins': 'pins', 'token': 'token', 'tokenRuntime': 'tokenRuntimeHash',
-                                          'emitterDigest': 'emitterDigest'}.items():
-            assert binding.get(manifest_key) == deployment[release_key], f'B1 ERC20 wallet {manifest_key} mismatch'
-        assert binding.get('gammaSha256') == '0x' + deployment['gammaSha256'], 'B1 ERC20 wallet gamma mismatch'
-        assert binding.get('profileSha256') == '0x' + digest, 'B1 ERC20 wallet profile mismatch'
-        assert int(manifest['b1Reserve']['advances']) <= advance_count, 'B1 Advance schedule exceeds the funded reserve'
-        assert manifest['b1Reserve']['blocks'] <= funding['feeHorizon']['blocks'], 'B1 schedule exceeds the qualified block range'
-    assert manifest.get('emitterDigest') == deployment['emitterDigest'], 'ERC20 wallet emitter digest mismatch'
-    for name in ('duringProgress', 'receiptP99Ms', 'advancePeakSeals',
-                 'finalInclusionMs', 'finalPeakSeals', 'qualifiedForMs'):
-        assert manifest['backlog'][name] == str(arrivals[name]), f'ERC20 wallet manifest backlog {name} mismatch'
-    windows = manifest['signingWindows']
-    for name, expected in {'progressWindowMs': str(funding['progressWindowMs']), 'maxRunCalls': funding['maxRunCalls'],
-                           'advanceWindowMs': str(arrivals['advanceWindowMs']),
-                           'ordinaryInclusionMs': str(funding['ordinaryInclusionMs'])}.items():
-        actual = windows.get(name, '0' if name == 'ordinaryInclusionMs' else None)
-        assert type(actual) is type(expected) and actual == expected, f'ERC20 wallet manifest signing window {name} mismatch'
+    fee_envelope = manifest['feeEnvelope']
+    policy = fee_envelope['bounds']
+    assert all(policy.get(k) == v for k, v in fee_policy(funding).items()), 'ERC20 wallet fee envelope mismatch'
+    binding = fee_envelope['binding']
+    for manifest_key, release_key in {'genesis': 'executionGenesis', 'vaultRuntime': 'vaultRuntimeHash', 'recoveryRuntime': 'recoveryRuntimeHash',
+                                      'recoveryPins': 'pins', 'token': 'token', 'tokenRuntime': 'tokenRuntimeHash',
+                                      'emitterDigest': 'emitterDigest'}.items():
+        assert binding.get(manifest_key) == deployment[release_key], f'B1 ERC20 wallet {manifest_key} mismatch'
+    assert binding.get('gammaSha256') == '0x' + deployment['gammaSha256'], 'B1 ERC20 wallet gamma mismatch'
+    assert binding.get('profileSha256') == '0x' + digest, 'B1 ERC20 wallet profile mismatch'
+
+    peak, reserve = manifest['peakBounds'], manifest['b1Reserve']
+    assert peak['maxRunCalls'] == funding['maxRunCalls'], 'B1 maxRunCalls mismatch'
+    assert peak['advanceMs'] == arrivals['advanceWindowMs'], 'B1 advanceWindowMs mismatch'
+    assert peak['ordinaryMs'] == funding['ordinaryInclusionMs'], 'B1 ordinaryInclusionMs mismatch'
+    assert peak['serviceHorizonMs'] <= arrivals['qualifiedForMs'], 'B1 service horizon exceeds the qualified window'
+    final_ms = peak['finalMs'] + peak['refreshMs']
+    advances = int(reserve['advances'])
+    progress_ms = int(reserve['durationMs']) - peak['holderWindowMs'] - advances * peak['advanceMs'] - final_ms
+    assert progress_ms <= funding['progressWindowMs'], 'B1 progress exceeds the qualified window'
+    assert final_ms <= arrivals['finalInclusionMs'], 'B1 final inclusion exceeds the qualified window'
+    assert advances <= advance_count, 'B1 Advance schedule exceeds the funded reserve'
+    assert reserve['blocks'] <= funding['feeHorizon']['blocks'], 'B1 schedule exceeds the qualified block range'
+    assert manifest['predecessorReceiptBytes'] == caps['predecessorReceiptBytes'], 'B1 predecessor receipt cap mismatch'
     limits = {'userGasLimit': 'submittedGas', 'maxEncodedTxBytes': 'signedBytes'}
     envelopes = bounds['calls']['envelopes']
     for name, field in limits.items():

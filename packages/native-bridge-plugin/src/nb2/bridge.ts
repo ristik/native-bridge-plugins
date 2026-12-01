@@ -1701,7 +1701,7 @@ export class NativeBridgeV2 {
     const originalExpiry = window ? undec(window.expiresMs) : releaseExpiry;
     const originalThrough = window ? undec(window.throughBlock) : releaseThrough;
     const expiresMs = renewal?.expiresMs ?? (originalExpiry < releaseExpiry ? originalExpiry : releaseExpiry);
-    const throughBlock = renewal?.throughBlock ?? (this.cfg.erc20 && window || originalThrough < releaseThrough ? originalThrough : releaseThrough);
+    const throughBlock = renewal?.throughBlock ?? (originalThrough < releaseThrough ? originalThrough : releaseThrough);
     const time = remaining?.durationMs ?? 0n;
     const blocks = remaining ? arrivals(fee.maxBlocksInWindow, time) : 1n;
     const liveHead = await this.evm.saneHead();

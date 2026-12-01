@@ -103,7 +103,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
     def make_manifest(self, *, funding=True, reserve=500_000):
         deployment = self.release['deployment']
         bounds = self.release['qualifiedBounds']
-        timing = bounds['inclusionAndFunding']
+        receipt_cap = self.release['admissionCaps']['predecessorReceiptBytes']
         ranges = []
         for entry, rows in bounds['calls']['envelopes'].items():
             if entry == 'ordinary':
@@ -116,7 +116,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                                'max': {'entry': 'run' if run else entry, 'operations': i + 1 if run else 0,
                                        'gaps': 0 if run else i + int(entry == 'advanceGaps'),
                                        'pages': 32 if run else 0, 'openingBytes': opening,
-                                       'receiptBytes': 0 if entry == 'start' else 65_536,
+                                       'receiptBytes': 0 if entry == 'start' else receipt_cap,
                                        'calldataBytes': row['calldataBytes']}})
         return {
             'pins': {'gamma': '0x' + self.gamma.hex(), 'build': 'production', 'stateReadOnly': False,
@@ -133,10 +133,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             'recovery': {'salt': self.fixture['generation'], 'address': deployment['recovery'],
                          'runtimeHash': deployment['recoveryRuntimeHash'], 'pins': deployment['pins'], 'ranges': ranges,
                          'backlog': {name: str(value) for name, value in bounds['arrivals'].items()
-                                     if name not in {'maxObservedBacklog', 'advanceWindowMs'}},
-                         'signingWindows': {'progressWindowMs': str(timing['progressWindowMs']), 'maxRunCalls': timing['maxRunCalls'],
-                                            'advanceWindowMs': str(bounds['arrivals']['advanceWindowMs']),
-                                            'ordinaryInclusionMs': str(timing['ordinaryInclusionMs'])}},
+                                     if name not in {'maxObservedBacklog', 'advanceWindowMs'}}},
         }
 
     def put_b1(self, manifest):
@@ -181,13 +178,28 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         path = checker.QUALIFIED_ERC20_EVIDENCE
         self.release['evidence'][path] = self.write_bytes(path, json.dumps(record).encode())
 
-    def pin_qualification(self, *, manifest=None, **overrides):
+    def publisher_bounds(self, manifest):
+        self.complete()
+        binding = manifest['feeEnvelope']['binding']
+        graph = manifest['deployment']
+        activation = manifest['pins']['erc20']
+        self.release['deployment'].update({
+            'chainId': str(manifest['package']['chainId']),
+            'executionGenesis': binding['genesis'], 'rootPin': graph['trustPin'], 'pins': binding['recoveryPins'],
+            'vault': graph['contracts']['vault']['address'], 'vaultRuntimeHash': binding['vaultRuntime'],
+            'recovery': graph['contracts']['recovery']['address'], 'recoveryRuntimeHash': binding['recoveryRuntime'],
+            'token': binding['token'], 'tokenRuntimeHash': binding['tokenRuntime'],
+            'factory': activation['factory'], 'factoryRuntimeHash': activation['factoryRuntimeHash'],
+            'activationTx': activation['activationTx'], 'emitterDigest': binding['emitterDigest'],
+            'gammaSha256': binding['gammaSha256'].removeprefix('0x'),
+        })
+        envelopes = self.release['qualifiedBounds']['calls']['envelopes']
+        for entry in ('advanceGaps', 'redeemRecovered'):
+            for row in envelopes[entry]:
+                row.update(calldataBytes=30_000, signedBytes=30_220)
+
+    def pin_support(self):
         bounds = self.release['qualifiedBounds']
-        payload = json.dumps(bounds, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
-        if manifest is None:
-            manifest = self.make_manifest()
-        self.put_b1(manifest)
-        manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         support = {}
         for section in bounds:
             path = f'protocol/calibration/input-{section}.json'
@@ -198,13 +210,23 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             name = f'protocol/calibration/verified-{section}.json'
             self.release['evidence'][name] = self.write_bytes(name, json.dumps(packet).encode())
             support[section] = {'path': name, 'sha256': self.release['evidence'][name]}
-        manifest['feeEnvelope']['bounds']['evidenceSha256'] = support['inclusionAndFunding']['sha256']
-        manifest['peakWindowEnvelope']['bounds']['evidenceSha256'] = support['arrivals']['sha256']
+        return support
+
+    def pin_qualification(self, *, manifest=None, published=False, **overrides):
+        bounds = self.release['qualifiedBounds']
+        if manifest is None:
+            manifest = self.make_manifest()
+        support = self.pin_support()
+        if not published:
+            self.put_b1(manifest)
+            manifest['feeEnvelope']['bounds']['evidenceSha256'] = support['inclusionAndFunding']['sha256']
+            manifest['peakWindowEnvelope']['bounds']['evidenceSha256'] = support['arrivals']['sha256']
+        manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
         record = {
             'deployment': self.release['deployment'],
             'semanticProfileSha256': self.digest,
-            'qualifiedBoundsSha256': hashlib.sha256(payload).hexdigest(),
+            'qualifiedBoundsSha256': checker.canonical_sha256(bounds),
             'walletManifestSha256': self.release['evidence'][manifest_path],
             'supportingEvidence': support,
             'reviewer': 'test-reviewer',
@@ -307,9 +329,25 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         self.pin_qualification()
         self.check()
         candidate = self.make_manifest(funding=False)
+        self.put_b1(candidate)
         manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(candidate).encode())
         del self.release['evidence'][checker.QUALIFIED_ERC20_EVIDENCE]
+        self.check()
+
+    def test_publisher_manifest_passes_staging_and_detached_promotion(self):
+        raw = Path(__file__).with_name('fixtures').joinpath('erc20-b1-publisher.json').read_bytes()
+        manifest = json.loads(raw)
+        self.assertNotIn('signingWindows', manifest['recovery'])
+        self.assertFalse(manifest['pins']['erc20']['fundingQualified'])
+        self.publisher_bounds(manifest)
+        path = checker.QUALIFIED_ERC20_MANIFEST
+        self.release['evidence'][path] = self.write_bytes(path, raw)
+        self.check()
+
+        manifest['pins']['erc20']['fundingQualified'] = True
+        self.release['fundingQualified'] = True
+        self.pin_qualification(manifest=manifest, published=True)
         self.check()
 
     def test_wallet_funding_flag_requires_independent_review_even_when_outer_flag_is_false(self):
@@ -352,7 +390,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             for suffix, row in enumerate(envelopes[entry]):
                 with self.subTest(entry=entry, suffix=suffix):
                     saved = row.copy()
-                    row.update(calldataBytes=65_667, signedBytes=65_867)
+                    row.update(calldataBytes=26_627, signedBytes=26_827)
                     self.pin_qualification()
                     with self.assertRaisesRegex(AssertionError, f'cannot quote {entry} {suffix + (entry == "advanceGaps")}'):
                         self.check()
@@ -419,17 +457,18 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                       if r['max']['entry'] == 'run' and r['minReceiptBytes'] == 1)
         resume['max']['receiptBytes'] -= 1
         self.pin_qualification(manifest=manifest)
-        with self.assertRaisesRegex(AssertionError, 'incomplete ERC20 wallet manifest recovery ranges'):
+        with self.assertRaisesRegex(AssertionError, 'indivisible Run operation'):
             self.check()
 
     def test_promotion_refuses_mismatched_windows_and_gamma_digest(self):
         self.complete()
         self.release['fundingQualified'] = True
-        manifest = self.make_manifest()
-        manifest['recovery']['signingWindows']['advanceWindowMs'] = '9000'
-        self.pin_qualification(manifest=manifest)
-        with self.assertRaisesRegex(AssertionError, 'signing window advanceWindowMs mismatch'):
+        self.pin_qualification()
+        arrivals = self.release['qualifiedBounds']['arrivals']
+        arrivals['advanceWindowMs'] = 7_900
+        with self.assertRaisesRegex(AssertionError, 'advanceWindowMs mismatch'):
             self.check()
+        arrivals['advanceWindowMs'] = 8_000
         self.release['deployment']['gammaSha256'] = '01' * 32
         self.pin_qualification()
         with self.assertRaisesRegex(AssertionError, 'gammaSha256 mismatch'):
