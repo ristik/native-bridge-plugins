@@ -82,6 +82,7 @@ test('TypeScript opens the Rust certified B1 burn and prices its remaining work'
   assert.equal(hex(appendTransfer(unhex(r.source), unhex(r.burnTx!), unhex(f.proof))), r.burned);
   assert.equal(hex((await verifyReturn(gamma, unhex(r.burned!), trust, TEST_PARAMS)).eta), r.eta);
   assert.notDeepEqual(b1BurnMask({ ...r, recovery: { ...r.recovery!, progressEnd: '67' } }), b1BurnMask(r));
+  assert.throws(() => b1BurnMask({ ...r, b1Opening: 'ff' + r.b1Opening!.slice(2) }), /malformed B1 burn opening/);
   const [origin, restored] = await Promise.all([f.origin, f.restored].map(async (observation: Observation) => {
     const rpc: JsonRpc = { call: async <T>(method: string, args: unknown[]): Promise<T> => {
       const call = observation.calls.find((entry) => entry.method === method && JSON.stringify(entry.args) === JSON.stringify(args));
