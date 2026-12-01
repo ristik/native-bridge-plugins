@@ -168,12 +168,13 @@ export interface ReturnRecord extends Base {
   /** SID from which the exact signed request can be reconciled. */
   certificationLocator?: Hex;
   /** The authenticated cold route and the admission bound used at signing. */
+  b1Opening?: Hex;
   recovery?: {
     generation: Hex; calls: Dec; totalFee: Dec; runCuts: number[]; advanceGaps: number;
     observed: Dec; receiptP99Ms: Dec; finalInclusionMs: Dec; qualifiedForMs: Dec;
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
-    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec };
+    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
@@ -391,8 +392,9 @@ export class Journal {
   public depositForUpdate(i: bigint): Promise<DepositRecord | null> {
     return this.read<DepositRecord>(this.key('deposit', dec(i)), 'deposit', true);
   }
-  public putDeposit(r: DepositRecord): Promise<void> {
-    return this.write(this.key('deposit', r.intent), r);
+  public async putDeposit(r: DepositRecord): Promise<void> {
+    await this.write(this.key('deposit', r.intent), r);
+    for (const send of [...r.sends, ...(r.approvalSends ?? [])]) await this.indexDurableSend(unhex(send.raw));
   }
   public async deposits(): Promise<DepositRecord[]> {
     const keys = await this.store.list(this.key('deposit/'));
@@ -425,8 +427,9 @@ export class Journal {
   public retForUpdate(id: Hex): Promise<ReturnRecord | null> {
     return this.read<ReturnRecord>(this.key('return', id.slice(2)), 'return', true);
   }
-  public putReturn(r: ReturnRecord): Promise<void> {
-    return this.write(this.key('return', r.returnId.slice(2)), r);
+  public async putReturn(r: ReturnRecord): Promise<void> {
+    await this.write(this.key('return', r.returnId.slice(2)), r);
+    for (const send of r.sends) await this.indexDurableSend(unhex(send.raw));
   }
   public async returns(): Promise<ReturnRecord[]> {
     const keys = await this.store.list(this.key('return/'));
@@ -453,21 +456,59 @@ export class Journal {
     return records;
   }
 
+  public async indexedPayerSends(chain: bigint, payer: Uint8Array): Promise<Map<bigint, bigint>> {
+    // Migrate old records with the same signed-byte validation used for new records.
+    for (const key of await this.store.list('nb2/v1/')) {
+      if (!/^nb2\/v1\/[0-9a-f]{64}\/(deposit\/[0-9]+|return\/[0-9a-f]{64})$/.test(key)) continue;
+      const raw = await this.store.get(key);
+      if (!raw) continue;
+      const record = JSON.parse(raw) as ReturnRecord | DepositRecord;
+      for (const send of [...record.sends, ...(record.kind === 'deposit' ? record.approvalSends ?? [] : [])]) {
+        await this.indexDurableSend(unhex(send.raw));
+      }
+    }
+    const prefix = `nb2/sends-by-payer/v1/${chain}/${toHex(payer)}/`;
+    const indexed = new Map<bigint, bigint>();
+    for (const key of await this.store.list(prefix)) {
+      const fee = await this.store.get(key);
+      if (fee !== null) indexed.set(undec(key.slice(prefix.length)), undec(fee));
+    }
+    return indexed;
+  }
+
+  public async indexDurableSend(raw: Uint8Array): Promise<void> {
+    const { from, request } = decodeSignedTx(raw);
+    await this.retainPayerMaximum(`nb2/sends-by-payer/v1/${request.chainId}/${toHex(from)}/${request.nonce}`, request.gas * request.maxFeePerGas);
+  }
+
+  public async returnChain(record: ReturnRecord): Promise<bigint | undefined> {
+    const value = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
+    return value !== null ? undec(value) : record.sends[0] && decodeSignedTx(unhex(record.sends[0].raw)).request.chainId;
+  }
+
   /** Reserve a qualified burn's payer across concurrent opens and restart. */
-  public async claimB1Payer(chain: bigint, payer: Uint8Array, id: Hex, fence: string): Promise<() => Promise<void>> {
+  public async claimB1Payer(chain: bigint, payer: Uint8Array, id: Hex, fence: string): Promise<{ beginSigning(): Promise<void>; cancel(): Promise<void> }> {
     const key = `nb2/b1-payer/v1/${chain}/${toHex(payer)}`;
     const owner = this.key('return', id.slice(2));
-    const next = owner + '#' + fence;
+    const next = owner + '#prepare:' + fence;
+    const signing = owner + '#sign:' + fence;
     for (;;) {
       const previous = await this.store.get(key);
-      if (previous) {
+      if (previous && !previous.split('#')[1]?.startsWith('prepare:')) {
         const [target] = previous.split('#');
         const identity = returnKey.exec(target);
         if (!identity) refuse('JournalNotPersisted', 'invalid B1 payer reservation');
         const active = await this.readSharedReturn(target, identity[1], identity[2]);
         if (!active.paid || active.status !== 'paid') fail('CapacityPreflight', 'payer already has a qualified return reserved');
       }
-      if (await this.store.putIf(key, previous, next)) return async () => { await this.store.putIf(key, next, ''); };
+      if (await this.store.putIf(key, previous, next)) return {
+        beginSigning: async () => {
+          if (!await this.store.putIf(key, next, signing)) fail('CapacityPreflight', 'another invocation took the unsigned payer claim');
+        },
+        cancel: async () => {
+          if (!await this.store.putIf(key, next, '')) await this.store.putIf(key, signing, '');
+        },
+      };
     }
   }
 

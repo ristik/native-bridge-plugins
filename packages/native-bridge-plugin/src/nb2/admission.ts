@@ -1,6 +1,7 @@
 /** B1 release admission. These are policy bounds, outside the NB2 wire protocol. */
 import { sha256 } from '@noble/hashes/sha2.js';
 import { toHex } from '../bytes.js';
+import { replacementBid } from './evm.js';
 import { fail, Nb2Error } from './errors.js';
 import { array, scanNative, tagContent } from './cbor.js';
 import { MAX_SEGMENT } from './config.js';
@@ -10,7 +11,7 @@ import type { RecoveryQuote, RecoveryLimits } from './recovery-cost.js';
 
 export const B1_RECEIPT_BYTES = 26_489;
 export const B1_ROOT_REASON_BYTES = 26_571;
-const MAX_BASE_FEE = 1n << 62n;
+export const MAX_BASE_FEE = 1n << 62n;
 
 export interface AdmissionBinding {
   genesis: string;
@@ -29,7 +30,7 @@ export interface AdmissionBinding {
   walletRevision: string;
   receiptCodec: 'cancun-protected-4083';
   authorityCodec: 'b1-16-128-65-256-32';
-  ingress: { gas: number; calldataBytes: number; signedBytes: number; frameBytes: number };
+  ingress: { gas: number; calldataBytes: number; signedBytes: number; peerSignedBytes: number; frameBytes: number };
 }
 
 /** Canonical JSON digest also used by the release publisher on the wire fields. */
@@ -53,9 +54,7 @@ export interface FeeEnvelope {
   bounds: null | {
     /** Digest of pinned successful execution/forwarding bounds and token behavior evidence. */
     evidenceSha256: string;
-    baseFeeRule: 'd2-ordinary-elasticity-2';
-    baseFeeDenominator: number;
-    baseFeeFloorWei: string;
+    baseFeeRule: 'd2-protocol-maximum';
     baseFeeCeilingWei: string;
     inclusionTipWei: string;
     replacementFeeCapWei: string;
@@ -78,6 +77,7 @@ export interface PeakWindowEnvelope {
   bounds: null | {
     evidenceSha256: string;
     holderWindowMs: number;
+    observationAgeMs: number;
     serviceHorizonMs: number;
     /** A(t) = burst + ceil(t / periodMs) * perPeriod for positive t. */
     arrivals: { burst: number; periodMs: number; perPeriod: number };
@@ -95,6 +95,26 @@ export interface PeakWindowEnvelope {
   measurements?: unknown;
 }
 
+export interface B1Bid { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+
+/** One policy for quoting a full horizon, signing and rechecking the exact packet. */
+export function b1RecoveryBid(first: B1Bid, caps: B1Bid, replacementLimit: number,
+  live: { baseFee: bigint; priority: bigint }, previous: readonly B1Bid[] = []): B1Bid {
+  if (!boundedInt(replacementLimit, 0, 64) || previous.length > replacementLimit) fail('CapacityPreflight', 'replacement count exceeds the admitted limit');
+  let { maxFeePerGas, maxPriorityFeePerGas } = first;
+  for (const prior of previous) {
+    const fee = replacementBid(prior.maxFeePerGas);
+    const tip = replacementBid(prior.maxPriorityFeePerGas);
+    if (fee > maxFeePerGas) maxFeePerGas = fee;
+    if (tip > maxPriorityFeePerGas) maxPriorityFeePerGas = tip;
+  }
+  if (maxFeePerGas > caps.maxFeePerGas || maxPriorityFeePerGas > caps.maxPriorityFeePerGas ||
+    maxPriorityFeePerGas < live.priority || maxFeePerGas < live.baseFee + maxPriorityFeePerGas) {
+    fail('CapacityPreflight', 'B1 bid is outside the authorized limits or cannot cover inclusion');
+  }
+  return { maxFeePerGas, maxPriorityFeePerGas };
+}
+
 export interface AdmissionPrice {
   totalFee: bigint;
   maxFeePerGas: bigint;
@@ -103,6 +123,8 @@ export interface AdmissionPrice {
   blocks: number;
   durationMs: bigint;
   holderWindowMs: number;
+  timeDeadlineMs: number;
+  sealDeadline: bigint;
 }
 
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
@@ -116,7 +138,7 @@ export function boundedWei(x: unknown, min = 0n): bigint {
   return value;
 }
 
-const digest = (x: unknown): boolean => typeof x === 'string' && /^(0x)?[0-9a-f]{64}$/.test(x);
+const digest = (x: unknown): boolean => typeof x === 'string' && /^(0x)?[0-9a-f]{64}$/.test(x) && !/^(0x)?0+$/.test(x);
 
 export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindowEnvelope | undefined) {
   if (fee?.schema !== 'unicity-nb2-fee-v1' || peak?.schema !== 'unicity-nb2-peak-v1' ||
@@ -125,10 +147,10 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   const f = fee.bounds;
   const p = peak.bounds;
-  if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) || f.baseFeeRule !== 'd2-ordinary-elasticity-2' ||
-    !boundedInt(f.baseFeeDenominator, 1) || !boundedInt(f.maxReplacementsPerNonce, 0, 64) ||
+  if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) || f.baseFeeRule !== 'd2-protocol-maximum' || f.baseFeeCeilingWei !== String(MAX_BASE_FEE) ||
+    !boundedInt(f.maxReplacementsPerNonce, 0, 64) ||
     !boundedInt(f.maxCalls, 1) || !boundedInt(f.maxBlocks, 1, 100_000) || !boundedInt(f.maxTimeMs, 1) ||
-    !boundedInt(f.ordinaryAttempts, 0) || !boundedInt(p.holderWindowMs, 1) || !boundedInt(p.serviceHorizonMs, 1) ||
+    !boundedInt(f.ordinaryAttempts, 0) || !boundedInt(p.holderWindowMs, 1) || !boundedInt(p.observationAgeMs, 1) || !boundedInt(p.serviceHorizonMs, 1) ||
     ![p.restoreMs, p.importMs, p.ordinaryMs, p.refreshMs].every((x) => boundedInt(x, 0)) ||
     ![p.burnMs, p.runMs, p.advanceMs, p.finalMs].every((x) => boundedInt(x, 1)) ||
     !boundedInt(p.maxRunCalls, 1) || !boundedInt(p.advanceBatch, 1, 1024)) {

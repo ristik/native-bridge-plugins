@@ -19,6 +19,8 @@
  * Every key derives from the one secret: the EVM key is the secret itself, the bridge key k_w and the Unicity owner keys are tagged hashes
  * of it. That is a test derivation; a production wallet derives them from its own seed scheme.
  */
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -43,7 +45,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
-import { hasPeerComplete, checkLocalErc20Returns, pollOrdinaryPayout, qualifyExistingRecovery, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
+import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, qualifyExistingRecovery, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -83,6 +85,19 @@ function payoutLogsOf(v: unknown): { topics: number; dataLength: number; firstBy
   return v.map((e) => ({ topics: e.topics, dataLength: e.dataLength, ...(e.firstByte === undefined ? {} : { firstByte: e.firstByte }) }));
 }
 
+/** The wallet binary and an independently approved envelope binding. */
+function localB1Identity(): { walletRevision?: string; expectedBinding?: string } {
+  const expectedBinding = process.env.NB2_ADMISSION_BINDING;
+  if (!expectedBinding) return {};
+  try {
+    const cwd = fileURLToPath(new URL('..', import.meta.url));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    if (git('status', '--porcelain', '--untracked-files=no')) return {};
+    const walletRevision = git('rev-parse', 'HEAD');
+    return { walletRevision, expectedBinding };
+  } catch { return {}; }
+}
+
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
 export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }): DeploymentPins {
   const p = release.pins as Record<string, string | boolean | number>;
@@ -90,10 +105,9 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     payoutLogs?: unknown } | undefined;
   const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
   const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
-  const bridge = release.bridge as { sources?: Record<string, string> } | undefined;
   const qualifiedAdmission = fee?.schema === 'unicity-nb2-fee-v1' || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
   return {
-    ...(qualifiedAdmission ? { b1Admission: { fee, peak, walletRevision: bridge?.sources?.['native-bridge-plugins'] } }
+    ...(qualifiedAdmission ? { b1Admission: { fee, peak, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build as 'test' | 'production', vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
@@ -354,6 +368,7 @@ export class GatewayAggregator {
 const tag = (s: string): Uint8Array => new TextEncoder().encode(s);
 
 export interface OpenOptions {
+  now?: () => number;
   trustFreshnessMs?: number;
   /** run the installation check (chain ID, config() = Γ, the vault's runtime code hash); default true */
   check?: boolean;
@@ -516,12 +531,12 @@ export class Wallet {
       // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal
       backup: async (intents) => saveIntentsBackup(this.dir, intents),
       refreshTrust: () => this.refreshAuthority(),
-      unsafeTestTrust: !!opts.rpc,
+      unsafeTestTrust: !!opts.rpc, now: opts.now,
       trustFreshnessMs: opts.trustFreshnessMs ?? (opts.rpc ? undefined :
         this.release.status === 'testnet-provisional' ? TESTNET_TRUST_FRESHNESS_MS : PRODUCTION_TRUST_FRESHNESS_MS),
       receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
     }, opts.check ?? true);
-    if (this.bridge.cfg.erc20) await checkLocalErc20Returns(this);
+    if (this.bridge.cfg.erc20 || this.pins.b1Admission) await checkLocalRecoverySends(this);
     const legacyFile = join(this.dir, 'backup.json');
     const legacy = readIntentsBackup(legacyFile);
     if (legacy) {

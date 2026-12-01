@@ -10,6 +10,8 @@ import { addressWord } from '../../src/nb2/abi.js';
 import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
 import { ascii } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
+import { Journal, MemoryJournalStore } from '../../src/nb2/journal.js';
+import { signTx } from '../../src/nb2/evm.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
@@ -21,13 +23,13 @@ import { worldOf } from './snapshot.js';
 const hex = (b: Uint8Array) => '0x' + toHex(b);
 const digest = hex(new Uint8Array(32).fill(7));
 const fee: NonNullable<FeeEnvelope['bounds']> = {
-  evidenceSha256: digest, baseFeeRule: 'd2-ordinary-elasticity-2', baseFeeDenominator: 8, baseFeeFloorWei: '1',
-  baseFeeCeilingWei: '1000000000', inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
+  evidenceSha256: digest, baseFeeRule: 'd2-protocol-maximum',
+  baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
   maxCalls: 200, maxBlocks: 200, maxTimeMs: 2000, maxBlocksInWindow: { burst: 0, periodMs: 1, perPeriod: 1 },
   ordinaryAttempts: 0, assetClass: 'native-eoa',
 };
 const peak: NonNullable<PeakWindowEnvelope['bounds']> = {
-  evidenceSha256: digest, holderWindowMs: 10, serviceHorizonMs: 2000, arrivals: { burst: 0, periodMs: 100, perPeriod: 1 },
+  evidenceSha256: digest, holderWindowMs: 10, observationAgeMs: 2000, serviceHorizonMs: 2000, arrivals: { burst: 0, periodMs: 100, perPeriod: 1 },
   restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: 0, runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: 3,
 };
 const bounds = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, chainId: 3n, maxNonce: 1000n,
@@ -58,7 +60,7 @@ async function minted() {
   await bridge.submitDeposit(deposit, payer);
   await bridge.collectDepositProof(deposit.intent);
   const token = await bridge.mint(deposit.intent);
-  return { chain, cfg, opts, owner, token, payer, agg };
+  return { chain, cfg, opts, owner, token, payer, agg, deposit: (await bridge.journal.deposit(deposit.intent))! };
 }
 
 test('B1 exact horizons, forward net progress and whole-path fee boundaries', () => {
@@ -129,7 +131,7 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
 });
 
 test('planReturn and burn require matching bounds, leave the part spendable and display the final price before signing', async () => {
-  const { chain, cfg, opts, owner, token, payer, agg } = await minted();
+  const { chain, cfg, opts, owner, token, payer, agg, deposit } = await minted();
   const recovery = new Uint8Array(20).fill(0x71);
   const helpers = [new Uint8Array(20).fill(0x72), new Uint8Array(20).fill(0x73), Uint8Array.from(Buffer.from('ff' + '00'.repeat(18) + '02', 'hex'))];
   const code = Uint8Array.of(0x60, 1);
@@ -141,13 +143,15 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
     verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
     receiptRule: digest, emitterDigest: digest, blockPolicySha256: digest, calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
     token: null, tokenRuntime: null, walletRevision, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
-    ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, frameBytes: 1_048_576 },
+    ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
-  const checkedFee = { ...fee, baseFeeCeilingWei: '1000000000000' };
-  const strict = await NativeBridgeV2.open({ ...opts, pins: { ...opts.pins, b1Admission: {
-    walletRevision, fee: { schema: 'unicity-nb2-fee-v1', binding, qualification: 'qualified', bounds: checkedFee },
+  const checkedFee = fee;
+  let delay = 0;
+  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 + delay, pins: { ...opts.pins, b1Admission: {
+    walletRevision, expectedBinding: b1CalibrationDigest(binding), fee: { schema: 'unicity-nb2-fee-v1', binding, qualification: 'qualified', bounds: checkedFee },
     peak: { schema: 'unicity-nb2-peak-v1', binding, qualification: 'qualified', bounds: peak },
-  } } });
+  } } };
+  const strict = await NativeBridgeV2.open(strictOptions);
   const originalCall = strict.evm.call.bind(strict.evm);
   const calls = new Map(Object.entries({ 'RECOVERY()': addressWord(recovery), 'RECOVERY_RUNTIME()': runtimeHash, 'RECOVERY_PINS()': pins, 'RECOVERY_GENERATION()': recoveryGeneration(pins, strict.domain),
     'RECEIPTS()': addressWord(helpers[0]), 'LINEAGE()': addressWord(helpers[1]), 'RECEIPTS_HASH()': runtimeHash,
@@ -155,16 +159,42 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
   strict.evm.call = (to, data, ...rest) => Promise.resolve(calls.get(hex(data)) ?? originalCall(to, data, ...rest));
   for (const addr of [recovery, ...helpers]) chain.code.set(toHex(addr), code);
   strict.evm.fees = async () => ({ baseFee: 1n, priority: 1n });
-  const live = chain.balances.get(toHex(payer.address))!;
+  const live = 10n ** 29n;
+  chain.fund(payer.address, live);
   const admission: NonNullable<ReturnAdmission['b1']> = { deployment: { salt: pins, recovery, pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash },
     calibration: { pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash, ranges: rows },
-    limits: { ...bounds, maxFeePerGas: 1_000_000_000_001n, maxTransactionFee: 10n ** 19n }, feeWindowMs: 2000n, ordinaryAttempts: 0n };
+    limits: { ...bounds, maxFeePerGas: (1n << 62n) + 1n, maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n }, feeWindowMs: 2000n, ordinaryAttempts: 0n };
+  const altered = structuredClone(strictOptions.pins.b1Admission!);
+  altered.fee!.binding.blockPolicySha256 = '0x' + '66'.repeat(32);
+  altered.peak!.binding.blockPolicySha256 = altered.fee!.binding.blockPolicySha256;
+  const mismatched = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: altered } });
+  await assert.rejects(mismatched.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+    { rule: 'CapacityPreflight', message: /does not bind/ });
   const burned = agg.calls;
   const plan = () => strict.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
   await assert.rejects(strict.planReturn(token, payer.address, payer.address), refusal);
   const noBudget = structuredClone(admission);
   Reflect.deleteProperty(noBudget.limits, 'feeBudget');
   await assert.rejects(strict.planReturn(token, payer.address, payer.address, { admission: { b1: noBudget } }), refusal);
+  const foreign = new Journal(opts.journal, new Uint8Array(32).fill(0x75));
+  const nonce = await strict.evm.nonce(payer.address);
+  const destination = new Uint8Array(20).fill(0x76);
+  const makeSend = async (chainId: bigint) => {
+    const tx = await signTx(payer, { chainId, nonce, to: destination, data: new Uint8Array(), value: 0n,
+      gas: 21_000n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n });
+    return { hash: hex(tx.hash), raw: hex(tx.raw), nonce: String(nonce), gas: '21000', at: '0' };
+  };
+  const otherChain = await makeSend(cfg.chainId + 1n);
+  await foreign.putDeposit({ ...deposit, ...foreign.base(), sends: [otherChain] });
+  await foreign.registerPayerChain(cfg.chainId + 1n);
+  const foreignReturn = (await plan()).record;
+  await foreign.putReturn({ ...foreignReturn, ...foreign.base(), status: 'burned', recovery: undefined });
+  await plan();
+  const pending = await makeSend(cfg.chainId);
+  await foreign.putDeposit({ ...deposit, ...foreign.base(), sends: [otherChain, pending] });
+  await assert.rejects(plan(), { rule: 'CapacityPreflight', message: /local signed nonces/ });
+  await chain.mine([Uint8Array.from(Buffer.from(pending.raw.slice(2), 'hex'))]);
+  await chain.mine([]);
   const admitted = await plan();
   assert.ok(admitted.price);
   const gasBudget = admitted.price.totalFee;
@@ -177,6 +207,13 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
   assert.equal((await strict.journal.ret(hex(admitted.returnId)))!.status, 'planned');
   await strict.verifyToken(token);
   chain.balances.set(toHex(payer.address), live);
+  await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
+    assert.equal(price.sealDeadline, 64n);
+    delay = price.holderWindowMs;
+  } }), { rule: 'CapacityPreflight', message: /quote expired/ });
+  delay = 0;
+  assert.equal(signed, 0);
+  assert.equal(agg.calls, burned);
   const result = await strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
     assert.equal(signed, 0);
     assert.equal(price.totalFee, gasBudget);
@@ -184,4 +221,20 @@ test('planReturn and burn require matching bounds, leave the part spendable and 
   assert.ok(result.burned.length > token.length);
   assert.equal(signed, 1);
   assert.equal(agg.calls, burned + 1);
+});
+
+
+test('B1 an unsigned abandoned claim is replaceable and a signing claim is fenced', async () => {
+  const store = new MemoryJournalStore();
+  const first = new Journal(store, new Uint8Array(32).fill(1));
+  const second = new Journal(store, new Uint8Array(32).fill(2));
+  const payer = new Uint8Array(20).fill(3);
+  const id = hex(new Uint8Array(32).fill(4));
+  const old = await first.claimB1Payer(3n, payer, id, 'old');
+  const current = await second.claimB1Payer(3n, payer, id, 'current');
+  await assert.rejects(old.beginSigning(), refusal);
+  await current.beginSigning();
+  await assert.rejects(first.claimB1Payer(3n, payer, id, 'blocked'), /reservation|disappeared/);
+  await current.cancel();
+  await (await first.claimB1Payer(3n, payer, id, 'released')).beginSigning();
 });
