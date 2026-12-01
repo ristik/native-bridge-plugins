@@ -62,6 +62,97 @@ fn sim_rule(w: &World, from: &[u8], data: &[u8]) -> Option<Rule> {
     }
 }
 
+#[test]
+fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
+    use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
+    use native_bridge_sdk_ext::nb2::header::encode_header;
+    use native_bridge_sdk_ext::nb2::mpt::build_trie;
+    use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_list, rlp_uint_enc};
+
+    struct Reader {
+        parent: Value,
+        child: Value,
+        companion: Value,
+        proof: Value,
+    }
+
+    impl JsonRpc for Reader {
+        fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+            Ok(match method {
+                "eth_blockNumber" => json!("0x2"),
+                "eth_getBlockByNumber" if params[0] == "0x1" => self.parent.clone(),
+                "eth_getBlockByNumber" if params[0] == "0x2" => self.child.clone(),
+                "unicity_getSealCompanionV1" if params[0] == self.child["hash"] => {
+                    self.companion.clone()
+                }
+                "eth_getProof" => {
+                    assert_eq!(
+                        params[2],
+                        json!({"blockHash": self.parent["hash"], "requireCanonical": true})
+                    );
+                    self.proof.clone()
+                }
+                _ => Value::Null,
+            })
+        }
+    }
+
+    let w = setup();
+    let segment = 64;
+    let packed = (big(segment) << 152usize) + big(1);
+    let slot = he(&[&[0; 32]]);
+    let account = he(&[&w.chain.cfg.vault]);
+    let runtime = [7; 32];
+    let (storage_root, storage_proof) =
+        build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
+    let encoded = rlp_list(&[
+        rlp_bytes(&[]),
+        rlp_bytes(&[]),
+        rlp_bytes(&storage_root),
+        rlp_bytes(&runtime),
+    ]);
+    let (state_root, account_proof) = build_trie(&[(account.to_vec(), encoded)], Some(&account));
+    let mut parent = w.chain.with(|state| state.blocks[0].clone());
+    parent.header.number = big(1);
+    parent.header.state_root = state_root.to_vec();
+    parent.hash = he(&[&encode_header(&parent.header)]);
+    let mut child = parent.clone();
+    child.header.number = big(2);
+    child.header.parent_hash = parent.hash.to_vec();
+    child.hash = he(&[&encode_header(&child.header)]);
+    let technical = c_arr(&[
+        &c_uint(1),
+        &c_uint(1),
+        b"\x61a",
+        &c_bytes(&[1]),
+        &c_bytes(&[1]),
+    ]);
+    let uc = make_uc_with_technical_record(
+        &w.root,
+        w.chain.cfg.evm_partition,
+        &state_root,
+        &parent.hash,
+        parent.header.timestamp,
+        &technical,
+    );
+    let reader = EvmReader::new(Arc::new(Reader {
+        parent: FakeChain::header_json(&parent),
+        child: FakeChain::header_json(&child),
+        companion: json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}}),
+        proof: json!({"accountProof": account_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>(),
+            "storageProof": [{"key": "0x0", "proof": storage_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>()}]}),
+    }));
+    for height in [None, Some(1)] {
+        let (_, hash, observed) = reader
+            .certified_vault_segment(&w.chain.cfg, &w.root.trust, &runtime, height)
+            .unwrap();
+        assert_eq!((hash, observed), (parent.hash, segment));
+    }
+    assert!(reader
+        .certified_vault_segment(&w.chain.cfg, &w.root.trust, &[8; 32], None)
+        .is_err());
+}
+
 /// deposit, collect, mint.
 fn minted(b: &NativeBridgeV2, payer: &LocalKeySigner, owner: &LocalOwner, v: u64) -> Vec<u8> {
     let p = b.plan_deposit(&big(v), &owner.public_key()).unwrap();

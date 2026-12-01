@@ -1,5 +1,7 @@
 use super::*;
-use crate::nb2::recovery_cost::{erc20_signing_reserve, preflight_recovery, quote_erc20_recovery};
+use crate::nb2::recovery_cost::{
+    erc20_signing_reserve, preflight_recovery, quote_erc20_recovery, recovery_catch_up_calls,
+};
 use crate::nb2::{
     recovery::{RecoveryAuthority, RecoverySession},
     recovery_cost::{RecoveryCalibrationRange, RecoveryEntry, RecoveryShape},
@@ -220,6 +222,7 @@ fn continuation(cfg: &Config, recovery: [u8; 20], fee_budget: u64) -> Erc20Retur
             advance_window_ms: 2_000,
         },
         ordinary_attempts: Some((1, 1_000)),
+        observation_age_ms: 0,
         backlog: RecoveryBacklog {
             signed_start: 0,
             observed: 0,
@@ -231,6 +234,9 @@ fn continuation(cfg: &Config, recovery: [u8; 20], fee_budget: u64) -> Erc20Retur
             final_inclusion_ms: 25,
             final_peak_seals: 1,
             qualified_for_ms: 200_000,
+            holder_window_ms: 0,
+            holder_window_seals: 0,
+            progress_window_ms: 0,
         },
         limits: RecoveryLimits {
             signed_bytes: 524_288,
@@ -606,6 +612,83 @@ fn erc20_caps_and_funding_limits_are_inclusive() {
         .unwrap_err()
         .to_string()
         .contains("fee or inclusion windows"));
+}
+
+#[test]
+fn shared_funded_holder_window_matches_typescript_admission_and_restore() {
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../../tests/erc20-admission/funded-window.json"
+    ))
+    .unwrap();
+    let n = |k: &str| v[k].as_u64().unwrap();
+    let q = n("q") as usize;
+    let mut backlog = RecoveryBacklog {
+        signed_start: n("signedStart"),
+        observed: n("observed"),
+        during_progress: n("duringProgress"),
+        peak_seals: n("peakSeals"),
+        elapsed_ms: n("elapsedMs"),
+        receipt_p99_ms: n("advanceMs"),
+        advance_peak_seals: n("b"),
+        final_inclusion_ms: n("finalMs"),
+        final_peak_seals: 1,
+        qualified_for_ms: n("serviceMs"),
+        holder_window_ms: n("holderWindowMs"),
+        holder_window_seals: n("holderWindowSeals"),
+        progress_window_ms: n("progressWindowMs"),
+    };
+    assert!(n("q") * backlog.elapsed_ms < 2 * backlog.peak_seals * backlog.receipt_p99_ms);
+    let calls = recovery_catch_up_calls(q, &backlog, None).unwrap();
+    assert_eq!(calls, n("initialAdvances"));
+    let fee = |calls| n("runFee") + calls * n("advanceFee") + n("settleFee");
+    let mut limits = RecoveryLimits {
+        chain_id: 31337,
+        max_nonce: 255,
+        max_fee_per_gas: 10u8.into(),
+        max_priority_fee_per_gas: 2u8.into(),
+        gas: 24_000_000,
+        signed_bytes: 524_288,
+        calldata_bytes: 393_216,
+        max_transaction_fee: None,
+        balance: n("initialFee").into(),
+        fee_budget: n("initialFee").into(),
+    };
+    let mut bounds = Erc20SigningBounds {
+        fee_window_ms: n("serviceMs"),
+        progress_window_ms: n("progressWindowMs"),
+        max_run_calls: 1,
+        advance_window_ms: n("advanceMs"),
+    };
+    let reserve =
+        |backlog: &RecoveryBacklog, limits: &RecoveryLimits, bounds: &Erc20SigningBounds| {
+            erc20_signing_reserve(fee(calls).into(), 1, calls, backlog, limits, bounds, None)
+        };
+    assert_eq!(
+        reserve(&backlog, &limits, &bounds).unwrap().0,
+        n("initialFee").into()
+    );
+    assert!(recovery_catch_up_calls(n("b") as usize, &backlog, None).is_err());
+    backlog.qualified_for_ms -= 1;
+    assert!(recovery_catch_up_calls(q, &backlog, None).is_err());
+    backlog.qualified_for_ms += 1;
+    bounds.fee_window_ms -= 1;
+    assert!(reserve(&backlog, &limits, &bounds).is_err());
+    bounds.fee_window_ms += 1;
+    limits.balance -= 1u8;
+    assert!(reserve(&backlog, &limits, &bounds).is_err());
+    let restored = |k: &str| v["restored"][k].as_u64().unwrap();
+    let resumed = recovery_catch_up_calls(
+        q,
+        &backlog,
+        Some((
+            restored("covered"),
+            restored("observed"),
+            restored("progressEnd"),
+        )),
+    )
+    .unwrap();
+    assert_eq!(resumed, restored("advances"));
+    assert_eq!(fee(resumed), n("remainingFee"));
 }
 
 #[test]

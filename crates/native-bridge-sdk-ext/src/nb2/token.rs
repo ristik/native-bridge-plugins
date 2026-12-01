@@ -349,7 +349,7 @@ fn decode_mint(it: &Item<'_>) -> Result<MintTx> {
     })
 }
 
-fn decode_transfer(it: &Item<'_>) -> Result<TransferTx> {
+pub(crate) fn decode_transfer(it: &Item<'_>) -> Result<TransferTx> {
     let k = array(tag_content(it, tag::TRANSFER)?, 5)?;
     version(&k[0], TX_VERSION)?;
     let recipient = decode_predicate(&k[1])?;

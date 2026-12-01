@@ -392,6 +392,9 @@ fn cold_admission_prices_the_terminal_bound_and_refuses_one_unit_over() {
         final_inclusion_ms: 25,
         final_peak_seals: 1,
         qualified_for_ms: 200_000,
+        holder_window_ms: 0,
+        holder_window_seals: 0,
+        progress_window_ms: 0,
     };
     let quote = |limits: &RecoveryLimits| {
         preflight_recovery(
@@ -440,7 +443,7 @@ fn cold_admission_prices_the_terminal_bound_and_refuses_one_unit_over() {
     let mut growing = RecoveryBacklog {
         observed: 1024,
         during_progress: 0,
-        peak_seals: 32,
+        peak_seals: 48,
         advance_peak_seals: 32,
         ..backlog
     };

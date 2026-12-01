@@ -154,7 +154,7 @@ async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, 
 }
 
 test('B1 late second-device restore pays at the original balance and nonce caps', { timeout: 90_000 }, async (t) => {
-  const { w, open, chain, cfg, dir, deployment, manifest } = await setup(t, false, true);
+  const { open, chain, cfg, dir, deployment, manifest, rpc } = await setup(t, false, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const q = 64;
   doc.recovery.ranges = doc.recovery.ranges.filter(({ max }: { max: { entry: string; gaps: number } }) =>
@@ -187,14 +187,28 @@ test('B1 late second-device restore pays at the original balance and nonce caps'
   const { eta } = await burn(holder, 'coin', undefined, undefined, original, file, () => undefined);
   await sealTestSegments(chain, await open('seals'), 64);
   assert.equal(chain.vault.c, 64n);
-  const relay = await open('late-device', undefined, { seed: key('holder') });
-  chain.fund(relay.signer.address, original.feeBudget);
   const tampered = JSON.parse(readFileSync(file, 'utf8'));
+  const admittedBlock = '0x' + BigInt(tampered.pending.recovery.admission.block).toString(16);
+  const primary: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
+    if (method === 'eth_getBlockByNumber' && params[0] === admittedBlock) return null as T;
+    return rpc.call<T>(method, params);
+  } };
+  let reopenedObservation = false;
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+    if (url !== 'http://archive.invalid') return fetch(url, opts);
+    const body = JSON.parse(String(opts.body));
+    if (body.method === 'eth_getBlockByNumber' && body.params[0] === admittedBlock) reopenedObservation = true;
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: await rpc.call(body.method, body.params) }));
+  });
+  const relay = await open('late-device', primary, { seed: key('holder') });
+  chain.fund(relay.signer.address, original.feeBudget);
   tampered.pending.recovery.admission.admittedAtMs = '1';
   const changed = join(dir, 'b1-tampered.json');
   writeFileSync(changed, JSON.stringify(tampered));
   await assert.rejects(restoreReturn(relay, changed, original), /committed original B1 admission/);
-  const restored = await restoreReturn(relay, file, original);
+  const restored = await restoreReturn(relay, file, { ...original, archives: ['http://archive.invalid'] });
+  assert.ok(reopenedObservation);
   assert.equal(restored.recovery?.observed, '0');
   assert.equal(restored.recovery?.calls, String(proposed.price!.calls));
   const evidence = evidenceOf(unhex(restored.burned!));
@@ -229,6 +243,7 @@ test('B1 late second-device restore pays at the original balance and nonce caps'
   output = await recoverStep(relay, restored, original);
   assert.equal(output.state, 'paid');
   assert.deepEqual(unhex((await relay.bridge.journal.ret(restored.returnId))!.eta!), eta);
+  assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
 });
 
 test('a deposit with an oversized certified receipt cannot mint offline', async (t) => {

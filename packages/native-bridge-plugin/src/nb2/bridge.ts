@@ -1713,7 +1713,7 @@ export class NativeBridgeV2 {
         inclusionMs: input.ordinaryAttempts?.inclusionMs ?? 0n } };
     const plan = await this.retryingTrust((trust) => preflightRecovery(this.opts.pins.gamma, unhex(record.source), trust,
       buildParams(this.opts.pins.build), deployment, calibration, { ...limits, balance: funds.balance }, backlog,
-      record.sealReceipt ? unhex(record.sealReceipt) : undefined, bounds));
+      record.sealReceipt ? unhex(record.sealReceipt) : undefined, bounds, record.status !== 'planned'));
     const priced = { generation: hex(recoveryGeneration(deployment.salt, this.domain)),
       calls: dec(BigInt(plan.run.length) + plan.advance.calls + 1n + plan.priorAttempts), totalFee: dec(plan.totalFee),
       runCuts: plan.run.map((cut) => cut.shape.operations), advanceGaps: plan.advance.quote.shape.gaps,

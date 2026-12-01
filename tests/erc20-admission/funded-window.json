@@ -1,0 +1,22 @@
+{
+  "signedStart": 5,
+  "observed": 7,
+  "duringProgress": 3,
+  "holderWindowMs": 1000,
+  "holderWindowSeals": 2,
+  "progressWindowMs": 2000,
+  "q": 3,
+  "b": 2,
+  "peakSeals": 2,
+  "elapsedMs": 1000,
+  "advanceMs": 1000,
+  "finalMs": 25,
+  "serviceMs": 72025,
+  "initialAdvances": 69,
+  "restored": { "covered": 68, "observed": 71, "progressEnd": 74, "advances": 6 },
+  "runFee": 10,
+  "advanceFee": 20,
+  "settleFee": 30,
+  "initialFee": 1420,
+  "remainingFee": 160
+}

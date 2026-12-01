@@ -455,7 +455,7 @@ pub struct RecoveryBacklog {
     pub signed_start: u64,
     pub observed: u64,
     pub during_progress: u64,
-    /// Sustained peak count over elapsed_ms, for the throughput check.
+    /// Sustained peak count over elapsed_ms, for telemetry.
     pub peak_seals: u64,
     pub elapsed_ms: u64,
     pub receipt_p99_ms: u64,
@@ -465,8 +465,64 @@ pub struct RecoveryBacklog {
     pub final_inclusion_ms: u64,
     /// Qualified maximum arrivals, including bursts, in any final_inclusion_ms window.
     pub final_peak_seals: u64,
-    /// Horizon for which the peak-rate and timing bounds are qualified after lineage progress.
+    /// Service horizon for the holder, progress, Advance and final windows.
     pub qualified_for_ms: u64,
+    pub holder_window_ms: u64,
+    pub holder_window_seals: u64,
+    pub progress_window_ms: u64,
+}
+
+/// Price the initial backlog or only the remaining work from an authenticated checkpoint.
+pub fn recovery_catch_up_calls(
+    batch: usize,
+    backlog: &RecoveryBacklog,
+    remaining: Option<(u64, u64, u64)>,
+) -> Result<u64> {
+    let b = backlog.advance_peak_seals;
+    if !(1..=1024).contains(&batch) || batch as u64 <= b {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "insufficient certified catch-up rate",
+        );
+    }
+    if backlog.holder_window_seals > 64
+        || backlog.receipt_p99_ms == 0
+        || backlog.final_inclusion_ms == 0
+        || backlog.final_peak_seals > 1
+    {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "unqualified holder or final window",
+        );
+    }
+    let (start, target, elapsed) = match remaining {
+        Some((covered, observed, progress_end)) => (
+            covered,
+            u128::from(covered.max(observed).max(progress_end)),
+            0,
+        ),
+        None => (
+            backlog.signed_start,
+            u128::from(backlog.observed.max(backlog.signed_start))
+                + u128::from(backlog.during_progress)
+                + 64,
+            u128::from(backlog.holder_window_ms) + u128::from(backlog.progress_window_ms),
+        ),
+    };
+    if target > u128::from(MAX_SEGMENT) {
+        return fail_d(Rule::CapacityPreflight, "unqualified backlog");
+    }
+    let calls = (target as u64 - start).div_ceil(batch as u64 - b);
+    if target + u128::from(calls) * u128::from(b) + u128::from(backlog.final_peak_seals)
+        > u128::from(MAX_SEGMENT)
+        || elapsed
+            + u128::from(calls) * u128::from(backlog.receipt_p99_ms)
+            + u128::from(backlog.final_inclusion_ms)
+            > u128::from(backlog.qualified_for_ms)
+    {
+        return fail_d(Rule::CapacityPreflight, "unqualified catch-up horizon");
+    }
+    Ok(calls)
 }
 pub struct RecoveryAdmission {
     pub run: Vec<RecoveryQuote>,
@@ -529,9 +585,11 @@ pub fn erc20_signing_reserve(
     }
     let continuation_ms = u128::from(calls) * u128::from(bounds.advance_window_ms)
         + u128::from(backlog.final_inclusion_ms);
-    if continuation_ms > u128::from(backlog.qualified_for_ms)
-        || u128::from(bounds.progress_window_ms) + continuation_ms
-            > u128::from(bounds.fee_window_ms)
+    let duration_ms = continuation_ms
+        .saturating_add(u128::from(backlog.holder_window_ms))
+        .saturating_add(u128::from(bounds.progress_window_ms));
+    if duration_ms > u128::from(backlog.qualified_for_ms)
+        || duration_ms > u128::from(bounds.fee_window_ms)
     {
         return fail_d(Rule::CapacityPreflight, "unqualified ERC20 signing horizon");
     }
@@ -630,20 +688,8 @@ pub fn preflight_recovery_with_signing_bounds(
     else {
         return fail_d(Rule::CapacityPreflight, "unqualified backlog");
     };
-    if last > MAX_SEGMENT
-        || backlog.elapsed_ms == 0
-        || backlog.receipt_p99_ms == 0
-        || backlog.final_inclusion_ms == 0
-    {
+    if last > MAX_SEGMENT {
         return fail_d(Rule::CapacityPreflight, "unqualified backlog");
-    }
-    let per_advance = u128::from(backlog.advance_peak_seals);
-    let final_growth = u128::from(backlog.final_peak_seals);
-    if final_growth > 1 {
-        return fail_d(
-            Rule::CapacityPreflight,
-            "unqualified final inclusion window",
-        );
     }
     let need = last - backlog.signed_start;
     let width = gap_proof_len(cfg.k);
@@ -668,25 +714,7 @@ pub fn preflight_recovery_with_signing_bounds(
             "insufficient certified catch-up rate",
         );
     };
-    if q as u128 <= per_advance
-        || (q as u128) * u128::from(backlog.elapsed_ms) / 2
-            < u128::from(backlog.peak_seals) * u128::from(backlog.receipt_p99_ms)
-    {
-        return fail_d(
-            Rule::CapacityPreflight,
-            "insufficient certified catch-up rate",
-        );
-    }
-    // Fund full advances against net progress while the archive is growing.
-    let advance_calls = need.div_ceil(q as u64 - per_advance as u64);
-    if u128::from(last) + u128::from(advance_calls) * per_advance + final_growth
-        > u128::from(MAX_SEGMENT)
-        || u128::from(advance_calls) * u128::from(backlog.receipt_p99_ms)
-            + u128::from(backlog.final_inclusion_ms)
-            > u128::from(backlog.qualified_for_ms)
-    {
-        return fail_d(Rule::CapacityPreflight, "unqualified catch-up horizon");
-    }
+    let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
     let Some(settle) = quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20)
     else {

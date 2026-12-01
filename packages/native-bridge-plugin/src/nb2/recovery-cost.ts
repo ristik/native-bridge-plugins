@@ -1,5 +1,4 @@
 /** Cold admission is based on the complete signed EIP-1559 envelope and a pinned execution bound. */
-import { B1_RECEIPT_BYTES } from './admission.js';
 import { eq } from '../bytes.js';
 import { redeemCalldataLength } from './abi.js';
 import { decodeConfig, domainOf, MAX_SEGMENT, type Config, type Params } from './config.js';
@@ -12,6 +11,8 @@ import { decodeToken, lineageOf, MAX_TRANSFER_PAIR } from './token.js';
 import type { RecoveryDeployment } from './recovery.js';
 import type { TrustInput } from './trust.js';
 import { verifyHeld } from './verify.js';
+
+export const B1_RECEIPT_BYTES = 26_489;
 
 export const validRecoveryDeployment = (d: RecoveryDeployment, cfg?: Config): boolean =>
   d.salt.length === 32 && d.recovery.length === 20 && d.runtimeHash.length === 32 && d.pins.length === 32
@@ -202,9 +203,9 @@ export interface RecoveryBacklog {
   observed: bigint;
   /** Upper bound on segments appended while the progress packets become certified. */
   duringProgress: bigint;
-  /** Sustained peak count over elapsedMs, for the catch-up throughput check. */
-  peakSeals: bigint;
-  elapsedMs: bigint;
+  /** Sustained peak count over elapsedMs, for telemetry. */
+  peakSeals?: bigint;
+  elapsedMs?: bigint;
   receiptP99Ms: bigint;
   /** Qualified maximum arrivals, including bursts, before the next usable advance proof. */
   advancePeakSeals: bigint;
@@ -212,8 +213,11 @@ export interface RecoveryBacklog {
   finalInclusionMs: bigint;
   /** Qualified maximum arrivals, including bursts, in any finalInclusionMs window. */
   finalPeakSeals: bigint;
-  /** Horizon for which the peak-rate and timing bounds are qualified after lineage progress. */
+  /** Service horizon for the holder, progress, Advance and final windows. */
   qualifiedForMs: bigint;
+  holderWindowMs?: bigint;
+  holderWindowSeals?: bigint;
+  progressWindowMs?: bigint;
 }
 
 /** Qualified upper time bounds from signing through inclusion, in milliseconds. */
@@ -235,9 +239,11 @@ export interface Erc20SigningBounds {
 }
 
 function checkBacklogMeasurements(backlog: RecoveryBacklog): void {
-  const times = [backlog.elapsedMs, backlog.receiptP99Ms, backlog.finalInclusionMs, backlog.qualifiedForMs];
-  const counts = [backlog.signedStart, backlog.observed, backlog.duringProgress, backlog.peakSeals, backlog.advancePeakSeals, backlog.finalPeakSeals];
-  if (times.some((v) => typeof v !== 'bigint' || v <= 0n) || counts.some((v) => typeof v !== 'bigint' || v < 0n)) {
+  const times = [backlog.receiptP99Ms, backlog.finalInclusionMs, backlog.qualifiedForMs];
+  const counts = [backlog.signedStart, backlog.observed, backlog.duringProgress, backlog.advancePeakSeals, backlog.finalPeakSeals,
+    backlog.holderWindowMs ?? 0n, backlog.holderWindowSeals ?? 0n, backlog.progressWindowMs ?? 0n];
+  if (times.some((v) => typeof v !== 'bigint' || v <= 0n) || counts.some((v) => typeof v !== 'bigint' || v < 0n)
+    || (backlog.holderWindowSeals ?? 0n) > 64n) {
     fail('CapacityPreflight', 'unqualified backlog measurements');
   }
 }
@@ -263,7 +269,8 @@ export function erc20SigningReserve(recoveryFee: bigint, runCalls: number, calls
     fail('CapacityPreflight', 'Run schedule exceeds the qualified progress window');
   }
   const continuationMs = calls * bounds.advanceWindowMs + backlog.finalInclusionMs;
-  if (continuationMs > backlog.qualifiedForMs || bounds.progressWindowMs + continuationMs > bounds.feeWindowMs) {
+  const durationMs = (backlog.holderWindowMs ?? 0n) + bounds.progressWindowMs + continuationMs;
+  if (durationMs > backlog.qualifiedForMs || durationMs > bounds.feeWindowMs) {
     fail('CapacityPreflight', 'unqualified ERC20 signing horizon');
   }
   let totalFee = recoveryFee;
@@ -285,19 +292,25 @@ export function erc20SigningReserve(recoveryFee: bigint, runCalls: number, calls
 }
 
 /** Verify that the chosen advance can reach a payable end under the qualified arrival windows. */
-export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog): bigint {
+export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog, resume?: { covered: bigint; observed: bigint; progressEnd: bigint }): bigint {
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024) fail('CapacityPreflight', 'invalid recovery gap batch');
   checkBacklogMeasurements(backlog);
-  const need = recoveryGapNeed(backlog);
+  if (resume && Object.values(resume).some((value) => typeof value !== 'bigint' || value < 0n)) {
+    fail('CapacityPreflight', 'invalid certified recovery suffix');
+  }
+  const start = resume?.covered ?? backlog.signedStart;
+  const observed = resume ? [start, resume.observed, resume.progressEnd].reduce((a, b) => a > b ? a : b) : 0n;
+  const need = resume ? observed - start : recoveryGapNeed(backlog);
   const q = BigInt(batch);
   const arriving = backlog.advancePeakSeals;
-  if (q <= arriving || q * backlog.elapsedMs < 2n * backlog.peakSeals * backlog.receiptP99Ms) {
+  if (q <= arriving) {
     fail('CapacityPreflight', 'insufficient certified catch-up rate');
   }
   const net = q - arriving;
   const calls = (need + net - 1n) / net;
-  if (backlog.signedStart + need + calls * arriving + backlog.finalPeakSeals > MAX_SEGMENT ||
-    calls * backlog.receiptP99Ms + backlog.finalInclusionMs > backlog.qualifiedForMs) {
+  const initialMs = resume ? 0n : (backlog.holderWindowMs ?? 0n) + (backlog.progressWindowMs ?? 0n);
+  if (start + need + calls * arriving + backlog.finalPeakSeals > MAX_SEGMENT || backlog.finalPeakSeals > 1n ||
+    initialMs + calls * backlog.receiptP99Ms + backlog.finalInclusionMs > backlog.qualifiedForMs) {
     fail('CapacityPreflight', 'unqualified catch-up horizon');
   }
   return calls;
@@ -424,7 +437,7 @@ export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof d
 /** Price the hypothetical terminal pair at its decoder cap, including its prefix, page alignment and worst later witnesses. */
 export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, trust: TrustInput, params: Params,
   deployment: RecoveryDeployment, calibration: RecoveryCalibration, limits: RecoveryLimits, backlog: RecoveryBacklog, startingSeal?: Uint8Array,
-  bounds?: Erc20SigningBounds,
+  bounds?: Erc20SigningBounds, alreadyBurned = false,
 ): Promise<{ run: RecoveryQuote[]; advance: { quote: RecoveryQuote; calls: bigint }; settle: RecoveryQuote; settlementMaxGaps: number; totalFee: bigint; priorAttempts: bigint }> {
   limits = { ...limits };
   if (!validRecoveryLimits(limits)) fail('CapacityPreflight', 'invalid recovery payer limits');
@@ -441,24 +454,27 @@ export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, tru
   if (burnIndex(cfg, domain, seal).a !== backlog.signedStart) fail('CapacityPreflight', 'unauthenticated signed start');
   const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, cfg.erc20 !== undefined, token);
   const run = scheduleRecoveryRuns(operations, quoted);
-  const need = recoveryGapNeed(backlog);
+  const target = (backlog.observed > backlog.signedStart ? backlog.observed : backlog.signedStart) + backlog.duringProgress;
+  const resume = alreadyBurned ? { covered: backlog.signedStart, observed: backlog.observed, progressEnd: target } : undefined;
+  const need = resume ? target - backlog.signedStart : recoveryGapNeed(backlog);
   const width = gapProofLen(cfg.K);
   const gap = (count: number) => quoteRange(gapShape('advanceGaps', count, width), 1, calibration, limits);
   if (gap(1) === null) fail('CapacityPreflight', 'indivisible gap operation');
-  let q = Math.min(1024, Number(need));
+  let q = Math.min(1024, Number(need + (resume ? 64n : 0n)));
   let advance: RecoveryQuote | null = null;
   for (; q > 0; q--) {
     advance = gap(q);
     if (advance !== null) break;
   }
   if (advance === null) fail('CapacityPreflight', 'insufficient certified catch-up rate');
-  const calls = recoveryCatchUpCalls(q, backlog);
+  const calls = recoveryCatchUpCalls(q, backlog, resume);
   // Once fewer than q gaps remain, settle against the latest proved endpoint. Price
   // every possible terminal suffix: the release need not price it monotonically.
   const settle = quoteSettlementSuffixes(q, width, calibration, limits);
   if (settle === null) fail('CapacityPreflight', 'unqualified settlement suffix');
   const recoveryFee = run.reduce((sum, call) => sum + call.fee, 0n) + advance.fee * calls + settle.fee;
-  const { totalFee, priorAttempts } = cfg.erc20 ? erc20SigningReserve(recoveryFee, run.length, calls, backlog, limits, bounds)
+  const feeBacklog = resume ? { ...backlog, holderWindowMs: 0n } : backlog;
+  const { totalFee, priorAttempts } = cfg.erc20 ? erc20SigningReserve(recoveryFee, run.length, calls, feeBacklog, limits, bounds)
     : { totalFee: recoveryFee, priorAttempts: 0n };
   if (totalFee > limits.feeBudget || totalFee > limits.balance) fail('CapacityPreflight', 'insufficient recovery fee budget');
   return { run, advance: { quote: advance, calls }, settle, settlementMaxGaps: q - 1, totalFee, priorAttempts };

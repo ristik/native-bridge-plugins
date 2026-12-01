@@ -92,9 +92,11 @@ function recoveryRelease(w: Wallet): ReleaseRecovery {
   return { deployment, calibration, generation: recoveryGeneration(deployment.salt, w.bridge.domain),
     signingWindows: windows && { progressWindowMs: bound(windows.progressWindowMs), maxRunCalls: windows.maxRunCalls, advanceWindowMs: bound(windows.advanceWindowMs),
       ordinaryInclusionMs: windows.ordinaryInclusionMs === undefined ? undefined : bound(windows.ordinaryInclusionMs) },
-    backlog: { duringProgress: bound(b.duringProgress), peakSeals: bound(b.peakSeals), elapsedMs: bound(b.elapsedMs), receiptP99Ms: bound(b.receiptP99Ms),
+    backlog: { duringProgress: bound(b.duringProgress), receiptP99Ms: bound(b.receiptP99Ms),
       advancePeakSeals: bound(b.advancePeakSeals), finalInclusionMs: bound(b.finalInclusionMs), finalPeakSeals: bound(b.finalPeakSeals),
-      qualifiedForMs: bound(b.qualifiedForMs) } };
+      qualifiedForMs: bound(b.qualifiedForMs), holderWindowMs: b.holderWindowMs === undefined ? undefined : bound(b.holderWindowMs),
+      holderWindowSeals: b.holderWindowSeals === undefined ? undefined : bound(b.holderWindowSeals),
+      progressWindowMs: b.progressWindowMs === undefined ? undefined : bound(b.progressWindowMs) } };
 }
 
 async function checkGraph(w: Wallet, release: ReleaseRecovery): Promise<void> {
@@ -278,7 +280,7 @@ export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string
       const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
       const plan = await preflightRecovery(w.pins.gamma, bytes(rec.source), w.trust, buildParams(w.pins.build),
         release.deployment, release.calibration, limits, { ...release.backlog, signedStart: a, observed: segment },
-        rec.sealReceipt ? bytes(rec.sealReceipt) : undefined);
+        rec.sealReceipt ? bytes(rec.sealReceipt) : undefined, undefined, rec.status !== 'planned');
       const calls = BigInt(plan.run.length) + plan.advance.calls + 1n;
       if ((replacing ?? await w.bridge.evm.nonce(payer)) + calls - 1n > limits.maxNonce) {
         throw new Nb2Error('CapacityPreflight', 'recovery schedule exceeds the declared nonce horizon');
@@ -346,7 +348,7 @@ async function qualifySettlement(w: Wallet, rec: ReturnRecord, policy: PayerPoli
     const quote = quoteRecoveryGapBatch(w.bridge.cfg.K, batch, release.calibration, limits);
     if (!quote) continue;
     // The largest quoted batch consumes the fewest gap-advance nonces.
-    const calls = recoveryCatchUpCalls(batch, backlog);
+    const calls = recoveryCatchUpCalls(batch, backlog, { covered: start, observed, progressEnd: observed });
     const gapCalls = !w.bridge.cfg.erc20 && observed - start < BigInt(batch) ? 0n : calls;
     const fee = quote.advance.fee * calls + quote.settle.fee;
     if (nonce + gapCalls > limits.maxNonce || (gapCalls > 0n && (fee > limits.feeBudget || fee > limits.balance))) continue;
@@ -556,11 +558,12 @@ async function qualifyRestoredSchedule(w: Wallet, release: ReleaseRecovery, rec:
   const running = !cursor?.gap && confirmedCuts < runCuts.length;
   if ((cfg.erc20 || admission) && running && observed > bound) throw new Nb2Error('CapacityPreflight', 'observed arrivals exceed the admitted Run endpoint');
   const remaining = running && bound > observed ? bound - covered : observed - covered;
-  const net = BigInt(advanceGaps) - (admission ? uint(admission.advanceArrivals) : 0n);
-  if (net <= 0n) throw new Nb2Error('CapacityPreflight', 'admitted batch cannot overtake arrivals');
-  const gapCalls = admission ? (remaining + net - 1n) / net : recoveryCatchUpCalls(advanceGaps, {
-    ...release.backlog, signedStart: covered, observed, duringProgress: running && bound > observed ? bound - observed : 0n,
-  });
+  const backlog = { ...release.backlog, signedStart: covered, observed };
+  const gapCalls = recoveryCatchUpCalls(advanceGaps, admission ? {
+    ...backlog, advancePeakSeals: uint(admission.advanceArrivals),
+    receiptP99Ms: uint(rec.recovery!.receiptP99Ms!), finalInclusionMs: uint(rec.recovery!.finalInclusionMs!),
+    finalPeakSeals: uint(admission.finalArrivals), qualifiedForMs: uint(rec.recovery!.qualifiedForMs!),
+  } : backlog, { covered, observed, progressEnd: covered + remaining });
   return { calls: BigInt(running ? runCuts.length - confirmedCuts : 0) + gapCalls + 1n,
     fee: runFee + gapCalls * gaps.advance.fee + gaps.settle.fee };
 }

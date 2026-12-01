@@ -7,9 +7,9 @@ import { array, scanNative, tagContent } from './cbor.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
-import type { RecoveryQuote, RecoveryLimits } from './recovery-cost.js';
+import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
 
-export const B1_RECEIPT_BYTES = 26_489;
+export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const MAX_BASE_FEE = 1n << 62n;
 
@@ -239,16 +239,16 @@ export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonN
   const final = BigInt(peak.finalMs) + BigInt(peak.refreshMs);
   const b = arrivals(peak.arrivals, tau);
   const finalArrivals = arrivals(peak.arrivals, final);
-  const q = BigInt(peak.advanceBatch);
-  if (arrivals(peak.arrivals, W) > 64n || b >= q || finalArrivals > 1n) fail('CapacityPreflight', 'burst bound exceeds the holder, catch-up or final window');
   const progressArrivals = arrivals(peak.arrivals, P);
-  const D = c - a + 64n + progressArrivals;
-  const advances = ceilDiv(D, q - b);
+  const advances = recoveryCatchUpCalls(peak.advanceBatch, {
+    signedStart: a, observed: c, duringProgress: progressArrivals, holderWindowMs: W,
+    holderWindowSeals: arrivals(peak.arrivals, W), progressWindowMs: P, receiptP99Ms: tau, advancePeakSeals: b,
+    finalInclusionMs: final, finalPeakSeals: finalArrivals, qualifiedForMs: BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)),
+  });
   const durationMs = W + P + advances * tau + final;
   const calls = BigInt(runCalls) + advances + 1n + BigInt(fee.ordinaryAttempts);
   const blocks = arrivals(fee.maxBlocksInWindow, durationMs);
-  if (a + D + advances * b + finalArrivals > MAX_SEGMENT || calls > BigInt(fee.maxCalls) ||
-    durationMs > BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)) || blocks < calls || blocks > BigInt(fee.maxBlocks)) {
+  if (calls > BigInt(fee.maxCalls) || blocks < calls || blocks > BigInt(fee.maxBlocks)) {
     fail('CapacityPreflight', 'recovery exceeds segment, call, time or block horizon');
   }
   return { advances, durationMs, calls, blocks: Number(blocks), progressEnd: c + 64n + progressArrivals };
