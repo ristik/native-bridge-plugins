@@ -173,8 +173,11 @@ class Erc20ReleaseTests(unittest.TestCase):
             self.check()
         fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 500_000)
         self.check()
-        self.assertEqual(checker.worst_b1_base_fee(1, 25_000_001, 2), 3)
-        self.assertEqual(checker.worst_b1_base_fee(1_000_000, 28_000_000, 2), 1_265_625)
+        self.assertEqual(checker.worst_b1_base_fee(1, 2), 3)
+        self.assertEqual(checker.worst_b1_base_fee(1_000_000, 2), 1_265_625)
+        fee['feeHorizon']['ordinaryGasCapacity'] += 1
+        with self.assertRaisesRegex(AssertionError, 'capacity must be divisible by the elasticity'):
+            self.check()
 
     def test_replaces_at_highest_live_fee_and_gas_exposure(self):
         self.complete()

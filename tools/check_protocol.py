@@ -292,14 +292,12 @@ ERC20_MIN_FEE_BLOCKS = 1_579
 B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
 
 
-def worst_b1_base_fee(base, capacity, blocks):
-    # Ureth's B1 recurrence clamps to MAX_BASE_FEE. An odd capacity has up to target+1 excess gas.
-    target = capacity // 2
+def worst_b1_base_fee(base, blocks):
+    # Full ordinary blocks use twice the target under the pinned B1 profile.
     for _ in range(blocks):
         if base == MAX_B1_BASE_FEE:
             break
-        delta = base * (capacity - target) // target // 8
-        base = min(MAX_B1_BASE_FEE, base + max(delta, 1))
+        base = min(MAX_B1_BASE_FEE, base + max(base // 8, 1))
     return base
 
 
@@ -315,12 +313,13 @@ def check_fee_horizon(funding, caps):
     assert type(fee['throughBlock']) is int and fee['throughBlock'] == number + blocks, 'invalid ERC20 fee horizon end block'
     base = decimal(fee['referenceBaseFeePerGas'], 1, MAX_B1_BASE_FEE, 'reference base fee')
     capacity = uint(fee['ordinaryGasCapacity'], caps['submittedGas'], 2**64 - 1, 'B1 ordinary gas capacity')
+    assert capacity % 2 == 0, 'B1 ordinary gas capacity must be divisible by the elasticity'
     tip = decimal(fee['minimumTipPerGas'], 1, 2**256 - 1, 'minimum inclusion tip')
     assert int(funding['priorityFeePerGas']) >= tip, 'ERC20 priority fee is below the inclusion tip'
     live_fee = decimal(fee['maximumLiveFeePerGas'], 0, 2**256 - 1, 'highest live signed fee')
     live_gas = uint(fee['maximumLiveGasLimit'], 0, caps['submittedGas'], 'highest live signed gas limit')
     assert bool(live_fee) == bool(live_gas), 'incomplete ERC20 live replacement exposure'
-    minimum_bid = worst_b1_base_fee(base, capacity, blocks) + int(funding['priorityFeePerGas'])
+    minimum_bid = worst_b1_base_fee(base, blocks) + int(funding['priorityFeePerGas'])
     assert int(funding['maximumFeePerGas']) >= max(minimum_bid, live_fee), 'ERC20 fee ceiling cannot cover the full block horizon and replacements'
     return live_gas * live_fee
 
