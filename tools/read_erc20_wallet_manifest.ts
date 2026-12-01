@@ -105,11 +105,14 @@ function readManifest(manifest: Wallet['release']) {
   });
   return {
     fundingQualified: pins.erc20.fundingQualified, gasReserve: pins.gasReserve, userGasLimit: pins.userGasLimit,
+    feeEnvelope: (manifest as { feeEnvelope?: unknown }).feeEnvelope,
+    emitterDigest: (manifest as { emitterDigest?: unknown }).emitterDigest,
     maxEncodedTxBytes: pins.maxEncodedTxBytes, returnReserveSegments: pins.returnReserveSegments,
     semanticProfileSha256: hx(cfg.semanticProfileHash).slice(2),
     deployment: { chainId: cfg.chainId, executionGenesis: hx(cfg.executionGenesis), rootPin: hx(cfg.rootGenesis),
       vault: hx(cfg.vault), token: hx(erc20.token), recovery: hx(deployment.recovery), pins: hx(deployment.pins),
       vaultRuntimeHash: hx(pins.vaultRuntimeCodeHash), recoveryRuntimeHash: hx(deployment.runtimeHash),
+      factory: hx(pins.erc20.factory), factoryRuntimeHash: hx(pins.erc20.factoryRuntimeHash), activationTx: hx(pins.erc20.activationTx),
       gammaSha256: createHash('sha256').update(pins.gamma).digest('hex') },
     signingWindows, backlog, ranges: calibration.ranges, ordinary,
   };

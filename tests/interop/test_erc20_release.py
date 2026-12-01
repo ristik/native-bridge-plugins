@@ -56,6 +56,10 @@ class Erc20ReleaseTests(unittest.TestCase):
             'vaultRuntimeHash': '0x' + log[64:128],
             'recoveryRuntimeHash': '0x' + log[128:192],
             'tokenRuntimeHash': '0x' + 'ab' * 32,
+            'factory': self.fixture['factory'],
+            'factoryRuntimeHash': '0x44c45c4feecc27a4fab03dcefea2c4297166783a2c51e87763ecc0034ae744f0',
+            'activationTx': self.fixture['activation']['transactionHash'],
+            'emitterDigest': '0x' + 'ad' * 32,
             'gammaSha256': hashlib.sha256(self.gamma).hexdigest(),
             'authorityProfileSha256': 'cd' * 32,
         }
@@ -76,8 +80,12 @@ class Erc20ReleaseTests(unittest.TestCase):
             'inclusionAndFunding': {
                 'maxRunCalls': 4, 'maxNonce': 255, 'startingNonce': 0, 'feeWindowMs': 500_000,
                 'progressWindowMs': 180_000, 'ordinaryAttempts': 0, 'ordinaryInclusionMs': 0,
-                'maximumFeePerGas': '2000000', 'priorityFeePerGas': '500000',
-                'freeBalance': '1000000000000000000', 'authorizedBudget': '1000000000000000000',
+                'maximumFeePerGas': str(checker.MAX_B1_BASE_FEE + 500_000), 'priorityFeePerGas': '500000',
+                'freeBalance': str(10**30), 'authorizedBudget': str(10**30),
+                'feeHorizon': {'executionCommit': checker.B1_FEE_EXECUTION, 'referenceBlock': 21, 'throughBlock': 1_600,
+                               'referenceBlockHash': '0x' + 'eb' * 32, 'referenceBaseFeePerGas': '1000000',
+                               'ordinaryGasCapacity': 28_000_000, 'blocks': 1_579, 'minimumTipPerGas': '500000',
+                               'maximumLiveFeePerGas': '0', 'maximumLiveGasLimit': 0},
             },
         }
 
@@ -109,6 +117,8 @@ class Erc20ReleaseTests(unittest.TestCase):
                                'recoveryInitcodeHash': self.fixture['recoveryInitcodeHash'],
                                'activationTx': self.fixture['activation']['transactionHash']}},
             'trust': {'bundle': 'trust-base.bundle.cbor'},
+            'feeEnvelope': {**{name: timing[name] for name in ('feeWindowMs', 'maximumFeePerGas', 'priorityFeePerGas')}, **timing['feeHorizon']},
+            'emitterDigest': deployment['emitterDigest'],
             'recovery': {'salt': self.fixture['generation'], 'address': deployment['recovery'],
                          'runtimeHash': deployment['recoveryRuntimeHash'], 'pins': deployment['pins'], 'ranges': ranges,
                          'backlog': {name: str(value) for name, value in bounds['arrivals'].items()
@@ -125,12 +135,22 @@ class Erc20ReleaseTests(unittest.TestCase):
             manifest = self.make_manifest()
         manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
+        support = {}
+        for section in bounds:
+            path = f'protocol/calibration/input-{section}.json'
+            raw_digest = self.write_bytes(path, json.dumps({'fixture': section}).encode())
+            self.release['evidence'][path] = raw_digest
+            packet = {'section': section, 'deployment': self.release['deployment'], 'semanticProfileSha256': self.digest,
+                      'boundsSha256': checker.canonical_sha256(bounds[section]), 'verifiedInputs': {path: raw_digest}}
+            name = f'protocol/calibration/verified-{section}.json'
+            self.release['evidence'][name] = self.write_bytes(name, json.dumps(packet).encode())
+            support[section] = name
         record = {
             'deployment': self.release['deployment'],
             'semanticProfileSha256': self.digest,
             'qualifiedBoundsSha256': hashlib.sha256(payload).hexdigest(),
             'walletManifestSha256': self.release['evidence'][manifest_path],
-            'supportingEvidence': dict.fromkeys(bounds, sorted(checker.REQUIRED_ERC20_EVIDENCE)[0]),
+            'supportingEvidence': support,
             **overrides,
         }
         path = checker.QUALIFIED_ERC20_EVIDENCE
@@ -138,6 +158,46 @@ class Erc20ReleaseTests(unittest.TestCase):
 
     def test_observational_profile_is_valid(self):
         self.check()
+
+    def test_fee_horizon_requires_the_full_block_span_and_tip(self):
+        self.complete()
+        fee = self.release['qualifiedBounds']['inclusionAndFunding']
+        fee['feeHorizon']['blocks'] = 2
+        fee['feeHorizon']['throughBlock'] = 23
+        with self.assertRaisesRegex(AssertionError, 'fee horizon blocks'):
+            self.check()
+        fee['feeHorizon']['blocks'] = 1_579
+        fee['feeHorizon']['throughBlock'] = 1_600
+        fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 499_999)
+        with self.assertRaisesRegex(AssertionError, 'cannot cover the full block horizon'):
+            self.check()
+        fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 500_000)
+        self.check()
+        self.assertEqual(checker.worst_b1_base_fee(1, 25_000_001, 2), 3)
+        self.assertEqual(checker.worst_b1_base_fee(1_000_000, 28_000_000, 2), 1_265_625)
+
+    def test_replaces_at_highest_live_fee_and_gas_exposure(self):
+        self.complete()
+        fee = self.release['qualifiedBounds']['inclusionAndFunding']
+        fee['feeHorizon'].update(maximumLiveFeePerGas=str(checker.MAX_B1_BASE_FEE + 500_001), maximumLiveGasLimit=24_000_000)
+        with self.assertRaisesRegex(AssertionError, 'cannot cover the full block horizon'):
+            self.check()
+        fee['maximumFeePerGas'] = fee['feeHorizon']['maximumLiveFeePerGas']
+        fee['authorizedBudget'] = str(10**27)
+        with self.assertRaisesRegex(AssertionError, 'insufficient ERC20 funded reserve'):
+            self.check()
+        fee['authorizedBudget'] = str(10**30)
+        self.check()
+
+    def test_support_digest_alone_cannot_relabel_a_section(self):
+        self.complete()
+        self.pin_qualification()
+        path = 'protocol/calibration/verified-calls.json'
+        evidence = json.loads((self.root / path).read_bytes())
+        evidence['section'] = 'arrivals'
+        self.release['evidence'][path] = self.write_bytes(path, json.dumps(evidence).encode())
+        with self.assertRaisesRegex(AssertionError, 'supporting evidence deployment or section mismatch'):
+            self.check()
 
     def test_true_flag_refuses_null_and_empty_bounds(self):
         self.release['fundingQualified'] = True

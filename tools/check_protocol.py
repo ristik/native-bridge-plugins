@@ -114,16 +114,31 @@ def check_erc20_release(digest, profile):
         assert complete, 'qualification evidence requires complete release bounds'
         assert record['deployment'] == release['deployment'], 'qualification evidence deployment mismatch'
         assert record['semanticProfileSha256'] == digest, 'qualification evidence semantic profile mismatch'
-        canonical = json.dumps(bounds, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
-        assert record['qualifiedBoundsSha256'] == hashlib.sha256(canonical).hexdigest(), 'qualification evidence bounds mismatch'
+        assert record['qualifiedBoundsSha256'] == canonical_sha256(bounds), 'qualification evidence bounds mismatch'
         hex_field(record['walletManifestSha256'], 64, 'walletManifestSha256')
         assert evidence.get(QUALIFIED_ERC20_MANIFEST) == record['walletManifestSha256'], 'missing or mismatched qualified ERC20 wallet manifest pin'
         assert manifest['fundingQualified'] is True, 'qualified ERC20 wallet manifest must enable funding'
         support = record['supportingEvidence']
         fields(support, set(bounds), 'qualification supporting evidence')
-        for name in support.values():
+        assert all(isinstance(name, str) for name in support.values()), 'invalid ERC20 qualification evidence path'
+        assert len(set(support.values())) == len(bounds), 'ERC20 qualification sections need distinct evidence'
+        for section, name in support.items():
             assert (isinstance(name, str) and name in evidence
-                    and name not in {QUALIFIED_ERC20_EVIDENCE, QUALIFIED_ERC20_MANIFEST}), 'missing qualification supporting evidence pin'
+                    and name not in REQUIRED_ERC20_EVIDENCE | {QUALIFIED_ERC20_EVIDENCE, QUALIFIED_ERC20_MANIFEST}), (
+                        'missing deployment-specific qualification supporting evidence pin')
+            verified = load(name)
+            fields(verified, {'section', 'deployment', 'semanticProfileSha256', 'boundsSha256', 'verifiedInputs'}, 'supporting evidence')
+            assert verified['section'] == section and verified['deployment'] == release['deployment'], 'supporting evidence deployment or section mismatch'
+            assert verified['semanticProfileSha256'] == digest and verified['boundsSha256'] == canonical_sha256(bounds[section]), 'supporting evidence bounds mismatch'
+            inputs = verified['verifiedInputs']
+            assert isinstance(inputs, dict) and inputs, 'missing verified qualification inputs'
+            for path, digest_value in inputs.items():
+                assert path not in support.values() and path not in REQUIRED_ERC20_EVIDENCE | {QUALIFIED_ERC20_EVIDENCE, QUALIFIED_ERC20_MANIFEST}, 'invalid qualification input'
+                assert evidence.get(path) == digest_value and path in evidence, 'qualification input is not content-pinned'
+
+
+def canonical_sha256(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
 def fields(value, expected, label):
@@ -146,8 +161,9 @@ def hex_field(value, digits, label, prefix=''):
 
 
 def check_erc20_deployment(deployment):
-    addresses = {'vault', 'recovery', 'token'}
-    hashes = {'executionGenesis', 'rootPin', 'pins', 'vaultRuntimeHash', 'recoveryRuntimeHash', 'tokenRuntimeHash'}
+    addresses = {'vault', 'recovery', 'token', 'factory'}
+    hashes = {'executionGenesis', 'rootPin', 'pins', 'vaultRuntimeHash', 'recoveryRuntimeHash', 'tokenRuntimeHash',
+              'factoryRuntimeHash', 'activationTx', 'emitterDigest'}
     fields(deployment, addresses | hashes | {'chainId', 'authorityProfileSha256', 'gammaSha256'}, 'deployment')
     decimal(deployment['chainId'], 1, 2**64 - 1, 'chainId')
     for name in addresses | hashes:
@@ -169,6 +185,11 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
     for name, actual in manifest['deployment'].items():
         assert actual == deployment[name], f'ERC20 wallet manifest {name} mismatch'
     arrivals, funding = bounds['arrivals'], bounds['inclusionAndFunding']
+    assert manifest.get('feeEnvelope') == {
+        **{name: funding[name] for name in ('feeWindowMs', 'maximumFeePerGas', 'priorityFeePerGas')},
+        **funding['feeHorizon'],
+    }, 'ERC20 wallet fee envelope mismatch'
+    assert manifest.get('emitterDigest') == deployment['emitterDigest'], 'ERC20 wallet emitter digest mismatch'
     for name in ('duringProgress', 'peakSeals', 'elapsedMs', 'receiptP99Ms', 'advancePeakSeals',
                  'finalInclusionMs', 'finalPeakSeals', 'qualifiedForMs'):
         assert manifest['backlog'][name] == str(arrivals[name]), f'ERC20 wallet manifest backlog {name} mismatch'
@@ -265,6 +286,45 @@ def check_erc20_calls(calls, caps, chain_id, gas_reserve):
             uint(row['signedBytes'], erc20_envelope_bytes(chain_id, calldata, gas), caps['signedBytes'], f'{entry} signed bytes')
 
 
+MAX_B1_BASE_FEE = 1 << 62
+# The archived, certified ERC20 run spans 1,579 blocks from first signing reference through payout.
+ERC20_MIN_FEE_BLOCKS = 1_579
+B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
+
+
+def worst_b1_base_fee(base, capacity, blocks):
+    # Ureth's B1 recurrence clamps to MAX_BASE_FEE. An odd capacity has up to target+1 excess gas.
+    target = capacity // 2
+    for _ in range(blocks):
+        if base == MAX_B1_BASE_FEE:
+            break
+        delta = base * (capacity - target) // target // 8
+        base = min(MAX_B1_BASE_FEE, base + max(delta, 1))
+    return base
+
+
+def check_fee_horizon(funding, caps):
+    fee = funding['feeHorizon']
+    fields(fee, {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
+                 'ordinaryGasCapacity', 'blocks', 'throughBlock', 'minimumTipPerGas',
+                 'maximumLiveFeePerGas', 'maximumLiveGasLimit'}, 'fee horizon')
+    assert fee['executionCommit'] == B1_FEE_EXECUTION, 'unsupported ERC20 B1 fee execution pin'
+    number = uint(fee['referenceBlock'], 0, 2**64 - 1, 'fee reference block')
+    hex_field(fee['referenceBlockHash'], 64, 'fee reference block hash', '0x')
+    blocks = uint(fee['blocks'], ERC20_MIN_FEE_BLOCKS, 2**64 - 1 - number, 'fee horizon blocks')
+    assert type(fee['throughBlock']) is int and fee['throughBlock'] == number + blocks, 'invalid ERC20 fee horizon end block'
+    base = decimal(fee['referenceBaseFeePerGas'], 1, MAX_B1_BASE_FEE, 'reference base fee')
+    capacity = uint(fee['ordinaryGasCapacity'], caps['submittedGas'], 2**64 - 1, 'B1 ordinary gas capacity')
+    tip = decimal(fee['minimumTipPerGas'], 1, 2**256 - 1, 'minimum inclusion tip')
+    assert int(funding['priorityFeePerGas']) >= tip, 'ERC20 priority fee is below the inclusion tip'
+    live_fee = decimal(fee['maximumLiveFeePerGas'], 0, 2**256 - 1, 'highest live signed fee')
+    live_gas = uint(fee['maximumLiveGasLimit'], 0, caps['submittedGas'], 'highest live signed gas limit')
+    assert bool(live_fee) == bool(live_gas), 'incomplete ERC20 live replacement exposure'
+    minimum_bid = worst_b1_base_fee(base, capacity, blocks) + int(funding['priorityFeePerGas'])
+    assert int(funding['maximumFeePerGas']) >= max(minimum_bid, live_fee), 'ERC20 fee ceiling cannot cover the full block horizon and replacements'
+    return live_gas * live_fee
+
+
 def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
     calls, arrivals, funding = (bounds[k] for k in ('calls', 'arrivals', 'inclusionAndFunding'))
     if calls is not None:
@@ -278,11 +338,12 @@ def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
             uint(arrivals[name], int(name.endswith('Ms')), maximum, name)
         assert arrivals['finalPeakSeals'] <= 1, 'ERC20 final arrival bound exceeds one seal'
         assert arrivals['advanceWindowMs'] >= arrivals['receiptP99Ms'], 'ERC20 advance window is below p99'
+    live_exposure = 0
     if funding is not None:
         names = {'maxRunCalls', 'maxNonce', 'startingNonce', 'feeWindowMs', 'progressWindowMs',
                  'ordinaryAttempts', 'ordinaryInclusionMs'}
         money = {'maximumFeePerGas', 'priorityFeePerGas', 'freeBalance', 'authorizedBudget'}
-        fields(funding, names | money, 'inclusion and funding')
+        fields(funding, names | money | {'feeHorizon'}, 'inclusion and funding')
         for name in names:
             uint(funding[name], int(name in {'maxRunCalls', 'feeWindowMs', 'progressWindowMs'}), maximum, name)
         for name in money:
@@ -291,6 +352,7 @@ def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
         assert funding['startingNonce'] <= funding['maxNonce'], 'invalid ERC20 nonce window'
         assert funding['ordinaryAttempts'] * funding['ordinaryInclusionMs'] <= funding['progressWindowMs'], 'ERC20 ordinary attempts exceed progress window'
         assert (funding['ordinaryAttempts'] == 0) == (funding['ordinaryInclusionMs'] == 0), 'invalid ERC20 ordinary inclusion window'
+        live_exposure = check_fee_horizon(funding, caps)
     if calls is None or arrivals is None or funding is None:
         return
     q = calls['advanceBatch']
@@ -304,11 +366,13 @@ def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
     envelopes = calls['envelopes']
     attempts = funding['ordinaryAttempts']
     assert bool(envelopes['ordinary']) == bool(attempts), 'inconsistent ERC20 ordinary policy'
-    gas = lambda entry: max(row['submittedGas'] for row in envelopes[entry])
-    run_gas = max(gas('start'), gas('resume'))
-    recovery = gas('start') + (funding['maxRunCalls'] - 1) * run_gas + advance_count * gas('advanceGaps') + gas('redeemRecovered')
-    ordinary = gas('ordinary') if attempts else 0
-    required_budget = (max(recovery, ordinary) + attempts * ordinary) * int(funding['maximumFeePerGas'])
+    def exposure(entry):
+        return max(live_exposure, max(row['submittedGas'] for row in envelopes[entry]) * int(funding['maximumFeePerGas']))
+
+    start, resume = exposure('start'), exposure('resume')
+    recovery = start + (funding['maxRunCalls'] - 1) * max(start, resume) + advance_count * exposure('advanceGaps') + exposure('redeemRecovered')
+    ordinary = exposure('ordinary') if attempts else 0
+    required_budget = max(recovery, ordinary) + attempts * ordinary
     assert required_budget <= min(int(funding['freeBalance']), int(funding['authorizedBudget'])), 'insufficient ERC20 funded reserve'
     required_nonces = funding['maxRunCalls'] + advance_count + 1 + attempts
     assert funding['startingNonce'] + required_nonces - 1 <= funding['maxNonce'], 'insufficient ERC20 nonce reserve'
