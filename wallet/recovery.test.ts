@@ -245,7 +245,7 @@ test({
     });
     const sign = t.mock.method(relay.signer, 'signTransaction');
     const initialSend = t.mock.method(relay.bridge.evm, 'sendRaw');
-    const liveHead = await relay.bridge.evm.saneHead();
+    let liveHead = await relay.bridge.evm.saneHead();
     const termsAt = (throughBlock: bigint) => ({ ...original, renewal: {
       returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n, throughBlock,
       firstTip: 1n, maxReplacementsPerNonce: 0,
@@ -255,6 +255,16 @@ test({
         /remaining time or blocks/);
     }
     assert.equal(sign.mock.callCount(), 0);
+    assert.equal(initialSend.mock.callCount(), 0);
+    const expiring = termsAt(liveHead + 1n);
+    const payout = ordinaryPayout(relay, restored, expiring);
+    await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, { ...payout, admit: async (...args) => {
+      await payout.admit!(...args);
+      await chain.mine([]);
+    } }), /remaining time or blocks/);
+    liveHead = await relay.bridge.evm.saneHead();
+    assert.equal(liveHead, expiring.renewal.throughBlock);
+    assert.equal(sign.mock.callCount(), 0, 'admission completed after the last inclusion block was occupied');
     assert.equal(initialSend.mock.callCount(), 0);
     await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, termsAt(liveHead + 1n))),
       /interrupted after indexing/);
@@ -280,10 +290,16 @@ test({
     assert.equal((await resume(beforeDeadline)).state, 'pending');
     assert.equal(send.mock.callCount(), 1);
     assert.equal(hx(send.mock.calls[0].arguments[0]), staged.send.raw);
-    await chain.mine([]);
-    assert.equal(await restarted.bridge.evm.saneHead(), beforeDeadline.renewal.throughBlock);
+    const nonce = restarted.bridge.evm.nonce.bind(restarted.bridge.evm);
+    const advanceOnNonce = t.mock.method(restarted.bridge.evm, 'nonce', async (...args: Parameters<EvmReader['nonce']>) => {
+      const current = await nonce(...args);
+      if (args[1] === 'pending') await chain.mine([]);
+      return current;
+    });
     await assert.rejects(resume(beforeDeadline), /remaining time or blocks/);
-    assert.equal(send.mock.callCount(), 1, 'the same authorization expires once its final block is occupied');
+    advanceOnNonce.mock.restore();
+    assert.equal(await restarted.bridge.evm.saneHead(), beforeDeadline.renewal.throughBlock);
+    assert.equal(send.mock.callCount(), 1, 'the head advanced while reconciling the payer nonce');
     assert.equal((await resume(termsAt(liveHead + 2n))).state, 'pending');
     assert.equal(hx(send.mock.calls[1].arguments[0]), staged.send.raw);
     assert.equal((await restarted.bridge.reconcile(unhex(restored.returnId))).state, 'paid');
@@ -345,14 +361,47 @@ test({
     const nonce = relay.bridge.evm.nonce.bind(relay.bridge.evm);
     const pending = relay.bridge.evm.pendingCalls.bind(relay.bridge.evm);
     let pooled = true;
-    t.mock.method(relay.bridge.evm, 'nonce', async (...[payer, at]: Parameters<EvmReader['nonce']>) =>
-      pooled && at === 'pending' && eq(payer, relay.signer.address) ? originalTx.request.nonce + 1n : nonce(payer, at));
+    let advanceBeforeSigning = false;
+    let advanceBeforeBroadcast = false;
+    let importChecked = false;
+    t.mock.method(relay.bridge.evm, 'nonce', async (...[payer, at]: Parameters<EvmReader['nonce']>) => {
+      const samePayer = eq(payer, relay.signer.address);
+      const current = pooled && at === 'pending' && samePayer ? originalTx.request.nonce + 1n : await nonce(payer, at);
+      if (samePayer && ((advanceBeforeSigning && at === undefined) || (advanceBeforeBroadcast && importChecked && at === 'latest'))) {
+        advanceBeforeSigning = advanceBeforeBroadcast = false;
+        await chain.mine([]);
+      }
+      return current;
+    });
     const poolReads = t.mock.method(relay.bridge.evm, 'pendingCalls', async (to: Uint8Array) =>
       pooled && eq(to, originalTx.request.to) ? [{ hash: originalTx.hash, calldata: originalTx.request.data }] : pending(to));
-    terms = { ...terms, renewal: { returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
-      throughBlock: (await relay.bridge.evm.saneHead()) + 100n, firstTip: 1n, maxReplacementsPerNonce: 1 } };
+    const renewFor = async (blocks: bigint) => ({ ...original, renewal: {
+      returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
+      throughBlock: (await relay.bridge.evm.saneHead()) + blocks, firstTip: 1n, maxReplacementsPerNonce: 1,
+    } });
     const reads = t.mock.method(relay.bridge.evm, 'receipt');
     const sign = t.mock.method(relay.signer, 'signTransaction');
+    const signingTerms = await renewFor(1n);
+    advanceBeforeSigning = true;
+    await assert.rejects(recoverStep(relay, restored, signingTerms), /remaining time or blocks/);
+    assert.equal(await relay.bridge.evm.saneHead(), signingTerms.renewal.throughBlock);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(offer.mock.callCount(), 1);
+
+    const broadcastingTerms = await renewFor(1n);
+    const checkImport = relay.bridge.evm.checkReturnImport.bind(relay.bridge.evm);
+    const checked = t.mock.method(relay.bridge.evm, 'checkReturnImport', async (...args: Parameters<EvmReader['checkReturnImport']>) => {
+      await checkImport(...args);
+      importChecked = true;
+    });
+    advanceBeforeBroadcast = true;
+    await assert.rejects(recoverStep(relay, restored, broadcastingTerms), /remaining time or blocks/);
+    checked.mock.restore();
+    assert.equal(await relay.bridge.evm.saneHead(), broadcastingTerms.renewal.throughBlock);
+    assert.equal(sign.mock.callCount(), 1, 'the rebid was signed while the window was open');
+    assert.equal(offer.mock.callCount(), 1, 'the final nonce read expired the rebid before broadcast');
+
+    terms = await renewFor(100n);
     offer.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted replacement'); });
     const rebid = await recoverStep(relay, restored, terms);
     assert.equal(rebid.state, 'pending');

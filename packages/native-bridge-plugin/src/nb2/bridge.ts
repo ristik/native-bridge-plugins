@@ -1650,15 +1650,8 @@ export class NativeBridgeV2 {
       fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
     }
     const block = await this.retryingTrust((trust) => this.evm.certifiedExecutionHead(this.cfg, trust));
-    const now = this.now();
-    this.requireFreshB1Observation(block.header.timestamp, now, peak.observationAgeMs);
-    if (!renewal && !started) {
-      const state = await this.evm.vaultHeadAt(this.cfg, block, this.opts.pins.vaultRuntimeCodeHash);
-      if (BigInt(now) > undec(admission.admittedAtMs) + BigInt(admission.holderWindowMs) ||
-          state.segment > undec(record.recovery!.observed) + 64n) {
-        fail('CapacityPreflight', 'the original holder window expired; renewed payer authorization is required');
-      }
-    }
+    const firstUse = !renewal && !started;
+    const state = firstUse ? await this.evm.vaultHeadAt(this.cfg, block, this.opts.pins.vaultRuntimeCodeHash) : undefined;
     const window = admission.feeWindow;
     const releaseExpiry = undec(admission.admittedAtMs) + BigInt(fee.maxTimeMs);
     const releaseThrough = undec(admission.block) + BigInt(fee.maxBlocks);
@@ -1671,9 +1664,15 @@ export class NativeBridgeV2 {
     const liveHead = await this.evm.saneHead();
     // The certified parent has an execution child already occupying the next block.
     const head = liveHead > block.header.number ? liveHead : block.header.number + 1n;
+    const now = this.now();
+    this.requireFreshB1Observation(block.header.timestamp, now, peak.observationAgeMs);
+    if (state && (BigInt(now) > undec(admission.admittedAtMs) + BigInt(admission.holderWindowMs) ||
+        state.segment > undec(record.recovery!.observed) + 64n)) {
+      fail('CapacityPreflight', 'the original holder window expired; renewed payer authorization is required');
+    }
     if ((remaining && (remaining.calls > blocks || blocks > BigInt(fee.maxBlocks) ||
         remaining.calls > BigInt(fee.maxCalls) || time > BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)))) ||
-        BigInt(this.now()) + time >= expiresMs || head + blocks > throughBlock) {
+        BigInt(now) + time >= expiresMs || head + blocks > throughBlock) {
       fail('CapacityPreflight', 'B1 payer authorization does not cover the remaining time or blocks');
     }
   }
@@ -2236,7 +2235,6 @@ export class NativeBridgeV2 {
               fail('CapacityPreflight', 'ordinary attempt exceeds the qualified reserve');
             }
           }
-          if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
           if (renewal) {
             this.checkOrdinaryRenewalBudget(fresh, signer.address, request, 0, renewal, renewedLimits);
             await this.checkB1RenewalNonces(signer.address, expired?.nonce, known);
@@ -2255,6 +2253,7 @@ export class NativeBridgeV2 {
           } else {
             await options.admit?.(structuredClone(request), structuredClone(fresh.sends));
           }
+          if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
         }, expired && {
           nonce: expired.nonce, pooled, candidates: fresh.sends.filter((send) => undec(send.nonce) === expired!.nonce)
             .map((send) => decodeSignedTx(unhex(send.raw)).request),
@@ -2281,7 +2280,6 @@ export class NativeBridgeV2 {
       // the burn rebuildable, including its history and route, on any refusal.
       // the finalized-head simulation of the signed transaction; a bridge-receipt refusal is recorded there, a pass clears an old one
       await this.checkOrdinaryImport(fresh, tx.raw);
-      if (qualified) await this.checkB1PayoutWindow(fresh, true, renewal);
       await this.clearReceiptLimit(fresh);
       if (expired && await this.evm.nonce(signer.address, 'latest') !== tx.request.nonce) {
         return { state: 'pending', txHash: unhex(fresh.sends.at(qualified ? -2 : -1)!.hash) };
@@ -2295,6 +2293,7 @@ export class NativeBridgeV2 {
       }
       expired = undefined;
       if (this.cfg.erc20) await this.journal.preparePayerBroadcast(fresh, this.cfg.chainId, tx.raw);
+      if (qualified) await this.checkB1PayoutWindow(fresh, true, renewal);
       const r = await this.broadcastAndWait(tx);
       if (r === null) return { state: 'pending', txHash: tx.hash };
       const outcome = await this.reconcileRecord(fresh, archives, { readOnly: true, pending });
@@ -2737,6 +2736,7 @@ export class NativeBridgeV2 {
           }
         }
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
+        if (rec.recovery?.admission) await this.checkB1PayoutWindow(rec, true, renewal);
         try { await this.evm.sendRaw(raw); }
         catch (error) {
           if (error instanceof RpcError && error.rateLimited) return { state: 'pending', txHash };

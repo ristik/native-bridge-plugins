@@ -1192,8 +1192,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
       await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
-      await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
-      await offerRecoveryBytes(w, rec, lower.raw);
+      await offerRecoveryBytes(w, rec, lower.raw, policy?.renewal);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
@@ -1202,9 +1201,10 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
     : first;
 }
 
-async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array): Promise<void> {
+async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, renewal?: B1PayerRenewal): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
   await w.bridge.journal.indexDurableSend(raw);
+  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1235,7 +1235,6 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, attempts.map((tx) => tx.request));
   const request = { ...saved, ...bid(await evm.fees()) };
   const check = async (other?: PayerCommitments) => {
-    await w.bridge.checkB1PayoutWindow(rec, true, renewal);
     if (renewal) await w.bridge.checkB1RenewalNonces(from, nonce, attempts.map((tx) => ({ to: tx.request.to, hash: tx.hash })));
     if (await evm.nonce(from, 'latest') !== nonce) throw new Nb2Error('CapacityPreflight', 'lower recovery nonce changed before signing');
     const reserved = await reservedFees(w, rec, from, undefined, nonce, policy);
@@ -1253,6 +1252,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
     nonce, remainingCalls: 1n, renewedB1: !!renewal, maxNonce: limits.maxNonce, beforeSigning: check,
   });
   else await check();
+  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
@@ -1262,8 +1262,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   await finishStagedRecovery(w, rec);
   await recordReceiptRefusal(w, rec, journal, from, request,
     () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true);
-  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
-  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw);
+  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, renewal);
   return tx.hash;
 }
 
@@ -1479,10 +1478,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     // the packet's exact type, gas and fees against the bridge-receipt limit (bft-core#1355), before the ERC20 signing-nonce
     // reservation and before signing; a refusal is kept in the recovery journal beside its checkpoints
     await recoveryReceiptPreflight(w, rec, journal, w.signer.address, request);
-    if (!w.bridge.cfg.erc20 && admitted) {
-      await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
-      if (renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
-    }
+    if (!w.bridge.cfg.erc20 && renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
     if (w.bridge.cfg.erc20) {
       const admittedMaxNonce = uint(current.recovery?.envelope?.maxNonce ?? String(policy.maxNonce));
       const maxNonce = qualifiedPolicy.maxNonce < admittedMaxNonce || renewal ? qualifiedPolicy.maxNonce : admittedMaxNonce;
@@ -1501,7 +1497,6 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
           const suffix = checkpointNonce !== undefined ? { calls: 1n, fee: request.gas * live.maxFeePerGas } :
             journal.complete && !admitted ? { calls: remainingCalls, fee: uint(rec.recovery!.totalFee) }
             : fullSchedule || admitted ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, live, renewal) : { calls: 1n, fee: quote.fee };
-          if (admitted) await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
           if (renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
           const continuation = maxFee(suffix.fee, quote.fee);
           const ordinary = uint(current.recovery?.ordinary?.gas ?? '0') * live.maxFeePerGas;
@@ -1524,6 +1519,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
+    if (admitted) await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
@@ -1730,10 +1726,10 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
-      if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
     }
     await w.bridge.journal.indexDurableSend(raw);
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
+    if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
