@@ -220,10 +220,10 @@ test('cold admission prices the terminal bound, reserve, signed envelope and ref
   assert.equal((await call({ feeBudget: plan.totalFee })).totalFee, plan.totalFee);
   await assert.rejects(call({ feeBudget: plan.totalFee - 1n }), { rule: 'CapacityPreflight' });
   await assert.rejects(call({}, { signedStart: 1n }), { rule: 'CapacityPreflight' });
-  await assert.rejects(call({}, { peakSeals: 35n }), { rule: 'CapacityPreflight' });
+  assert.equal((await call({}, { peakSeals: 35n })).totalFee, plan.totalFee);
   const max64 = { ...calibration, ranges: calibrationRanges(64) };
-  const growing = { ...backlog, observed: 1024n, duringProgress: 0n, peakSeals: 32n, advancePeakSeals: 32n };
-  const growingQuote = (changes = growing, budget = limits.feeBudget, model = max64) =>
+  const growing = { ...backlog, observed: 1024n, duringProgress: 0n, peakSeals: 48n, advancePeakSeals: 32n };
+  const growingQuote = (changes: RecoveryBacklog = growing, budget = limits.feeBudget, model = max64) =>
     preflightRecovery(gamma, held, trust, PRODUCTION_PARAMS, deployment, model, { ...limits, feeBudget: budget }, changes);
   const extended = await growingQuote();
   assert.equal(extended.advance.calls, 34n);

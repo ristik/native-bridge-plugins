@@ -153,6 +153,24 @@ pub fn make_uc(
     block_hash: &[u8],
     timestamp: u64,
 ) -> Vec<u8> {
+    make_uc_with_technical_record(
+        root,
+        partition,
+        state_hash,
+        block_hash,
+        timestamp,
+        b"technical record",
+    )
+}
+
+pub fn make_uc_with_technical_record(
+    root: &Root,
+    partition: u32,
+    state_hash: &[u8],
+    block_hash: &[u8],
+    timestamp: u64,
+    technical_record: &[u8],
+) -> Vec<u8> {
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     let ir = InputRecord {
         round_number: round,
@@ -167,7 +185,7 @@ pub fn make_uc(
     };
     let mut uc = UnicityCertificate {
         input_record: ir,
-        technical_record_hash: Some(sha(b"technical record").to_vec()),
+        technical_record_hash: Some(sha(technical_record).to_vec()),
         shard_configuration_hash: sha(format!("shard configuration {partition}").as_bytes())
             .to_vec(),
         shard_tree_certificate: ShardTreeCertificate {

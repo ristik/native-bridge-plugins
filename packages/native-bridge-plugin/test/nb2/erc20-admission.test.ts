@@ -41,7 +41,7 @@ test('ERC20 builds a whole schedule with capped Resume cuts and refuses an indiv
 
 test('ERC20 uses net progress and reserves the larger route plus bounded attempts at the fee ceiling', () => {
   const backlog: RecoveryBacklog = { signedStart: 10n, observed: 7n, duringProgress: 1n, peakSeals: 1n, elapsedMs: 1000n,
-    receiptP99Ms: 1_000n, advancePeakSeals: 2n, finalInclusionMs: 25n, finalPeakSeals: 1n, qualifiedForMs: 20_025n };
+    receiptP99Ms: 1_000n, advancePeakSeals: 2n, finalInclusionMs: 25n, finalPeakSeals: 1n, qualifiedForMs: 30_025n };
   const bounds = { progressWindowMs: 10_000n, maxRunCalls: 2, advanceWindowMs: 2_000n, feeWindowMs: 30_025n,
     ordinary: { gas: 1_500_000n, calldataBytes: 120_004, attemptsBeforeFallback: 2n, inclusionMs: 2_000n } };
   const calls = recoveryCatchUpCalls(9, backlog);
@@ -61,9 +61,34 @@ test('ERC20 uses net progress and reserves the larger route plus bounded attempt
   assert.throws(() => reserve(limits, { ...bounds, ordinary: { ...bounds.ordinary, attemptsBeforeFallback: 0n } }), /ordinary retry window/);
   assert.throws(() => reserve(limits, { ...bounds, ordinary: { ...bounds.ordinary, gas: 24_000_001n } }), /ordinary call is outside/);
   assert.throws(() => recoveryCatchUpCalls(2, backlog), /catch-up rate/);
-  assert.throws(() => recoveryCatchUpCalls(9, { ...backlog, peakSeals: 5n }), /catch-up rate/);
+  assert.equal(recoveryCatchUpCalls(9, { ...backlog, peakSeals: 5n }), calls);
   assert.throws(() => recoveryCatchUpCalls(9, { ...backlog, finalPeakSeals: 2n }), /final inclusion window/);
   assert.throws(() => recoveryCatchUpCalls(9, { ...backlog, qualifiedForMs: 10_024n }), /catch-up horizon/);
+});
+
+test('the shared funded holder window admits 1.5× and restores only the unpaid suffix', () => {
+  const v = JSON.parse(readFileSync(new URL('../../../../tests/erc20-admission/funded-window.json', import.meta.url), 'utf8'));
+  const backlog = { signedStart: BigInt(v.signedStart), observed: BigInt(v.observed), duringProgress: BigInt(v.duringProgress),
+    peakSeals: BigInt(v.peakSeals), elapsedMs: BigInt(v.elapsedMs), receiptP99Ms: BigInt(v.advanceMs), advancePeakSeals: BigInt(v.b),
+    finalInclusionMs: BigInt(v.finalMs), finalPeakSeals: 1n, qualifiedForMs: BigInt(v.serviceMs),
+    holderWindowMs: BigInt(v.holderWindowMs), holderWindowSeals: BigInt(v.holderWindowSeals), progressWindowMs: BigInt(v.progressWindowMs) };
+  assert.equal(v.q * v.elapsedMs / (v.peakSeals * v.advanceMs), 1.5);
+  const calls = recoveryCatchUpCalls(v.q, backlog);
+  const fee = (n: bigint) => BigInt(v.runFee) + n * BigInt(v.advanceFee) + BigInt(v.settleFee);
+  assert.equal(calls, BigInt(v.initialAdvances));
+  const bounds = { feeWindowMs: BigInt(v.serviceMs), progressWindowMs: BigInt(v.progressWindowMs), maxRunCalls: 1, advanceWindowMs: BigInt(v.advanceMs) };
+  const funded = { ...limits, balance: BigInt(v.initialFee), feeBudget: BigInt(v.initialFee) };
+  const reserve = (payer = funded, windows = bounds) => erc20SigningReserve(fee(calls), 1, calls, backlog, payer, windows);
+  assert.equal(reserve().totalFee, BigInt(v.initialFee));
+  assert.throws(() => recoveryCatchUpCalls(v.b, backlog), /catch-up rate/);
+  assert.throws(() => recoveryCatchUpCalls(v.q, { ...backlog, qualifiedForMs: backlog.qualifiedForMs - 1n }), /catch-up horizon/);
+  assert.throws(() => reserve(funded, { ...bounds, feeWindowMs: bounds.feeWindowMs - 1n }), /signing horizon/);
+  assert.throws(() => reserve({ ...funded, balance: funded.balance - 1n }), /free payer balance/);
+  const resumed = recoveryCatchUpCalls(v.q, backlog, {
+    covered: BigInt(v.restored.covered), observed: BigInt(v.restored.observed), progressEnd: BigInt(v.restored.progressEnd),
+  });
+  assert.equal(resumed, BigInt(v.restored.advances));
+  assert.equal(fee(resumed), BigInt(v.remainingFee));
 });
 
 test('shared ERC20 payer ceilings select the same envelope and route as Rust', () => {

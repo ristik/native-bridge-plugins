@@ -1,0 +1,251 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { toHex } from '../../src/bytes.js';
+import {
+  arrivals, b1CalibrationDigest, B1_RECEIPT_BYTES, checkB1Lineage, forwardReserve, HOLDER_COMMITMENT_SPECIFICATION, maxBaseFeeThrough, wholePathPrice,
+  type AdmissionBinding, type FeeEnvelope, type PeakWindowEnvelope,
+} from '../../src/nb2/admission.js';
+import { addressWord } from '../../src/nb2/abi.js';
+import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
+import { ascii } from '../../src/nb2/cbor.js';
+import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
+import { Journal, MemoryJournalStore } from '../../src/nb2/journal.js';
+import { signTx } from '../../src/nb2/evm.js';
+import { HE } from '../../src/nb2/crypto.js';
+import { recoveryGeneration } from '../../src/nb2/recovery.js';
+import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
+import { decodeToken } from '../../src/nb2/token.js';
+import { localOwner } from '../../src/nb2/tokenops.js';
+import { FakeAggregator, FakeChain, evmAccount, key, makeConfig, makeRoot } from './world.js';
+import { worldOf } from './snapshot.js';
+
+const hex = (b: Uint8Array) => '0x' + toHex(b);
+const digest = hex(new Uint8Array(32).fill(7));
+const fee: NonNullable<FeeEnvelope['bounds']> = {
+  evidenceSha256: digest, baseFeeRule: 'd2-protocol-maximum',
+  baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
+  maxCalls: 200, maxBlocks: 200, maxTimeMs: 2000, maxBlocksInWindow: { burst: 0, periodMs: 1, perPeriod: 1 },
+  ordinaryAttempts: 0, assetClass: 'native-eoa',
+};
+const peak: NonNullable<PeakWindowEnvelope['bounds']> = {
+  evidenceSha256: digest, holderWindowMs: 10, observationAgeMs: 2000, serviceHorizonMs: 2000, arrivals: { burst: 0, periodMs: 100, perPeriod: 1 },
+  restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: 0, runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: 3,
+};
+const bounds = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, chainId: 3n, maxNonce: 1000n,
+  maxFeePerGas: 1_000_000_001n, maxPriorityFeePerGas: 1n, maxTransactionFee: 10n ** 18n, balance: 10n ** 24n, feeBudget: 10n ** 24n };
+const refusal = { rule: 'CapacityPreflight' };
+
+function row(entry: RecoveryCalibrationRange['max']['entry'], operations: number, gaps: number): RecoveryCalibrationRange {
+  return { minReceiptBytes: 0, max: { entry, operations, gaps, receiptBytes: B1_RECEIPT_BYTES, calldataBytes: 393_216,
+    pages: 32, openingBytes: 393_216 }, execution: 1_000_000n, maxGas: 24_000_000n, maxSignedBytes: 524_288 };
+}
+const rows = [row('run', 1, 0), row('run', 2, 0), ...[1, 2, 3].map((n) => row('advanceGaps', 0, n)), ...[0, 1, 2].map((n) => row('redeemRecovered', 0, n))];
+
+async function minted() {
+  const root = await makeRoot();
+  const cfg = makeConfig(root, 64n, 16n);
+  const genesis = await FakeChain.create(root, cfg, PRODUCTION_PARAMS);
+  cfg.executionGenesis = genesis.blocks[0].hash;
+  Object.assign(cfg, configIdentities(cfg));
+  const chain = await FakeChain.create(root, cfg, PRODUCTION_PARAMS);
+  const agg = new FakeAggregator(root);
+  const world = worldOf(root, chain, agg);
+  const payer = evmAccount(chain, 'B1 payer');
+  const owner = localOwner(key('B1 owner'));
+  const opts = world.options('B1');
+  opts.pins = { ...opts.pins, build: 'production' };
+  const bridge = await NativeBridgeV2.open(opts);
+  const deposit = await bridge.planDeposit(1n, owner.publicKey);
+  await bridge.submitDeposit(deposit, payer);
+  await bridge.collectDepositProof(deposit.intent);
+  const token = await bridge.mint(deposit.intent);
+  return { chain, cfg, opts, owner, token, payer, agg, deposit: (await bridge.journal.deposit(deposit.intent))! };
+}
+
+test('B1 exact horizons, forward net progress and whole-path fee boundaries', () => {
+  assert.equal(arrivals({ burst: 63, periodMs: 10, perPeriod: 1 }, 10n), 64n);
+  assert.equal(arrivals({ burst: 63, periodMs: 10, perPeriod: 1 }, 11n), 65n);
+  const a = MAX_SEGMENT - 100n;
+  const p = { ...peak, holderWindowMs: 64, arrivals: { burst: 0, periodMs: 1, perPeriod: 1 } };
+  // 64 new seals, two during progress and 33 while advancing at net two, then one during inclusion.
+  const reserve = forwardReserve(a, a, 1, fee, p);
+  assert.equal(reserve.advances, 33n);
+  assert.equal(reserve.durationMs, 100n);
+  assert.equal(reserve.calls, 35n);
+  assert.doesNotThrow(() => forwardReserve(a, a, 1, { ...fee, maxTimeMs: 100, maxCalls: 35, maxBlocks: 100 }, { ...p, serviceHorizonMs: 100 }));
+  for (const f of [{ ...fee, maxTimeMs: 99 }, { ...fee, maxCalls: 34 }, { ...fee, maxBlocks: 99 }]) {
+    assert.throws(() => forwardReserve(a, a, 1, f, p), refusal);
+  }
+  for (const b of [{ ...p, holderWindowMs: 65 }, { ...p, advanceMs: 3 }, { ...p, finalMs: 2 }, { ...p, serviceHorizonMs: 99 }]) {
+    assert.throws(() => forwardReserve(a, a, 1, fee, b), refusal);
+  }
+  assert.throws(() => forwardReserve(MAX_SEGMENT - 98n, MAX_SEGMENT - 98n, 1, fee, p), refusal);
+  assert.throws(() => forwardReserve(0n, 0n, 33, fee, p), refusal);
+  // At least one wei on a full block and saturation at the exact protocol cap.
+  assert.equal(maxBaseFeeThrough(7n, 1n, 8, 2), 9n);
+  assert.equal(maxBaseFeeThrough((1n << 62n) - 1n, 1n, 8, 2), 1n << 62n);
+  const quote = { shape: row('run', 1, 0).max, gas: 1n, signedBytes: 1, fee: 10n };
+  const payable = { ...reserve, calls: reserve.calls + 2n };
+  const total = 10n * (reserve.advances + 2n) + 60n;
+  const funds = { ...bounds, feeBudget: total, balance: total, maxNonce: payable.calls - 1n };
+  const price = (l: RecoveryLimits) => wholePathPrice([quote], quote, quote, 30n, payable, { ...fee, ordinaryAttempts: 2 }, l, 0n);
+  assert.equal(price(funds), total);
+  for (const bad of [{ ...funds, balance: total - 1n }, { ...funds, feeBudget: total - 1n }, { ...funds, maxNonce: funds.maxNonce - 1n }]) {
+    assert.throws(() => price(bad), refusal);
+  }
+});
+
+test('B1 class limits, complete cut selection and every Advance and settlement suffix', async () => {
+  const { token } = await minted();
+  const held = decodeToken(token);
+  const transfer = { recipient: held.mint.recipient, mask: new Uint8Array(32), data: null, deadline: null };
+  const withCounts = (transfers: number, splits: number) => ({ ...held, transfers: Array.from({ length: transfers }, () => transfer),
+    ancestors: Array.from({ length: splits }, () => ({ ...held, transfers: [transfer] })) });
+  assert.equal(checkB1Lineage(withCounts(600, 1), false), 604);
+  assert.equal(checkB1Lineage(withCounts(0, 20), false), 42);
+  assert.equal(checkB1Lineage(withCounts(30, 0), true), 32);
+  for (const [t, d, erc20] of [[601, 0, false], [0, 21, false], [599, 2, false], [31, 0, true]] as const) {
+    assert.throws(() => checkB1Lineage(withCounts(t, d), erc20), refusal);
+  }
+  const calibration = { pins: new Uint8Array(32), runtimeHash: new Uint8Array(32), ranges: rows };
+  const quote = (erc20: boolean, ranges = rows, maxCalls = 32) => quoteB1Recovery(token, held, 64n, 3, { ...calibration, ranges }, bounds, erc20, maxCalls);
+  assert.deepEqual(quote(false).run.map((q) => q.shape.operations), [2]);
+  assert.deepEqual(quote(true).run.map((q) => q.shape.operations), [1, 1]);
+  assert.throws(() => quote(true, rows, 1), refusal);
+  for (const entry of rows.filter((x) => x.max.entry !== 'run' || x.max.operations === 1)) {
+    assert.throws(() => quote(true, rows.filter((x) => x !== entry)), refusal);
+  }
+  const maxShape = { ...row('redeemRecovered', 0, 2).max, calldataBytes: 393_216 };
+  const priced = quoteRecovery(maxShape, calibration, bounds)!;
+  assert.equal(priced.gas, 6_312_456n + 1_200_000n + 500_000n);
+  assert.ok(quoteRecovery(maxShape, calibration, { ...bounds, gas: priced.gas, signedBytes: priced.signedBytes }));
+  assert.equal(quoteRecovery(maxShape, calibration, { ...bounds, signedBytes: priced.signedBytes - 1 }), null);
+  assert.equal(quoteRecovery(maxShape, calibration, { ...bounds, gas: priced.gas - 1n }), null);
+  assert.equal(quoteRecovery({ ...maxShape, calldataBytes: 393_217 }, calibration, bounds), null);
+  assert.equal(quoteRecovery({ ...maxShape, receiptBytes: B1_RECEIPT_BYTES + 1 }, calibration, bounds), null);
+  assert.equal(quoteRecovery({ ...maxShape, pages: 33 }, calibration, bounds), null);
+  const atGasCap = { ...row('redeemRecovered', 0, 2), execution: 14_322_953n };
+  assert.equal(quoteRecovery(maxShape, { ...calibration, ranges: [atGasCap] }, bounds)?.gas, 24_000_000n);
+  assert.equal(quoteRecovery(maxShape, { ...calibration, ranges: [{ ...atGasCap, execution: atGasCap.execution + 1n }] }, bounds), null);
+});
+
+test('planReturn and burn require matching bounds, leave the part spendable and display the final price before signing', async () => {
+  const { chain, cfg, opts, owner, token, payer, agg, deposit } = await minted();
+  const recovery = new Uint8Array(20).fill(0x71);
+  const helpers = [new Uint8Array(20).fill(0x72), new Uint8Array(20).fill(0x73), Uint8Array.from(Buffer.from('ff' + '00'.repeat(18) + '02', 'hex'))];
+  const code = Uint8Array.of(0x60, 1);
+  const runtimeHash = HE(code);
+  const pins = new Uint8Array(32).fill(0x59);
+  const walletRevision = 'a'.repeat(40);
+  const binding: AdmissionBinding = {
+    genesis: hex(cfg.executionGenesis), gammaSha256: hex(sha256(chain.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
+    verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
+    receiptRule: digest, emitterDigest: digest, blockPolicySha256: digest, calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
+    specification: HOLDER_COMMITMENT_SPECIFICATION,
+    token: null, tokenRuntime: null, walletRevision, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
+    ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
+  };
+  const checkedFee = fee;
+  let delay = 0;
+  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 + delay, pins: { ...opts.pins, b1Admission: {
+    walletRevision, expectedBinding: b1CalibrationDigest(binding), fee: { schema: 'unicity-nb2-fee-v1', binding, qualification: 'qualified', bounds: checkedFee },
+    peak: { schema: 'unicity-nb2-peak-v1', binding, qualification: 'qualified', bounds: peak },
+  } } };
+  const strict = await NativeBridgeV2.open(strictOptions);
+  const originalCall = strict.evm.call.bind(strict.evm);
+  const calls = new Map(Object.entries({ 'RECOVERY()': addressWord(recovery), 'RECOVERY_RUNTIME()': runtimeHash, 'RECOVERY_PINS()': pins, 'RECOVERY_GENERATION()': recoveryGeneration(pins, strict.domain),
+    'RECEIPTS()': addressWord(helpers[0]), 'LINEAGE()': addressWord(helpers[1]), 'RECEIPTS_HASH()': runtimeHash,
+    'LINEAGE_HASH()': runtimeHash, 'REGISTRY_HASH()': runtimeHash }).map(([selector, value]) => [hex(HE(ascii(selector)).slice(0, 4)), value]));
+  strict.evm.call = (to, data, ...rest) => Promise.resolve(calls.get(hex(data)) ?? originalCall(to, data, ...rest));
+  for (const addr of [recovery, ...helpers]) chain.code.set(toHex(addr), code);
+  strict.evm.fees = async () => ({ baseFee: 1n, priority: 1n });
+  const live = 10n ** 29n;
+  chain.fund(payer.address, live);
+  const admission: NonNullable<ReturnAdmission['b1']> = { deployment: { salt: pins, recovery, pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash },
+    calibration: { pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash, ranges: rows },
+    limits: { ...bounds, maxFeePerGas: (1n << 62n) + 1n, maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n }, feeWindowMs: 2000n, ordinaryAttempts: 0n };
+  const altered = structuredClone(strictOptions.pins.b1Admission!);
+  for (const specification of [{}, { ...HOLDER_COMMITMENT_SPECIFICATION,
+    'docs/design/nb2-continuation-v1.1-holder-commitment.md': '9'.repeat(64) }]) {
+    const fee = { ...altered.fee!, binding: { ...binding, specification } };
+    const peak = { ...altered.peak!, binding: { ...binding, specification } };
+    const unbound = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: {
+      ...altered, fee, peak, expectedBinding: b1CalibrationDigest(fee.binding),
+    } } });
+    await assert.rejects(unbound.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+      { rule: 'CapacityPreflight', message: /bind the approved holder commitment/ });
+  }
+  altered.fee!.binding.blockPolicySha256 = '0x' + '66'.repeat(32);
+  altered.peak!.binding.blockPolicySha256 = altered.fee!.binding.blockPolicySha256;
+  const mismatched = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: altered } });
+  await assert.rejects(mismatched.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+    { rule: 'CapacityPreflight', message: /does not bind/ });
+  const burned = agg.calls;
+  const plan = () => strict.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
+  await assert.rejects(strict.planReturn(token, payer.address, payer.address), refusal);
+  const noBudget = structuredClone(admission);
+  Reflect.deleteProperty(noBudget.limits, 'feeBudget');
+  await assert.rejects(strict.planReturn(token, payer.address, payer.address, { admission: { b1: noBudget } }), refusal);
+  const foreign = new Journal(opts.journal, new Uint8Array(32).fill(0x75));
+  const nonce = await strict.evm.nonce(payer.address);
+  const destination = new Uint8Array(20).fill(0x76);
+  const makeSend = async (chainId: bigint) => {
+    const tx = await signTx(payer, { chainId, nonce, to: destination, data: new Uint8Array(), value: 0n,
+      gas: 21_000n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n });
+    return { hash: hex(tx.hash), raw: hex(tx.raw), nonce: String(nonce), gas: '21000', at: '0' };
+  };
+  const otherChain = await makeSend(cfg.chainId + 1n);
+  await foreign.putDeposit({ ...deposit, ...foreign.base(), sends: [otherChain] });
+  await foreign.registerPayerChain(cfg.chainId + 1n);
+  const foreignReturn = (await plan()).record;
+  await foreign.putReturn({ ...foreignReturn, ...foreign.base(), status: 'burned', recovery: undefined });
+  await plan();
+  const pending = await makeSend(cfg.chainId);
+  await foreign.putDeposit({ ...deposit, ...foreign.base(), sends: [otherChain, pending] });
+  await assert.rejects(plan(), { rule: 'CapacityPreflight', message: /local signed nonces/ });
+  await chain.mine([Uint8Array.from(Buffer.from(pending.raw.slice(2), 'hex'))]);
+  await chain.mine([]);
+  const admitted = await plan();
+  assert.ok(admitted.price);
+  const gasBudget = admitted.price.totalFee;
+  chain.balances.set(toHex(payer.address), gasBudget - 1n);
+  let signed = 0;
+  const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+  await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('refused price') }), refusal);
+  assert.equal(signed, 0);
+  assert.equal(agg.calls, burned);
+  assert.equal((await strict.journal.ret(hex(admitted.returnId)))!.status, 'planned');
+  await strict.verifyToken(token);
+  chain.balances.set(toHex(payer.address), live);
+  await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
+    assert.equal(price.sealDeadline, 64n);
+    delay = price.holderWindowMs;
+  } }), { rule: 'CapacityPreflight', message: /quote expired/ });
+  delay = 0;
+  assert.equal(signed, 0);
+  assert.equal(agg.calls, burned);
+  const result = await strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
+    assert.equal(signed, 0);
+    assert.equal(price.totalFee, gasBudget);
+  } });
+  assert.ok(result.burned.length > token.length);
+  assert.equal(signed, 1);
+  assert.equal(agg.calls, burned + 1);
+});
+
+
+test('B1 an unsigned abandoned claim is replaceable and a signing claim is fenced', async () => {
+  const store = new MemoryJournalStore();
+  const first = new Journal(store, new Uint8Array(32).fill(1));
+  const second = new Journal(store, new Uint8Array(32).fill(2));
+  const payer = new Uint8Array(20).fill(3);
+  const id = hex(new Uint8Array(32).fill(4));
+  const old = await first.claimB1Payer(3n, payer, id, 'old');
+  const current = await second.claimB1Payer(3n, payer, id, 'current');
+  await assert.rejects(old.beginSigning(), refusal);
+  await current.beginSigning();
+  await assert.rejects(first.claimB1Payer(3n, payer, id, 'blocked'), /reservation|disappeared/);
+  await current.cancel();
+  await (await first.claimB1Payer(3n, payer, id, 'released')).beginSigning();
+});

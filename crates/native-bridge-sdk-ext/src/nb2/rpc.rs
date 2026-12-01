@@ -17,13 +17,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::abi::{decode_bytes_return, decode_state_return, selector, RawLog, VaultState};
+use super::config::Config;
 use super::crypto::he;
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
-use super::header::{encode_header, Header};
-use super::mpt::build_trie;
-use super::rlp::{rlp_bytes, rlp_index_key, rlp_list, rlp_uint_enc};
+use super::header::{bind_header, encode_header, Header};
+use super::mpt::{build_trie, mpt_verify};
+use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_uint, rlp_uint_enc};
 use super::rules::check_companion;
+use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
 
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
@@ -459,6 +461,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         qty64(&call(&*self.rpc, "eth_chainId", json!([]))?, "eth_chainId")
     }
 
+    pub(super) fn has_pending_transaction(&self, hash: &[u8]) -> bool {
+        let expected = hex0x(hash);
+        self.rpc
+            .call("eth_getTransactionByHash", json!([expected]))
+            .is_ok_and(|tx| {
+                tx.get("blockNumber").is_some_and(Value::is_null)
+                    && tx["hash"]
+                        .as_str()
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&expected))
+            })
+    }
+
     pub fn receipt(&self, tx_hash: &[u8]) -> Result<Option<ReceiptJson>> {
         let v = call(
             &*self.rpc,
@@ -521,6 +535,113 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok(self
             .header_by_number(number)?
             .is_some_and(|(header, canonical)| header.number_u64() == number && canonical == *hash))
+    }
+
+    pub(super) fn certified_execution_at(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        height: u64,
+    ) -> Result<(Header, [u8; 32])> {
+        let (header, hash) = self
+            .header_by_number(height)?
+            .filter(|(h, _)| h.number_u64() == height)
+            .ok_or_else(|| {
+                super::errors::wallet_err(
+                    WalletReason::ProviderFault,
+                    "invalid certified execution header",
+                )
+            })?;
+        let certificate = self.certificate_of_mode(&header, &hash, true, None)?;
+        let uc = verify_evm_uc(trust, &certificate, cfg)?;
+        bind_header(
+            &encode_header(&header),
+            uc.input_record.block_hash.as_deref(),
+            uc.input_record.hash.as_deref(),
+        )?;
+        Ok((header, hash))
+    }
+
+    /// Authenticate the segment counter at the certified head or at a retained height.
+    pub fn certified_vault_segment(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        runtime: &[u8; 32],
+        height: Option<u64>,
+    ) -> Result<(Header, [u8; 32], u64)> {
+        let height = match height {
+            Some(height) => height,
+            None => self.block_number()?.checked_sub(1).ok_or_else(|| {
+                super::errors::wallet_err(
+                    WalletReason::EvidenceMissing,
+                    "no certified execution block",
+                )
+            })?,
+        };
+        let invalid = || {
+            super::errors::wallet_err(
+                WalletReason::ProviderFault,
+                "invalid certified vault state proof",
+            )
+        };
+        let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
+        let slot = [0u8; 32];
+        let proof = call(
+            &*self.rpc,
+            "eth_getProof",
+            json!([
+                hex0x(&cfg.vault), [hex0x(&slot)], {"blockHash": hex0x(&hash), "requireCanonical": true}
+            ]),
+        )?;
+        let nodes = |value: &Value| -> Result<Vec<Vec<u8>>> {
+            let rows = value
+                .as_array()
+                .filter(|v| v.len() <= 65)
+                .ok_or_else(invalid)?;
+            rows.iter()
+                .map(|row| {
+                    let raw = row
+                        .as_str()
+                        .filter(|v| v.len() <= 2050)
+                        .ok_or_else(invalid)?;
+                    if raw.is_empty() {
+                        return Err(invalid());
+                    }
+                    bytes_of(row, "vault proof node")
+                })
+                .collect()
+        };
+        let account = mpt_verify(
+            &header.state_root,
+            &he(&[&cfg.vault]),
+            &nodes(&proof["accountProof"])?,
+        )
+        .map_err(|_| invalid())?;
+        let account = rlp_decode(&account).map_err(|_| invalid())?;
+        if !account.list
+            || account.kids.len() != 4
+            || account.kids[2].list
+            || account.kids[2].str.len() != 32
+            || account.kids[3].list
+            || account.kids[3].str != runtime
+        {
+            return Err(invalid());
+        }
+        let rows = proof["storageProof"]
+            .as_array()
+            .filter(|v| v.len() == 1)
+            .ok_or_else(invalid)?;
+        let value = mpt_verify(
+            account.kids[2].str,
+            &he(&[&slot]),
+            &nodes(&rows[0]["proof"])?,
+        )
+        .map_err(|_| invalid())?;
+        let packed =
+            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
+        let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
+        Ok((header, hash, to_u64(&segment).ok_or_else(invalid)?))
     }
 
     /// The certificate of block N: witness 0 of the companion of its child N+1 (section 12.7). Not yet served while the child

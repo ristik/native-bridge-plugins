@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::crypto::hu;
 use super::deposit::{decode_receipt_backing, is_native_uct_deposit};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletReason};
 use super::evm::decode_signed_tx;
@@ -30,6 +31,46 @@ use super::util::{from_hex, to_hex};
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
 pub const JOURNAL_VERSION: u64 = 1;
 const ERC20_RETURN_VALIDATION_RETRIES: usize = 3;
+
+/// Open the private B1 journal commitment in either SDK's signed burn.
+pub fn b1_burn_mask(record: &ReturnRecord) -> Result<[u8; 32]> {
+    let opening: [u8; 32] = unhex_n(
+        record
+            .extra
+            .get("b1Opening")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
+    let context = serde_json::json!({
+        "returnId": record.return_id, "domain": record.base.domain, "recipient": record.recipient,
+        "a": record.a, "anchor": record.start_head, "recovery": record.extra.get("recovery"),
+    });
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(object) => {
+                let sorted: BTreeMap<_, _> = object
+                    .iter()
+                    .map(|(key, value)| (key, canonical(value)))
+                    .collect();
+                Value::Object(
+                    sorted
+                        .into_iter()
+                        .map(|(key, value)| (key.clone(), value))
+                        .collect(),
+                )
+            }
+            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
+            value => value.clone(),
+        }
+    }
+    let raw = serde_json::to_vec(&canonical(&context))
+        .map_err(|error| Error::Other(error.to_string()))?;
+    Ok(hu(&[
+        b"NB2 private B1 admission commitment v1",
+        &opening,
+        &hu(&[&raw]),
+    ]))
+}
 
 /// Durable key-value storage. `put_if` is a compare-and-swap: it writes `value` only when the stored value is exactly
 /// `expected` (None: absent) and reports whether it did; it must be atomic and must not return before the value survives a
@@ -1027,10 +1068,16 @@ impl Journal {
         }
         // An unpaid local burn keeps its slot before the first signed EVM packet.
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
-        let slot = self
-            .store
-            .get(&format!("nb2/payer/v1/{chain_id}/{}", to_hex(&payer)))?;
-        Ok(slot.as_deref().and_then(|value| value.split('#').next()) == Some(owner))
+        let scope = format!("{chain_id}/{}", to_hex(&payer));
+        let slot = self.store.get(&format!("nb2/payer/v1/{scope}"))?;
+        if slot.as_deref().and_then(|value| value.split('#').next()) == Some(owner) {
+            return Ok(true);
+        }
+        Ok(record.extra.contains_key("b1Opening")
+            && self
+                .store
+                .get(&format!("nb2/b1-payer/v1/{scope}"))?
+                .is_some_and(|value| value.starts_with(&format!("{owner}#sign:"))))
     }
 
     pub(crate) fn open_erc20_payer_journal(&self, chain_id: u64) -> Result<()> {
@@ -1402,6 +1449,29 @@ impl Journal {
         let key = format!("nb2/payer/v1/{scope}");
         let target = self.key("return", Some(&id[2..]));
         loop {
+            let b1 = self.store.get(&format!("nb2/b1-payer/v1/{scope}"))?;
+            let b1_owner = b1
+                .as_deref()
+                .and_then(|b1| b1.split_once("#sign:"))
+                .map(|(owner, _)| owner);
+            if let Some(owner) = b1_owner.filter(|owner| *owner != target || check.fence.is_some())
+            {
+                if return_path(owner).is_none() {
+                    return refuse(WalletReason::BadInput, "invalid B1 payer reservation");
+                }
+                if !self
+                    .store
+                    .get(owner)?
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ReturnRecord>(s).ok())
+                    .is_some_and(|r| r.status == "paid" && r.paid.is_some())
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "payer already has a qualified return reserved",
+                    );
+                }
+            }
             let held = self.store.get(&key)?;
             self.require_nonce_fence_fee_index(&scope, held.as_deref())?;
             let held_text = held.as_deref().unwrap_or_default();
@@ -1425,7 +1495,9 @@ impl Journal {
                     );
                 }
             }
-            let mut out = self.other_payer_resources(chain_id, payer, &target, owns_slot, check)?;
+            let owns_b1 = b1_owner == Some(&target);
+            let mut out =
+                self.other_payer_resources(chain_id, payer, &target, owns_slot || owns_b1, check)?;
             if let Some(nonce) = held_nonce.filter(|_| !owns_slot) {
                 let finalized = match out.finalized_nonce {
                     Some(nonce) => Some(nonce),
@@ -1453,7 +1525,7 @@ impl Journal {
                 return Ok(out);
             }
             let mut claim = if owns_slot { held_text } else { &target }.to_owned();
-            let contested_drain = !owns_slot && check.drain && out.calls > 0;
+            let contested_drain = !owns_slot && !owns_b1 && check.drain && out.calls > 0;
             out.contested_drain = contested_drain;
             if check.signing_nonce.is_some() || contested_drain {
                 let current = match self.ret(id)? {

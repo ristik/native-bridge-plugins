@@ -1,0 +1,26 @@
+{
+  "generation": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "calls": "69",
+  "totalFee": "1000000000000000000000000000",
+  "runCuts": [1, 1],
+  "advanceGaps": 3,
+  "observed": "0",
+  "progressEnd": "66",
+  "receiptP99Ms": "1000",
+  "finalInclusionMs": "25",
+  "qualifiedForMs": "100000",
+  "envelope": {"gas":"24000000","signedBytes":524288,"calldataBytes":393216,"maxNonce":"68","maxFeePerGas":"4611686018427387905","maxPriorityFeePerGas":"1"},
+  "admission": {
+    "receiptBytes": 26489,
+    "maxReplacementsPerNonce": 0,
+    "firstFee": "4611686018427387905",
+    "firstTip": "1",
+    "admittedAtMs": "1700000000000",
+    "block": "1",
+    "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "binding": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "holderWindowMs": 1000,
+    "advanceArrivals": "2",
+    "finalArrivals": "1"
+  }
+}

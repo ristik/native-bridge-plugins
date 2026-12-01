@@ -52,6 +52,7 @@ export type Dec = string; // decimal
 
 /** A signed EVM transaction the wallet broadcast (or is about to). */
 export interface SendRecord {
+  renewals?: string[];
   hash: Hex;
   raw: Hex;
   nonce: Dec;
@@ -168,11 +169,14 @@ export interface ReturnRecord extends Base {
   /** SID from which the exact signed request can be reconciled. */
   certificationLocator?: Hex;
   /** The authenticated cold route and the admission bound used at signing. */
+  b1Opening?: Hex;
   recovery?: {
     generation: Hex; calls: Dec; totalFee: Dec; runCuts: number[]; advanceGaps: number;
     observed: Dec; receiptP99Ms: Dec; finalInclusionMs: Dec; qualifiedForMs: Dec;
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
+    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
+      feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec } };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
@@ -203,6 +207,11 @@ export interface ReturnRecord extends Base {
 
 export type AnyRecord = IntentsRecord | DepositRecord | SplitRecord | ReturnRecord | TransferRecord;
 
+/** A write-ahead record for a signed B1 payout. The raw packet can repair an interrupted index write. */
+export type StagedB1Payout =
+  | { route: 'ordinary'; send: SendRecord; firstSendBlock: Dec; previousSend?: Hex }
+  | { route: 'recovery'; raw: Hex; continuation: unknown };
+
 export const hex = (b: Uint8Array): Hex => `0x${toHex(b)}`;
 export function unhex(s: Hex): Uint8Array {
   if (!/^0x([0-9a-f]{2})*$/.test(s)) refuse('BadInput', `journal field ${s.slice(0, 20)} is not lowercase 0x hex`);
@@ -228,6 +237,7 @@ export interface PayerCheck {
   /** Remaining calls, after replaying verified progress, including the packet about to be signed. */
   remainingCalls?: bigint;
   maxNonce?: bigint;
+  renewedB1?: boolean;
   beforeSigning?: (commitments: PayerCommitments) => Promise<void>;
 }
 
@@ -390,8 +400,9 @@ export class Journal {
   public depositForUpdate(i: bigint): Promise<DepositRecord | null> {
     return this.read<DepositRecord>(this.key('deposit', dec(i)), 'deposit', true);
   }
-  public putDeposit(r: DepositRecord): Promise<void> {
-    return this.write(this.key('deposit', r.intent), r);
+  public async putDeposit(r: DepositRecord): Promise<void> {
+    await this.write(this.key('deposit', r.intent), r);
+    for (const send of [...r.sends, ...(r.approvalSends ?? [])]) await this.indexDurableSend(unhex(send.raw));
   }
   public async deposits(): Promise<DepositRecord[]> {
     const keys = await this.store.list(this.key('deposit/'));
@@ -424,8 +435,9 @@ export class Journal {
   public retForUpdate(id: Hex): Promise<ReturnRecord | null> {
     return this.read<ReturnRecord>(this.key('return', id.slice(2)), 'return', true);
   }
-  public putReturn(r: ReturnRecord): Promise<void> {
-    return this.write(this.key('return', r.returnId.slice(2)), r);
+  public async putReturn(r: ReturnRecord): Promise<void> {
+    await this.write(this.key('return', r.returnId.slice(2)), r);
+    for (const send of r.sends) await this.indexDurableSend(unhex(send.raw));
   }
   public async returns(): Promise<ReturnRecord[]> {
     const keys = await this.store.list(this.key('return/'));
@@ -452,6 +464,62 @@ export class Journal {
     return records;
   }
 
+  public async indexedPayerSends(chain: bigint, payer: Uint8Array): Promise<Map<bigint, bigint>> {
+    // Migrate old records with the same signed-byte validation used for new records.
+    for (const key of await this.store.list('nb2/v1/')) {
+      if (!/^nb2\/v1\/[0-9a-f]{64}\/(deposit\/[0-9]+|return\/[0-9a-f]{64})$/.test(key)) continue;
+      const raw = await this.store.get(key);
+      if (!raw) continue;
+      const record = JSON.parse(raw) as ReturnRecord | DepositRecord;
+      for (const send of [...record.sends, ...(record.kind === 'deposit' ? record.approvalSends ?? [] : [])]) {
+        await this.indexDurableSend(unhex(send.raw));
+      }
+    }
+    const prefix = `nb2/sends-by-payer/v1/${chain}/${toHex(payer)}/`;
+    const indexed = new Map<bigint, bigint>();
+    for (const key of await this.store.list(prefix)) {
+      const fee = await this.store.get(key);
+      if (fee !== null) indexed.set(undec(key.slice(prefix.length)), undec(fee));
+    }
+    return indexed;
+  }
+
+  public async indexDurableSend(raw: Uint8Array): Promise<void> {
+    const { from, request } = decodeSignedTx(raw);
+    await this.retainPayerMaximum(`nb2/sends-by-payer/v1/${request.chainId}/${toHex(from)}/${request.nonce}`, request.gas * request.maxFeePerGas);
+  }
+
+  public async returnChain(record: ReturnRecord): Promise<bigint | undefined> {
+    const value = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
+    return value !== null ? undec(value) : record.sends[0] && decodeSignedTx(unhex(record.sends[0].raw)).request.chainId;
+  }
+
+  /** Reserve a qualified burn's payer across concurrent opens and restart. */
+  public async claimB1Payer(chain: bigint, payer: Uint8Array, id: Hex, fence: string): Promise<{ beginSigning(): Promise<void>; cancel(): Promise<void> }> {
+    const key = `nb2/b1-payer/v1/${chain}/${toHex(payer)}`;
+    const owner = this.key('return', id.slice(2));
+    const next = owner + '#prepare:' + fence;
+    const signing = owner + '#sign:' + fence;
+    for (;;) {
+      const previous = await this.store.get(key);
+      if (previous && !previous.split('#')[1]?.startsWith('prepare:')) {
+        const [target] = previous.split('#');
+        const identity = returnKey.exec(target);
+        if (!identity) refuse('JournalNotPersisted', 'invalid B1 payer reservation');
+        const active = await this.readSharedReturn(target, identity[1], identity[2]);
+        if (!active.paid || active.status !== 'paid') fail('CapacityPreflight', 'payer already has a qualified return reserved');
+      }
+      if (await this.store.putIf(key, previous, next)) return {
+        beginSigning: async () => {
+          if (!await this.store.putIf(key, next, signing)) fail('CapacityPreflight', 'another invocation took the unsigned payer claim');
+        },
+        cancel: async () => {
+          if (!await this.store.putIf(key, next, '')) await this.store.putIf(key, signing, '');
+        },
+      };
+    }
+  }
+
   /** Validate every ERC20 return and EVM signing fence before opening or reusing a payer. */
   public async erc20Returns(chainId: bigint): Promise<{ key: string; record: ReturnRecord; chainId: bigint }[]> {
     const prefix = 'nb2/payer/v1/';
@@ -462,8 +530,8 @@ export class Journal {
     for (const { key, record } of await this.allReturns()) {
       const registered = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
       const own = record.domain === hex(this.domain);
-      if (!own && registered === null && record.erc20PayerState === undefined &&
-          record.recovery?.envelope === undefined && isNativeReturn(record)) continue;
+      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined ||
+          (registered === null && record.recovery?.envelope === undefined)) && isNativeReturn(record)) continue;
       const first = record.sends[0];
       const signedChain = first && decodeSignedTx(unhex(first.raw)).request.chainId;
       const chain = own ? chainId : registered === null ? signedChain : undec(registered);
@@ -480,6 +548,29 @@ export class Journal {
     const payer = this.payerSendPath(request.chainId, from, record);
     await this.retainPayerMaximum(`nb2/payer-fees/v1/${payer}/${request.nonce}`, request.gas * request.maxFeePerGas);
     await this.retainPayerMaximum(`nb2/payer-sends/v1/${payer}`, request.nonce);
+  }
+
+  private b1PayoutKey(id: Hex): string {
+    return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {
+    const raw = await this.store.get(this.b1PayoutKey(id));
+    return raw ? JSON.parse(raw) as StagedB1Payout : undefined;
+  }
+
+  public async stageB1Payout(id: Hex, payout: StagedB1Payout): Promise<void> {
+    const key = this.b1PayoutKey(id);
+    const before = await this.store.get(key);
+    const after = JSON.stringify(payout);
+    if (before === after) return;
+    if (before || !await this.store.putIf(key, before, after)) {
+      refuse('JournalConflict', 'reconcile the staged B1 payout before signing another packet');
+    }
+  }
+
+  public async clearB1Payout(id: Hex, payout: StagedB1Payout): Promise<void> {
+    await this.store.putIf(this.b1PayoutKey(id), JSON.stringify(payout), '');
   }
 
   private payerSendPath(chainId: bigint, payer: Uint8Array, record: ReturnRecord): string {
@@ -555,8 +646,9 @@ export class Journal {
       record.payer !== undefined && record.burnRequest !== undefined;
     if (record.erc20PayerState === 1 && !holderBurn) return true;
     // An unpaid local burn keeps its slot before the first signed EVM packet.
-    const slot = await this.store.get(`nb2/payer/v1/${chainId}/${toHex(unhex(record.payer ?? record.recipient))}`);
-    return slot?.split('#')[0] === owner;
+    const scope = `${chainId}/${toHex(unhex(record.payer ?? record.recipient))}`;
+    const [slot, b1] = await Promise.all([this.store.get(`nb2/payer/v1/${scope}`), this.store.get(`nb2/b1-payer/v1/${scope}`)]);
+    return slot?.split('#')[0] === owner || (record.b1Opening !== undefined && b1?.startsWith(owner + '#sign:') === true);
   }
 
   public async openErc20PayerJournal(chainId: bigint): Promise<void> {
@@ -728,6 +820,14 @@ export class Journal {
     const key = `nb2/payer/v1/${scope}`;
     const target = this.key('return', id.slice(2));
     for (;;) {
+      const b1 = await this.store.get(`nb2/b1-payer/v1/${scope}`);
+      const [b1Owner, b1Phase] = b1?.split('#') ?? [];
+      if (b1Owner && (b1Owner !== target || options.fence !== undefined) && b1Phase?.startsWith('sign:')) {
+        const identity = returnKey.exec(b1Owner);
+        if (!identity) refuse('JournalNotPersisted', 'invalid B1 payer reservation');
+        const active = await this.readSharedReturn(b1Owner, identity[1], identity[2]);
+        if (active.status !== 'paid' || !active.paid) fail('CapacityPreflight', 'payer already has a qualified return reserved');
+      }
       const held = await this.store.get(key);
       await this.requireNonceFenceFeeIndex(scope, held);
       const [owner, state] = held?.split('#') ?? [];
@@ -738,7 +838,8 @@ export class Journal {
         const previous = raw === null ? null : JSON.parse(raw) as ReturnRecord;
         if (previous?.status !== 'paid' || !previous.paid) fail('CapacityPreflight', 'payer already has an outstanding ERC20 return');
       }
-      const commitment = await this.payerCommitments(chainId, payer, target, owner === target, options);
+      const ownsB1 = b1Owner === target && b1Phase?.startsWith('sign:') === true;
+      const commitment = await this.payerCommitments(chainId, payer, target, owner === target || ownsB1, options);
       if (owner !== target && heldNonce !== undefined) {
         const finalized = commitment.finalizedNonce ?? await options.finalizedNonce?.();
         if (finalized === undefined || finalized <= heldNonce) fail('CapacityPreflight', 'payer has a local signing nonce awaiting finalization');
@@ -752,7 +853,7 @@ export class Journal {
 
       const nonce = options.signingNonce;
       let claimed = owner === target ? held! : target;
-      commitment.contestedDrain = owner !== target && options.mode === 'drain' && commitment.calls > 0n;
+      commitment.contestedDrain = owner !== target && !ownsB1 && options.mode === 'drain' && commitment.calls > 0n;
       if (nonce !== undefined || commitment.contestedDrain) {
         const saved = await this.ret(id);
         const current = saved && await this.requireErc20ReturnState(chainId, saved);
@@ -761,7 +862,7 @@ export class Journal {
         }
         if (nonce !== undefined) requireExecutionPayer(current, payer);
         const admitted = current.recovery?.envelope?.maxNonce;
-        const cap = admitted === undefined ? (1n << 64n) - 1n : undec(admitted);
+        const cap = admitted === undefined || options.renewedB1 ? (1n << 64n) - 1n : undec(admitted);
         const maxNonce = payerNonceLimit(options.maxNonce !== undefined && options.maxNonce < cap ? options.maxNonce : cap, commitment);
         const calls = commitment.contestedDrain
           ? options.remainingCalls ?? remainingRecoveryCalls(current.recovery!,

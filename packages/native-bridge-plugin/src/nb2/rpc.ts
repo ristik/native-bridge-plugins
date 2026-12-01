@@ -700,7 +700,11 @@ export class EvmReader {
 
   /** Authenticate this reader's newest execution block with a child carrying its certificate. */
   public async certifiedExecutionHead(cfg: Config, trust: TrustInput): Promise<{ header: Header; hash: Uint8Array }> {
-    const number = await this.blockNumber() - 1n;
+    return this.certifiedExecutionAt(cfg, trust, await this.blockNumber() - 1n);
+  }
+
+  /** Reopen the original certified observation by height. */
+  public async certifiedExecutionAt(cfg: Config, trust: TrustInput, number: bigint): Promise<{ header: Header; hash: Uint8Array }> {
     const block = number < 0n ? null : await this.headerByNumber(number);
     if (block === null || block.header.number !== number) return refuse('EvidenceMissing', 'no header for the certified vault state');
     await this.certificateOf(block.header, block.hash, true, undefined, async (raw) => {
