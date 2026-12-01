@@ -1,0 +1,572 @@
+{
+  "bridge": {
+    "image": "sha256:801f27b46769699f271107adb5616b297c3cc5872c187a2ef26e8252722add49",
+    "sources": {
+      "bft": "a1505f5488985d58b5a670833fc0854191532792",
+      "comment": "Testnet bridge tools source pins. dnb-tool is built from the node image bft pin in ../pins.json. The contracts and wallet commits include NB2 v1.1; a deployment records and verifies its own runtime and release limits.",
+      "contracts": "f22b522d95668e2133d2d35341c8ea63fab2b3aa",
+      "foundry": {
+        "sha256": "37b45855232e57624d90113b049ca54f0c92055bb5c1997fcbdc3076c7b89c10",
+        "url": "https://github.com/foundry-rs/foundry/releases/download/v1.8.1/foundry_v1.8.1_linux_amd64.tar.gz",
+        "version": "1.8.1"
+      },
+      "go": "golang:1.25.14-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437",
+      "native-bridge-plugins": "363df0fff4f7331fcd8d22c67b9dcef2294007bf",
+      "node": "node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d"
+    }
+  },
+  "deployment": {
+    "build": "production",
+    "buildIndices": {
+      "erc20": {
+        "artifactKeccak": {
+          "ERC20BridgeFactory": [
+            "0xc64b38ffc94d15b4ca42403e66a0eb8f854a867529b07b94144d9c874ea7e897",
+            "0xcb15e3e99d1fa40a726733381f14c8564a0a07d5336b3b8aedff649202325820"
+          ],
+          "ERC20BridgeRecovery": [
+            "0x7c559c74ba5868984fe3c61dca462f291c04491e996c05239c39874e0cd3c9c5",
+            "0x56f218261f48109f760d13d1aa189ae8dd13f3a72a25b0ab85e915a51795d7f6"
+          ],
+          "ERC20BridgeVault": [
+            "0xc3081db6f33f0ae31e2290d06f6f78e08592f36a35dd0f9a81f64d5950215297",
+            "0x27fb89d5b34baa440661fb4fb143320761f5d6afa375ba488a9865a48e80046d"
+          ],
+          "ERC20BridgeVerifier": [
+            "0x933724554e19ca14c649028415fca1c1b5a15283ca62a8626afdb1fe3d65f9f9",
+            "0x250373279fd3bb0821c0bc0ae00061fbbf65eefc63ea6a28874687c095e7f266"
+          ],
+          "ERC20FlatLineage": [
+            "0x4691938172e7515d70fd10311fc76c9e62d8b8192aac15f38ecb06cb837fce7f",
+            "0xa71c8df49657c565c3ab99683b266e401447671b6905f647447911f8f909efa9"
+          ],
+          "WUCT": [
+            "0xad90e6e98f45b7c855fc04d1e8e7eb91f615017d0265e17c73e9310b53802b22",
+            "0x551f2bd38d5574ba25f42a217d22c85f468794c5d18365410340bf115c291e5f"
+          ]
+        },
+        "nativeBuildIndex": "0x2e76f861eccff6b4ca04eef6a5d0ea025e3bf416c4db9755a22b47a6ecab8829",
+        "wallet": "363df0fff4f7331fcd8d22c67b9dcef2294007bf"
+      },
+      "native": {
+        "binarySha256": {
+          "aggregator": "d882e76eba41ae1170a826d511096a99363f345bff653f37d38112caa7ea0772",
+          "ubft": "5870712a38721b56120837d00943146ed809e883086f6ea768a89d577d25f9c9",
+          "unicity-reth": "434ecba9c42ed217e4c0dece32f9ffec9c8b2f26436621f6fc7d2b62af6a7e05"
+        },
+        "bridgeImage": "sha256:801f27b46769699f271107adb5616b297c3cc5872c187a2ef26e8252722add49",
+        "nodeImages": {
+          "guard": "sha256:7893cccb42c4df3664b404801122cdfb89e381278f566d0bdc88a4bf1e997719",
+          "node": "sha256:b2ab4996c54d87e4a157c2f26adbb519a08521da6d4a012d08e9c33633b7b6a1",
+          "rpc": "sha256:809ede141306923790aeafdc66cca2d8e0e0bfc45fb16f31d4ac15ffe494eb9a",
+          "signer": "sha256:0355c5abd387a518260622e9d9e6ad02bb6503d95e50b61a717f189536562cea"
+        },
+        "semanticProfileSources": {
+          "docs/design/b1-imported-tip.md": "d2fbd03b7999ff5781955cb870d3ae627c4d91f5f637dbb3c50436b0c3a487e7",
+          "docs/design/nb2-continuation-v1.1-holder-commitment.md": "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504",
+          "docs/design/nb2-continuation-v1.1.md": "0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b"
+        },
+        "sources": {
+          "aggregator-go": "c3ec8b8748dbbf196cc43d1b735e8f6d0470a04f",
+          "aggregator-go-upstream": "12ab9074b02dedf39b90b0bb49829ac77fb2da68",
+          "bft": "a1505f5488985d58b5a670833fc0854191532792",
+          "contracts": "f22b522d95668e2133d2d35341c8ea63fab2b3aa",
+          "mongo": "mongo:7.0.45@sha256:c53852c00c23ca9f23fc39690350ffa9a80e3642fe8f96879726d8da0abe80a7",
+          "python": "python:3.13.12-alpine3.22@sha256:41351b07080ccfaa27bf38dde20de79ee6a0ac74a58c00c6d7a7d96ac4e69716",
+          "runtime": "debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587",
+          "ureth": "8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce",
+          "vr-contracts": "f22b522d95668e2133d2d35341c8ea63fab2b3aa"
+        }
+      }
+    },
+    "contracts": {
+      "lineage": {
+        "address": "0x683804612fbce8cb1ec28bbdecdb184b290f7c06",
+        "block": 12,
+        "blockHash": "0x2ca4ba56c803ccd65748e022a5240516145cabf8ffca679c226702f193cdef04",
+        "runtimeCodeHash": "0xa437879b11c74c19641ac4af1423b0a37b35c15aeed7a29bfeea1829943f6494",
+        "transaction": "0x14cef8f3a63dd5bbf85d8b2fb9853625a7e2566497701e5b4973c73581ca9f10"
+      },
+      "ordinary": {
+        "address": "0xabe3aa06165faac457ce4d63d10ec1f409f997bc",
+        "block": 13,
+        "blockHash": "0xbe3780fc33751a284a8423688decc2b77595fd2a0acdd682dc2838bbe324b497",
+        "runtimeCodeHash": "0x4ef698efe08441244bd02e5ed58fc1380f16a80e18f27d46da8eedce8461ee3d",
+        "transaction": "0x40a8964a3c963eeb7ccab1e8c7c06770e9f5cae15919eed1718a5dac9c32d353"
+      },
+      "receipts": {
+        "address": "0x7e386b4120625cf1da11a014ab66d24bea30238b",
+        "block": 6,
+        "blockHash": "0xce0f4a8d5a4657dacfd27c390720822025173552b181f287a138887c6e5556b1",
+        "constructorArgs": "0x",
+        "contract": "FlatReceipts",
+        "creationCodeHash": "0x3092470f4a480316a5a4f076f830cec3e06ab39626d1fa3319e75ad218e20ba1",
+        "runtimeCodeHash": "0x324e6192e4440cf2b26831019d130043cea5b2a7afc5a652655092429a3669a6",
+        "runtimeTemplateHash": "0x324e6192e4440cf2b26831019d130043cea5b2a7afc5a652655092429a3669a6",
+        "transaction": "0x52334bd2a944df016b6feff44ede660e9697e06b0d5ce63635b55b60a20d2739"
+      },
+      "recovery": {
+        "address": "0x705410498590a0f18481077b7a5268908663d2e8",
+        "block": 16,
+        "runtimeCodeHash": "0xcc1daa1687ca46ad06140305729db391bb0ec4790b4448af874b74b2929d614d"
+      },
+      "registry": {
+        "address": "0xff00000000000000000000000000000000000002",
+        "runtimeCodeHash": "0x93dae8b0e730c861e66468a0ff109395190b7f5292da4a19a6f9515fd15c1841"
+      },
+      "vault": {
+        "address": "0x93413a586e4c31e0b62c9d99acf2fa12ecc54f50",
+        "block": 16,
+        "runtimeCodeHash": "0xa4bcafbfea4b9630f44fe2b48226b6e1b79f6fd35b9fa313766ad570541b0d4d"
+      }
+    },
+    "descriptors": {
+      "build-index": "0x2901ea366dd1f2605560628f9c44c0544b0a4772663418d72b0022ba2a5cb635",
+      "cert-batch-v2": "0x0a93f5501ea74c3685066da3cb2c638d4e3833233340ff8ca724a046985cc57e",
+      "execution": "0x33d252d364da4e4cf339c5ff0f588a40e3b54bd04f67f21d451a832f5a0df8ae",
+      "primitive-vectors": "0x2247ac096b0983e46e84745d2ab6ea0fc816bdfa23a0779530fcef0aaf1c8a04",
+      "registry-layout": "0x4c7e689daead2f7cd78b35f6528b478531cb3a67b925b8bede5f58fd20d38585",
+      "rsmt-member-v1": "0xd8fa863d9bee756ff42a9906a6651fe81d3addc3c4777b0ec0a84977eebdf15a",
+      "semantic-profile": "0xf05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6"
+    },
+    "domain": "0xc60dd10716c122d3d397622022e076ca7adc13e810da5b8f52ad40ceb937e465",
+    "erc20": {
+      "activationPins": {
+        "activationTx": "0xce36cb43148d19a713b6f639df40c9364490b353510712a2fc461c143719687b",
+        "factory": "0x6d5e7720a6bf56da034491ea15e735369284ebc4",
+        "factoryRuntimeHash": "0xbec292d564ec66c9f1881df93bc5f832546286236ae6755c6820dab479aa4f76",
+        "fundingQualified": false,
+        "payoutLogs": [
+          {
+            "dataLength": 32,
+            "topics": 3
+          }
+        ],
+        "recoveryInitcodeHash": "0x7c559c74ba5868984fe3c61dca462f291c04491e996c05239c39874e0cd3c9c5",
+        "vaultInitcodeHash": "0xc3081db6f33f0ae31e2290d06f6f78e08592f36a35dd0f9a81f64d5950215297"
+      },
+      "deploymentEvidenceSha256": "e220278191e3dd8897ade1d388e80d7ba55f3a1fa20c8d289a33eb81cef5664d",
+      "factory": "0x6d5e7720a6bf56da034491ea15e735369284ebc4",
+      "token": "0x9a87a3e779bf0e7f32be70bb74ae7a061637aef8",
+      "tokenRuntime": "0x551f2bd38d5574ba25f42a217d22c85f468794c5d18365410340bf115c291e5f"
+    },
+    "gamma": "0x964f554e49434954595f4e42325f434647030358208906f60249597b7d8cd006a0c579449fc94e4727da94363c094d549c48cb0a95582079ad28ab153798f8c6c61cc2aa07d86f83d79c0367156205f5c7b8d5bf68ad7c1a0009b016084180075493413a586e4c31e0b62c9d99acf2fa12ecc54f505820df6a1e619c4c1b040a3aaa0b3c3bd8589677774de3c30eff585e6329967fdb7c58205aa5d523da72743136527b09aee202525ec1599f307ffe81306ace09a0b8d3e8582065bc3e8938c23719aff79a18d357efe8ace32151cd9b14f044667fef25c2f2565820f05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b654abe3aa06165faac457ce4d63d10ec1f409f997bc58204ef698efe08441244bd02e5ed58fc1380f16a80e18f27d46da8eedce8461ee3d1840104c033b2e3c9fd0803ce8000000549a87a3e779bf0e7f32be70bb74ae7a061637aef8582041b60518373ab949a039b330190d8e22d08cdd54746077fd1874b23f830098815820c2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+    "pins": "0xc2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+    "readbackCheckpoints": [
+      {
+        "blockHash": "0x73dde506b1e8f6e11a3076324cde938ec9de9642e5d8303c0b746933a4bf2e22",
+        "blockNumber": 16,
+        "validator": 1
+      },
+      {
+        "blockHash": "0x4e9b992f7e77d075e72e34db70213a050aca45e510da5ad6cf3891c181373572",
+        "blockNumber": 24,
+        "validator": 2
+      },
+      {
+        "blockHash": "0x011ebcbd507fb25df9373d994c6724f5678b0a683e21938a2d2c24150b041c37",
+        "blockNumber": 33,
+        "validator": 3
+      },
+      {
+        "blockHash": "0xc5e03a5befcf97de438099c642970c15ed4130dacb364c379608502e0c17d806",
+        "blockNumber": 42,
+        "validator": 4
+      }
+    ],
+    "salt": "0x41b60518373ab949a039b330190d8e22d08cdd54746077fd1874b23f83009881",
+    "trustPin": "0x8906f60249597b7d8cd006a0c579449fc94e4727da94363c094d549c48cb0a95"
+  },
+  "feeEnvelope": {
+    "binding": {
+      "authorityCodec": "b1-16-128-65-256-32",
+      "blockPolicySha256": "0xb3a442151772a1a7714976c08ae1dd0f68aaee26a397f47fb1a67f763add2daa",
+      "calibrationSha256": "0x195a6f8ff0168754c1853b6008c068ff52b5efd8375c27805ba0d6f5ed34f3ff",
+      "emitterDigest": "0x706ac7da5bde2367d8104d74021d7ef98c9a5e4ac9a16ca7e6178efa8c9b996e",
+      "gammaSha256": "0xc60dd10716c122d3d397622022e076ca7adc13e810da5b8f52ad40ceb937e465",
+      "genesis": "0x79ad28ab153798f8c6c61cc2aa07d86f83d79c0367156205f5c7b8d5bf68ad7c",
+      "ingress": {
+        "calldataBytes": 393216,
+        "frameBytes": 1048576,
+        "gas": 24000000,
+        "peerSignedBytes": 10485696,
+        "signedBytes": 524288
+      },
+      "profileSha256": "0xf05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6",
+      "receiptCodec": "cancun-protected-4083",
+      "receiptRule": "0x7fe6eeb8ebe526b2dacf98b82f86cf9ca42b133755269864f29345a731b469c2",
+      "recoveryPins": "0xc2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+      "recoveryRuntime": "0xcc1daa1687ca46ad06140305729db391bb0ec4790b4448af874b74b2929d614d",
+      "specification": {
+        "docs/design/nb2-continuation-v1.1-holder-commitment.md": "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504",
+        "docs/design/nb2-continuation-v1.1.md": "0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b"
+      },
+      "token": "0x9a87a3e779bf0e7f32be70bb74ae7a061637aef8",
+      "tokenRuntime": "0x551f2bd38d5574ba25f42a217d22c85f468794c5d18365410340bf115c291e5f",
+      "vaultRuntime": "0xa4bcafbfea4b9630f44fe2b48226b6e1b79f6fd35b9fa313766ad570541b0d4d",
+      "verifierRuntime": "0x4ef698efe08441244bd02e5ed58fc1380f16a80e18f27d46da8eedce8461ee3d",
+      "walletRevision": "363df0fff4f7331fcd8d22c67b9dcef2294007bf"
+    },
+    "bounds": {
+      "assetClass": "erc20-exact",
+      "baseFeeCeilingWei": "4611686018427387904",
+      "baseFeeRule": "d2-protocol-maximum",
+      "erc20Reference": {
+        "baseFeeWei": "1000000",
+        "block": 21,
+        "blockHash": "0xebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebeb",
+        "liveFeeWei": "0",
+        "liveTipWei": "0",
+        "ordinaryGasCapacity": 28000000,
+        "throughBlock": 1600
+      },
+      "evidenceSha256": "0x7dc36ffffa0aae2b734160c9e07ea342e76898b6be1bc6fd6039388f21f1229a",
+      "inclusionTipWei": "500000",
+      "maxBlocks": 1579,
+      "maxBlocksInWindow": {
+        "burst": 0,
+        "perPeriod": 1,
+        "periodMs": 300
+      },
+      "maxCalls": 100,
+      "maxReplacementsPerNonce": 0,
+      "maxTimeMs": 500000,
+      "ordinaryAttempts": 0,
+      "replacementFeeCapWei": "0"
+    },
+    "qualification": "qualified",
+    "schema": "unicity-nb2-fee-v1"
+  },
+  "limits": {
+    "blockGasLimit": {
+      "source": "network/b1-profile.json maxGas",
+      "value": 180945278
+    },
+    "calldataBytes": {
+      "source": "NB2 v1.1 cold-call calldata cap",
+      "value": 393216
+    },
+    "gasReserve": {
+      "source": "NB2 v1.1 seal reserve",
+      "value": 500000
+    },
+    "gatewayAggregatorMaxBodyBytes": {
+      "source": "gateway.py AGG_MAX_BODY",
+      "value": 65536
+    },
+    "gatewayLargeSlots": {
+      "source": "gateway.py LARGE_SLOTS",
+      "value": 2
+    },
+    "gatewayLogBlockRange": {
+      "source": "gateway.py LOG_BLOCK_RANGE",
+      "value": 10000
+    },
+    "gatewayMaxBodyBytes": {
+      "source": "gateway.py MAX_BODY",
+      "value": 16384
+    },
+    "gatewayMaxRawTxBodyBytes": {
+      "source": "gateway.py MAX_RAW_TX_BODY",
+      "value": 4718592
+    },
+    "gatewayMaxRawTxBytes": {
+      "source": "gateway.py MAX_RAW_TX_BODY minus hex framing",
+      "value": 2326528
+    },
+    "gatewayMaxResultBytes": {
+      "source": "gateway.py MAX_RESULT_BYTES",
+      "value": 8388608
+    },
+    "maxEncodedTxBytes": {
+      "source": "NB2 v1.1 reference profile",
+      "value": 524288
+    },
+    "poolMaxTxGas": {
+      "source": "Compose --txpool.max-tx-gas and the B1 ordinary capacity",
+      "value": 60000000
+    },
+    "poolMaxTxInputBytes": {
+      "source": "Compose ureth flags of every validator (ureth1, ureth2, ureth3, ureth4)",
+      "value": 4194304
+    },
+    "retention": {
+      "source": "Compose proof-source configuration on every validator (ureth1, ureth2, ureth3, ureth4)",
+      "value": {
+        "companions": "life of the deployment",
+        "logs": "life of the deployment",
+        "proofSource": true,
+        "receipts": "life of the deployment"
+      }
+    },
+    "returnReserveSegments": {
+      "source": "NB2 v1.1 recovery reserve",
+      "value": 64
+    },
+    "userGasLimit": {
+      "source": "minimum of B1 ordinaryCapacity and NB2 v1.1 per-call gas ceiling",
+      "value": 24000000
+    }
+  },
+  "package": {
+    "chainId": 634902,
+    "generation": "tn-1349-erc20-20261201160320",
+    "genesisHash": "0x79ad28ab153798f8c6c61cc2aa07d86f83d79c0367156205f5c7b8d5bf68ad7c",
+    "images": {
+      "guard": "sha256:7893cccb42c4df3664b404801122cdfb89e381278f566d0bdc88a4bf1e997719",
+      "node": "sha256:b2ab4996c54d87e4a157c2f26adbb519a08521da6d4a012d08e9c33633b7b6a1",
+      "rpc": "sha256:809ede141306923790aeafdc66cca2d8e0e0bfc45fb16f31d4ac15ffe494eb9a",
+      "signer": "sha256:0355c5abd387a518260622e9d9e6ad02bb6503d95e50b61a717f189536562cea"
+    },
+    "sources": {
+      "aggregator-go": "c3ec8b8748dbbf196cc43d1b735e8f6d0470a04f",
+      "aggregator-go-upstream": "12ab9074b02dedf39b90b0bb49829ac77fb2da68",
+      "bft": "a1505f5488985d58b5a670833fc0854191532792",
+      "contracts": "f22b522d95668e2133d2d35341c8ea63fab2b3aa",
+      "mongo": "mongo:7.0.45@sha256:c53852c00c23ca9f23fc39690350ffa9a80e3642fe8f96879726d8da0abe80a7",
+      "python": "python:3.13.12-alpine3.22@sha256:41351b07080ccfaa27bf38dde20de79ee6a0ac74a58c00c6d7a7d96ac4e69716",
+      "runtime": "debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587",
+      "ureth": "8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce",
+      "vr-contracts": "f22b522d95668e2133d2d35341c8ea63fab2b3aa"
+    },
+    "validators": 4
+  },
+  "peakWindowEnvelope": {
+    "binding": {
+      "authorityCodec": "b1-16-128-65-256-32",
+      "blockPolicySha256": "0xb3a442151772a1a7714976c08ae1dd0f68aaee26a397f47fb1a67f763add2daa",
+      "calibrationSha256": "0x195a6f8ff0168754c1853b6008c068ff52b5efd8375c27805ba0d6f5ed34f3ff",
+      "emitterDigest": "0x706ac7da5bde2367d8104d74021d7ef98c9a5e4ac9a16ca7e6178efa8c9b996e",
+      "gammaSha256": "0xc60dd10716c122d3d397622022e076ca7adc13e810da5b8f52ad40ceb937e465",
+      "genesis": "0x79ad28ab153798f8c6c61cc2aa07d86f83d79c0367156205f5c7b8d5bf68ad7c",
+      "ingress": {
+        "calldataBytes": 393216,
+        "frameBytes": 1048576,
+        "gas": 24000000,
+        "peerSignedBytes": 10485696,
+        "signedBytes": 524288
+      },
+      "profileSha256": "0xf05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6",
+      "receiptCodec": "cancun-protected-4083",
+      "receiptRule": "0x7fe6eeb8ebe526b2dacf98b82f86cf9ca42b133755269864f29345a731b469c2",
+      "recoveryPins": "0xc2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+      "recoveryRuntime": "0xcc1daa1687ca46ad06140305729db391bb0ec4790b4448af874b74b2929d614d",
+      "specification": {
+        "docs/design/nb2-continuation-v1.1-holder-commitment.md": "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504",
+        "docs/design/nb2-continuation-v1.1.md": "0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b"
+      },
+      "token": "0x9a87a3e779bf0e7f32be70bb74ae7a061637aef8",
+      "tokenRuntime": "0x551f2bd38d5574ba25f42a217d22c85f468794c5d18365410340bf115c291e5f",
+      "vaultRuntime": "0xa4bcafbfea4b9630f44fe2b48226b6e1b79f6fd35b9fa313766ad570541b0d4d",
+      "verifierRuntime": "0x4ef698efe08441244bd02e5ed58fc1380f16a80e18f27d46da8eedce8461ee3d",
+      "walletRevision": "363df0fff4f7331fcd8d22c67b9dcef2294007bf"
+    },
+    "bounds": {
+      "advanceBatch": 3,
+      "advanceMs": 8000,
+      "arrivals": {
+        "burst": 0,
+        "perPeriod": 1,
+        "periodMs": 10000
+      },
+      "burnMs": 1,
+      "evidenceSha256": "0xb7801a05cfd7206b248a05bc2e98a23aad255e188b69550278cb9ce750ecd8fe",
+      "finalMs": 9000,
+      "holderWindowMs": 10,
+      "importMs": 0,
+      "maxRunCalls": 4,
+      "observationAgeMs": 2000,
+      "ordinaryMs": 0,
+      "refreshMs": 0,
+      "restoreMs": 0,
+      "runMs": 1,
+      "serviceHorizonMs": 300000
+    },
+    "measurements": null,
+    "qualification": "qualified",
+    "schema": "unicity-nb2-peak-v1"
+  },
+  "pins": {
+    "build": "production",
+    "deploymentBlock": 16,
+    "erc20": {
+      "activationTx": "0xce36cb43148d19a713b6f639df40c9364490b353510712a2fc461c143719687b",
+      "factory": "0x6d5e7720a6bf56da034491ea15e735369284ebc4",
+      "factoryRuntimeHash": "0xbec292d564ec66c9f1881df93bc5f832546286236ae6755c6820dab479aa4f76",
+      "fundingQualified": false,
+      "payoutLogs": [
+        {
+          "dataLength": 32,
+          "topics": 3
+        }
+      ],
+      "recoveryInitcodeHash": "0x7c559c74ba5868984fe3c61dca462f291c04491e996c05239c39874e0cd3c9c5",
+      "vaultInitcodeHash": "0xc3081db6f33f0ae31e2290d06f6f78e08592f36a35dd0f9a81f64d5950215297"
+    },
+    "gamma": "0x964f554e49434954595f4e42325f434647030358208906f60249597b7d8cd006a0c579449fc94e4727da94363c094d549c48cb0a95582079ad28ab153798f8c6c61cc2aa07d86f83d79c0367156205f5c7b8d5bf68ad7c1a0009b016084180075493413a586e4c31e0b62c9d99acf2fa12ecc54f505820df6a1e619c4c1b040a3aaa0b3c3bd8589677774de3c30eff585e6329967fdb7c58205aa5d523da72743136527b09aee202525ec1599f307ffe81306ace09a0b8d3e8582065bc3e8938c23719aff79a18d357efe8ace32151cd9b14f044667fef25c2f2565820f05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b654abe3aa06165faac457ce4d63d10ec1f409f997bc58204ef698efe08441244bd02e5ed58fc1380f16a80e18f27d46da8eedce8461ee3d1840104c033b2e3c9fd0803ce8000000549a87a3e779bf0e7f32be70bb74ae7a061637aef8582041b60518373ab949a039b330190d8e22d08cdd54746077fd1874b23f830098815820c2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+    "gasReserve": "500000",
+    "maxEncodedTxBytes": 524288,
+    "returnReserveSegments": 64,
+    "stateReadOnly": false,
+    "userGasLimit": "24000000",
+    "vaultRuntimeCodeHash": "0xa4bcafbfea4b9630f44fe2b48226b6e1b79f6fd35b9fa313766ad570541b0d4d"
+  },
+  "profile": {
+    "b1ProfileSha256": "b3a442151772a1a7714976c08ae1dd0f68aaee26a397f47fb1a67f763add2daa",
+    "semanticProfileHash": "0xf05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6",
+    "specification": {
+      "docs/design/nb2-continuation-v1.1-holder-commitment.md": "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504",
+      "docs/design/nb2-continuation-v1.1.md": "0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b"
+    }
+  },
+  "realValueAuthorized": false,
+  "recovery": {
+    "address": "0x705410498590a0f18481077b7a5268908663d2e8",
+    "backlog": {
+      "advancePeakSeals": "1",
+      "duringProgress": "40",
+      "elapsedMs": "30000",
+      "finalInclusionMs": "10138",
+      "finalPeakSeals": "1",
+      "peakSeals": "2",
+      "qualifiedForMs": "240408",
+      "receiptP99Ms": "10138"
+    },
+    "ordinaryRanges": [],
+    "pins": "0xc2b03688be9defa54fa3da23cb6a6355cbf9804ba7a2830d6e53d6eccc481d2a",
+    "ranges": [
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 230000,
+          "entry": "run",
+          "gaps": 0,
+          "openingBytes": 24740,
+          "operations": 1,
+          "pages": 32,
+          "receiptBytes": 0
+        },
+        "maxGas": "5000000",
+        "maxSignedBytes": 230220,
+        "minReceiptBytes": 0
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 230000,
+          "entry": "run",
+          "gaps": 0,
+          "openingBytes": 16482,
+          "operations": 1,
+          "pages": 32,
+          "receiptBytes": 26489
+        },
+        "maxGas": "5000000",
+        "maxSignedBytes": 230220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "advanceGaps",
+          "gaps": 1,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "advanceGaps",
+          "gaps": 2,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "advanceGaps",
+          "gaps": 3,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "redeemRecovered",
+          "gaps": 0,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "redeemRecovered",
+          "gaps": 1,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      },
+      {
+        "execution": "900000",
+        "max": {
+          "calldataBytes": 30000,
+          "entry": "redeemRecovered",
+          "gaps": 2,
+          "openingBytes": 0,
+          "operations": 0,
+          "pages": 0,
+          "receiptBytes": 26489
+        },
+        "maxGas": "3500000",
+        "maxSignedBytes": 30220,
+        "minReceiptBytes": 1
+      }
+    ],
+    "runtimeHash": "0xcc1daa1687ca46ad06140305729db391bb0ec4790b4448af874b74b2929d614d",
+    "salt": "0x41b60518373ab949a039b330190d8e22d08cdd54746077fd1874b23f83009881",
+    "status": "testnet-provisional"
+  },
+  "schema": "unicity-nb2-release",
+  "status": "testnet-provisional",
+  "trust": {
+    "bundle": "trust-base.bundle.cbor",
+    "freshnessMs": 900000,
+    "genesisEntryId": "0x8906f60249597b7d8cd006a0c579449fc94e4727da94363c094d549c48cb0a95",
+    "refresh": "GET /api/v1/trustbases on the gateway"
+  },
+  "version": "1.1"
+}

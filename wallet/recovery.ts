@@ -73,8 +73,8 @@ interface ReleaseRecovery {
   signingWindows?: Omit<Erc20SigningBounds, 'feeWindowMs' | 'ordinary'> & { ordinaryInclusionMs?: bigint };
 }
 
-function recoveryRelease(w: Wallet): ReleaseRecovery {
-  const r = w.release.recovery as {
+export function readRecoveryRelease(release: Wallet['release'], vaultRuntimeHash: Uint8Array, domain: Uint8Array): ReleaseRecovery {
+  const r = release.recovery as {
     salt: string; address: string; runtimeHash: string; pins: string;
     ranges: (Omit<RecoveryCalibration['ranges'][number], 'execution' | 'maxGas'> & { execution: string; maxGas?: string })[];
     backlog: Record<keyof Omit<RecoveryBacklog, 'signedStart' | 'observed'>, string>;
@@ -82,8 +82,8 @@ function recoveryRelease(w: Wallet): ReleaseRecovery {
   } | undefined;
   if (!r || !Array.isArray(r.ranges) || !r.backlog) throw new Nb2Error('CapacityPreflight', 'qualified recovery release is required');
   const deployment = { salt: bytes(r.salt, 32), recovery: bytes(r.address, 20), runtimeHash: bytes(r.runtimeHash, 32),
-    pins: bytes(r.pins, 32), vaultRuntimeHash: w.pins.vaultRuntimeCodeHash };
-  const { pins, runtimeHash, vaultRuntimeHash } = deployment;
+    pins: bytes(r.pins, 32), vaultRuntimeHash };
+  const { pins, runtimeHash } = deployment;
   const calibration = { pins, runtimeHash, vaultRuntimeHash,
     ranges: r.ranges.map(({ minReceiptBytes, max, execution, maxGas, maxSignedBytes }) => ({ minReceiptBytes, max, execution: uint(execution),
       maxSignedBytes, maxGas: maxGas === undefined ? undefined : uint(maxGas) })) };
@@ -95,7 +95,7 @@ function recoveryRelease(w: Wallet): ReleaseRecovery {
     }
     return BigInt(value);
   };
-  return { deployment, calibration, generation: recoveryGeneration(deployment.salt, w.bridge.domain),
+  return { deployment, calibration, generation: recoveryGeneration(deployment.salt, domain),
     signingWindows: windows && { progressWindowMs: bound(windows.progressWindowMs), maxRunCalls: windows.maxRunCalls, advanceWindowMs: bound(windows.advanceWindowMs),
       ordinaryInclusionMs: windows.ordinaryInclusionMs === undefined ? undefined : bound(windows.ordinaryInclusionMs) },
     backlog: { duringProgress: bound(b.duringProgress), receiptP99Ms: bound(b.receiptP99Ms),
@@ -103,6 +103,10 @@ function recoveryRelease(w: Wallet): ReleaseRecovery {
       qualifiedForMs: bound(b.qualifiedForMs), holderWindowMs: b.holderWindowMs === undefined ? undefined : bound(b.holderWindowMs),
       holderWindowSeals: b.holderWindowSeals === undefined ? undefined : bound(b.holderWindowSeals),
       progressWindowMs: b.progressWindowMs === undefined ? undefined : bound(b.progressWindowMs) } };
+}
+
+function recoveryRelease(w: Wallet): ReleaseRecovery {
+  return readRecoveryRelease(w.release, w.pins.vaultRuntimeCodeHash, w.bridge.domain);
 }
 
 async function checkGraph(w: Wallet, release: ReleaseRecovery): Promise<void> {
@@ -134,7 +138,7 @@ function maxFee(a: bigint, b: bigint): bigint { return a > b ? a : b; }
 interface FeeReservations { total: bigint; replacementFee: bigint; attempts: { nonce: bigint; fee: bigint; renewed: boolean }[] }
 
 async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?: FeeReservations, replacementNonce?: bigint,
-  otherReturns: PayerCommitments = { fees: 0n, calls: 0n }, qualifiedTip?: bigint): Promise<RecoveryLimits & { currentBid: bigint; liveFees: { baseFee: bigint; priority: bigint } }> {
+  otherReturns: PayerCommitments = { fees: 0n, calls: 0n }, qualified = false): Promise<RecoveryLimits & { currentBid: bigint; liveFees: { baseFee: bigint; priority: bigint } }> {
   const evm = w.bridge.evm;
   const block = reserved?.attempts.length ? await evm.saneHead() : undefined;
   const [balance, minedNonce, nonce, fees, pendingBalance, finalizedBalance] = await Promise.all([
@@ -146,12 +150,11 @@ async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?:
   const spent = p.renewal
     ? reserved?.attempts.reduce((sum, tx) => tx.renewed || tx.nonce >= minedNonce ? sum + tx.fee : sum, 0n) ?? 0n
     : reserved?.total ?? 0n;
-  const priority = qualifiedTip === undefined ? fees.priority : maxFee(fees.priority, qualifiedTip);
-  const currentBid = (qualifiedTip === undefined ? 2n : 1n) * fees.baseFee + priority;
+  const currentBid = qualified ? 0n : 2n * fees.baseFee + fees.priority;
   const maxNonce = payerNonceLimit(p.maxNonce, otherReturns);
   const currentNonce = replacementNonce ?? nonce;
   if (currentNonce > maxNonce || (otherReturns.finalizedNonce !== undefined && currentNonce < otherReturns.finalizedNonce)
-    || currentBid > p.maxFeePerGas || priority > p.maxPriorityFeePerGas || spent > p.feeBudget) {
+    || (!qualified && (currentBid > p.maxFeePerGas || fees.priority > p.maxPriorityFeePerGas)) || spent > p.feeBudget) {
     throw new Nb2Error('CapacityPreflight', 'current payer nonce, bids or remaining budget exceed the declared limits');
   }
   const free = balance - outstanding;
@@ -221,7 +224,7 @@ export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolic
       if (w.release.recovery !== undefined) await checkGraph(w, recoveryRelease(w));
       const reserved = await reservedFees(w, rec, w.signer.address, prior, req.nonce, policy);
       const limits = await limitsOf(w, policy, w.signer.address, reserved, req.nonce,
-        await otherErc20Reserves(w, rec, w.signer.address), rec.recovery?.admission && (policy.renewal?.firstTip ?? uint(rec.recovery.admission.firstTip)));
+        await otherErc20Reserves(w, rec, w.signer.address), !!rec.recovery?.admission);
       const fee = req.gas * req.maxFeePerGas;
       if (w.bridge.cfg.erc20 && !quoteErc20Call(req.data.length, req.gas, limits)) {
         throw new Nb2Error('CapacityPreflight', 'ordinary payment is outside the ERC20 admission limits');
@@ -238,8 +241,8 @@ export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolic
   };
 }
 
-function ordinaryRanges(w: Wallet): OrdinaryCalibrationRange[] | undefined {
-  const release = w.release.recovery as { ordinaryRanges?: {
+export function readOrdinaryRanges(manifest: Wallet['release']): OrdinaryCalibrationRange[] | undefined {
+  const release = manifest.recovery as { ordinaryRanges?: {
     maxEvidenceBytes: number; maxOperations: number; maxGaps: string; execution: string; maxGas?: string; maxSignedBytes?: number;
   }[] } | undefined;
   if (release?.ordinaryRanges === undefined) return undefined;
@@ -253,7 +256,7 @@ function ordinaryRanges(w: Wallet): OrdinaryCalibrationRange[] | undefined {
 
 function ordinaryEnvelope(w: Wallet, policy: PayerPolicy): ReturnAdmission['ordinaryEnvelope'] {
   const erc20 = !!w.bridge.cfg.erc20;
-  const ranges = ordinaryRanges(w);
+  const ranges = readOrdinaryRanges(w.release);
   return { encodedBytes: erc20 ? w.pins.maxEncodedTxBytes : BigInt(Math.min(policy.signedBytes, policy.calldataBytes)),
     gas: erc20 && policy.gas > 24_000_000n ? 24_000_000n : policy.gas,
     gasFor: ranges && ((shape) => quoteOrdinaryExecution(shape, ranges, w.pins.gasReserve)) };
@@ -263,7 +266,7 @@ function erc20RecoveryInput(w: Wallet, policy: PayerPolicy): Erc20ReturnRecovery
   const { deployment, calibration, backlog, signingWindows } = recoveryRelease(w);
   return { deployment, calibration, backlog, limits: { ...policy, balance: (1n << 256n) - 1n },
     signingBounds: signingWindows && policy.feeWindowMs !== undefined ? { ...signingWindows, feeWindowMs: policy.feeWindowMs } : undefined,
-    ordinaryRanges: ordinaryRanges(w), ordinaryAttempts: { attemptsBeforeFallback: policy.ordinaryAttemptsBeforeFallback ?? 0n,
+    ordinaryRanges: readOrdinaryRanges(w.release), ordinaryAttempts: { attemptsBeforeFallback: policy.ordinaryAttemptsBeforeFallback ?? 0n,
       inclusionMs: signingWindows?.ordinaryInclusionMs ?? 0n } };
 }
 
@@ -273,7 +276,7 @@ export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string
     if (!policy || policy.feeWindowMs === undefined || !w.pins.b1Admission.fee?.bounds || !w.pins.b1Admission.peak?.bounds) return { beforeCertification };
     const { deployment, calibration } = recoveryRelease(w);
     const ordinary = w.pins.b1Admission.fee.bounds.ordinaryAttempts;
-    return { b1: { deployment, calibration, limits: { ...policy, balance: (1n << 256n) - 1n }, ordinaryRanges: ordinaryRanges(w),
+    return { b1: { deployment, calibration, limits: { ...policy, balance: (1n << 256n) - 1n }, ordinaryRanges: readOrdinaryRanges(w.release),
       feeWindowMs: policy.feeWindowMs, ordinaryAttempts: policy.ordinaryAttemptsBeforeFallback ?? (Number.isSafeInteger(ordinary) ? BigInt(ordinary) : 0n) }, showPrice, beforeCertification };
   }
   if (w.bridge.cfg.erc20) return {
@@ -1192,7 +1195,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
       await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
-      await offerRecoveryBytes(w, rec, lower.raw, policy?.renewal);
+      await offerRecoveryBytes(w, rec, lower.raw, policy);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
@@ -1201,10 +1204,11 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
     : first;
 }
 
-async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, renewal?: B1PayerRenewal): Promise<void> {
+async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
   await w.bridge.journal.indexDurableSend(raw);
-  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
+  if (w.bridge.cfg.erc20) await w.bridge.checkErc20FeeWindow(rec, false, decodeSignedTx(raw).request, policy?.renewal, policy);
+  await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1230,16 +1234,20 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
     maxPriorityFeePerGas: cap(policy.maxPriorityFeePerGas, original.maxPriorityFeePerGas), maxNonce: cap(policy.maxNonce, original.maxNonce),
     feeBudget: cap(policy.feeBudget, rec.recovery!.totalFee) };
   const tip = renewal?.firstTip ?? uint(admission.firstTip);
-  const bid = (live: { baseFee: bigint; priority: bigint }) => b1RecoveryBid({
-    maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
-  }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, attempts.map((tx) => tx.request));
-  const request = { ...saved, ...bid(await evm.fees()) };
+  const bid = async (live: { baseFee: bigint; priority: bigint }) => {
+    const previous = cfg.erc20 ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce)
+      : attempts.map(({ request }) => request);
+    return b1RecoveryBid({
+      maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
+    }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, previous);
+  };
+  const request = { ...saved, ...await bid(await evm.fees()) };
   const check = async (other?: PayerCommitments) => {
     if (renewal) await w.bridge.checkB1RenewalNonces(from, nonce, attempts.map((tx) => ({ to: tx.request.to, hash: tx.hash })));
     if (await evm.nonce(from, 'latest') !== nonce) throw new Nb2Error('CapacityPreflight', 'lower recovery nonce changed before signing');
     const reserved = await reservedFees(w, rec, from, undefined, nonce, policy);
-    const live = await limitsOf(w, limits, from, reserved, nonce, other, tip);
-    const next = bid(live.liveFees);
+    const live = await limitsOf(w, limits, from, reserved, nonce, other, true);
+    const next = await bid(live.liveFees);
     checkB1RenewedPayout(request, lower.raw.length, live);
     const fee = maxFee(request.gas * request.maxFeePerGas, reserved.replacementFee);
     if (next.maxFeePerGas !== request.maxFeePerGas || next.maxPriorityFeePerGas !== request.maxPriorityFeePerGas ||
@@ -1262,7 +1270,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   await finishStagedRecovery(w, rec);
   await recordReceiptRefusal(w, rec, journal, from, request,
     () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true);
-  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, renewal);
+  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy);
   return tx.hash;
 }
 
@@ -1372,11 +1380,17 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       signedBytes: Math.min(policy.signedBytes, caps.signedBytes), calldataBytes: Math.min(policy.calldataBytes, caps.calldataBytes),
       feeBudget: renewal ? policy.feeBudget : limit(policy.feeBudget, uint(rec.recovery!.totalFee)),
     } : policy;
-    const firstTip = admitted && (renewal?.firstTip ?? uint(admitted.firstTip));
-    const limits = await limitsOf(w, qualifiedPolicy, w.signer.address, reservations, replacing, await otherErc20Reserves(w, current, w.signer.address), firstTip);
-    const priorBids = attempts.map(({ request }) => request);
-    const qualifiedBid = (live: typeof limits) => admitted && b1RecoveryBid({ maxFeePerGas: renewal ? MAX_BASE_FEE + renewal.firstTip : uint(admitted.firstFee),
-      maxPriorityFeePerGas: firstTip! }, live, renewal?.maxReplacementsPerNonce ?? admitted.maxReplacementsPerNonce, live.liveFees, priorBids);
+    const limits = await limitsOf(w, qualifiedPolicy, w.signer.address, reservations, replacing,
+      await otherErc20Reserves(w, current, w.signer.address), !!admitted);
+    const qualifiedBid = async (live: typeof limits, nonce: bigint | undefined) => {
+      if (!admitted) return;
+      const bids = nonce === undefined ? [] : w.bridge.cfg.erc20
+        ? await w.bridge.journal.qualifiedPayerBids(current, live.chainId, w.signer.address, nonce)
+        : attempts.map(({ request }) => request);
+      const firstTip = renewal?.firstTip ?? uint(admitted.firstTip);
+      return b1RecoveryBid({ maxFeePerGas: renewal ? MAX_BASE_FEE + firstTip : uint(admitted.firstFee), maxPriorityFeePerGas: firstTip },
+        live, renewal?.maxReplacementsPerNonce ?? admitted.maxReplacementsPerNonce, live.liveFees, bids);
+    };
     let renewedSchedule = renewal && checkpointNonce === undefined ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, limits, renewal) : undefined;
     if (renewedSchedule) {
       await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
@@ -1384,7 +1398,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       if (reserve > limits.balance || reserve > limits.feeBudget || (reservedNonce ?? await w.bridge.evm.nonce(w.signer.address)) +
           renewedSchedule.calls - 1n > limits.maxNonce) throw new Nb2Error('CapacityPreflight', 'renewed payer authorization does not fund the remaining recovery');
     }
-    Object.assign(limits, qualifiedBid(limits));
+    Object.assign(limits, await qualifiedBid(limits, replacing));
     let cut: Cut;
     let quote: RecoveryQuote | null;
     let calldata: Uint8Array;
@@ -1459,7 +1473,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         maxFee(quote.fee, reservations.replacementFee) > limits.balance) {
       throw new Nb2Error('CapacityPreflight', 'packet exceeds the remaining payer limits');
     }
-    const outbidsExpired = expired === undefined || (limits.maxFeePerGas >= replacementBid(expired.request.maxFeePerGas) &&
+    const outbidsExpired = expired === undefined || !!admitted || (limits.maxFeePerGas >= replacementBid(expired.request.maxFeePerGas) &&
       limits.maxPriorityFeePerGas >= replacementBid(expired.request.maxPriorityFeePerGas));
     if (pendingNonce > nonce && !outbidsExpired) {
       throw new Nb2Error('CapacityPreflight', 'a pooled settlement replacement exceeds the payer bid limit');
@@ -1488,8 +1502,8 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         nonce, renewedB1: !!renewal, remainingCalls: remainingCalls + ordinaryCalls + recoveryRetry, maxNonce, beforeSigning: async (other) => {
           const fees = await reservedFees(w, current, w.signer.address, undefined, nonce, policy);
           const live = await limitsOf(w, { ...qualifiedPolicy, maxNonce }, w.signer.address, fees, replacing, other,
-            firstTip);
-          const bid = qualifiedBid(live);
+            !!admitted);
+          const bid = await qualifiedBid(live, nonce);
           if (bid && (bid.maxFeePerGas !== request.maxFeePerGas || bid.maxPriorityFeePerGas !== request.maxPriorityFeePerGas)) {
             throw new Nb2Error('CapacityPreflight', 'recovery bid changed before signing');
           }
@@ -1516,6 +1530,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
               (fees.replacementFee > 0n && await evm.nonce(w.signer.address, 'finalized') > nonce)) {
             throw new Nb2Error('CapacityPreflight', 'recovery payer balance or nonce changed before signing');
           }
+          await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
         },
       });
     }
@@ -1727,6 +1742,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
     }
+    await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
     await w.bridge.journal.indexDurableSend(raw);
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
     if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);

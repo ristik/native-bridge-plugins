@@ -173,6 +173,11 @@ const gapShape = (entry: 'advanceGaps' | 'redeemRecovered', gaps: number, width:
   calldataBytes: calldataSize(42 + 1 + 4 + receiptBytes + 2 + (gaps === 0 ? 0 : 32) + gaps * width),
 });
 
+export function quoteRecoveryGap(entry: 'advanceGaps' | 'redeemRecovered', gaps: number, K: bigint,
+  calibration: RecoveryCalibration, limits: RecoveryLimits, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
+  return quoteRange(gapShape(entry, gaps, gapProofLen(K), receiptBytes), 1, calibration, limits);
+}
+
 /** Quote the exact full advance and all terminal suffixes with the widest allowed predecessor receipt. */
 export function quoteRecoveryGapBatch(K: bigint, batch: number, calibration: RecoveryCalibration, limits: RecoveryLimits, receiptBytes = RECEIPT_BYTES):
   { advance: RecoveryQuote; settle: RecoveryQuote } | null {
@@ -375,18 +380,18 @@ export function checkRemainingRecoveryRuns(held: Uint8Array, cuts: readonly numb
 
 /** Reprice the saved fallback, including every possible settlement suffix, at the live signing limits. */
 export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
-  schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint },
+  schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint; receiptBytes?: number },
   calibration: RecoveryCalibration, limits: RecoveryLimits): bigint {
-  const { cuts, completedRuns, batch, advances } = schedule;
+  const { cuts, completedRuns, batch, advances, receiptBytes = RECEIPT_BYTES } = schedule;
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
-  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, true);
+  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, true, receiptBytes);
   const width = gapProofLen(K);
-  const settle = quoteSettlementSuffixes(batch, width, calibration, limits);
+  const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
   if (!settle) fail('CapacityPreflight', 'admitted settlement suffix is outside the release limits');
   if (advances === 0n) return runs + settle.fee;
-  const advance = quoteRange(gapShape('advanceGaps', batch, width), 1, calibration, limits, true);
+  const advance = quoteRecoveryGapBatch(K, batch, calibration, limits, receiptBytes)?.advance;
   if (!advance) fail('CapacityPreflight', 'admitted gap batch is outside the release limits');
   return runs + advances * advance.fee + settle.fee;
 }
@@ -411,6 +416,13 @@ export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof d
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number) {
   if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
   const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20, token, B1_RECEIPT_BYTES);
+  const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls);
+  const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
+  if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');
+  return { run, ...gaps };
+}
+
+export function quoteB1RunSchedule(operations: number, quoted: (from: number, end: number) => RecoveryQuote | null, erc20: boolean, maxRunCalls: number) {
   const best = new Array<{ calls: number; quote: RecoveryQuote } | undefined>(operations);
   for (let from = operations - 1; from >= 0; from--) {
     if (!quoted(from, from + 1)) fail('CapacityPreflight', 'indivisible Run operation');
@@ -429,9 +441,7 @@ export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof d
     run.push(cut);
     cursor += cut.shape.operations;
   }
-  const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
-  if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');
-  return { run, ...gaps };
+  return run;
 }
 
 /** Price the hypothetical terminal pair at its decoder cap, including its prefix, page alignment and worst later witnesses. */

@@ -1220,18 +1220,22 @@ impl NativeBridgeV2 {
     }
 
     fn require_erc20_qualification(&self) -> Result<()> {
-        if self.cfg.erc20.is_some()
-            && !self.unsafe_test_trust
-            && (!self
+        if self.cfg.erc20.is_some() && !self.unsafe_test_trust {
+            if !self
                 .pins
                 .erc20
                 .as_ref()
                 .is_some_and(|e| e.funding_qualified)
-                || self.pins.return_reserve_segments < 64)
-        {
+                || self.pins.return_reserve_segments < 64
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "the ERC20 deployment is awaiting real-value qualification",
+                );
+            }
             return fail_d(
                 Rule::CapacityPreflight,
-                "the ERC20 deployment is awaiting real-value qualification",
+                "use the reference wallet for the authenticated ERC20 B1 fee envelope",
             );
         }
         Ok(())

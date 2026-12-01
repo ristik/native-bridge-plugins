@@ -14,6 +14,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
+import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { framedProof, successor, withSeal, withoutQuorum } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
@@ -388,4 +389,32 @@ test('the release loader keeps a qualified ERC20 release\'s payout log policy (b
   for (const bad of [{}, [{ topics: '3', dataLength: 32 }], [{ topics: 3 }], [{ topics: 3, dataLength: 1.5 }], [{ topics: 3, dataLength: 32, extra: 1 }]]) {
     assert.throws(() => pinsOf(manifest({ payoutLogs: bad })), /payoutLogs/);
   }
+});
+
+test('ERC20 manifest build and detached review are checked before wallet creation or approval signing', async (t) => {
+  const sign = t.mock.method(LocalKeySigner.prototype, 'signTransaction', async () => assert.fail('approval reached the signer'));
+  const published = JSON.parse(readFileSync(new URL('../tests/interop/fixtures/erc20-b1-publisher.json', import.meta.url), 'utf8'));
+  const secret = key('unreviewed ERC20 manifest');
+  for (const build of [undefined, 'unknown', 3, null, 'test', 'production']) {
+    const dir = tmp();
+    const release = join(dir, 'release.json');
+    const pins = { ...published.pins, build, erc20: { ...published.pins.erc20, fundingQualified: true } };
+    writeFileSync(release, JSON.stringify({ ...published, pins }));
+    const config = connectionOf({ release, rpc: 'http://127.0.0.1:9/unused' });
+    const reason = build === 'test' || build === 'production'
+      ? /requires an independent qualification review/ : /manifest build must be production or test/;
+    const fresh = join(dir, 'new-wallet');
+    await assert.rejects(Wallet.create(fresh, config, () => secret, { rpc: { call: async () => assert.fail('wallet reached RPC') } }), reason);
+    assert(!existsSync(fresh));
+
+    writeFileSync(join(dir, 'config.json'), JSON.stringify(config));
+    writeFileSync(join(dir, 'secret.hex'), hex(secret));
+    const send = async () => sendDeposit(await Wallet.load(dir).open(), 'pending-approval');
+    await assert.rejects(send, reason);
+    if (build === 'production' || build === 'test') {
+      writeFileSync(join(dir, 'erc20-qualified-release.json'), '{}');
+      await assert.rejects(send, /unknown independent ERC20 qualification reviewer/);
+    }
+  }
+  assert.equal(sign.mock.callCount(), 0);
 });

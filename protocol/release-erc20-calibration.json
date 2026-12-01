@@ -6,7 +6,7 @@
     "submittedGas": 24000000,
     "calldataBytes": 393216,
     "signedBytes": 524288,
-    "predecessorReceiptBytes": 65536,
+    "predecessorReceiptBytes": 26489,
     "startOperations": 16,
     "resumeOperations": 8,
     "pages": 32,

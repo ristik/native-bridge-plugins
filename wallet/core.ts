@@ -45,6 +45,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
+import { verifyErc20Review } from './erc20-qualification.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, qualifyExistingRecovery, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
@@ -101,6 +102,9 @@ function localB1Identity(): { walletRevision?: string; expectedBinding?: string 
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
 export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }): DeploymentPins {
   const p = release.pins as Record<string, string | boolean | number>;
+  if (p?.build !== 'production' && p?.build !== 'test') {
+    throw new Nb2Error('CapacityPreflight', 'release manifest build must be production or test');
+  }
   const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean;
     payoutLogs?: unknown } | undefined;
   const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
@@ -115,7 +119,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   return {
     ...(qualifiedAdmission ? { b1Admission: { fee, peak, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
-    gamma: unhex(p.gamma as string), build: p.build as 'test' | 'production', vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
+    gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
     returnReserveSegments: BigInt(p.returnReserveSegments as number), deploymentBlock: BigInt(p.deploymentBlock as number), stateReadOnly: p.stateReadOnly as boolean,
     ...(erc20 ? { erc20: {
@@ -405,6 +409,16 @@ export class Wallet {
   /** A wallet in DIR with SECRET (32 bytes) on CONNECTION. Nothing is written until a step runs. */
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {
     if (secret.length !== 32) throw new Error('the wallet secret is 32 bytes');
+    const manifest = readFileSync(conn.release);
+    this.release = JSON.parse(manifest.toString('utf8'));
+    this.pins = pinsOf(this.release);
+    if (this.pins.erc20?.fundingQualified) {
+      const path = join(dirname(conn.release), 'erc20-qualified-release.json');
+      if (!existsSync(path)) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires an independent qualification review');
+      const reviewers = JSON.parse(readFileSync(new URL('../protocol/erc20-qualification-reviewers.json', import.meta.url), 'utf8'));
+      verifyErc20Review(JSON.parse(readFileSync(path, 'utf8')), reviewers, manifest);
+      if (!this.pins.b1Admission) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires bound B1 admission');
+    }
     const created = mkdirSync(join(dir, 'tokens'), { recursive: true, mode: 0o700 });
     if (created !== undefined) {
       // Persist both directory entries before any journal or transaction can depend on them.
@@ -416,8 +430,6 @@ export class Wallet {
       }
     }
     this.signer = new LocalKeySigner(secret);
-    this.release = JSON.parse(readFileSync(conn.release, 'utf8'));
-    this.pins = pinsOf(this.release);
   }
 
   /** The secret a config names: the environment variable, or secret.hex in DIR. */

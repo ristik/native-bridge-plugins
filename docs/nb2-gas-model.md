@@ -345,17 +345,73 @@ model can provide a deposit bound for its active deployment.
 
 The owner approved the holder-commitment amendment on 2026-12-01.
 
-For the ERC20 release, the signing policy admits at most 16 operations in Start and eight in Resume. It retains 32 pages per Run, the 65,536-byte predecessor receipt cap, and at most 1,024 gaps per call. The 393,216-byte calldata ceiling, 524,288-byte signed Type 2 envelope ceiling, and 24,000,000 submitted gas ceiling apply alongside tighter chain, node and payer limits. The eight-operation cap is an admission policy. The continuation wire still allows 16 operations in Resume.
+For the ERC20 release, the signing policy admits at most 16 operations in Start and eight in Resume. It retains 32 pages per Run, the 26,489-byte B1 predecessor receipt cap, and at most 1,024 gaps per call. The 393,216-byte calldata ceiling, 524,288-byte signed Type 2 envelope ceiling, and 24,000,000 submitted gas ceiling apply alongside tighter chain, node and payer limits. The eight-operation cap is an admission policy. The continuation wire still allows 16 operations in Resume.
 
 The SDK schedules all cuts before signing. Future predecessor receipts are priced up to the full receipt cap and sparse openings at their maximum width, including the hypothetical terminal burn pair at its decoder cap. The deployment's calibrated execution ranges must cover those shapes, including the ERC20 call caps and worst combination of scan and seal at settlement. The conservative gas quote retains 16 gas per calldata byte, the 20% execution margin, and the recovered settlement seal reserve.
 
 Let `A(t)` bound new seals in any interval of duration `t`. Require `A(W) ≤ 64`. Let `P` bound restore, burn certification, import, allowed ordinary attempts and all Run waits. Set `D = c₀ − a + 64 + A(P)`. For batch `q` and maximum Advance-to-usable-proof time `τ` including retries, require `b = A(τ) < q`. Budget `ceil(D/(q−b))` Advances and every terminal suffix below `q`, including zero. Both service and fee horizons must cover `W + P + ceil(D/(q−b)) × τ` plus bounded final inclusion and refresh. Allow at most one new seal through inclusion from a current endpoint, zero from a previous endpoint.
 
-The reference wallet reads `signingWindows.progressWindowMs`, `signingWindows.maxRunCalls`, `signingWindows.advanceWindowMs`, and, when offering ordinary settlement, `signingWindows.ordinaryInclusionMs` from the release's recovery section. The qualified Run limit covers the burn, sequential Run proofs, covered restores and any pre-fallback attempts. The payer policy supplies `feeWindowMs` over which `maxFeePerGas` covers base fee and tip. It also supplies `ordinaryAttemptsBeforeFallback` when offering ordinary settlement.
+For a B1 release, the wallet takes the holder, restore, burn, import, Run,
+Advance, final inclusion and refresh windows from `peakWindowEnvelope`.
+It uses the same envelope's `maxRunCalls` and `advanceBatch` with the ordinary
+attempt limit in `feeEnvelope`. The payer supplies a fee cap and authorization
+window that must cover the resulting schedule.
 
 Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings. An ordinary call outside the per-call payer limits leaves the continuation route available. At signing the SDK checks the greater route plus the capped fees for ordinary attempts against the spendable balance and authorized budget, and checks nonce capacity for the full schedule. A payer with an outstanding return can spend its reserve on that return. During a Run replay, observed seals consume the arrival allowance already included at signing.
 
 The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls, arrivals, inclusion and funding and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
+
+The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The reviewed arrivals section pins the seal curve as `sealCurve`. The wallet's
+`peakWindowEnvelope` must carry that same curve. Promotion prices the fee and
+nonce reserve using the SDK's full schedule at the wallet's actual holder,
+progress, Advance and final windows, within the reviewed limits. A manifest
+must pin the token's `payoutLogs`, including its Transfer. The SDK's
+worst-case receipt calculation checks that the payout and a segment seal
+fit together under the bridge receipt limit.
+
+When the wallet manifest sets `pins.erc20.fundingQualified`, the release profile
+must pin `protocol/calibration/erc20-qualified-release.json` even if the outer
+calibration flag is false. An independently trusted reviewer signs the exact
+deployment and authority identity, `qualifiedBounds` digest, wallet manifest
+digest, and the hashes of all three section verification outputs. The checker
+reads the pinned manifest through the wallet readers and verifies the review
+against `protocol/erc20-qualification-reviewers.json`. The reviewer signs
+`unicity/erc20-funding-review/v1` followed by a newline and the compact,
+key-sorted JSON record without the `signature` field, using Ed25519. The
+allowlist holds each reviewer's DER SPKI public key in lowercase hex. The
+reference wallet reads the signed `erc20-qualified-release.json` beside the
+funding-enabled manifest and authenticates the exact manifest bytes before
+opening it. The allowlist is empty until a qualified reviewer is enrolled.
+Staging uses a disabled wallet manifest.
+
+Each section verification output binds the claimed bounds to its independently
+verified, content-pinned inputs. The reviewer authenticates the certified fee
+reference and genesis emitter membership for the factory, vault and recovery.
+The signed deployment identity includes the factory runtime, original activation
+transaction and emitter digest. The private observations remain available as
+calibration inputs for their original deployments.
+
+The fee envelope binds a certified reference block and its base fee to the
+pinned B1 execution and ordinary gas capacity. Pricing uses the B1 protocol
+maximum of `2^62` wei per gas throughout, including any VR fee changes. The block horizon must cover
+at least the 1,579 blocks spanned by the archived return, and the time window
+covers progress, catch-up and final inclusion. The bid includes a positive
+inclusion tip. The production ERC20 path starts with `baseFeeCeiling + tip`.
+Each replacement raises both fields by `floor(previous / 10) + 1`, including
+any still-live same-nonce signed bids. Qualification and admission use the same
+`b1RecoveryBid` helper and price the maximum replacement exposure for each payable nonce. The
+wallet checks that the remaining blocks and time cover the full plan before
+holder signing. EVM signing and rebroadcast check each packet against its
+recorded cap, tip and expiry. Production ERC20 funding uses the reference wallet
+for the deployment-specific signed fee envelope.
+
+The checker uses the SDK's scheduler to quote a complete fresh mint and
+prospective burn within `maxRunCalls`, including opened pages, the mint's two
+claims and the terminal Resume. It quotes each Advance and every settlement
+suffix at the predecessor cap. When ordinary settlement is enabled, one range
+must cover the evidence, both operations and the full observed backlog plus 64
+seals and arrivals through ordinary inclusion. The production manifest requires
+`stateReadOnly: false` and `maxEncodedTxBytes` of 131,072 or 524,288.
 
 ### B1 release admission
 

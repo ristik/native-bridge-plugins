@@ -462,6 +462,14 @@ fn continuation_only_refuses_an_unaffordable_or_unqualified_plan() {
             .contains("awaiting real-value qualification"),
         "{error}"
     );
+    bridge.pins.erc20.as_mut().unwrap().funding_qualified = true;
+    let error = bridge
+        .plan_return(&held, &recipient, &payer, Some(0))
+        .unwrap_err();
+    assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+    assert!(error
+        .to_string()
+        .contains("authenticated ERC20 B1 fee envelope"));
 }
 
 #[test]

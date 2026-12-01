@@ -4,7 +4,7 @@ import {
   MAX_U64, amount, array, ascii, bstr, bytesN, cAmount, cArr, cBytes, cUint, literal, scanOne, uintIn, version,
 } from './cbor.js';
 import { HU } from './crypto.js';
-import { Nb2Error, fail, type Rule } from './errors.js';
+import { Nb2Error, fail, refuse, type Rule } from './errors.js';
 
 export const NATIVE_BRIDGE_PROTO_VERSION = 10;
 
@@ -35,7 +35,11 @@ export interface Params { readonly K: readonly bigint[]; readonly B: readonly bi
 export const PRODUCTION_PARAMS: Params = { K: [64n], B: [16n] };
 export const TEST_PARAMS: Params = { K: [4n, 8n], B: [2n, 4n] };
 export type Build = 'production' | 'test';
-export const buildParams = (b: Build): Params => (b === 'test' ? TEST_PARAMS : PRODUCTION_PARAMS);
+export function buildParams(b: Build): Params {
+  if (b === 'production') return PRODUCTION_PARAMS;
+  if (b === 'test') return TEST_PARAMS;
+  return refuse('BadInput', 'build must be production or test');
+}
 
 const pow2 = (x: bigint): boolean => x > 0n && (x & (x - 1n)) === 0n;
 export const admits = (p: Params, k: bigint, b: bigint): boolean =>
