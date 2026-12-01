@@ -615,8 +615,9 @@ export class Journal {
       record.payer !== undefined && record.burnRequest !== undefined;
     if (record.erc20PayerState === 1 && !holderBurn) return true;
     // An unpaid local burn keeps its slot before the first signed EVM packet.
-    const slot = await this.store.get(`nb2/payer/v1/${chainId}/${toHex(unhex(record.payer ?? record.recipient))}`);
-    return slot?.split('#')[0] === owner;
+    const scope = `${chainId}/${toHex(unhex(record.payer ?? record.recipient))}`;
+    const [slot, b1] = await Promise.all([this.store.get(`nb2/payer/v1/${scope}`), this.store.get(`nb2/b1-payer/v1/${scope}`)]);
+    return slot?.split('#')[0] === owner || (record.b1Opening !== undefined && b1?.startsWith(owner + '#sign:') === true);
   }
 
   public async openErc20PayerJournal(chainId: bigint): Promise<void> {
@@ -788,6 +789,14 @@ export class Journal {
     const key = `nb2/payer/v1/${scope}`;
     const target = this.key('return', id.slice(2));
     for (;;) {
+      const b1 = await this.store.get(`nb2/b1-payer/v1/${scope}`);
+      const [b1Owner, b1Phase] = b1?.split('#') ?? [];
+      if (b1Owner && (b1Owner !== target || options.fence !== undefined) && b1Phase?.startsWith('sign:')) {
+        const identity = returnKey.exec(b1Owner);
+        if (!identity) refuse('JournalNotPersisted', 'invalid B1 payer reservation');
+        const active = await this.readSharedReturn(b1Owner, identity[1], identity[2]);
+        if (active.status !== 'paid' || !active.paid) fail('CapacityPreflight', 'payer already has a qualified return reserved');
+      }
       const held = await this.store.get(key);
       await this.requireNonceFenceFeeIndex(scope, held);
       const [owner, state] = held?.split('#') ?? [];
@@ -798,7 +807,8 @@ export class Journal {
         const previous = raw === null ? null : JSON.parse(raw) as ReturnRecord;
         if (previous?.status !== 'paid' || !previous.paid) fail('CapacityPreflight', 'payer already has an outstanding ERC20 return');
       }
-      const commitment = await this.payerCommitments(chainId, payer, target, owner === target, options);
+      const ownsB1 = b1Owner === target && b1Phase?.startsWith('sign:') === true;
+      const commitment = await this.payerCommitments(chainId, payer, target, owner === target || ownsB1, options);
       if (owner !== target && heldNonce !== undefined) {
         const finalized = commitment.finalizedNonce ?? await options.finalizedNonce?.();
         if (finalized === undefined || finalized <= heldNonce) fail('CapacityPreflight', 'payer has a local signing nonce awaiting finalization');
@@ -812,7 +822,7 @@ export class Journal {
 
       const nonce = options.signingNonce;
       let claimed = owner === target ? held! : target;
-      commitment.contestedDrain = owner !== target && options.mode === 'drain' && commitment.calls > 0n;
+      commitment.contestedDrain = owner !== target && !ownsB1 && options.mode === 'drain' && commitment.calls > 0n;
       if (nonce !== undefined || commitment.contestedDrain) {
         const saved = await this.ret(id);
         const current = saved && await this.requireErc20ReturnState(chainId, saved);

@@ -352,6 +352,28 @@ test('B1 admits the pinned ERC20 class and pays below the legacy twice-base-fee 
   assert.equal(x.agg.calls, before);
   assert.equal((await bridge.journal.ret(hex(plan.returnId)))?.status, 'planned');
   x.allowRecipient();
+  const b1Slot = `nb2/b1-payer/v1/${x.cfg.chainId}/${toHex(x.payer.address)}`;
+  const checkPayer = bridge.checkErc20Payer.bind(bridge);
+  let intercepted = false;
+  const prep = t.mock.method(bridge, 'checkErc20Payer', async (...args: Parameters<typeof checkPayer>) => {
+    if (!intercepted && (await store.get(b1Slot))?.includes('#prepare:')) {
+      intercepted = true;
+      assert.equal(args[2], undefined);
+      assert.deepEqual(await store.list('nb2/payer/v1/'), []);
+      await bridge.journal.claimB1Payer(x.cfg.chainId, x.payer.address, hex(plan.returnId), 'restarted wallet');
+    }
+    return checkPayer(...args);
+  });
+  let signerCalls = 0;
+  const watched = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => {
+    signerCalls++;
+    return owner.signUnlock(bytes);
+  } };
+  await assert.rejects(bridge.burn(plan.returnId, watched, { b1, showPrice: () => undefined }), /took the unsigned payer claim/);
+  assert.ok(intercepted);
+  assert.equal(signerCalls, 0);
+  assert.equal(x.agg.calls, before);
+  prep.mock.restore();
   const burned = await bridge.burn(plan.returnId, owner, { b1, showPrice: () => undefined });
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
   // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.

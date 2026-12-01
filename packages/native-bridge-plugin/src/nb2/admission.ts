@@ -1,9 +1,11 @@
 /** B1 release admission. These are policy bounds, outside the NB2 wire protocol. */
 import { sha256 } from '@noble/hashes/sha2.js';
-import { toHex } from '../bytes.js';
+import { fromHex, toHex } from '../bytes.js';
 import { replacementBid } from './evm.js';
 import { fail, Nb2Error } from './errors.js';
-import { array, scanNative, tagContent } from './cbor.js';
+import { array, ascii, scanNative, tagContent } from './cbor.js';
+import { HU } from './crypto.js';
+import type { ReturnRecord } from './journal.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
@@ -12,6 +14,15 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const MAX_BASE_FEE = 1n << 62n;
+
+/** The private journal commitment is shared with the Rust SDK. */
+export function b1BurnMask(record: ReturnRecord): Uint8Array {
+  const context = { returnId: record.returnId, domain: record.domain, recipient: record.recipient, a: record.a,
+    anchor: record.startHead, recovery: record.recovery };
+  const opening = record.b1Opening && fromHex(record.b1Opening.slice(2));
+  if (!opening || opening.length !== 32) fail('CapacityPreflight', 'missing B1 burn opening');
+  return HU(ascii('NB2 private B1 admission commitment v1'), opening, fromHex(b1CalibrationDigest(context).slice(2))!);
+}
 
 export const HOLDER_COMMITMENT_SPECIFICATION = Object.freeze({
   'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',

@@ -187,7 +187,19 @@ hook and full burn verification before it can be used to redeem.
 Once a record holds `burnTx`, its burn never changes. Neither does `a`, so a refreshed witness only rebuilds the history. A record in
 `burn-requested` resubmits exactly `burnRequest`.
 
-The optional `recovery` record carries the signing schedule. `progressEnd` stores the highest segment already priced during sequential Run certification and any covered restore or fallback delay. `envelope` carries the ERC20 nonce, fee, gas and byte ceilings used to price the schedule.
+The optional `recovery` record carries the signing schedule. `progressEnd` stores the highest segment already priced during sequential Run certification and any covered restore or fallback delay. `envelope` carries the nonce, fee, gas and byte ceilings used to price the schedule.
+
+Both SDKs write the funded B1 observation and bid into `recovery.admission`. Its
+`binding` is the canonical SHA-256 of the common release-envelope binding.
+`admittedAtMs`, `block`, `firstFee`, `firstTip`, `advanceArrivals` and
+`finalArrivals` are decimal strings. The certified `blockHash` is hex.
+`holderWindowMs`, `receiptBytes` and `maxReplacementsPerNonce` are JSON integers.
+The burn mask commits to SHA-256 of the compact JSON object containing
+`returnId`, `domain`, `recipient`, `a`, `anchor` (the `startHead`) and
+`recovery`. Sort object keys recursively and omit absent optional fields.
+Hash the ASCII label `NB2 private B1 admission commitment v1`, the 32-byte
+private `b1Opening` and that digest in order. A restore opens the certified burn
+before reusing its original schedule.
 
 ## Send records
 

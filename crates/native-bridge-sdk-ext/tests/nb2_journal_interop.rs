@@ -405,3 +405,65 @@ fn write_the_rust_fixture() {
     )
     .unwrap();
 }
+
+#[test]
+fn write_the_rust_b1_burn_fixture() {
+    use native_bridge_sdk_ext::nb2::{
+        config::{decode_config, domain_of, test_params},
+        crypto::hu,
+        journal::{b1_burn_mask, hex, ReturnRecord},
+        token::{burn_predicate, TransferTx},
+        tokenops::{append_transfer, certify_checked, transfer_request},
+        verify::{encode_return_data, verify_return, ReturnData},
+    };
+    if std::env::var("NB2_WRITE_B1_FIXTURE").as_deref() != Ok("1") {
+        return;
+    }
+    let mut fixture: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DIR}/b1-ts-burn.json")).unwrap()).unwrap();
+    let mut record: ReturnRecord = serde_json::from_value(fixture["record"].clone()).unwrap();
+    let gamma = unhex(fixture["gamma"].as_str().unwrap()).unwrap();
+    let cfg = decode_config(&gamma, &test_params()).unwrap();
+    let bundle = unhex(fixture["trust"].as_str().unwrap()).unwrap();
+    let root = Arc::new(root_of(&bundle, cfg.root_genesis, 4));
+    let aggregator = FakeAggregator::new(root.clone());
+    let owner = local_owner(&key("B1 interop holder"));
+    let to = recipient("Rust B1 interop recipient");
+    record.recipient = hex(&to);
+    record
+        .extra
+        .insert("b1Opening".into(), json!(hex(&key("rust B1 opening"))));
+    let source = unhex(&record.source).unwrap();
+    let data = encode_return_data(&ReturnData {
+        d: domain_of(&gamma),
+        asset: cfg.asset,
+        recipient: to,
+        amount: 7u8.into(),
+        min_index: 0,
+    });
+    let request = transfer_request(
+        &source,
+        &owner,
+        &TransferTx {
+            mask: b1_burn_mask(&record).unwrap().to_vec(),
+            recipient: burn_predicate(&hu(&[&data])),
+            data: Some(data),
+            deadline: None,
+        },
+    )
+    .unwrap();
+    let proof = certify_checked(&aggregator, &request.cd).unwrap();
+    let burned = append_transfer(&source, &request.tx, &proof).unwrap();
+    let verdict = verify_return(&gamma, &burned, &root.trust, &test_params()).unwrap();
+    record.burn_tx = Some(hex(&request.tx));
+    record.burn_request = Some(hex(&request.cd));
+    record.burned = Some(hex(&burned));
+    record.eta = Some(hex(&verdict.eta));
+    fixture["proof"] = json!(hex(&proof));
+    fixture["record"] = serde_json::to_value(record).unwrap();
+    std::fs::write(
+        format!("{DIR}/b1-rust-burn.json"),
+        format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap()),
+    )
+    .unwrap();
+}

@@ -13,7 +13,7 @@
  *   - a burn's exact request is journaled before it is certified, and the certified burn before success is reported;
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
-import { arrivals, B1_RECEIPT_BYTES, b1CalibrationDigest, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, decodeB1Held, forwardReserve, MAX_BASE_FEE, type B1Bid,
+import { arrivals, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, decodeB1Held, forwardReserve, MAX_BASE_FEE, type B1Bid,
   requireB1Envelopes, wholePathPrice, type AdmissionPrice, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
@@ -1425,8 +1425,8 @@ export class NativeBridgeV2 {
   private async verifyB1Context(record: ReturnRecord, archives: readonly EvmReader[]): Promise<void> {
     const plan = record.recovery;
     if (!plan?.admission || !plan.envelope || !record.b1Opening || !record.burnTx ||
-      plan.admission.binding !== b1CalibrationDigest(this.opts.pins.b1Admission) ||
-      !eq(parseTransfer(unhex(record.burnTx)).mask, this.b1BurnMask(record))) {
+      plan.admission.binding !== this.opts.pins.b1Admission?.expectedBinding ||
+      !eq(parseTransfer(unhex(record.burnTx)).mask, b1BurnMask(record))) {
       fail('CapacityPreflight', 'backup lacks the committed original B1 admission');
     }
     let last: unknown;
@@ -1585,7 +1585,8 @@ export class NativeBridgeV2 {
     record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(price.calls), totalFee: dec(totalFee),
       runCuts: schedule.run.map(({ shape }) => shape.operations), advanceGaps: peak.advanceBatch,
       admission: { receiptBytes: B1_RECEIPT_BYTES, maxReplacementsPerNonce: fee.maxReplacementsPerNonce, firstFee: dec(cap), firstTip: dec(tip),
-        admittedAtMs: dec(admittedAt), block: dec(certified.header.number), blockHash: hex(certified.hash), binding: hex(unhex(b1CalibrationDigest(this.opts.pins.b1Admission))), holderWindowMs: peak.holderWindowMs, advanceArrivals: dec(arrivals(peak.arrivals, BigInt(peak.advanceMs))), finalArrivals: dec(arrivals(peak.arrivals, BigInt(peak.finalMs) + BigInt(peak.refreshMs))) },
+        admittedAtMs: dec(admittedAt), block: dec(certified.header.number), blockHash: hex(certified.hash), binding: pins.b1Admission!.expectedBinding!,
+        holderWindowMs: peak.holderWindowMs, advanceArrivals: dec(arrivals(peak.arrivals, BigInt(peak.advanceMs))), finalArrivals: dec(arrivals(peak.arrivals, BigInt(peak.finalMs) + BigInt(peak.refreshMs))) },
       observed: dec(c), progressEnd: dec(reserve.progressEnd), receiptP99Ms: dec(BigInt(peak.advanceMs)),
       finalInclusionMs: dec(BigInt(peak.finalMs) + BigInt(peak.refreshMs)), qualifiedForMs: dec(BigInt(peak.serviceHorizonMs)),
       envelope: { gas: dec(limits.gas), signedBytes: limits.signedBytes, calldataBytes: limits.calldataBytes, maxNonce: dec(limits.maxNonce),
@@ -1626,12 +1627,6 @@ export class NativeBridgeV2 {
     if (now >= price.timeDeadlineMs || block.header.number !== undec(observation.block) || hex(block.hash) !== observation.blockHash) {
       fail('CapacityPreflight', 'the displayed admission quote expired; request a fresh quote');
     }
-  }
-
-  private b1BurnMask(record: ReturnRecord): Uint8Array {
-    const context = { returnId: record.returnId, domain: record.domain, recipient: record.recipient, a: record.a, anchor: record.startHead,
-      recovery: record.recovery };
-    return HU(ascii('NB2 private B1 admission commitment v1'), unhex(record.b1Opening!), unhex(b1CalibrationDigest(context)));
   }
 
   private erc20Limits(limits: Erc20ReturnRecovery['limits']): RecoveryLimits {
@@ -1926,23 +1921,22 @@ export class NativeBridgeV2 {
           await this.recheckB1Observation(rec.recovery!, price);
           await this.journal.registerPayerChain(this.cfg.chainId);
           rec.b1Opening = hex(freshMask());
-          this.checkErc20Reserve(rec.recovery!, { ...await this.b1PayerFunds(rec, payer), maxNonce: undec(rec.recovery!.envelope!.maxNonce) });
         } else if (this.cfg.erc20) {
           this.checkErc20Reserve(rec.recovery!, await this.checkErc20Funds(rec, this.erc20Limits(admissionSnapshot!.erc20Recovery!.limits)));
         }
         signed = await transferRequest(source, { publicKey: owner.publicKey, signUnlock: async (message) => {
           if (price) {
-            await this.recheckB1Observation(rec.recovery!, price);
             claimB1 = await this.journal.claimB1Payer(this.cfg.chainId, payer, rec.returnId, hex(freshMask()));
+            this.checkErc20Reserve(rec.recovery!, { ...await this.b1PayerFunds(rec, payer), maxNonce: undec(rec.recovery!.envelope!.maxNonce) });
+            await this.recheckB1Observation(rec.recovery!, price);
             if (this.now() >= price.timeDeadlineMs) fail('CapacityPreflight', 'the displayed admission quote expired');
             await claimB1.beginSigning();
-            if (this.cfg.erc20) ({ cancel, retain } = await this.checkErc20Payer(rec, payer, true, hex(freshMask())));
             if (this.now() >= price.timeDeadlineMs) fail('CapacityPreflight', 'the displayed admission quote expired');
           }
           signing = true;
           try { return await owner.signUnlock(message); }
           catch (e) { declined = e instanceof WalletError && e.reason === 'SigningDeclined'; throw e; }
-        } }, { recipient: burnPredicate(HU(R)), mask: price ? this.b1BurnMask(rec) : freshMask(), data: R, deadline: null });
+        } }, { recipient: burnPredicate(HU(R)), mask: price ? b1BurnMask(rec) : freshMask(), data: R, deadline: null });
       } catch (e) {
         if (!signing || declined) {
           await cancel?.();
