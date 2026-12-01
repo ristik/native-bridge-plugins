@@ -47,8 +47,8 @@ every run.
 
 ### What you need
 
-The public testnet runs at `https://pos.staging.unicity.network`. The live generation at the time of this update was `tn-public-20261127b`.
-For each run, use `package.generation` in the published release manifest to identify the generation. A regeneration changes the chain ID,
+The public testnet runs at `https://pos.staging.unicity.network`. For each run, use `package.generation` in the published `nb2-release.json`
+to identify the live generation. A regeneration changes the chain ID,
 contract addresses and manifest. Read the chain ID and vault address from that manifest and check its chain ID and genesis hash against
 `https://pos.staging.unicity.network/api/network`. The wallet's installation check refuses a mismatch.
 
@@ -645,7 +645,9 @@ segments of history at 72,852 / 126,393 / 661,926 gas, and the sealing return (t
 
 ## Limits
 
-**Known limitation.** A deposit whose receipt exceeds the proof limits cannot be recovered offline in this release. For a shared segment seal with an oversized receipt, the continuation wallet can reconstruct the history from archived segment IDs and authenticate it against a certified vault head. A receipt-bound fix is planned for the next generation. [bft-core #1355](https://github.com/ristik/bft-core/issues/1355)
+**Bridge receipt limit.** Regen8 enforces `bridge-receipt-limit-v1` from genesis. A transaction that emits a protected event from a vault or recovery emitter must fit its entire canonical receipt, including extra logs, within 4,083 bytes. The emitter table is committed in genesis at `0xff000000000000000000000000000000000000e1`. [Genesis activation](https://github.com/ristik/bft-core/pull/1391) · [Execution enforcement](https://github.com/ristik/ureth/pull/125)
+
+**Known limitation on unrestricted host chains.** A deposit with a receipt above the verifier's proof limits cannot be recovered offline. For an oversized shared segment seal, the continuation wallet can reconstruct the history from archived segment IDs and authenticate it against a certified vault head. A separate remedy for unrestricted host chains remains open. [bft-core #1355](https://github.com/ristik/bft-core/issues/1355)
 
 **The test vault.** The package deploys two vaults: the test build (K = 4, B = 2), whose manifest the lanes and the walkthrough use, and
 the production build (K = 64, B = 16) beside it. A segment seals every K payments, so at K = 4 the lane can rotate segments in a few
@@ -698,12 +700,11 @@ root token: `recoverDeposits` journals both, and `mintExtraDeposit` mints the se
 
 **Unlock recovery IDs.** Every unlock in a returnable token's lineage must use recovery ID 0 or 1. The plug-in's own signatures always do.
 
-**Mint admission is still open (bft-core#1039).** A token's first state is registered with the aggregator under an ID that anyone who knows
-the token ID can sign for (the SDK's mint key is public by design), and the aggregator keeps the first registration of an ID for good. In
-this bridge the token ID depends on the deposit secret, so watching the EVM chain is not enough to work it out in advance. But once the mint
-request is visible, on its way to the aggregator or to a dishonest aggregator, someone can register a competing first state for the same ID
-ahead of it. The honest mint can then never be certified, and the deposit is stranded: the vault has no refund. Until that issue is fixed,
-the bridge is a test system. Don't move real value through it.
+**Mint admission.** The current trust model assumes trusted aggregators and wallets that keep their secrets private. Under those assumptions,
+#1039 was closed as impractical. The certified-origin design in #1257 would remove the mint transaction and strengthen the model with a future
+token-format change. [bft-core #1039](https://github.com/ristik/bft-core/issues/1039) · [bft-core #1257](https://github.com/ristik/bft-core/issues/1257)
+
+**Test value only.** Use the bridge with test value until the real-value gates in section 3 of the launch tracker pass. [bft-core #1256 §3](https://github.com/ristik/bft-core/issues/1256#3-bridge-before-real-value)
 
 ## RPC requirements
 
