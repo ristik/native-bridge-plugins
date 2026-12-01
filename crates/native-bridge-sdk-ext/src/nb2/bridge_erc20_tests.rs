@@ -2617,6 +2617,43 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
     let plan = &record.extra["recovery"];
     let admission = &plan["admission"];
     let n = |value: &Value| undec64(value.as_str().unwrap()).unwrap();
+    struct Archive(Value);
+    impl JsonRpc for Archive {
+        fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+            let entry = self
+                .0
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["method"] == method
+                        && (row["args"] == params
+                            || method == "eth_getProof"
+                                && row["args"][0] == params[0]
+                                && row["args"][2] == params[2])
+                })
+                .unwrap();
+            let mut answer = entry["answer"].clone();
+            if method == "eth_getProof" {
+                assert_eq!(params[1].as_array().unwrap().len(), 1);
+                answer["storageProof"].as_array_mut().unwrap().truncate(1);
+            }
+            Ok(answer)
+        }
+    }
+    let runtime = arr(&bytes(&fixture["vaultRuntime"]));
+    let origin = EvmReader::new(Arc::new(Archive(fixture["origin"]["calls"].clone())));
+    let (header, block_hash, observed) = origin
+        .certified_vault_segment(&cfg, &trust, &runtime, Some(n(&admission["block"])))
+        .unwrap();
+    assert_eq!(hex(&block_hash), admission["blockHash"].as_str().unwrap());
+    assert_eq!(header.timestamp * 1000, n(&admission["admittedAtMs"]));
+    assert_eq!(observed, n(&plan["observed"]));
+    let restored = EvmReader::new(Arc::new(Archive(fixture["restored"]["calls"].clone())));
+    let (_, _, current) = restored
+        .certified_vault_segment(&cfg, &trust, &runtime, None)
+        .unwrap();
+    assert_eq!(current, 64);
     let batch = plan["advanceGaps"].as_u64().unwrap() as usize;
     let backlog = RecoveryBacklog {
         signed_start: undec64(&record.a).unwrap(),
@@ -2635,7 +2672,8 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
         advance_batch: Some(batch),
     };
     let advances =
-        recovery_catch_up_calls(batch, &backlog, Some((0, 64, n(&plan["progressEnd"])))).unwrap();
+        recovery_catch_up_calls(batch, &backlog, Some((0, current, n(&plan["progressEnd"]))))
+            .unwrap();
     assert_eq!(advances, 66);
     let row = |entry, operations, gaps| RecoveryCalibrationRange {
         min_receipt_bytes: 0,
