@@ -2917,3 +2917,79 @@ fn b1_native_ordinary_request_uses_the_admitted_bid() {
     assert_eq!(request.max_fee_per_gas, BigUint::from(5u8));
     assert_eq!(request.max_priority_fee_per_gas, BigUint::from(1u8));
 }
+
+#[test]
+fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
+    let (bridge, rpc, _) = return_bridge(1_000_000, 1_000_000, 1_000_000, Arc::new(NeverSign));
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-renewal.json"
+    ))
+    .unwrap();
+    let burn: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-ts-burn.json"
+    ))
+    .unwrap();
+    let terms = &fixture["terms"];
+    let n = |name: &str| undec64(terms[name].as_str().unwrap()).unwrap();
+    let amount = |name: &str| undec(terms[name].as_str().unwrap()).unwrap();
+    let mut renewal = B1PayerRenewal {
+        return_id: unhex_n(terms["returnId"].as_str().unwrap()).unwrap(),
+        expires_ms: n("expiresMs"),
+        through_block: n("throughBlock"),
+        first_tip: amount("firstTip"),
+        max_fee_per_gas: amount("maxFeePerGas"),
+        max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
+        max_nonce: n("maxNonce"),
+        fee_budget: amount("feeBudget"),
+        max_transaction_fee: None,
+        max_replacements_per_nonce: terms["maxReplacementsPerNonce"].as_u64().unwrap() as usize,
+    };
+    let tags: Vec<_> = ["canonical", "legacyTsEmptyCheckpoint", "legacyRust"]
+        .into_iter()
+        .map(|name| fixture["tags"][name].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(renewal.journal_ids(), tags);
+    let next = decode_signed_tx(&bytes(&fixture["next"])).unwrap();
+    assert_eq!(bridge.cfg.chain_id, next.request.chain_id);
+    assert_eq!(
+        rpc.finalized_nonce.load(Ordering::SeqCst),
+        next.request.nonce
+    );
+    let mut record: ReturnRecord = serde_json::from_value(burn["record"].clone()).unwrap();
+    record.base.domain = hex(&bridge.domain);
+    record.sends.clear();
+    assert_eq!(record.return_id, hex(&renewal.return_id));
+    bridge
+        .check_b1_renewed_request(&record, &next.from, &next.request, &renewal)
+        .unwrap();
+    for tag in tags {
+        let mut send: SendRecord = serde_json::from_value(fixture["send"].clone()).unwrap();
+        assert_eq!(undec64(&send.nonce).unwrap() + 1, next.request.nonce);
+        send.extra.insert("renewals".into(), json!([tag]));
+        record.sends = vec![send];
+        bridge.journal.ret_for_update(&record.return_id).unwrap();
+        bridge.journal.put_return(&record).unwrap();
+        let reopened = bridge.journal.ret(&record.return_id).unwrap().unwrap();
+        let error = bridge
+            .check_b1_renewed_request(&reopened, &next.from, &next.request, &renewal)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds the renewed B1 payer limits"),
+            "{error}"
+        );
+    }
+    // The last stored send uses the legacy Rust tag, which did not encode a transaction cap.
+    renewal.max_transaction_fee = Some(180_000u64.into());
+    let reopened = bridge.journal.ret(&record.return_id).unwrap().unwrap();
+    let error = bridge
+        .check_b1_renewed_request(&reopened, &next.from, &next.request, &renewal)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the renewed B1 payer limits"),
+        "{error}"
+    );
+}

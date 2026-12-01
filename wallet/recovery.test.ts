@@ -244,7 +244,19 @@ test({
       throw new Error('interrupted after indexing');
     });
     const sign = t.mock.method(relay.signer, 'signTransaction');
-    await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, original)),
+    const initialSend = t.mock.method(relay.bridge.evm, 'sendRaw');
+    const liveHead = await relay.bridge.evm.saneHead();
+    const termsAt = (throughBlock: bigint) => ({ ...original, renewal: {
+      returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n, throughBlock,
+      firstTip: 1n, maxReplacementsPerNonce: 0,
+    } });
+    for (const through of [liveHead - 1n, liveHead]) {
+      await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, termsAt(through))),
+        /remaining time or blocks/);
+    }
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(initialSend.mock.callCount(), 0);
+    await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, termsAt(liveHead + 1n))),
       /interrupted after indexing/);
     const staged = await relay.bridge.journal.stagedB1Payout(restored.returnId);
     if (staged?.route !== 'ordinary') assert.fail('missing recoverable ordinary payout');
@@ -256,12 +268,26 @@ test({
     const restarted = await open('late-device', rpc, { seed: key('holder'), now: clock });
     t.mock.method(restarted.signer, 'signTransaction', async () => assert.fail('must replay the indexed payout'));
     const send = t.mock.method(restarted.bridge.evm, 'sendRaw');
-    const resumed = await restarted.bridge.submitRedeem(unhex(restored.returnId), restarted.signer, ordinaryPayout(restarted, restored, original));
+    for (const through of [liveHead - 1n, liveHead]) {
+      await assert.rejects(restarted.bridge.submitRedeem(unhex(restored.returnId), restarted.signer, ordinaryPayout(restarted, restored, termsAt(through))),
+        /remaining time or blocks/);
+    }
+    assert.equal(send.mock.callCount(), 0);
+    const beforeDeadline = termsAt(liveHead + 1n);
+    const resume = (terms: PayerPolicy) =>
+      restarted.bridge.submitRedeem(unhex(restored.returnId), restarted.signer, ordinaryPayout(restarted, restored, terms));
+    send.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted broadcast'); });
+    assert.equal((await resume(beforeDeadline)).state, 'pending');
     assert.equal(send.mock.callCount(), 1);
     assert.equal(hx(send.mock.calls[0].arguments[0]), staged.send.raw);
-    assert.equal(resumed.state, 'pending');
+    await chain.mine([]);
+    assert.equal(await restarted.bridge.evm.saneHead(), beforeDeadline.renewal.throughBlock);
+    await assert.rejects(resume(beforeDeadline), /remaining time or blocks/);
+    assert.equal(send.mock.callCount(), 1, 'the same authorization expires once its final block is occupied');
+    assert.equal((await resume(termsAt(liveHead + 2n))).state, 'pending');
+    assert.equal(hx(send.mock.calls[1].arguments[0]), staged.send.raw);
     assert.equal((await restarted.bridge.reconcile(unhex(restored.returnId))).state, 'paid');
-    assert.equal(send.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 2);
     assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
     return;
   }
@@ -316,15 +342,29 @@ test({
     await restoreReturn(relay, portable, { ...original, archives: ['http://archive.invalid'] });
     let priority = 2n;
     t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority }));
+    const nonce = relay.bridge.evm.nonce.bind(relay.bridge.evm);
+    const pending = relay.bridge.evm.pendingCalls.bind(relay.bridge.evm);
+    let pooled = true;
+    t.mock.method(relay.bridge.evm, 'nonce', async (...[payer, at]: Parameters<EvmReader['nonce']>) =>
+      pooled && at === 'pending' && eq(payer, relay.signer.address) ? originalTx.request.nonce + 1n : nonce(payer, at));
+    const poolReads = t.mock.method(relay.bridge.evm, 'pendingCalls', async (to: Uint8Array) =>
+      pooled && eq(to, originalTx.request.to) ? [{ hash: originalTx.hash, calldata: originalTx.request.data }] : pending(to));
+    terms = { ...terms, renewal: { returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
+      throughBlock: (await relay.bridge.evm.saneHead()) + 100n, firstTip: 1n, maxReplacementsPerNonce: 1 } };
     const reads = t.mock.method(relay.bridge.evm, 'receipt');
+    const sign = t.mock.method(relay.signer, 'signTransaction');
     offer.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted replacement'); });
     const rebid = await recoverStep(relay, restored, terms);
     assert.equal(rebid.state, 'pending');
     const replacement = decodeSignedTx(offer.mock.calls[1].arguments[0]);
     assert.deepEqual(replacement.request, { ...originalTx.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: 2n });
     priority = 1n;
+    const poolReadCount = poolReads.mock.callCount();
     assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
+    assert.ok(poolReads.mock.callCount() > poolReadCount, 'replay recognized the original hash in the pool');
     assert.deepEqual(offer.mock.calls[2].arguments[0], offer.mock.calls[1].arguments[0]);
+    assert.equal(sign.mock.callCount(), 1, 'the interrupted replacement is replayed without another signature');
+    pooled = false;
     for (const hash of [originalTx.hash, replacement.hash]) {
       assert.ok(reads.mock.calls.some((call) => eq(call.arguments[0], hash)));
     }

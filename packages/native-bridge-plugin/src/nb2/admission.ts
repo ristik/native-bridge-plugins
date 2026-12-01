@@ -4,7 +4,7 @@ import { fromHex, toHex } from '../bytes.js';
 import { replacementBid, type TxRequest } from './evm.js';
 import { fail, Nb2Error } from './errors.js';
 import { array, ascii, scanNative, tagContent } from './cbor.js';
-import { HU } from './crypto.js';
+import { HE, HU } from './crypto.js';
 import type { ReturnRecord } from './journal.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
@@ -135,14 +135,32 @@ export interface B1PayerRenewal {
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
 
-/** Identify one explicit authorization in the private payout journal. */
-export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
-  return b1CalibrationDigest({
+/** The shared TS and Rust authorization encoding in the private payout journal. */
+function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
+  return {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
-    firstTip: String(renewal.firstTip), checkpointNonce: String(renewal.checkpointNonce ?? ''), maxReplacementsPerNonce: renewal.maxReplacementsPerNonce,
-    maxNonce: String(caps.maxNonce), maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
+    firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
+    maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
+    maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
-  });
+  };
+}
+
+export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
+  return b1CalibrationDigest(b1PayerRenewalFields(renewal, caps));
+}
+
+/** Read the original Rust array and the TS whole-return object with an empty checkpoint field. */
+export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
+  const fields = b1PayerRenewalFields(renewal, caps);
+  const ids = [b1CalibrationDigest(fields)];
+  if (renewal.checkpointNonce === undefined) {
+    ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
+    const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
+      fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];
+    ids.push('0x' + toHex(HE(ascii(JSON.stringify(legacyRust)))));
+  }
+  return ids;
 }
 
 export function checkB1RenewedPayout(request: TxRequest, signedBytes: number, caps: B1PayerLimits | undefined): asserts caps is B1PayerLimits {

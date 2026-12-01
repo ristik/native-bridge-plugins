@@ -1,0 +1,26 @@
+{
+  "terms": {
+    "returnId": "0xe446f5d2948b984b2d87074ad4e64f6ccd43910a80befba625adfb78adf552ff",
+    "expiresMs": "1700000200000",
+    "throughBlock": "120",
+    "firstTip": "1",
+    "maxReplacementsPerNonce": 1,
+    "maxNonce": "10",
+    "maxFeePerGas": "8",
+    "maxPriorityFeePerGas": "1",
+    "feeBudget": "250000"
+  },
+  "tags": {
+    "canonical": "0x117754c720c68f29e6c008dde9ba9de4748957ca5ccc17fff9e467f7ffb72632",
+    "legacyTsEmptyCheckpoint": "0xbcad8ae896dce41fb9f285e89c2b0febd9f0c57f3a5c3bd18f8c975b4a01e689",
+    "legacyRust": "0x1823b66d9261878e1966e5d5f0ad25fd5909f20fa9562609c0f182608779556e"
+  },
+  "send": {
+    "hash": "0xe06415ba836e5a353909a81271398075edb51c6f936fe25a446ce34f58518852",
+    "raw": "0x02f864827a69800108825208941cbc37fb02a5cece8a171cd1e01e51388197426a8080c080a085615e4fd2a32d9cf9e349582c13d33c6ec14f9279df98ee58c8011b9bbe4fa8a0711550b7f5197d67017e74db1231271b56e633695a20ec0d69a736880a96b8f1",
+    "nonce": "0",
+    "gas": "21000",
+    "at": "1700000000000"
+  },
+  "next": "0x02f864827a69010108825208941cbc37fb02a5cece8a171cd1e01e51388197426a8080c080a07cb7077de26b7cf553630526ce14488a561343d52bb1b016b5b5c31b7f41b90ea023a4bcf099aeb884cf83a394f7de2726575029a18a0757aea6adfaade09fc060"
+}

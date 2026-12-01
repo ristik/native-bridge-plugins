@@ -13,7 +13,7 @@
  *   - a burn's exact request is journaled before it is certified, and the certified burn before success is reported;
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
-import { arrivals, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1PayerRenewalId, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, decodeB1Held, forwardReserve, MAX_BASE_FEE, type B1Bid, type B1PayerRenewal,
+import { arrivals, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, decodeB1Held, forwardReserve, MAX_BASE_FEE, type B1Bid, type B1PayerRenewal,
   requireB1Envelopes, wholePathPrice, type AdmissionPrice, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
@@ -1668,9 +1668,12 @@ export class NativeBridgeV2 {
     const throughBlock = renewal?.throughBlock ?? (originalThrough < releaseThrough ? originalThrough : releaseThrough);
     const time = remaining?.durationMs ?? 0n;
     const blocks = remaining ? arrivals(fee.maxBlocksInWindow, time) : 1n;
+    const liveHead = await this.evm.saneHead();
+    // The certified parent has an execution child already occupying the next block.
+    const head = liveHead > block.header.number ? liveHead : block.header.number + 1n;
     if ((remaining && (remaining.calls > blocks || blocks > BigInt(fee.maxBlocks) ||
         remaining.calls > BigInt(fee.maxCalls) || time > BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)))) ||
-        BigInt(now) + time >= expiresMs || block.header.number + blocks > throughBlock) {
+        BigInt(this.now()) + time >= expiresMs || head + blocks > throughBlock) {
       fail('CapacityPreflight', 'B1 payer authorization does not cover the remaining time or blocks');
     }
   }
@@ -2235,7 +2238,7 @@ export class NativeBridgeV2 {
           }
           if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
           if (renewal) {
-            this.checkOrdinaryRenewalBudget(fresh, request, 0, renewal, renewedLimits);
+            this.checkOrdinaryRenewalBudget(fresh, signer.address, request, 0, renewal, renewedLimits);
             await this.checkB1RenewalNonces(signer.address, expired?.nonce, known);
           }
           if (this.cfg.erc20) {
@@ -2726,7 +2729,7 @@ export class NativeBridgeV2 {
         if (!renewal && send.renewals?.length) fail('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
         await this.checkB1PayoutWindow(rec, true, renewal);
         if (renewal) {
-          const id = this.checkOrdinaryRenewalBudget(rec, request, raw.length, renewal, authorization?.b1PayerLimits);
+          const id = this.checkOrdinaryRenewalBudget(rec, from, request, raw.length, renewal, authorization?.b1PayerLimits);
           await this.checkB1RenewalNonces(from, request.nonce, sameNonce.map((candidate) => ({ to: request.to, hash: unhex(candidate.hash) })));
           if (!send.renewals?.includes(id)) {
             (send.renewals ??= []).push(id);
@@ -2749,23 +2752,24 @@ export class NativeBridgeV2 {
     return { state: 'pending', txHash };
   }
 
-  private checkOrdinaryRenewalBudget(record: ReturnRecord, request: TxRequest, signedBytes: number,
+  private checkOrdinaryRenewalBudget(record: ReturnRecord, payer: Uint8Array, request: TxRequest, signedBytes: number,
     renewal: B1PayerRenewal, caps: RedeemOptions['erc20Policy']): string {
     if (renewal.checkpointNonce !== undefined) fail('CapacityPreflight', 'checkpoint authorization cannot pay an ordinary settlement');
     checkB1RenewedPayout(request, signedBytes, caps);
-    const id = b1PayerRenewalId(renewal, caps);
+    const ids = b1PayerRenewalIds(renewal, caps);
     const prior = new Map<bigint, bigint>([[request.nonce, request.gas * request.maxFeePerGas]]);
     for (const send of record.sends) {
       const nonce = undec(send.nonce);
-      if (nonce !== request.nonce && !send.renewals?.includes(id)) continue;
-      const tx = decodeSignedTx(unhex(send.raw)).request;
+      if (nonce !== request.nonce && !ids.some((id) => send.renewals?.includes(id))) continue;
+      const { from, request: tx } = decodeSignedTx(unhex(send.raw));
+      if (!eq(from, payer) || tx.chainId !== request.chainId || tx.nonce !== nonce) continue;
       const fee = tx.gas * tx.maxFeePerGas;
       if (fee > (prior.get(nonce) ?? 0n)) prior.set(nonce, fee);
     }
     if ([...prior.values()].reduce((sum, fee) => sum + fee, 0n) > caps.feeBudget) {
       fail('CapacityPreflight', 'ordinary payout exceeds the remaining renewed B1 fee budget');
     }
-    return id;
+    return ids[0];
   }
 
   private async checkOrdinaryImport(rec: ReturnRecord, raw?: Uint8Array): Promise<void> {

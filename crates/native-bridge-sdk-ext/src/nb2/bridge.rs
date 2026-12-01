@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 use num_bigint::BigUint;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::abi::{
     address_word, classify_redeem_error, decode_asset_deposit, decode_paid, decode_revert,
@@ -139,24 +140,67 @@ pub struct B1PayerRenewal {
     pub max_priority_fee_per_gas: BigUint,
     pub max_nonce: u64,
     pub fee_budget: BigUint,
+    pub max_transaction_fee: Option<BigUint>,
     pub max_replacements_per_nonce: usize,
 }
 
 impl B1PayerRenewal {
-    fn journal_id(&self) -> String {
-        hex(&he(&[json!([
-            hex(&self.return_id),
-            dec(self.expires_ms),
-            dec(self.through_block),
-            dec(&self.first_tip),
-            dec(&self.max_fee_per_gas),
-            dec(&self.max_priority_fee_per_gas),
-            dec(self.max_nonce),
-            dec(&self.fee_budget),
-            self.max_replacements_per_nonce
+    fn journal_fields(&self) -> BTreeMap<&'static str, serde_json::Value> {
+        BTreeMap::from([
+            ("returnId", json!(hex(&self.return_id))),
+            ("expiresMs", json!(dec(self.expires_ms))),
+            ("throughBlock", json!(dec(self.through_block))),
+            ("firstTip", json!(dec(&self.first_tip))),
+            ("maxFeePerGas", json!(dec(&self.max_fee_per_gas))),
+            (
+                "maxPriorityFeePerGas",
+                json!(dec(&self.max_priority_fee_per_gas)),
+            ),
+            ("maxNonce", json!(dec(self.max_nonce))),
+            ("feeBudget", json!(dec(&self.fee_budget))),
+            (
+                "maxTransactionFee",
+                json!(self
+                    .max_transaction_fee
+                    .as_ref()
+                    .map(dec)
+                    .unwrap_or_default()),
+            ),
+            (
+                "maxReplacementsPerNonce",
+                json!(self.max_replacements_per_nonce),
+            ),
         ])
-        .to_string()
-        .as_bytes()]))
+    }
+
+    fn journal_id(&self) -> String {
+        hex(&Sha256::digest(
+            serde_json::to_vec(&self.journal_fields()).expect("renewal fields serialize"),
+        ))
+    }
+
+    fn journal_ids(&self) -> Vec<String> {
+        let mut fields = self.journal_fields();
+        fields.insert("checkpointNonce", json!(""));
+        let empty_checkpoint = hex(&Sha256::digest(
+            serde_json::to_vec(&fields).expect("renewal fields serialize"),
+        ));
+        let legacy = json!([
+            fields["returnId"],
+            fields["expiresMs"],
+            fields["throughBlock"],
+            fields["firstTip"],
+            fields["maxFeePerGas"],
+            fields["maxPriorityFeePerGas"],
+            fields["maxNonce"],
+            fields["feeBudget"],
+            fields["maxReplacementsPerNonce"]
+        ]);
+        vec![
+            self.journal_id(),
+            empty_checkpoint,
+            hex(&he(&[legacy.to_string().as_bytes()])),
+        ]
     }
 }
 
@@ -3455,6 +3499,17 @@ impl NativeBridgeV2 {
             };
             (undec64(time)?, undec64(block)?)
         };
+        let first_holder_use = renewal.is_none()
+            && !record
+                .sends
+                .iter()
+                .any(|send| !send.extra.contains_key("renewals"));
+        let holder_expiry = || {
+            fail_d::<()>(
+                Rule::CapacityPreflight,
+                "the original holder window expired; renewed payer authorization is required",
+            )
+        };
         // The execution head is already occupied. The next inclusion needs another block.
         if self.now_ms() < expires_ms {
             let head = self.evm.block_number()?;
@@ -3465,9 +3520,39 @@ impl NativeBridgeV2 {
                         "no certified execution head for B1 payout",
                     )
                 })?;
-                let (header, _) = self.retrying_trust(|trust| {
-                    self.evm.certified_execution_at(&self.cfg, trust, height)
-                })?;
+                let header = if first_holder_use {
+                    let admission = admission.expect("the original admission is present");
+                    let admitted = undec64(admission["admittedAtMs"].as_str().unwrap_or(""))?;
+                    let window = admission["holderWindowMs"].as_u64().ok_or_else(|| {
+                        Nb2Error::with_detail(
+                            Rule::CapacityPreflight,
+                            "missing original holder window",
+                        )
+                    })?;
+                    let deadline = admitted.saturating_add(window);
+                    if self.now_ms() > deadline {
+                        return holder_expiry();
+                    }
+                    let (header, _, segment) = self.retrying_trust(|trust| {
+                        self.evm.certified_vault_segment(
+                            &self.cfg,
+                            trust,
+                            &self.pins.vault_runtime_code_hash,
+                            Some(height),
+                        )
+                    })?;
+                    let observed =
+                        undec64(record.extra["recovery"]["observed"].as_str().unwrap_or(""))?;
+                    if self.now_ms() > deadline || segment > observed.saturating_add(64) {
+                        return holder_expiry();
+                    }
+                    header
+                } else {
+                    self.retrying_trust(|trust| {
+                        self.evm.certified_execution_at(&self.cfg, trust, height)
+                    })?
+                    .0
+                };
                 if self.holder_commitment {
                     let age = self
                         .erc20_return_recovery
@@ -3498,7 +3583,7 @@ impl NativeBridgeV2 {
     ) -> Result<()> {
         let mut fees = BTreeMap::new();
         fees.insert(request.nonce, &request.max_fee_per_gas * request.gas);
-        let id = terms.journal_id();
+        let ids = terms.journal_ids();
         let mut known = None;
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
@@ -3511,7 +3596,10 @@ impl NativeBridgeV2 {
                 .extra
                 .get("renewals")
                 .and_then(|v| v.as_array())
-                .is_some_and(|ids| ids.iter().any(|entry| entry.as_str() == Some(&id)))
+                .is_some_and(|tags| {
+                    tags.iter()
+                        .any(|tag| ids.iter().any(|id| tag.as_str() == Some(id)))
+                })
             {
                 continue;
             }
@@ -3527,6 +3615,10 @@ impl NativeBridgeV2 {
             || request.nonce > terms.max_nonce
             || request.max_fee_per_gas > terms.max_fee_per_gas
             || request.max_priority_fee_per_gas > terms.max_priority_fee_per_gas
+            || terms
+                .max_transaction_fee
+                .as_ref()
+                .is_some_and(|limit| &cost > limit)
             || fees.values().sum::<BigUint>() > terms.fee_budget
             || cost > self.evm.balance_at(payer, "finalized")?
         {

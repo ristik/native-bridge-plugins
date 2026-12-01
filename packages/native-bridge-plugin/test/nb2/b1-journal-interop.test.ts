@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { b1BurnMask } from '../../src/nb2/admission.js';
+import { b1BurnMask, b1PayerRenewalIds } from '../../src/nb2/admission.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { u256 } from '../../src/nb2/cbor.js';
 import { decodeConfig, TEST_PARAMS } from '../../src/nb2/config.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
 import { firstOwnerOf } from '../../src/nb2/deposit.js';
+import { decodeSignedTx } from '../../src/nb2/evm.js';
 import { hex, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
 import { EvmReader, type JsonRpc } from '../../src/nb2/rpc.js';
 import { checkRemainingRecoveryRuns, quoteRecoveryGapBatch, recoveryCatchUpCalls, type RecoveryCalibrationRange } from '../../src/nb2/recovery-cost.js';
@@ -122,3 +123,35 @@ function priceRemaining(r: ReturnRecord, gamma: Uint8Array, current: bigint): bi
   const runs = checkRemainingRecoveryRuns(unhex(r.source), plan.runCuts, 0, calibration, limits, false, b.receiptBytes);
   return runs + advances * gap.advance.fee + gap.settle.fee;
 }
+
+test('TypeScript charges the shared journal for consumed Rust and legacy TypeScript renewal tags', async () => {
+  const { terms, tags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+  const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
+  const { chain, options } = await setup();
+  const bridge = await NativeBridgeV2.open(options('B1 renewal interop'));
+  const renewal = { returnId: terms.returnId, expiresMs: BigInt(terms.expiresMs), throughBlock: BigInt(terms.throughBlock),
+    firstTip: BigInt(terms.firstTip), maxReplacementsPerNonce: terms.maxReplacementsPerNonce };
+  const caps = { gas: 21_000n, signedBytes: 512, calldataBytes: 256, maxNonce: BigInt(terms.maxNonce),
+    maxFeePerGas: BigInt(terms.maxFeePerGas), maxPriorityFeePerGas: BigInt(terms.maxPriorityFeePerGas), feeBudget: BigInt(terms.feeBudget) };
+  assert.deepEqual(b1PayerRenewalIds(renewal, caps), [tags.canonical, tags.legacyTsEmptyCheckpoint, tags.legacyRust]);
+  const raw = unhex(next);
+  const { from, request } = decodeSignedTx(raw);
+  const record: ReturnRecord = { ...burned, domain: hex(bridge.domain), sends: [] };
+  assert.equal(record.returnId, renewal.returnId);
+  chain.fund(from, 1_000_000n);
+  await chain.mine([unhex(send.raw)]);
+  await chain.mine([]);
+  assert.equal(await bridge.evm.nonce(from, 'finalized'), request.nonce);
+  const check = (saved: ReturnRecord) => bridge['checkOrdinaryRenewalBudget'](saved, from, request, raw.length, renewal, caps);
+  assert.equal(check(record), tags.canonical, 'a single attempt fits the budget');
+  for (const tag of Object.values(tags) as string[]) {
+    const saved = { ...record, sends: [{ ...send, renewals: [tag] }] };
+    await bridge.journal.retForUpdate(record.returnId);
+    await bridge.journal.putReturn(saved);
+    const reopened = (await bridge.journal.ret(record.returnId))!;
+    assert.throws(() => check(reopened), /exceeds the remaining renewed B1 fee budget/);
+    if (tag === tags.legacyRust) assert.throws(() =>
+      bridge['checkOrdinaryRenewalBudget'](reopened, from, request, raw.length, renewal, { ...caps, maxTransactionFee: 180_000n }),
+    /exceeds the remaining renewed B1 fee budget/);
+  }
+});

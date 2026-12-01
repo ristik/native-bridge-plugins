@@ -800,13 +800,44 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         let signer = CountSigner(&x.payer, AtomicUsize::new(0));
         let evm = EvmReader::new(x.w.chain.clone() as Arc<dyn JsonRpc>);
         let head = evm.block_number().unwrap();
-        let (parent, child_hash) = x.w.chain.with(|chain| {
+        let now = 10_000;
+        let mut opts = x.w.options("w", x.store.clone());
+        opts.now = Some(Box::new(move || now));
+        let bridge = NativeBridgeV2::open(opts).unwrap();
+        let (mut parent, mut child) = x.w.chain.with(|chain| {
             (
                 chain.blocks[(head - 1) as usize].clone(),
-                hex0x(&chain.blocks[head as usize].hash),
+                chain.blocks[head as usize].clone(),
             )
         });
         use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
+        use native_bridge_sdk_ext::nb2::header::encode_header;
+        use native_bridge_sdk_ext::nb2::mpt::build_trie;
+        use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_list, rlp_uint_enc};
+        let slot = he(&[&[0; 32]]);
+        let account = he(&[&x.w.chain.cfg.vault]);
+        let packed = (big(65) << 152usize) + big(1);
+        let (storage_root, storage_proof) =
+            build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
+        let encoded = rlp_list(&[
+            rlp_bytes(&[]),
+            rlp_bytes(&[]),
+            rlp_bytes(&storage_root),
+            rlp_bytes(&he(&[&x.w.chain.vault_code])),
+        ]);
+        let (state_root, account_proof) =
+            build_trie(&[(account.to_vec(), encoded)], Some(&account));
+        parent.header.state_root = state_root.to_vec();
+        parent.hash = he(&[&encode_header(&parent.header)]);
+        child.header.parent_hash = parent.hash.to_vec();
+        child.hash = he(&[&encode_header(&child.header)]);
+        let child_hash = hex0x(&child.hash);
+        let parent_tag = format!("0x{:x}", head - 1);
+        let child_tag = format!("0x{head:x}");
+        let proof = json!({"accountProof": account_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>(),
+            "storageProof": [{"key": "0x0", "proof": storage_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>()}]});
+        let parent_json = FakeChain::header_json(&parent);
+        let child_json = FakeChain::header_json(&child);
         let technical = c_arr(&[
             &c_uint(1),
             &c_uint(1),
@@ -824,15 +855,14 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         );
         let companion =
             json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}});
-        let window = |expires: u64, through: u64| {
-            let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
-            record.extra.insert(
-                "recovery".into(),
-                json!({"admission": {"feeWindow": {
-                    "expiresMs": expires.to_string(), "throughBlock": through.to_string()
-                }}}),
-            );
-            x.b.journal.put_return(&record).unwrap();
+        let window = |expires: u64, through: u64, admitted: u64, observed: u64| {
+            let mut record = bridge.journal.ret(&hex(&id)).unwrap().unwrap();
+            record.extra.insert("recovery".into(), json!({
+                "observed": observed.to_string(),
+                "admission": {"admittedAtMs": admitted.to_string(), "holderWindowMs": 1_000,
+                    "feeWindow": {"expiresMs": expires.to_string(), "throughBlock": through.to_string()}}
+            }));
+            bridge.journal.put_return(&record).unwrap();
         };
         let assert_expired = |error: Error| {
             assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
@@ -843,25 +873,40 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         };
         let sends = Arc::new(AtomicUsize::new(0));
         let captured = sends.clone();
-        let prepared = companion.clone();
-        let predecessor = child_hash.clone();
-        x.w.chain.set_pre(Some(Box::new(move |method, params| {
-            if method == "unicity_getSealCompanionV1" && params[0] == predecessor {
-                return Some(Ok(prepared.clone()));
+        let certified_head = move |method: &str, params: &Value| match method {
+            "eth_getBlockByNumber" if params[0] == parent_tag => Some(Ok(parent_json.clone())),
+            "eth_getBlockByNumber" if params[0] == child_tag => Some(Ok(child_json.clone())),
+            "unicity_getSealCompanionV1" if params[0] == child_hash => Some(Ok(companion.clone())),
+            "eth_getProof" if params[2]["blockHash"] == hex0x(&parent.hash) => {
+                Some(Ok(proof.clone()))
             }
-            (method == "eth_sendRawTransaction").then(|| {
-                captured.fetch_add(1, Ordering::SeqCst);
-                Err(RpcError {
-                    status: 429,
-                    code: 0,
-                    message: "rate limited".into(),
-                    data: None,
+            _ => None,
+        };
+        let initial_head = certified_head.clone();
+        x.w.chain.set_pre(Some(Box::new(move |method, params| {
+            initial_head(method, params).or_else(|| {
+                (method == "eth_sendRawTransaction").then(|| {
+                    captured.fetch_add(1, Ordering::SeqCst);
+                    Err(RpcError {
+                        status: 429,
+                        code: 0,
+                        message: "rate limited".into(),
+                        data: None,
+                    })
                 })
             })
         })));
         for (expires, through) in [(1, u64::MAX), (u64::MAX, head)] {
-            window(expires, through);
-            assert_expired(x.b.submit_redeem(&id, &signer).unwrap_err());
+            window(expires, through, now - 1_000, 1);
+            assert_expired(bridge.submit_redeem(&id, &signer).unwrap_err());
+        }
+        for (admitted, observed) in [(now - 1_001, 1), (now - 1_000, 0)] {
+            window(u64::MAX, head + 8, admitted, observed);
+            let error = bridge.submit_redeem(&id, &signer).unwrap_err();
+            assert!(
+                error.to_string().contains("holder window expired"),
+                "{error}"
+            );
         }
         assert_eq!(signer.1.load(Ordering::SeqCst), 0);
         assert_eq!(sends.load(Ordering::SeqCst), 0);
@@ -874,26 +919,31 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             max_priority_fee_per_gas: big(1),
             max_nonce: 20,
             fee_budget: big(100_000_000),
+            max_transaction_fee: None,
             max_replacements_per_nonce: 0,
         };
         if sign_under_renewal {
             assert_eq!(
-                x.b.submit_redeem_with_renewal(&id, &signer, &terms)
+                bridge
+                    .submit_redeem_with_renewal(&id, &signer, &terms)
                     .unwrap()
                     .state(),
                 "pending"
             );
         } else {
-            window(u64::MAX, head + 8);
-            assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "pending");
+            window(u64::MAX, head + 8, now - 1_000, 1);
+            assert_eq!(
+                bridge.submit_redeem(&id, &signer).unwrap().state(),
+                "pending"
+            );
             for (expires, through) in [(1, u64::MAX), (u64::MAX, head)] {
-                window(expires, through);
-                assert_expired(x.b.reconcile(&id).unwrap_err());
+                window(expires, through, now - 1_000, 1);
+                assert_expired(bridge.reconcile(&id).unwrap_err());
             }
         }
         assert_eq!(signer.1.load(Ordering::SeqCst), 1);
         assert_eq!(sends.load(Ordering::SeqCst), 1);
-        let saved = x.b.journal.ret(&hex(&id)).unwrap().unwrap().sends[0]
+        let saved = bridge.journal.ret(&hex(&id)).unwrap().unwrap().sends[0]
             .raw
             .clone();
         for (expires_ms, through_block) in [(1, u64::MAX), (u64::MAX, head)] {
@@ -906,13 +956,13 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 max_priority_fee_per_gas: big(1),
                 max_nonce: 20,
                 fee_budget: big(100_000_000),
+                max_transaction_fee: None,
                 max_replacements_per_nonce: 0,
             };
-            assert_expired(x.b.reconcile_with_renewal(&id, &expired).unwrap_err());
+            assert_expired(bridge.reconcile_with_renewal(&id, &expired).unwrap_err());
         }
         if sign_under_renewal {
-            assert!(x
-                .b
+            assert!(bridge
                 .reconcile(&id)
                 .unwrap_err()
                 .to_string()
@@ -921,10 +971,10 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         let exact = decode_signed_tx(&unhex(&saved).unwrap()).unwrap();
         x.w.chain.set_pre(Some(Box::new(move |method, params| {
+            if let Some(response) = certified_head(method, params) {
+                return Some(response);
+            }
             match method {
-                "unicity_getSealCompanionV1" if params[0] == child_hash => {
-                    return Some(Ok(companion.clone()))
-                }
                 "eth_getTransactionCount" if params[1] == "pending" => {
                     return Some(Ok(json!(format!("0x{:x}", exact.request.nonce + 1))));
                 }
@@ -937,11 +987,11 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             None
         })));
         assert_eq!(
-            x.b.reconcile_with_renewal(&id, &terms).unwrap().state(),
+            bridge.reconcile_with_renewal(&id, &terms).unwrap().state(),
             "pending"
         );
-        assert_eq!(x.b.reconcile(&id).unwrap().state(), "paid");
-        assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "paid");
+        assert_eq!(bridge.reconcile(&id).unwrap().state(), "paid");
+        assert_eq!(bridge.submit_redeem(&id, &signer).unwrap().state(), "paid");
         assert_eq!(signer.1.load(Ordering::SeqCst), 1);
     }
 }

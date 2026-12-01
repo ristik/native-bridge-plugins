@@ -189,6 +189,25 @@ Once a record holds `burnTx`, its burn never changes. Neither does `a`, so a ref
 
 The optional `recovery` record carries the signing schedule. `progressEnd` stores the highest segment already priced during sequential Run certification and any covered restore or fallback delay. `envelope` carries the nonce, fee, gas and byte ceilings used to price the schedule.
 
+A payout send's `renewals` array names the payer authorizations under which its
+signed bytes were offered. Both SDKs write the lowercase `0x`-prefixed SHA-256
+digest of compact UTF-8 JSON with keys sorted lexicographically. The object contains
+`returnId`, `expiresMs`, `throughBlock`, `firstTip`, `maxFeePerGas`,
+`maxPriorityFeePerGas`, `maxNonce`, `feeBudget`, `maxTransactionFee` and
+`maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
+Numbers are unsigned decimal strings, with the replacement count as a JSON
+integer and an absent transaction cap as an empty string. A checkpoint
+authorization also contains its `checkpointNonce` as a decimal string.
+
+Readers also recognize the older TypeScript whole-return hash with an empty
+`checkpointNonce` and the older Rust Keccak-256 hash of a JSON array containing
+`returnId`, `expiresMs`, `throughBlock`, `firstTip`, `maxFeePerGas`,
+`maxPriorityFeePerGas`, `maxNonce`, `feeBudget` and `maxReplacementsPerNonce`
+in that order. The older Rust format applies to whole-return terms and did not
+encode a transaction cap. Readers count such a tag when the other terms match,
+including when the current authorization specifies a cap. A matching send
+contributes to the same budget under any of these identifiers. Replacements at one payer nonce contribute their maximum fee.
+
 Both SDKs write the funded B1 observation and bid into `recovery.admission`. Its
 `binding` is the canonical SHA-256 of the common release-envelope binding.
 `admittedAtMs`, `block`, `firstFee`, `firstTip`, `advanceArrivals` and
