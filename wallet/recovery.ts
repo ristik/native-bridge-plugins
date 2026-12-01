@@ -1576,8 +1576,10 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     delete pending.failureBlock;
     saveRecovery(w, rec, journal);
   }
-  if (mined === 'missing' && reconcile && pending.failureProofReads === undefined) {
-    if (rec.recovery?.admission) {
+  const b1 = rec.recovery?.admission;
+  if (mined === 'missing' && reconcile && pending.failureProofReads === undefined &&
+      (!b1 || (!pruned && await w.bridge.evm.nonce(from, 'latest') === request.nonce))) {
+    if (b1) {
       await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
       const fees = await w.bridge.evm.fees();
       if (request.maxPriorityFeePerGas < fees.priority || request.maxFeePerGas < fees.baseFee + request.maxPriorityFeePerGas) {
@@ -1598,6 +1600,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
+      if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
     }
     await w.bridge.journal.indexDurableSend(raw);
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);

@@ -443,6 +443,13 @@ test(replace ? 'B1 recoverStep replaces a pending Run at the authorized cap and 
       wallet.bridge = restarted;
       const sent = t.mock.method(restarted.evm, 'sendRaw');
       priority = 2n;
+      const nonce = restarted.evm.nonce.bind(restarted.evm);
+      const consumed = t.mock.method(restarted.evm, 'nonce', async (...[payer, at]: Parameters<typeof nonce>) =>
+        at === 'latest' ? original.nonce + 1n : nonce(payer, at));
+      assert.equal((await recoverStep(wallet, saved, policy)).state, 'pending');
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 0);
+      consumed.mock.restore();
       if (!replace) {
         await assert.rejects(recoverStep(wallet, saved, policy), { rule: 'CapacityPreflight' });
         assert.equal(sign.mock.callCount(), 1);
