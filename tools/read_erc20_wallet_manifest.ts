@@ -11,6 +11,7 @@ import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
 import { quoteB1RunSchedule, quoteErc20Call, quoteOrdinaryExecution, quoteRecovery, quoteRecoveryGap, quoteRunCut,
   type RecoveryCalibration, type RecoveryLimits } from '../packages/native-bridge-plugin/src/nb2/recovery-cost.js';
+import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { capacityPreflight } from '../packages/native-bridge-plugin/src/nb2/rules.js';
 import { gapProofLen } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
@@ -82,6 +83,11 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   const cfg = decodeConfig(pins.gamma, buildParams(pins.build));
   const { erc20 } = cfg;
   assert(erc20 && pins.erc20, 'expected ERC20 configuration in gamma');
+  const payoutLogs = pins.erc20.payoutLogs;
+  assert(payoutLogs, 'missing pins.erc20.payoutLogs policy');
+  // The token's Transfer is already in the policy. Price the receipt that also seals a segment.
+  const payoutBytes = payoutReceiptBound(cfg.K, false, payoutLogs);
+  assert(payoutBytes <= MAX_BRIDGE_RECEIPT_BYTES, `ERC20 payout log policy exceeds the sealing receipt limit (${payoutBytes} > ${MAX_BRIDGE_RECEIPT_BYTES} bytes)`);
   assert.deepEqual({ asset: cfg.asset, ty: cfg.ty, aid: cfg.aid }, configIdentities(cfg), 'gamma asset identities mismatch');
   const { deployment, calibration } = readRecoveryRelease(manifest, pins.vaultRuntimeCodeHash, domainOf(pins.gamma));
   assert.deepEqual(deployment.salt, erc20.generation, 'recovery salt differs from gamma');

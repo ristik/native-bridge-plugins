@@ -83,13 +83,13 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                 }.items()},
             },
             'arrivals': {
-                'maxObservedBacklog': 3, 'duringProgress': 3, 'peakSeals': 2, 'elapsedMs': 30_000,
-                'receiptP99Ms': 5_000, 'advancePeakSeals': 1, 'advanceWindowMs': 8_000,
-                'finalInclusionMs': 9_000, 'finalPeakSeals': 1, 'qualifiedForMs': 300_000,
+                'maxObservedBacklog': 3, 'peakSeals': 2, 'elapsedMs': 30_000,
+                'receiptP99Ms': 5_000, 'advanceWindowMs': 8_000, 'finalInclusionMs': 9_000, 'qualifiedForMs': 300_000,
+                'sealCurve': {'burst': 0, 'periodMs': 10_000, 'perPeriod': 1},
             },
             'inclusionAndFunding': {
                 'maxRunCalls': 4, 'maxNonce': 255, 'startingNonce': 0, 'feeWindowMs': 500_000,
-                'progressWindowMs': 180_000, 'ordinaryAttempts': 0, 'ordinaryInclusionMs': 0,
+                'progressWindowMs': 30_000, 'ordinaryAttempts': 0, 'ordinaryInclusionMs': 0,
                 'maximumFeePerGas': str(checker.MAX_B1_BASE_FEE + 500_000), 'priorityFeePerGas': '500000',
                 'maximumPriorityFeePerGas': '500000', 'maxReplacementsPerNonce': 0,
                 'freeBalance': str(10**30), 'authorizedBudget': str(10**30),
@@ -127,13 +127,14 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                                'factoryRuntimeHash': '0x44c45c4feecc27a4fab03dcefea2c4297166783a2c51e87763ecc0034ae744f0',
                                'vaultInitcodeHash': self.fixture['vaultInitcodeHash'],
                                'recoveryInitcodeHash': self.fixture['recoveryInitcodeHash'],
-                               'activationTx': self.fixture['activation']['transactionHash']}},
+                               'activationTx': self.fixture['activation']['transactionHash'],
+                               'payoutLogs': [{'topics': 3, 'dataLength': 32}]}},
             'trust': {'bundle': 'trust-base.bundle.cbor'},
             'emitterDigest': deployment['emitterDigest'],
             'recovery': {'salt': self.fixture['generation'], 'address': deployment['recovery'],
                          'runtimeHash': deployment['recoveryRuntimeHash'], 'pins': deployment['pins'], 'ranges': ranges,
-                         'backlog': {name: str(value) for name, value in bounds['arrivals'].items()
-                                     if name not in {'maxObservedBacklog', 'advanceWindowMs'}}},
+                         'backlog': {'duringProgress': '3', 'receiptP99Ms': '5000', 'advancePeakSeals': '1',
+                                     'finalInclusionMs': '9000', 'finalPeakSeals': '1', 'qualifiedForMs': '300000'}},
         }
 
     def put_b1(self, manifest):
@@ -165,7 +166,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                                               'maxBlocksInWindow': {'burst': 0, 'periodMs': 300, 'perPeriod': 1}}}
         manifest['peakWindowEnvelope'] = {'schema': 'unicity-nb2-peak-v1', 'qualification': 'qualified', 'binding': binding,
                                           'bounds': {'evidenceSha256': digest, 'holderWindowMs': 10, 'observationAgeMs': 2000, 'serviceHorizonMs': 300_000,
-                                                     'arrivals': {'burst': 0, 'periodMs': 10_000, 'perPeriod': 1}, 'restoreMs': 0,
+                                                     'arrivals': bounds['arrivals']['sealCurve'].copy(), 'restoreMs': 0,
                                                      'burnMs': 1, 'importMs': 0, 'ordinaryMs': timing['ordinaryInclusionMs'],
                                                      'runMs': 1, 'advanceMs': 8000, 'finalMs': 9000, 'refreshMs': 0,
                                                      'maxRunCalls': timing['maxRunCalls'], 'advanceBatch': 3}}
@@ -212,7 +213,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             support[section] = {'path': name, 'sha256': self.release['evidence'][name]}
         return support
 
-    def pin_qualification(self, *, manifest=None, published=False, **overrides):
+    def pin_qualification(self, *, manifest=None, published=False, peak_overrides=None, **overrides):
         bounds = self.release['qualifiedBounds']
         if manifest is None:
             manifest = self.make_manifest()
@@ -221,6 +222,8 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             self.put_b1(manifest)
             manifest['feeEnvelope']['bounds']['evidenceSha256'] = support['inclusionAndFunding']['sha256']
             manifest['peakWindowEnvelope']['bounds']['evidenceSha256'] = support['arrivals']['sha256']
+        if peak_overrides:
+            manifest['peakWindowEnvelope']['bounds'].update(peak_overrides)
         manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
         record = {
@@ -348,6 +351,67 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         manifest['pins']['erc20']['fundingQualified'] = True
         self.release['fundingQualified'] = True
         self.pin_qualification(manifest=manifest, published=True)
+        self.check()
+
+    def test_promotion_requires_a_valid_payout_log_policy_that_fits_when_sealing(self):
+        self.complete()
+        self.release['fundingQualified'] = True
+        cases = [
+            (None, r'missing pins\.erc20\.payoutLogs'),
+            ([{'topics': 5, 'dataLength': 32}], 'invalid log bound'),
+            ([{'topics': 3, 'dataLength': 2_000}], 'payout log policy exceeds the sealing receipt limit'),
+        ]
+        for logs, reason in cases:
+            with self.subTest(logs=logs):
+                manifest = self.make_manifest()
+                activation = manifest['pins']['erc20']
+                if logs is None:
+                    del activation['payoutLogs']
+                else:
+                    activation['payoutLogs'] = logs
+                self.pin_qualification(manifest=manifest)
+                with self.assertRaisesRegex(AssertionError, reason):
+                    self.check()
+
+    def test_promotion_refuses_a_tighter_seal_curve_at_the_same_advance_window(self):
+        self.complete()
+        self.release['fundingQualified'] = True
+        # Both plans use 8,000 ms for an Advance. The wallet curve would allow
+        # zero new seals per Advance while the reviewed curve allows one.
+        self.pin_qualification(peak_overrides={'arrivals': {'burst': 0, 'periodMs': 8_000, 'perPeriod': 0}})
+        with self.assertRaisesRegex(AssertionError, 'seal arrival curve differs from the verified curve'):
+            self.check()
+
+    def test_promotion_funds_only_the_supported_shorter_progress_window(self):
+        self.complete()
+        funding = self.release['qualifiedBounds']['inclusionAndFunding']
+        funding['maxNonce'] = 38  # Four Runs, 34 Advances and settlement.
+        with self.assertRaisesRegex(AssertionError, 'nonce reserve'):
+            self.check()  # The full 30,000 ms review window needs 35 Advances.
+
+        self.release['fundingQualified'] = True
+        bid = int(funding['maximumFeePerGas'])
+        short_reserve = (4 * 5_000_000 + (34 + 1) * 3_500_000) * bid
+        funding['authorizedBudget'] = str(short_reserve)
+        self.pin_qualification()
+        self.check()  # The wallet's 5 ms progress window needs only 34.
+        funding['authorizedBudget'] = str(short_reserve - 1)
+        self.pin_qualification()
+        with self.assertRaisesRegex(AssertionError, 'funded reserve'):
+            self.check()
+        funding['authorizedBudget'] = str(short_reserve + 3_500_000 * bid)
+
+        # Both curves cover one seal per 8,000 ms Advance. Over the wallet's
+        # 10,005 ms progress window, the verified curve allows two seals.
+        self.pin_qualification(peak_overrides={'restoreMs': 10_000,
+                                               'arrivals': {'burst': 0, 'periodMs': 20_000, 'perPeriod': 1}})
+        with self.assertRaisesRegex(AssertionError, 'seal arrival curve differs from the verified curve'):
+            self.check()
+        self.pin_qualification(peak_overrides={'restoreMs': 10_000})
+        with self.assertRaisesRegex(AssertionError, 'nonce reserve'):
+            self.check()  # That shorter window still needs the 35th Advance.
+        funding['maxNonce'] = 39
+        self.pin_qualification(peak_overrides={'restoreMs': 10_000})
         self.check()
 
     def test_wallet_funding_flag_requires_independent_review_even_when_outer_flag_is_false(self):
@@ -575,8 +639,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         self.release['fundingQualified'] = True
         cases = [
             ('calls', 'advanceBatch', True, 'advance batch'),
-            ('arrivals', 'finalPeakSeals', 2, 'exceeds one seal'),
-            ('arrivals', 'advancePeakSeals', 3, 'catch-up bound'),
             ('inclusionAndFunding', 'authorizedBudget', '1', 'funded reserve'),
             ('inclusionAndFunding', 'maxNonce', 1, 'nonce reserve'),
         ]
@@ -589,6 +651,17 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                 with self.assertRaisesRegex(AssertionError, reason):
                     self.check()
                 bound[key] = original
+
+    def test_provisional_bounds_require_catch_up_and_a_payable_final_window(self):
+        self.complete()
+        arrivals = self.release['qualifiedBounds']['arrivals']
+        arrivals['sealCurve']['periodMs'] = 8_000
+        with self.assertRaisesRegex(AssertionError, 'exceeds one seal'):
+            self.check()
+        arrivals['sealCurve']['periodMs'] = 2_000
+        arrivals['finalInclusionMs'] = 1_000
+        with self.assertRaisesRegex(AssertionError, 'catch-up bound'):
+            self.check()
 
     def test_every_suffix_and_signed_envelope_are_required(self):
         self.complete()

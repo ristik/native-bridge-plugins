@@ -361,7 +361,13 @@ Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings
 
 The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls, arrivals, inclusion and funding and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
 
-The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The checker also validates catch-up, service and fee windows, and the funded nonce and fee reserve.
+The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The reviewed arrivals section pins the seal curve as `sealCurve`. The wallet's
+`peakWindowEnvelope` must carry that same curve. Promotion prices the fee and
+nonce reserve using the SDK's full schedule at the wallet's actual holder,
+progress, Advance and final windows, within the reviewed limits. A manifest
+must pin the token's `payoutLogs`, including its Transfer. The SDK's
+worst-case receipt calculation checks that the payout and a segment seal
+fit together under the bridge receipt limit.
 
 When the wallet manifest sets `pins.erc20.fundingQualified`, the release profile
 must pin `protocol/calibration/erc20-qualified-release.json` even if the outer

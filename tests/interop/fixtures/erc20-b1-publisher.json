@@ -220,7 +220,7 @@
         "ordinaryGasCapacity": 28000000,
         "throughBlock": 1600
       },
-      "evidenceSha256": "0x4764e5a178e2c8097b60f2cce9dd24228ec197b4c193250ec95c012430ad7f43",
+      "evidenceSha256": "0x7dc36ffffa0aae2b734160c9e07ea342e76898b6be1bc6fd6039388f21f1229a",
       "inclusionTipWei": "500000",
       "maxBlocks": 1579,
       "maxBlocksInWindow": {
@@ -370,7 +370,7 @@
         "periodMs": 10000
       },
       "burnMs": 1,
-      "evidenceSha256": "0xac621668df3e47f89d8980fd932f57572c56787e5dc4bfeb50967df411fc2967",
+      "evidenceSha256": "0xb7801a05cfd7206b248a05bc2e98a23aad255e188b69550278cb9ce750ecd8fe",
       "finalMs": 9000,
       "holderWindowMs": 10,
       "importMs": 0,
