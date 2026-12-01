@@ -35,7 +35,7 @@ import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js
 import {
   HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
   DEFAULT_KEY_SCHEME, freshMask, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
-  type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnPlan,
+  type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HU, parseKey } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
@@ -84,11 +84,17 @@ function payoutLogsOf(v: unknown): { topics: number; dataLength: number; firstBy
 }
 
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
-export function pinsOf(release: { pins: Record<string, unknown> }): DeploymentPins {
+export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }): DeploymentPins {
   const p = release.pins as Record<string, string | boolean | number>;
   const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean;
     payoutLogs?: unknown } | undefined;
+  const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
+  const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
+  const bridge = release.bridge as { sources?: Record<string, string> } | undefined;
+  const qualifiedAdmission = fee?.schema === 'unicity-nb2-fee-v1' || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
   return {
+    ...(qualifiedAdmission ? { b1Admission: { fee, peak, walletRevision: bridge?.sources?.['native-bridge-plugins'] } }
+      : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build as 'test' | 'production', vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
     returnReserveSegments: BigInt(p.returnReserveSegments as number), deploymentBlock: BigInt(p.deploymentBlock as number), stateReadOnly: p.stateReadOnly as boolean,
@@ -817,7 +823,7 @@ export async function planReturn(w: Wallet, label: string, recipient?: Uint8Arra
  * (a limit measured earlier is never reused); the plug-in repeats it once more before it signs. Without RECIPIENT the burn keeps the one
  * plan-return chose. A burned return resumes.
  */
-export async function burn(w: Wallet, label: string, recipient?: Uint8Array, note?: (reason: string) => void, policy?: PayerPolicy, backup?: string): Promise<{ plan: ReturnPlan | null; burned: Uint8Array; eta: Uint8Array; evidenceBytes: number }> {
+export async function burn(w: Wallet, label: string, recipient?: Uint8Array, note?: (reason: string) => void, policy?: PayerPolicy, backup?: string, showPrice?: ReturnAdmission['showPrice']): Promise<{ plan: ReturnPlan | null; burned: Uint8Array; eta: Uint8Array; evidenceBytes: number }> {
   const e = w.entry(label);
   if (e.spent && !burnMark(e.spent)) throw new Error(`${label} is spent (${e.spent})`);
   let plan: ReturnPlan | null = null;
@@ -854,7 +860,7 @@ export async function burn(w: Wallet, label: string, recipient?: Uint8Array, not
   w.update(label, { spent: BURNING });
   let b: Awaited<ReturnType<typeof w.bridge.burn>>;
   try {
-    b = await retry(() => w.bridge.burn(unhex(id), w.owner(e.owner), walletAdmission(w, policy, authorized), expectedRecipient), note, 120, 2_000, RETRYABLE, false);
+    b = await retry(() => w.bridge.burn(unhex(id), w.owner(e.owner), walletAdmission(w, policy, authorized, undefined, showPrice), expectedRecipient), note, 120, 2_000, RETRYABLE, false);
   } catch (err) {
     const r = await w.bridge.journal.ret(id);
     if (r === null || r.status === 'planned') w.update(label, { spent: undefined });
@@ -927,7 +933,9 @@ export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_00
 export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary = false, cold = false): Promise<RecoveryResult | ReconcileResult> {
   rec = (await w.bridge.journal.ret(rec.returnId)) ?? rec;
   if (cold) rec = await qualifyExistingRecovery(w, rec, policy);
-  const preferRecovery = cold || hasPeerComplete(w, rec) || (rec.recovery && !rec.recovery.ordinary);
+  const used = new Set(rec.sends.map(({ nonce }) => nonce)).size;
+  const ordinaryExhausted = rec.recovery?.admission && used >= Number(rec.recovery.ordinary?.attemptsBeforeFallback ?? '0');
+  const preferRecovery = cold || hasPeerComplete(w, rec) || ordinaryExhausted || (rec.recovery && !rec.recovery.ordinary);
   return preferRecovery && !ordinary ? recoverStep(w, rec, policy) : redeemOrdinary(w, rec, policy);
 }
 

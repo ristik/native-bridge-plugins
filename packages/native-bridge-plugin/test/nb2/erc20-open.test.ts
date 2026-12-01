@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { b1CalibrationDigest, type AdmissionBinding } from '../../src/nb2/admission.js';
 import { toHex } from '../../src/bytes.js';
 import { addressWord, decodeBytesReturn } from '../../src/nb2/abi.js';
 import { ERC20_PROFILE_HASH, IMPORTED_TIP_PROFILE_HASH, NativeBridgeV2, type RedeemOptions, type ReturnAdmission } from '../../src/nb2/bridge.js';
@@ -15,6 +17,7 @@ import { WalletError } from '../../src/nb2/errors.js';
 import { quoteErc20Call, quoteRecoveryGapBatch, quoteScheduledRecoveryFee, quoteScheduledRecoveryRuns,
   type RecoveryCalibrationRange, type RecoveryShape } from '../../src/nb2/recovery-cost.js';
 import { RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
+import { genesisHead } from '../../src/nb2/segment.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { decodeUc } from '../../src/nb2/trust.js';
 import { nextEpoch } from '../rootfixture.js';
@@ -115,7 +118,7 @@ async function world() {
   const options = () => {
     const opts = w.options('ERC20 deployment fixture');
     return { ...opts, unsafeTestTrust: false, rpc, aggregator: agg, refreshTrust: async () => tip.trust, pins: { ...opts.pins,
-      gamma, build: 'production' as const, deploymentBlock: activation.number,
+      gamma, build: 'production' as const, disposableTestnet: true, deploymentBlock: activation.number,
       vaultRuntimeCodeHash: HE(bytes(deployment.code[a.vault.toLowerCase()])),
       erc20: { factory: bytes(factory), factoryRuntimeHash: HE(bytes(deployment.code[factory])),
         vaultInitcodeHash: bytes(deployment.vaultInitcodeHash), recoveryInitcodeHash: bytes(deployment.recoveryInitcodeHash),
@@ -291,6 +294,57 @@ test('the second deposit in one certified receipt mints and the bridge prices th
   assert.equal(signatures, 0);
   assert.equal((await bridge.journal.ret(hex(planned.returnId)))?.status, 'planned');
   assert.equal(x.agg.calls, before);
+});
+
+test('B1 admits only the pinned ERC20 recovered class and repeats exact-token checks at burn', async () => {
+  const store = new MemoryJournalStore();
+  const { x, owner, held } = await heldPair(store);
+  const input = admissionFor(x);
+  const ranges = input.calibration.ranges.filter(({ max }) => max.entry === 'run' ? max.operations === 1 :
+    max.gaps <= (max.entry === 'advanceGaps' ? 3 : 2)).map((row) => ({ ...row, max: { ...row.max, receiptBytes: 26_489 },
+    maxGas: 24_000_000n, maxSignedBytes: 524_288 }));
+  const opts = x.options();
+  const tokenCode = Uint8Array.of(0x60, 7);
+  x.chain.code.set(toHex(x.cfg.erc20!.token), tokenCode);
+  const word = '0x' + '99'.repeat(32);
+  const walletRevision = 'a'.repeat(40);
+  const binding: AdmissionBinding = {
+    genesis: hex(x.cfg.executionGenesis), gammaSha256: hex(sha256(opts.pins.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
+    verifierRuntime: hex(x.cfg.verifierCodeHash), recoveryRuntime: hex(input.deployment.runtimeHash), recoveryPins: hex(input.deployment.pins),
+    profileSha256: hex(x.cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
+    calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), token: hex(x.cfg.erc20!.token),
+    tokenRuntime: hex(HE(tokenCode)),
+    receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
+    ingress: { gas: 24_000_000, signedBytes: 524_288, calldataBytes: 393_216, frameBytes: 1_048_576 },
+  };
+  const bridge = await NativeBridgeV2.open({ ...opts, journal: store, pins: { ...opts.pins, b1Admission: {
+    walletRevision,
+    fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
+      evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: 'd2-ordinary-elasticity-2', baseFeeDenominator: 8,
+      baseFeeFloorWei: '1', baseFeeCeilingWei: '1000000000', inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
+      maxCalls: 200, maxBlocks: 200, maxTimeMs: 2000, maxBlocksInWindow: { burst: 0, periodMs: 1, perPeriod: 1 }, ordinaryAttempts: 0,
+    } },
+    peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
+      evidenceSha256: word, holderWindowMs: 10, serviceHorizonMs: 2000, arrivals: { burst: 0, periodMs: 100, perPeriod: 1 },
+      restoreMs: 1, burnMs: 1, importMs: 1, ordinaryMs: 0, runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: 3,
+    } },
+  } } });
+  const header = bridge.evm.headerByNumber.bind(bridge.evm);
+  bridge.evm.headerByNumber = (n) => n === 0n ? Promise.resolve({ header: x.chain.blocks[0].header, hash: x.cfg.executionGenesis }) : header(n);
+  bridge.evm.vaultHeadAt = async () => ({ segment: 0n, head: genesisHead(bridge.domain, 64n) });
+  x.finalized(await bridge.evm.nonce(x.payer.address, 'latest'));
+  const b1 = { ...input, calibration: { ...input.calibration, ranges }, ordinaryRanges: [], feeWindowMs: 2000n, ordinaryAttempts: 0n,
+    limits: { ...input.limits, maxFeePerGas: 1_000_000_002n, maxTransactionFee: 10n ** 17n } };
+  const plan = await bridge.planReturn(held, recipient, x.payer.address, { admission: { b1 } });
+  assert.deepEqual(plan.record.recovery?.runCuts, [1, 1]);
+  assert.equal(plan.record.recovery?.advanceGaps, 3);
+  assert.equal(plan.record.recovery?.ordinary, undefined);
+  const before = x.agg.calls;
+  await assert.rejects(bridge.burn(plan.returnId, owner, { b1: { ...b1, limits: { ...b1.limits, feeBudget: plan.price!.totalFee - 1n } } }), { rule: 'CapacityPreflight' });
+  x.blockRecipient();
+  await assert.rejects(bridge.burn(plan.returnId, owner, { b1 }), { rule: 'CapacityPreflight' });
+  assert.equal(x.agg.calls, before);
+  assert.equal((await bridge.journal.ret(hex(plan.returnId)))?.status, 'planned');
 });
 
 test('separate ERC20 SDK instances sharing a store reserve the payer before either signer can commit', async () => {

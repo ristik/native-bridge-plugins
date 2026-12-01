@@ -69,7 +69,7 @@ interface ReleaseRecovery {
 function recoveryRelease(w: Wallet): ReleaseRecovery {
   const r = w.release.recovery as {
     salt: string; address: string; runtimeHash: string; pins: string;
-    ranges: (Omit<RecoveryCalibration['ranges'][number], 'execution'> & { execution: string })[];
+    ranges: (Omit<RecoveryCalibration['ranges'][number], 'execution' | 'maxGas'> & { execution: string; maxGas?: string })[];
     backlog: Record<keyof Omit<RecoveryBacklog, 'signedStart' | 'observed'>, string>;
     signingWindows?: { progressWindowMs: string; maxRunCalls: number; advanceWindowMs: string; ordinaryInclusionMs?: string };
   } | undefined;
@@ -78,7 +78,8 @@ function recoveryRelease(w: Wallet): ReleaseRecovery {
     pins: bytes(r.pins, 32), vaultRuntimeHash: w.pins.vaultRuntimeCodeHash };
   const { pins, runtimeHash, vaultRuntimeHash } = deployment;
   const calibration = { pins, runtimeHash, vaultRuntimeHash,
-    ranges: r.ranges.map(({ minReceiptBytes, max, execution }) => ({ minReceiptBytes, max, execution: uint(execution) })) };
+    ranges: r.ranges.map(({ minReceiptBytes, max, execution, maxGas, maxSignedBytes }) => ({ minReceiptBytes, max, execution: uint(execution),
+      maxSignedBytes, maxGas: maxGas === undefined ? undefined : uint(maxGas) })) };
   const b = r.backlog;
   const windows = r.signingWindows;
   const bound = (value: unknown): bigint => {
@@ -124,7 +125,7 @@ function maxFee(a: bigint, b: bigint): bigint { return a > b ? a : b; }
 interface FeeReservations { total: bigint; replacementFee: bigint; attempts: { nonce: bigint; fee: bigint }[] }
 
 async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?: FeeReservations, replacementNonce?: bigint,
-  otherReturns: PayerCommitments = { fees: 0n, calls: 0n }): Promise<RecoveryLimits & { currentBid: bigint }> {
+  otherReturns: PayerCommitments = { fees: 0n, calls: 0n }, qualifiedTip?: bigint): Promise<RecoveryLimits & { currentBid: bigint }> {
   const evm = w.bridge.evm;
   const block = reserved?.attempts.length ? await evm.saneHead() : undefined;
   const [balance, minedNonce, nonce, fees, pendingBalance, finalizedBalance] = await Promise.all([
@@ -134,11 +135,12 @@ async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?:
   ]);
   const outstanding = reserved?.attempts.reduce((sum, tx) => tx.nonce >= minedNonce ? sum + tx.fee : sum, 0n) ?? 0n;
   const spent = reserved?.total ?? 0n;
-  const currentBid = 2n * fees.baseFee + fees.priority;
+  const priority = qualifiedTip === undefined ? fees.priority : maxFee(fees.priority, qualifiedTip);
+  const currentBid = (qualifiedTip === undefined ? 2n : 1n) * fees.baseFee + priority;
   const maxNonce = payerNonceLimit(p.maxNonce, otherReturns);
   const currentNonce = replacementNonce ?? nonce;
   if (currentNonce > maxNonce || (otherReturns.finalizedNonce !== undefined && currentNonce < otherReturns.finalizedNonce)
-    || currentBid > p.maxFeePerGas || fees.priority > p.maxPriorityFeePerGas || spent > p.feeBudget) {
+    || currentBid > p.maxFeePerGas || priority > p.maxPriorityFeePerGas || spent > p.feeBudget) {
     throw new Nb2Error('CapacityPreflight', 'current payer nonce, bids or remaining budget exceed the declared limits');
   }
   const free = balance - outstanding;
@@ -194,7 +196,7 @@ export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolic
       if (w.release.recovery !== undefined) await checkGraph(w, recoveryRelease(w));
       const reserved = await reservedFees(w, rec, w.signer.address, prior, req.nonce);
       const limits = await limitsOf(w, policy, w.signer.address, reserved, req.nonce,
-        await otherErc20Reserves(w, rec, w.signer.address));
+        await otherErc20Reserves(w, rec, w.signer.address), rec.recovery?.admission && uint(rec.recovery.admission.firstTip));
       const fee = req.gas * req.maxFeePerGas;
       if (w.bridge.cfg.erc20 && !quoteErc20Call(req.data.length, req.gas, limits)) {
         throw new Nb2Error('CapacityPreflight', 'ordinary payment is outside the ERC20 admission limits');
@@ -213,14 +215,14 @@ export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolic
 
 function ordinaryRanges(w: Wallet): OrdinaryCalibrationRange[] | undefined {
   const release = w.release.recovery as { ordinaryRanges?: {
-    maxEvidenceBytes: number; maxOperations: number; maxGaps: string; execution: string;
+    maxEvidenceBytes: number; maxOperations: number; maxGaps: string; execution: string; maxGas?: string; maxSignedBytes?: number;
   }[] } | undefined;
   if (release?.ordinaryRanges === undefined) return undefined;
-  return release.ordinaryRanges.map(({ maxEvidenceBytes, maxOperations, maxGaps, execution }) => {
+  return release.ordinaryRanges.map(({ maxEvidenceBytes, maxOperations, maxGaps, execution, maxGas, maxSignedBytes }) => {
     if (!Number.isSafeInteger(maxEvidenceBytes) || maxEvidenceBytes < 1 || !Number.isSafeInteger(maxOperations) || maxOperations < 1) {
       throw new Nb2Error('CapacityPreflight', 'invalid ordinary gas range');
     }
-    return { maxEvidenceBytes, maxOperations, maxGaps: uint(maxGaps), execution: uint(execution) };
+    return { maxEvidenceBytes, maxOperations, maxGaps: uint(maxGaps), execution: uint(execution), maxSignedBytes, maxGas: maxGas === undefined ? undefined : uint(maxGas) };
   });
 }
 
@@ -240,8 +242,15 @@ function erc20RecoveryInput(w: Wallet, policy: PayerPolicy): Erc20ReturnRecovery
       inclusionMs: signingWindows?.ordinaryInclusionMs ?? 0n } };
 }
 
-export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string, replacing?: bigint): ReturnAdmission {
+export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string, replacing?: bigint, showPrice?: ReturnAdmission['showPrice']): ReturnAdmission {
   const beforeCertification: ReturnAdmission['beforeCertification'] = backup ? async (rec) => publishReturnBackup(w, rec, backup) : undefined;
+  if (w.pins.b1Admission) {
+    if (!policy || policy.feeWindowMs === undefined || !w.pins.b1Admission.fee?.bounds || !w.pins.b1Admission.peak?.bounds) return { beforeCertification };
+    const { deployment, calibration } = recoveryRelease(w);
+    const ordinary = w.pins.b1Admission.fee.bounds.ordinaryAttempts;
+    return { b1: { deployment, calibration, limits: { ...policy, balance: (1n << 256n) - 1n }, ordinaryRanges: ordinaryRanges(w),
+      feeWindowMs: policy.feeWindowMs, ordinaryAttempts: policy.ordinaryAttemptsBeforeFallback ?? (Number.isSafeInteger(ordinary) ? BigInt(ordinary) : 0n) }, showPrice, beforeCertification };
+  }
   if (w.bridge.cfg.erc20) return {
     erc20Recovery: policy && w.release.recovery !== undefined ? erc20RecoveryInput(w, policy) : undefined, beforeCertification,
   };
@@ -299,6 +308,11 @@ export async function qualifyExistingRecovery(w: Wallet, rec: ReturnRecord, poli
 }
 
 async function qualifyLineage(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, replacing?: bigint) {
+  if (w.pins.b1Admission) {
+    const input = walletAdmission(w, policy).b1;
+    if (!input) throw new Nb2Error('CapacityPreflight', 'qualified recovery and payer bounds are required');
+    return w.bridge.qualifyB1Continuation(rec, w.signer.address, input);
+  }
   if (w.bridge.cfg.erc20) {
     const input = erc20RecoveryInput(w, policy);
     await checkGraph(w, recoveryRelease(w));
@@ -313,6 +327,11 @@ async function qualifyLineage(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
 
 /** After Complete, price only this payer's gap advances and settlement. */
 async function qualifySettlement(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, start: bigint, replacing?: bigint) {
+  if (w.pins.b1Admission) {
+    const input = walletAdmission(w, policy).b1;
+    if (!input) throw new Nb2Error('CapacityPreflight', 'qualified recovery and payer bounds are required');
+    return w.bridge.qualifyB1Continuation(rec, w.signer.address, input, start);
+  }
   const release = recoveryRelease(w);
   await checkGraph(w, release);
   const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
@@ -517,23 +536,26 @@ function admittedRecoveryLimits(w: Wallet, rec: ReturnRecord): RecoveryLimits {
 async function qualifyRestoredSchedule(w: Wallet, release: ReleaseRecovery, rec: ReturnRecord,
   journal: RecoveryJournal, cursor: Cursor, executionLimits?: RecoveryLimits): Promise<{ calls: bigint; fee: bigint }> {
   const held = bytes(rec.source);
-  const { runCuts, advanceGaps, observed: admittedObserved, progressEnd } = rec.recovery!;
+  const { runCuts, advanceGaps, observed: admittedObserved, progressEnd, admission } = rec.recovery!;
   if (!cursor.gap) checkSchedule(rec, w.bridge.returnHeadroom(held).operations);
   const { cfg, evm } = w.bridge;
   const limits = executionLimits ?? admittedRecoveryLimits(w, rec);
-  const gaps = quoteRecoveryGapBatch(cfg.K, advanceGaps, release.calibration, limits);
+  const gaps = quoteRecoveryGapBatch(cfg.K, advanceGaps, release.calibration, limits, admission?.receiptBytes);
   if (!gaps) {
     throw new Nb2Error('CapacityPreflight', 'portable gap batch or settlement suffix is outside the release limits');
   }
   const confirmedCuts = journal.cuts.filter((item) => item.cut.kind === 'run').length;
-  const runFee = cursor.gap ? 0n : checkRemainingRecoveryRuns(held, runCuts, confirmedCuts, release.calibration, limits, !!cfg.erc20);
+  const runFee = cursor.gap ? 0n : checkRemainingRecoveryRuns(held, runCuts, confirmedCuts, release.calibration, limits, !!cfg.erc20, admission?.receiptBytes);
   const covered = cursor?.gap?.cursor?.next ?? uint(rec.a);
   const { segment } = await evm.vaultState(cfg.vault);
   const observed = segment > covered ? segment : covered;
   const bound = progressEnd === undefined ? uint(admittedObserved) + release.backlog.duringProgress : uint(progressEnd);
   const running = !cursor?.gap && confirmedCuts < runCuts.length;
-  if (cfg.erc20 && running && observed > bound) throw new Nb2Error('CapacityPreflight', 'observed arrivals exceed the admitted Run endpoint');
-  const gapCalls = recoveryCatchUpCalls(advanceGaps, {
+  if ((cfg.erc20 || admission) && running && observed > bound) throw new Nb2Error('CapacityPreflight', 'observed arrivals exceed the admitted Run endpoint');
+  const remaining = running && bound > observed ? bound - covered : observed - covered;
+  const net = BigInt(advanceGaps) - (admission ? uint(admission.advanceArrivals) : 0n);
+  if (net <= 0n) throw new Nb2Error('CapacityPreflight', 'admitted batch cannot overtake arrivals');
+  const gapCalls = admission ? (remaining + net - 1n) / net : recoveryCatchUpCalls(advanceGaps, {
     ...release.backlog, signedStart: covered, observed, duringProgress: running && bound > observed ? bound - observed : 0n,
   });
   return { calls: BigInt(running ? runCuts.length - confirmedCuts : 0) + gapCalls + 1n,
@@ -544,8 +566,8 @@ function checkpointGas(w: Wallet, release: ReleaseRecovery, record: ReturnRecord
   const plan = record.recovery!;
   if (!plan.envelope && !plan.ordinary) return undefined;
   const limits = admittedRecoveryLimits(w, record);
-  const run = quoteScheduledRecoveryRuns(bytes(record.source), plan.runCuts, 0, release.calibration, limits, true);
-  const gaps = quoteRecoveryGapBatch(w.bridge.cfg.K, plan.advanceGaps, release.calibration, limits);
+  const run = quoteScheduledRecoveryRuns(bytes(record.source), plan.runCuts, 0, release.calibration, limits, !!w.bridge.cfg.erc20, plan.admission?.receiptBytes);
+  const gaps = quoteRecoveryGapBatch(w.bridge.cfg.K, plan.advanceGaps, release.calibration, limits, plan.admission?.receiptBytes);
   if (!gaps) throw new Nb2Error('CapacityPreflight', 'admitted gap batch or settlement suffix is outside the release limits');
   const advances = uint(plan.calls) - BigInt(run.length) - remainingOrdinaryAttempts(plan) - 1n;
   if (advances < 0n) throw new Nb2Error('CapacityPreflight', 'admitted call count does not cover the recovery schedule');
@@ -1151,7 +1173,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     const reservedNonce = replacing ?? (w.bridge.cfg.erc20 ? await w.bridge.evm.nonce(w.signer.address) : undefined);
     const reservations = await reservedFees(w, current, w.signer.address, undefined, reservedNonce);
     let remainingCalls: bigint;
-    if (journal.complete) {
+    if (journal.complete && !rec.recovery?.admission) {
       rec = { ...rec, recovery: await qualifySettlement(w, rec, policy, cursor.gap?.cursor?.next ?? uint(rec.a), replacing) };
       remainingCalls = uint(rec.recovery!.calls);
     } else {
@@ -1165,7 +1187,27 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       ordinaryUsed = BigInt(new Set(used.map(({ request }) => request.nonce)).size);
     }
     const ordinaryCalls = remainingOrdinaryAttempts(current.recovery, ordinaryUsed);
-    const limits = await limitsOf(w, policy, w.signer.address, reservations, replacing, await otherErc20Reserves(w, current, w.signer.address));
+    const admitted = rec.recovery?.admission;
+    const caps = rec.recovery?.envelope;
+    const limit = (a: bigint, b: bigint) => a < b ? a : b;
+    const qualifiedPolicy = admitted && caps ? { ...policy,
+      gas: limit(policy.gas, uint(caps.gas)), maxNonce: limit(policy.maxNonce, uint(caps.maxNonce)),
+      maxFeePerGas: limit(policy.maxFeePerGas, uint(caps.maxFeePerGas)), maxPriorityFeePerGas: limit(policy.maxPriorityFeePerGas, uint(caps.maxPriorityFeePerGas)),
+      signedBytes: Math.min(policy.signedBytes, caps.signedBytes), calldataBytes: Math.min(policy.calldataBytes, caps.calldataBytes),
+      feeBudget: limit(policy.feeBudget, uint(rec.recovery!.totalFee)),
+    } : policy;
+    const limits = await limitsOf(w, qualifiedPolicy, w.signer.address, reservations, replacing, await otherErc20Reserves(w, current, w.signer.address), admitted && uint(admitted.firstTip));
+    if (admitted) {
+      const rawAttempts = [...new Set([...current.sends.map((send) => send.raw), ...recoveryPackets(journal)])];
+      const prior = rawAttempts.map((raw) => decodeSignedTx(bytes(raw))).filter(({ from, request }) =>
+        eq(from, w.signer.address) && request.chainId === limits.chainId && request.nonce === replacing);
+      if (prior.length > admitted.maxReplacementsPerNonce) throw new Nb2Error('CapacityPreflight', 'replacement count exceeds the admitted limit');
+      const fee = prior.reduce((bid, tx) => maxFee(bid, replacementBid(tx.request.maxFeePerGas)), uint(admitted.firstFee));
+      const tip = prior.reduce((bid, tx) => maxFee(bid, replacementBid(tx.request.maxPriorityFeePerGas)), uint(admitted.firstTip));
+      if (fee > limits.maxFeePerGas || tip > limits.maxPriorityFeePerGas) throw new Nb2Error('CapacityPreflight', 'replacement bid exceeds the admitted limit');
+      limits.maxFeePerGas = fee;
+      limits.maxPriorityFeePerGas = tip;
+    }
     let cut: Cut;
     let quote: RecoveryQuote | null;
     let calldata: Uint8Array;

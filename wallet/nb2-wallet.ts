@@ -257,7 +257,10 @@ async function main(): Promise<void> {
     case 'burn': {
       need(rest, 1, 'burn NAME [--recipient ADDR]');
       if (erc20) say(ERC20_RETURN_RISKS);
-      const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup));
+      const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
+        say(`Before signing, reserve at most ${price.totalFee} wei for ${price.calls} payable nonces over ${price.blocks} blocks and ${price.durationMs} ms`);
+        say(`The bid cap is ${price.maxFeePerGas} wei/gas. Resume within ${price.holderWindowMs} ms and before more than 64 new seals.`);
+      });
       if (b.plan === null) say(`${rest[0]} was already burned: resumed`);
       else say(`the preflight passes again at index a = ${b.plan.a}`);
       const rec = await w.returnRecord(rest[0]);

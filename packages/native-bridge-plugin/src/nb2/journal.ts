@@ -173,6 +173,7 @@ export interface ReturnRecord extends Base {
     observed: Dec; receiptP99Ms: Dec; finalInclusionMs: Dec; qualifiedForMs: Dec;
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
+    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
@@ -452,6 +453,24 @@ export class Journal {
     return records;
   }
 
+  /** Reserve a qualified burn's payer across concurrent opens and restart. */
+  public async claimB1Payer(chain: bigint, payer: Uint8Array, id: Hex, fence: string): Promise<() => Promise<void>> {
+    const key = `nb2/b1-payer/v1/${chain}/${toHex(payer)}`;
+    const owner = this.key('return', id.slice(2));
+    const next = owner + '#' + fence;
+    for (;;) {
+      const previous = await this.store.get(key);
+      if (previous) {
+        const [target] = previous.split('#');
+        const identity = returnKey.exec(target);
+        if (!identity) refuse('JournalNotPersisted', 'invalid B1 payer reservation');
+        const active = await this.readSharedReturn(target, identity[1], identity[2]);
+        if (!active.paid || active.status !== 'paid') fail('CapacityPreflight', 'payer already has a qualified return reserved');
+      }
+      if (await this.store.putIf(key, previous, next)) return async () => { await this.store.putIf(key, next, ''); };
+    }
+  }
+
   /** Validate every ERC20 return and EVM signing fence before opening or reusing a payer. */
   public async erc20Returns(chainId: bigint): Promise<{ key: string; record: ReturnRecord; chainId: bigint }[]> {
     const prefix = 'nb2/payer/v1/';
@@ -462,8 +481,8 @@ export class Journal {
     for (const { key, record } of await this.allReturns()) {
       const registered = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
       const own = record.domain === hex(this.domain);
-      if (!own && registered === null && record.erc20PayerState === undefined &&
-          record.recovery?.envelope === undefined && isNativeReturn(record)) continue;
+      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined ||
+          (registered === null && record.recovery?.envelope === undefined)) && isNativeReturn(record)) continue;
       const first = record.sends[0];
       const signedChain = first && decodeSignedTx(unhex(first.raw)).request.chainId;
       const chain = own ? chainId : registered === null ? signedChain : undec(registered);

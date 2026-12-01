@@ -1,4 +1,5 @@
 /** Cold admission is based on the complete signed EIP-1559 envelope and a pinned execution bound. */
+import { B1_RECEIPT_BYTES } from './admission.js';
 import { eq } from '../bytes.js';
 import { redeemCalldataLength } from './abi.js';
 import { decodeConfig, domainOf, MAX_SEGMENT, type Config, type Params } from './config.js';
@@ -50,6 +51,9 @@ export interface RecoveryCalibrationRange {
   minReceiptBytes: number;
   max: Readonly<RecoveryShape>;
   execution: bigint;
+  /** Optional published wire and gas maxima for the qualified row. */
+  maxSignedBytes?: number;
+  maxGas?: bigint;
 }
 
 /** Effective minima over the authenticated deployment, node/relay, chain and payer. Empty access lists, zero value. */
@@ -86,7 +90,7 @@ export const ERC20_RESUME_OPERATIONS = 8;
 const U64_MAX = (1n << 64n) - 1n;
 const U256_MAX = (1n << 256n) - 1n;
 
-function validLimits(limits: RecoveryLimits): boolean {
+export function validRecoveryLimits(limits: RecoveryLimits): boolean {
   const payer = [limits.gas, limits.chainId, limits.maxNonce, limits.maxFeePerGas, limits.maxPriorityFeePerGas, limits.balance, limits.feeBudget];
   return Number.isSafeInteger(limits.calldataBytes) && Number.isSafeInteger(limits.signedBytes)
     && payer.every((value) => typeof value === 'bigint' && value >= 0n)
@@ -95,7 +99,7 @@ function validLimits(limits: RecoveryLimits): boolean {
 
 export function quoteRecovery(shape: RecoveryShape, calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): RecoveryQuote | null {
   const snapshot = { ...limits };
-  return validLimits(snapshot) ? quoteRange(shape, shape.receiptBytes, calibration, snapshot, erc20) : null;
+  return validRecoveryLimits(snapshot) ? quoteRange(shape, shape.receiptBytes, calibration, snapshot, erc20) : null;
 }
 
 function quoteRange(shape: RecoveryShape, minReceiptBytes: number, calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): RecoveryQuote | null {
@@ -104,35 +108,40 @@ function quoteRange(shape: RecoveryShape, minReceiptBytes: number, calibration: 
   if (erc20 && shape.entry === 'run' && shape.receiptBytes > 0 && shape.operations > ERC20_RESUME_OPERATIONS) return null;
   if (![shape.operations, shape.pages, shape.gaps, shape.receiptBytes, shape.openingBytes].every((v) => Number.isSafeInteger(v) && v >= 0)
     || shape.operations > 16 || shape.pages > 32 || shape.gaps > 1024 || shape.receiptBytes > RECEIPT_BYTES) return null;
-  let execution: bigint | null = null;
+  let best: RecoveryQuote | null = null;
   for (const range of calibration.ranges ?? []) {
     const { max } = range;
     if (max.entry === shape.entry && max.operations === shape.operations && max.gaps === shape.gaps
       && range.minReceiptBytes <= minReceiptBytes && max.receiptBytes >= shape.receiptBytes
-      && max.calldataBytes >= n && max.pages >= shape.pages && max.openingBytes >= shape.openingBytes
-      && range.execution > 0n && (execution === null || range.execution < execution)) execution = range.execution;
+      && max.calldataBytes >= n && max.pages >= shape.pages && max.openingBytes >= shape.openingBytes && range.execution > 0n) {
+      const gas = 21_000n + 16n * BigInt(n) + (6n * range.execution + 4n) / 5n
+        + (shape.entry === 'redeemRecovered' ? SEAL_RESERVE : 0n);
+      if (range.maxGas !== undefined && gas > range.maxGas) continue;
+      const bid = quoteErc20Call(n, gas, limits);
+      if (bid && (range.maxSignedBytes === undefined || bid.signedBytes <= range.maxSignedBytes) && (!best || gas < best.gas)) {
+        best = { shape, gas, ...bid };
+      }
+    }
   }
-  if (execution === null) return null;
-  const gas = 21_000n + 16n * BigInt(n) + (6n * execution + 4n) / 5n
-    + (shape.entry === 'redeemRecovered' ? SEAL_RESERVE : 0n);
-  const bid = quoteErc20Call(n, gas, limits);
-  return bid && { shape, gas, ...bid };
+  return best;
 }
 
 /** Bound a zero-value Type 2 call with an empty access list and full-width signature. */
 export function quoteErc20Call(n: number, gas: bigint, limits: RecoveryLimits): { signedBytes: number; fee: bigint } | null {
-  if (!validLimits(limits) || !Number.isSafeInteger(n) || n < 68 || n > Math.min(CALLDATA_BYTES, limits.calldataBytes)
+  if (!validRecoveryLimits(limits) || !Number.isSafeInteger(n) || n < 68 || n > Math.min(CALLDATA_BYTES, limits.calldataBytes)
     || typeof gas !== 'bigint' || gas <= 0n) return null;
   if (gas > GAS_LIMIT || gas > limits.gas || limits.chainId <= 0n || limits.chainId > U64_MAX || limits.maxNonce < 0n || limits.maxNonce > U64_MAX
     || limits.maxFeePerGas <= 0n || limits.maxFeePerGas > U256_MAX || limits.maxPriorityFeePerGas < 0n
     || limits.maxPriorityFeePerGas > limits.maxFeePerGas) return null;
-  const signedBytes = 1 + rlpList([
+  const lengthBytes = (length: number) => Math.ceil(length.toString(16).length / 2);
+  const payload = n + 1 + lengthBytes(n) + [
     rlpUintEnc(limits.chainId), rlpUintEnc(limits.worstCaseEnvelope ? U64_MAX : limits.maxNonce),
     rlpUintEnc(limits.worstCaseEnvelope ? U256_MAX : limits.maxPriorityFeePerGas),
     rlpUintEnc(limits.worstCaseEnvelope ? U256_MAX : limits.maxFeePerGas),
-    rlpUintEnc(gas), rlpBytes(new Uint8Array(20)), rlpUintEnc(0), rlpBytes(new Uint8Array(n)), rlpList([]),
+    rlpUintEnc(gas), rlpBytes(new Uint8Array(20)), rlpUintEnc(0), rlpList([]),
     rlpUintEnc(1), rlpBytes(new Uint8Array(32)), rlpBytes(new Uint8Array(32)),
-  ]).length;
+  ].reduce((sum, item) => sum + item.length, 0);
+  const signedBytes = 1 + 1 + lengthBytes(payload) + payload;
   if (signedBytes > Math.min(TX_BYTES, limits.signedBytes)) return null;
   const fee = gas * limits.maxFeePerGas;
   if (limits.maxTransactionFee !== undefined && fee > limits.maxTransactionFee) return null;
@@ -149,6 +158,7 @@ function runShape(spans: readonly RecoveryRunSpan[], from: number, end: number, 
   const pages = last - first + 1;
   if (pages > 32) return null;
   const depth = Math.ceil(Math.log2(Math.ceil(n / 4096)));
+  if (depth > 52) return null;
   const pageBytes = Math.min((last + 1) * 4096, n) - first * 4096 + pages * (8 + 32 * depth);
   const prefix = from === 0 ? 0 : 290 + 4 + receiptBytes;
   return {
@@ -157,26 +167,30 @@ function runShape(spans: readonly RecoveryRunSpan[], from: number, end: number, 
   };
 }
 
-const gapShape = (entry: 'advanceGaps' | 'redeemRecovered', gaps: number, width: number): RecoveryShape => ({
-  entry, operations: 0, pages: 0, gaps, receiptBytes: RECEIPT_BYTES, openingBytes: 0,
-  calldataBytes: calldataSize(42 + 1 + 4 + RECEIPT_BYTES + 2 + (gaps === 0 ? 0 : 32) + gaps * width),
+const gapShape = (entry: 'advanceGaps' | 'redeemRecovered', gaps: number, width: number, receiptBytes = RECEIPT_BYTES): RecoveryShape => ({
+  entry, operations: 0, pages: 0, gaps, receiptBytes, openingBytes: 0,
+  calldataBytes: calldataSize(42 + 1 + 4 + receiptBytes + 2 + (gaps === 0 ? 0 : 32) + gaps * width),
 });
 
 /** Quote the exact full advance and all terminal suffixes with the widest allowed predecessor receipt. */
-export function quoteRecoveryGapBatch(K: bigint, batch: number, calibration: RecoveryCalibration, limits: RecoveryLimits):
+export function quoteRecoveryGapBatch(K: bigint, batch: number, calibration: RecoveryCalibration, limits: RecoveryLimits, receiptBytes = RECEIPT_BYTES):
   { advance: RecoveryQuote; settle: RecoveryQuote } | null {
-  if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || !validLimits(limits)) return null;
+  if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || !validRecoveryLimits(limits)) return null;
   const width = gapProofLen(K);
-  const advance = quoteRange(gapShape('advanceGaps', batch, width), 1, calibration, limits);
-  if (advance === null) return null;
-  const settle = quoteSettlementSuffixes(batch, width, calibration, limits);
-  return settle === null ? null : { advance, settle };
+  let advance: RecoveryQuote | null = null;
+  for (let count = receiptBytes === RECEIPT_BYTES ? batch : 1; count <= batch; count++) {
+    const quote = quoteRange(gapShape('advanceGaps', count, width, receiptBytes), 1, calibration, limits);
+    if (!quote) return null;
+    if (!advance || quote.fee > advance.fee) advance = quote;
+  }
+  const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
+  return advance === null || settle === null ? null : { advance, settle };
 }
 
-function quoteSettlementSuffixes(batch: number, width: number, calibration: RecoveryCalibration, limits: RecoveryLimits): RecoveryQuote | null {
+function quoteSettlementSuffixes(batch: number, width: number, calibration: RecoveryCalibration, limits: RecoveryLimits, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
   let settle: RecoveryQuote | null = null;
   for (let count = 0; count < batch; count++) {
-    const quote = quoteRange(gapShape('redeemRecovered', count, width), 1, calibration, limits);
+    const quote = quoteRange(gapShape('redeemRecovered', count, width, receiptBytes), 1, calibration, limits);
     if (quote === null) return null;
     if (settle === null || quote.fee > settle.fee) settle = quote;
   }
@@ -239,7 +253,7 @@ function recoveryGapNeed(backlog: RecoveryBacklog): bigint {
 export function erc20SigningReserve(recoveryFee: bigint, runCalls: number, calls: bigint, backlog: RecoveryBacklog,
   limits: RecoveryLimits, bounds?: Erc20SigningBounds): { totalFee: bigint; priorAttempts: bigint } {
   checkBacklogMeasurements(backlog);
-  if (!validLimits(limits) || limits.maxFeePerGas <= 0n || limits.maxFeePerGas > U256_MAX
+  if (!validRecoveryLimits(limits) || limits.maxFeePerGas <= 0n || limits.maxFeePerGas > U256_MAX
     || limits.maxPriorityFeePerGas > limits.maxFeePerGas) fail('CapacityPreflight', 'invalid ERC20 fee limits');
   if (!bounds || [bounds.feeWindowMs, bounds.progressWindowMs, bounds.advanceWindowMs]
     .some((v) => typeof v !== 'bigint' || v <= 0n) || bounds.advanceWindowMs < backlog.receiptP99Ms) {
@@ -290,7 +304,7 @@ export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog): b
 }
 
 function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibration, limits: RecoveryLimits,
-  erc20: boolean, token = decodeToken(evidence)) {
+  erc20: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES) {
   const view = new DataView(evidence.buffer, evidence.byteOffset, evidence.byteLength);
   const spans: RecoveryRunSpan[] = [];
   let pos = 14;
@@ -308,21 +322,21 @@ function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibra
   }
   const n = pos + MAX_TRANSFER_PAIR + 4;
   spans.push({ start: pos, end: n, claims: 1 });
-  return { operations: spans.length, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, erc20) };
+  return { operations: spans.length, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, erc20, receiptBytes) };
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean): RecoveryQuote | null {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > 16) return null;
   const opening = spans.slice(from, end).reduce((sum, op) => sum + SPARSE + op.claims * (34 + SPARSE), 0);
-  const shape = runShape(spans, from, end, evidenceBytes, from === 0 ? 0 : RECEIPT_BYTES, opening);
+  const shape = runShape(spans, from, end, evidenceBytes, from === 0 ? 0 : receiptBytes, opening);
   return shape === null ? null : quoteRange(shape, from === 0 ? 0 : 1, calibration, limits, erc20);
 }
 
 /** Price each remaining scheduled run at the same bounds used at admission. */
 export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): RecoveryQuote[] {
-  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, erc20);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false, receiptBytes = RECEIPT_BYTES): RecoveryQuote[] {
+  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, erc20, undefined, receiptBytes);
   const quotes: RecoveryQuote[] = [];
   let from = 0;
   for (const [index, count] of cuts.entries()) {
@@ -342,8 +356,8 @@ export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly numb
 }
 
 export function checkRemainingRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): bigint {
-  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, erc20).reduce((fee, quote) => fee + quote.fee, 0n);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false, receiptBytes = RECEIPT_BYTES): bigint {
+  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, erc20, receiptBytes).reduce((fee, quote) => fee + quote.fee, 0n);
 }
 
 /** Reprice the saved fallback, including every possible settlement suffix, at the live signing limits. */
@@ -351,7 +365,7 @@ export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
   schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint },
   calibration: RecoveryCalibration, limits: RecoveryLimits): bigint {
   const { cuts, completedRuns, batch, advances } = schedule;
-  if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validLimits(limits)) {
+  if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
   const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, true);
@@ -379,13 +393,41 @@ export function scheduleRecoveryRuns(operations: number, quote: (from: number, e
   return run;
 }
 
+/** Complete B1 schedule. A constrained cut can change page alignment at its successor. */
+export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof decodeToken>, K: bigint, batch: number,
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number) {
+  if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
+  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20, token, B1_RECEIPT_BYTES);
+  const best = new Array<{ calls: number; quote: RecoveryQuote } | undefined>(operations);
+  for (let from = operations - 1; from >= 0; from--) {
+    if (!quoted(from, from + 1)) fail('CapacityPreflight', 'indivisible Run operation');
+    const last = Math.min(operations, from + (erc20 ? 1 : 16));
+    for (let end = last; end > from; end--) {
+      const successor = end === operations ? 0 : best[end]?.calls;
+      if (successor === undefined || (best[from] && best[from]!.calls <= successor + 1)) continue;
+      const quote = quoted(from, end);
+      if (quote) best[from] = { calls: successor + 1, quote };
+    }
+  }
+  if (!best[0] || best[0].calls > maxRunCalls) fail('CapacityPreflight', 'no complete Run schedule within the release limit');
+  const run: RecoveryQuote[] = [];
+  for (let cursor = 0; cursor < operations;) {
+    const cut = best[cursor]!.quote;
+    run.push(cut);
+    cursor += cut.shape.operations;
+  }
+  const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
+  if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');
+  return { run, ...gaps };
+}
+
 /** Price the hypothetical terminal pair at its decoder cap, including its prefix, page alignment and worst later witnesses. */
 export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, trust: TrustInput, params: Params,
   deployment: RecoveryDeployment, calibration: RecoveryCalibration, limits: RecoveryLimits, backlog: RecoveryBacklog, startingSeal?: Uint8Array,
   bounds?: Erc20SigningBounds,
 ): Promise<{ run: RecoveryQuote[]; advance: { quote: RecoveryQuote; calls: bigint }; settle: RecoveryQuote; settlementMaxGaps: number; totalFee: bigint; priorAttempts: bigint }> {
   limits = { ...limits };
-  if (!validLimits(limits)) fail('CapacityPreflight', 'invalid recovery payer limits');
+  if (!validRecoveryLimits(limits)) fail('CapacityPreflight', 'invalid recovery payer limits');
   backlog = { ...backlog };
   checkBacklogMeasurements(backlog);
   const config = Uint8Array.from(gamma);
@@ -422,17 +464,25 @@ export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, tru
   return { run, advance: { quote: advance, calls }, settle, settlementMaxGaps: q - 1, totalFee, priorAttempts };
 }
 
-export interface OrdinaryCalibrationRange { maxEvidenceBytes: number; maxOperations: number; maxGaps: bigint; execution: bigint }
+export interface OrdinaryCalibrationRange {
+  maxEvidenceBytes: number; maxOperations: number; maxGaps: bigint; execution: bigint;
+  maxGas?: bigint; maxSignedBytes?: number;
+}
 
-export function quoteOrdinaryExecution(shape: RedeemShape, ranges: readonly OrdinaryCalibrationRange[], reserve: bigint): bigint | null {
+export function quoteOrdinaryExecution(shape: RedeemShape, ranges: readonly OrdinaryCalibrationRange[], reserve: bigint,
+  limits?: RecoveryLimits): bigint | null {
   const operations = shape.lineage.reduce((sum, level) => sum + 1 + level.transfers.length, shape.pendingTransactions);
-  let execution: bigint | undefined;
-  for (const range of ranges) {
-    if (shape.evidenceBytes <= range.maxEvidenceBytes && operations <= range.maxOperations && shape.proofs <= range.maxGaps &&
-        range.execution > 0n && (execution === undefined || range.execution < execution)) execution = range.execution;
-  }
-  if (execution === undefined) return null;
   const history = shape.proofs === 0n ? 0 : 32 + Number(shape.proofs) * gapProofLen(shape.K);
   const n = redeemCalldataLength(shape.evidenceBytes, history);
-  return 21_000n + 16n * BigInt(n) + (6n * execution + 4n) / 5n + (reserve > SEAL_RESERVE ? reserve : SEAL_RESERVE);
+  let best: bigint | null = null;
+  for (const range of ranges) {
+    if (shape.evidenceBytes > range.maxEvidenceBytes || operations > range.maxOperations || shape.proofs > range.maxGaps || range.execution <= 0n) continue;
+    const gas = 21_000n + 16n * BigInt(n) + (6n * range.execution + 4n) / 5n + (reserve > SEAL_RESERVE ? reserve : SEAL_RESERVE);
+    if (limits) {
+      const quote = quoteErc20Call(n, gas, limits);
+      if (!quote || range.maxGas === undefined || gas > range.maxGas || range.maxSignedBytes === undefined || quote.signedBytes > range.maxSignedBytes) continue;
+    }
+    if (best === null || gas < best) best = gas;
+  }
+  return best;
 }

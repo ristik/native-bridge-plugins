@@ -1,0 +1,245 @@
+/** B1 release admission. These are policy bounds, outside the NB2 wire protocol. */
+import { sha256 } from '@noble/hashes/sha2.js';
+import { toHex } from '../bytes.js';
+import { fail, Nb2Error } from './errors.js';
+import { array, scanNative, tagContent } from './cbor.js';
+import { MAX_SEGMENT } from './config.js';
+import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
+import { decodeToken, type Token } from './token.js';
+import type { RecoveryQuote, RecoveryLimits } from './recovery-cost.js';
+
+export const B1_RECEIPT_BYTES = 26_489;
+export const B1_ROOT_REASON_BYTES = 26_571;
+const MAX_BASE_FEE = 1n << 62n;
+
+export interface AdmissionBinding {
+  genesis: string;
+  gammaSha256: string;
+  vaultRuntime: string;
+  verifierRuntime: string;
+  recoveryRuntime: string;
+  recoveryPins: string;
+  profileSha256: string;
+  calibrationSha256: string;
+  blockPolicySha256: string;
+  receiptRule: string;
+  emitterDigest: string;
+  token: string | null;
+  tokenRuntime: string | null;
+  walletRevision: string;
+  receiptCodec: 'cancun-protected-4083';
+  authorityCodec: 'b1-16-128-65-256-32';
+  ingress: { gas: number; calldataBytes: number; signedBytes: number; frameBytes: number };
+}
+
+/** Canonical JSON digest also used by the release publisher on the wire fields. */
+export function b1CalibrationDigest(value: unknown): string {
+  const canonical = (v: unknown): unknown => {
+    if (typeof v === 'bigint') return v.toString();
+    if (Array.isArray(v)) return v.map(canonical);
+    if (v !== null && typeof v === 'object') {
+      const object = v as Record<string, unknown>;
+      return Object.fromEntries(Object.keys(object).filter((k) => object[k] !== undefined).sort().map((k) => [k, canonical(object[k])]));
+    }
+    return v;
+  };
+  return '0x' + toHex(sha256(new TextEncoder().encode(JSON.stringify(canonical(value)))));
+}
+
+export interface FeeEnvelope {
+  schema: 'unicity-nb2-fee-v1';
+  qualification: 'unqualified' | 'qualified';
+  binding: AdmissionBinding;
+  bounds: null | {
+    /** Digest of pinned successful execution/forwarding bounds and token behavior evidence. */
+    evidenceSha256: string;
+    baseFeeRule: 'd2-ordinary-elasticity-2';
+    baseFeeDenominator: number;
+    baseFeeFloorWei: string;
+    baseFeeCeilingWei: string;
+    inclusionTipWei: string;
+    replacementFeeCapWei: string;
+    maxReplacementsPerNonce: number;
+    maxCalls: number;
+    maxBlocks: number;
+    maxTimeMs: number;
+    /** Bound from the certified head used for pricing through last inclusion, including certification lag. */
+    maxBlocksInWindow: { burst: number; periodMs: number; perPeriod: number };
+    ordinaryAttempts: number;
+    /** The token and recipient policies are qualified through inclusion, including logs and exact ERC20 balance deltas. */
+    assetClass: 'native-eoa' | 'erc20-exact';
+  };
+}
+
+export interface PeakWindowEnvelope {
+  schema: 'unicity-nb2-peak-v1';
+  qualification: 'unqualified' | 'qualified';
+  binding: AdmissionBinding;
+  bounds: null | {
+    evidenceSha256: string;
+    holderWindowMs: number;
+    serviceHorizonMs: number;
+    /** A(t) = burst + ceil(t / periodMs) * perPeriod for positive t. */
+    arrivals: { burst: number; periodMs: number; perPeriod: number };
+    restoreMs: number;
+    burnMs: number;
+    importMs: number;
+    ordinaryMs: number;
+    runMs: number;
+    advanceMs: number;
+    finalMs: number;
+    refreshMs: number;
+    maxRunCalls: number;
+    advanceBatch: number;
+  };
+  measurements?: unknown;
+}
+
+export interface AdmissionPrice {
+  totalFee: bigint;
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
+  calls: bigint;
+  blocks: number;
+  durationMs: bigint;
+  holderWindowMs: number;
+}
+
+export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
+  return typeof x === 'number' && Number.isSafeInteger(x) && x >= min && x <= max;
+}
+
+export function boundedWei(x: unknown, min = 0n): bigint {
+  if (typeof x !== 'string' || !/^(0|[1-9][0-9]{0,77})$/.test(x)) fail('CapacityPreflight', 'missing or malformed fee bound');
+  const value = BigInt(x);
+  if (value < min || value >= 1n << 256n) fail('CapacityPreflight', 'fee bound is outside uint256');
+  return value;
+}
+
+const digest = (x: unknown): boolean => typeof x === 'string' && /^(0x)?[0-9a-f]{64}$/.test(x);
+
+export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindowEnvelope | undefined) {
+  if (fee?.schema !== 'unicity-nb2-fee-v1' || peak?.schema !== 'unicity-nb2-peak-v1' ||
+    fee.qualification !== 'qualified' || peak.qualification !== 'qualified' || !fee.bounds || !peak.bounds) {
+    fail('CapacityPreflight', 'the release has no qualified B1 fee and service bounds');
+  }
+  const f = fee.bounds;
+  const p = peak.bounds;
+  if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) || f.baseFeeRule !== 'd2-ordinary-elasticity-2' ||
+    !boundedInt(f.baseFeeDenominator, 1) || !boundedInt(f.maxReplacementsPerNonce, 0, 64) ||
+    !boundedInt(f.maxCalls, 1) || !boundedInt(f.maxBlocks, 1, 100_000) || !boundedInt(f.maxTimeMs, 1) ||
+    !boundedInt(f.ordinaryAttempts, 0) || !boundedInt(p.holderWindowMs, 1) || !boundedInt(p.serviceHorizonMs, 1) ||
+    ![p.restoreMs, p.importMs, p.ordinaryMs, p.refreshMs].every((x) => boundedInt(x, 0)) ||
+    ![p.burnMs, p.runMs, p.advanceMs, p.finalMs].every((x) => boundedInt(x, 1)) ||
+    !boundedInt(p.maxRunCalls, 1) || !boundedInt(p.advanceBatch, 1, 1024)) {
+    fail('CapacityPreflight', 'invalid B1 fee or service bounds');
+  }
+  return { fee: f, peak: p };
+}
+
+type ArrivalBound = NonNullable<PeakWindowEnvelope['bounds']>['arrivals'];
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+export function arrivals(bound: ArrivalBound, ms: bigint): bigint {
+  if (!bound || !boundedInt(bound.burst, 0) || !boundedInt(bound.periodMs, 1) || !boundedInt(bound.perPeriod, 0) || ms < 0n) {
+    fail('CapacityPreflight', 'unknown burst bound');
+  }
+  return ms === 0n ? 0n : BigInt(bound.burst) + ceilDiv(ms, BigInt(bound.periodMs)) * BigInt(bound.perPeriod);
+}
+
+/** D2 at maximum paid gas. With elasticity two, used-target equals target on every full block. */
+export function maxBaseFeeThrough(base: bigint, floor: bigint, denominator: number, blocks: number): bigint {
+  if (floor <= 0n || base < floor || base > MAX_BASE_FEE || !boundedInt(denominator, 1) || !boundedInt(blocks, 1, 100_000)) {
+    fail('CapacityPreflight', 'cannot bound the D2 base fee');
+  }
+  for (let i = 0; i < blocks && base < MAX_BASE_FEE; i++) {
+    const delta = base / BigInt(denominator);
+    base += delta > 0n ? delta : 1n;
+    if (base > MAX_BASE_FEE) base = MAX_BASE_FEE;
+  }
+  return base;
+}
+
+export function decodeB1Held(source: Uint8Array): Token {
+  try { return decodeToken(source); }
+  catch (error) {
+    if (error instanceof Nb2Error && error.rule === 'InputTooLarge') fail('CapacityPreflight', 'indivisible held proof exceeds its decoder cap');
+    throw error;
+  }
+}
+
+export function checkB1Lineage(token: Token, erc20: boolean): number {
+  const levels = [...token.ancestors, token];
+  const splits = levels.length - 1;
+  const recorded = levels.reduce((n, level) => n + level.transfers.length, 0);
+  const transfers = recorded - splits; // each ancestor ends in its split transition
+  const operations = transfers + 2 * splits + 2;
+  if (transfers < 0 || (erc20 ? operations > 32 : transfers > 600 || splits > 20 || operations > 604)) {
+    fail('CapacityPreflight', 'lineage exceeds the asset class');
+  }
+  const reason = levels[0].mint.justification;
+  if (!reason || reason.length > B1_ROOT_REASON_BYTES) fail('CapacityPreflight', 'root receipt reason exceeds the qualified class');
+  checkB1Receipt(decodeReceiptBacking(reason).proof);
+  for (const level of levels) {
+    for (const proof of [level.mintProof, ...level.proofs]) checkAuthorityWidth(proof.uc);
+  }
+  return operations;
+}
+
+function checkAuthorityWidth(raw: Uint8Array): void {
+  const uc = array(tagContent(scanNative(raw), 39001n), 7);
+  const shard = array(tagContent(uc[4], 39003n), 3);
+  const tree = array(tagContent(uc[5], 39004n), 3);
+  const seal = array(tagContent(uc[6], 39005n), 8);
+  if (raw.length > 24_576 || shard[2].kids.length > 256 || tree[2].kids.length > 32 || seal[7].kids.length > 32) {
+    fail('CapacityPreflight', 'certificate path or quorum exceeds the qualified class');
+  }
+  for (let i = 0; i < seal[7].kids.length; i += 2) {
+    if (seal[7].kids[i].arg > 128n || seal[7].kids[i + 1].arg !== 65n) fail('CapacityPreflight', 'certificate signer width exceeds the qualified class');
+  }
+}
+
+export function checkB1Receipt(proof: DepositProof): void {
+  if (encodeDepositProof(proof).length > B1_RECEIPT_BYTES || proof.header.length > 637 || proof.uc.length > 16_384 ||
+    proof.nodes.length < 1 || proof.nodes.length > 11 || proof.nodes.at(-1)!.length > 4096 || proof.nodes.slice(0, -1).some((n) => n.length > 532)) {
+    fail('CapacityPreflight', 'receipt proof exceeds the qualified class');
+  }
+  checkAuthorityWidth(proof.uc);
+}
+
+/** Price the signed anchor through the last inclusion, taking observed samples out of the service arithmetic. */
+export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonNullable<FeeEnvelope['bounds']>, peak: NonNullable<PeakWindowEnvelope['bounds']>) {
+  if (a < 0n || c < a || c > MAX_SEGMENT || !boundedInt(runCalls, 0, peak.maxRunCalls)) fail('CapacityPreflight', 'unqualified head or Run schedule');
+  const W = BigInt(peak.holderWindowMs);
+  const P = BigInt(peak.restoreMs) + BigInt(peak.burnMs) + BigInt(peak.importMs) + BigInt(peak.ordinaryMs) * BigInt(fee.ordinaryAttempts)
+    + BigInt(runCalls) * BigInt(peak.runMs);
+  const tau = BigInt(peak.advanceMs);
+  const final = BigInt(peak.finalMs) + BigInt(peak.refreshMs);
+  const b = arrivals(peak.arrivals, tau);
+  const finalArrivals = arrivals(peak.arrivals, final);
+  const q = BigInt(peak.advanceBatch);
+  if (arrivals(peak.arrivals, W) > 64n || b >= q || finalArrivals > 1n) fail('CapacityPreflight', 'burst bound exceeds the holder, catch-up or final window');
+  const progressArrivals = arrivals(peak.arrivals, P);
+  const D = c - a + 64n + progressArrivals;
+  const advances = ceilDiv(D, q - b);
+  const durationMs = W + P + advances * tau + final;
+  const calls = BigInt(runCalls) + advances + 1n + BigInt(fee.ordinaryAttempts);
+  const blocks = arrivals(fee.maxBlocksInWindow, durationMs);
+  if (a + D + advances * b + finalArrivals > MAX_SEGMENT || calls > BigInt(fee.maxCalls) ||
+    durationMs > BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)) || blocks < calls || blocks > BigInt(fee.maxBlocks)) {
+    fail('CapacityPreflight', 'recovery exceeds segment, call, time or block horizon');
+  }
+  return { advances, durationMs, calls, blocks: Number(blocks), progressEnd: c + 64n + progressArrivals };
+}
+
+/** Per-nonce bids already contain the maximum exposure of any same-nonce replacement. */
+export function wholePathPrice(run: readonly RecoveryQuote[], advance: RecoveryQuote, settle: RecoveryQuote, ordinaryFee: bigint,
+  reserve: ReturnType<typeof forwardReserve>, fee: NonNullable<FeeEnvelope['bounds']>, limits: RecoveryLimits,
+  nonce: bigint): bigint {
+  const total = run.reduce((sum, quote) => sum + quote.fee, 0n) + reserve.advances * advance.fee + settle.fee
+    + BigInt(fee.ordinaryAttempts) * ordinaryFee;
+  if (nonce < 0n || nonce + reserve.calls - 1n > limits.maxNonce || total > limits.feeBudget || total > limits.balance) {
+    fail('CapacityPreflight', 'insufficient payer balance, fee authorization or usable nonces');
+  }
+  return total;
+}

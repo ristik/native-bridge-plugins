@@ -354,3 +354,23 @@ The reference wallet reads `signingWindows.progressWindowMs`, `signingWindows.ma
 Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings. An ordinary call outside the per-call payer limits leaves the continuation route available. At signing the SDK checks the greater route plus the capped fees for ordinary attempts against the spendable balance and authorized budget, and checks nonce capacity for the full schedule. A payer with an outstanding return can spend its reserve on that return. During a Run replay, observed seals consume the arrival allowance already included at signing.
 
 The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls, arrivals, inclusion and funding and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
+
+### B1 release admission
+
+The TypeScript wallet uses the bound `feeEnvelope` and `peakWindowEnvelope`
+for funded burn admission. The native class covers up to 600 transfers and 20
+splits, with at most 604 operations including the prospective burn. Its first
+recipient class is an undelegated EOA with a finalized nonzero nonce. The
+ERC20 class requires an approved immutable token runtime and exact payout
+behavior. It uses up to 32 single-operation Runs, three-gap Advances and
+recovered settlement tails of zero through two. The SDK checks all short
+Advances and terminal tails in addition to the full batch.
+
+A release names the maximum wire and gas exposure for each admitted call and
+the holder and service windows. The wallet verifies the certified head,
+reserves the 64 new seals plus recovery arrivals, and evaluates the D2 fee
+rule through the last inclusion. It reserves failed ordinary attempts and
+the full fallback, with one maximum fee per payable nonce. The wallet shows
+the final ceiling before it asks the holder to sign. A missing or exceeded
+bound returns `CapacityPreflight`. The signed part can still be spent on
+Unicity after a refused preflight.

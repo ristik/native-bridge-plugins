@@ -198,13 +198,13 @@ export class FakeChain implements JsonRpc {
   public coldCall?: (vault: VaultModel, to: Uint8Array, data: Uint8Array) => Promise<Log[] | undefined>;
   private pool: Uint8Array[] = [];
 
-  private constructor(public readonly root: Root, public readonly gamma: Uint8Array, private readonly cfg: Config, vault?: VaultModel) {
-    this.vault = vault ?? new VaultModel(gamma, { address: VAULT, chainId: CHAIN_ID, verifierCodeHash: cfg.verifierCodeHash }, TEST_PARAMS);
+  private constructor(public readonly root: Root, public readonly gamma: Uint8Array, private readonly cfg: Config, vault?: VaultModel, params = TEST_PARAMS) {
+    this.vault = vault ?? new VaultModel(gamma, { address: VAULT, chainId: CHAIN_ID, verifierCodeHash: cfg.verifierCodeHash }, params);
     this.code.set(toHex(VAULT), this.vaultCode);
   }
 
-  public static async create(root: Root, cfg: Config): Promise<FakeChain> {
-    const c = new FakeChain(root, encodeConfig(cfg), cfg);
+  public static async create(root: Root, cfg: Config, params = TEST_PARAMS): Promise<FakeChain> {
+    const c = new FakeChain(root, encodeConfig(cfg), cfg, undefined, params);
     await c.mine([]); // genesis
     await c.mine([]); // the deployment block
     return c;
@@ -253,7 +253,8 @@ export class FakeChain implements JsonRpc {
     const state = buildTrie(vaultAccount(storage.root, this.vaultCode), null);
     const header: Header = {
       parentHash: n === 0n ? new Uint8Array(32) : this.blocks[Number(n) - 1].hash, ommersHash: EMPTY_UNCLE_HASH, beneficiary: new Uint8Array(20),
-      stateRoot: state.root, transactionsRoot: buildTrie(raws.map((raw, i) => [rlpIndexKey(i), raw]), null).root, receiptsRoot: trie.root,
+      // The production-shaped world deploys its vault after genesis, so Γ can bind block zero.
+      stateRoot: n === 0n && this.cfg.K === 64n ? EMPTY_TRIE_ROOT : state.root, transactionsRoot: buildTrie(raws.map((raw, i) => [rlpIndexKey(i), raw]), null).root, receiptsRoot: trie.root,
       logsBloom: new Uint8Array(256), difficulty: 0n, number: n, gasLimit: 30_000_000n, gasUsed: cum, timestamp: 1_700_000_000n + n, extraData: new Uint8Array(),
       mixHash: new Uint8Array(32), nonce: new Uint8Array(8), baseFeePerGas: 7n, withdrawalsRoot: EMPTY_TRIE_ROOT, blobGasUsed: 0n, excessBlobGas: 0n,
       parentBeaconBlockRoot: new Uint8Array(32),
