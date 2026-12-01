@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use native_bridge_sdk_ext::nb2::abi::{
     classify_redeem_error, decode_revert, deposit_calldata, revert_data, ErrArg, RedeemAction,
 };
-use native_bridge_sdk_ext::nb2::bridge::{NativeBridgeV2, ReconcileResult};
+use native_bridge_sdk_ext::nb2::bridge::{B1PayerRenewal, NativeBridgeV2, ReconcileResult};
 use native_bridge_sdk_ext::nb2::crypto::{he, public_key, sign_unlock, verify_unlock};
 use native_bridge_sdk_ext::nb2::deposit::{first_owner_of, topic};
 use native_bridge_sdk_ext::nb2::errors::{Error, Nb2Error, Result, Rule, WalletReason};
@@ -779,6 +779,171 @@ fn deployed_quorum_refusal_is_retryable_until_seal_import() {
 
     x.w.chain.set_pre(None);
     assert_eq!(x.b.submit_redeem(&id, &x.payer).unwrap().state(), "paid");
+}
+
+#[test]
+fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
+    struct CountSigner<'a>(&'a LocalKeySigner, AtomicUsize);
+    impl EvmSigner for CountSigner<'_> {
+        fn address(&self) -> [u8; 20] {
+            self.0.address()
+        }
+        fn sign_transaction(&self, tx: &TxRequest) -> core::result::Result<Vec<u8>, String> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.sign_transaction(tx)
+        }
+    }
+
+    for sign_under_renewal in [false, true] {
+        let x = WitnessWorld::new();
+        let id = x.burned();
+        let signer = CountSigner(&x.payer, AtomicUsize::new(0));
+        let evm = EvmReader::new(x.w.chain.clone() as Arc<dyn JsonRpc>);
+        let head = evm.block_number().unwrap();
+        let (parent, child_hash) = x.w.chain.with(|chain| {
+            (
+                chain.blocks[(head - 1) as usize].clone(),
+                hex0x(&chain.blocks[head as usize].hash),
+            )
+        });
+        use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
+        let technical = c_arr(&[
+            &c_uint(1),
+            &c_uint(1),
+            b"\x61a",
+            &c_bytes(&[1]),
+            &c_bytes(&[1]),
+        ]);
+        let uc = make_uc_with_technical_record(
+            &x.w.root,
+            x.w.chain.cfg.evm_partition,
+            &parent.header.state_root,
+            &parent.hash,
+            parent.header.timestamp,
+            &technical,
+        );
+        let companion =
+            json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}});
+        let window = |expires: u64, through: u64| {
+            let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
+            record.extra.insert(
+                "recovery".into(),
+                json!({"admission": {"feeWindow": {
+                    "expiresMs": expires.to_string(), "throughBlock": through.to_string()
+                }}}),
+            );
+            x.b.journal.put_return(&record).unwrap();
+        };
+        let assert_expired = |error: Error| {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(
+                error.to_string().contains("authorization expired"),
+                "{error}"
+            );
+        };
+        let sends = Arc::new(AtomicUsize::new(0));
+        let captured = sends.clone();
+        let prepared = companion.clone();
+        let predecessor = child_hash.clone();
+        x.w.chain.set_pre(Some(Box::new(move |method, params| {
+            if method == "unicity_getSealCompanionV1" && params[0] == predecessor {
+                return Some(Ok(prepared.clone()));
+            }
+            (method == "eth_sendRawTransaction").then(|| {
+                captured.fetch_add(1, Ordering::SeqCst);
+                Err(RpcError {
+                    status: 429,
+                    code: 0,
+                    message: "rate limited".into(),
+                    data: None,
+                })
+            })
+        })));
+        for (expires, through) in [(1, u64::MAX), (u64::MAX, head)] {
+            window(expires, through);
+            assert_expired(x.b.submit_redeem(&id, &signer).unwrap_err());
+        }
+        assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let terms = B1PayerRenewal {
+            return_id: id,
+            expires_ms: u64::MAX,
+            through_block: head + 8,
+            first_tip: big(1),
+            max_fee_per_gas: big(15),
+            max_priority_fee_per_gas: big(1),
+            max_nonce: 20,
+            fee_budget: big(100_000_000),
+            max_replacements_per_nonce: 0,
+        };
+        if sign_under_renewal {
+            assert_eq!(
+                x.b.submit_redeem_with_renewal(&id, &signer, &terms)
+                    .unwrap()
+                    .state(),
+                "pending"
+            );
+        } else {
+            window(u64::MAX, head + 8);
+            assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "pending");
+            for (expires, through) in [(1, u64::MAX), (u64::MAX, head)] {
+                window(expires, through);
+                assert_expired(x.b.reconcile(&id).unwrap_err());
+            }
+        }
+        assert_eq!(signer.1.load(Ordering::SeqCst), 1);
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let saved = x.b.journal.ret(&hex(&id)).unwrap().unwrap().sends[0]
+            .raw
+            .clone();
+        for (expires_ms, through_block) in [(1, u64::MAX), (u64::MAX, head)] {
+            let expired = B1PayerRenewal {
+                return_id: id,
+                expires_ms,
+                through_block,
+                first_tip: big(1),
+                max_fee_per_gas: big(15),
+                max_priority_fee_per_gas: big(1),
+                max_nonce: 20,
+                fee_budget: big(100_000_000),
+                max_replacements_per_nonce: 0,
+            };
+            assert_expired(x.b.reconcile_with_renewal(&id, &expired).unwrap_err());
+        }
+        if sign_under_renewal {
+            assert!(x
+                .b
+                .reconcile(&id)
+                .unwrap_err()
+                .to_string()
+                .contains("requires renewed"));
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let exact = decode_signed_tx(&unhex(&saved).unwrap()).unwrap();
+        x.w.chain.set_pre(Some(Box::new(move |method, params| {
+            match method {
+                "unicity_getSealCompanionV1" if params[0] == child_hash => {
+                    return Some(Ok(companion.clone()))
+                }
+                "eth_getTransactionCount" if params[1] == "pending" => {
+                    return Some(Ok(json!(format!("0x{:x}", exact.request.nonce + 1))));
+                }
+                "eth_getTransactionByHash" if params[0] == hex(&exact.hash) => {
+                    return Some(Ok(json!({"blockNumber": null, "hash": hex(&exact.hash)})));
+                }
+                "eth_sendRawTransaction" => assert_eq!(params[0], saved),
+                _ => {}
+            }
+            None
+        })));
+        assert_eq!(
+            x.b.reconcile_with_renewal(&id, &terms).unwrap().state(),
+            "pending"
+        );
+        assert_eq!(x.b.reconcile(&id).unwrap().state(), "paid");
+        assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "paid");
+        assert_eq!(signer.1.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

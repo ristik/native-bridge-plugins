@@ -121,7 +121,12 @@ for `expiresMs` (absolute Unix milliseconds), `throughBlock` (execution block nu
 and `firstTip` (wei). Supply `maxReplacementsPerNonce` as a JSON integer. The wallet checks
 certified payment and reconciles the payer's outstanding nonces before using the renewed
 terms to fund the remaining work. The original signed burn and its admission quote stay in
-the private backup.
+the private backup. If the remaining work exceeds one qualified window, include a decimal
+`checkpointNonce` in the renewal to authorize a Run or Advance at that nonce. Wait for the
+certified checkpoint before authorizing the next nonce. Use settlement terms for the final payout.
+
+Rust callers can supply renewed terms to `submit_redeem_with_renewal` or
+`reconcile_with_renewal`. Certified payment can be read with `reconcile` after expiry.
 
 Run and Advance checkpoints also need a reader that serves `eth_getProof` by block hash for the
 vault account and its head slots. If the primary RPC does not serve it, include a proof-capable

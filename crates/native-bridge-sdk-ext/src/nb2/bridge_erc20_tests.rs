@@ -988,7 +988,9 @@ fn peer_paid_while_the_evm_signer_is_outstanding_keeps_the_payer_reserved() {
         peer.put_return(&paid).unwrap();
         assert_reserved();
     });
-    let error = bridge.sign_redeem_tx(&active, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&active, &signer, &tx, None)
+        .unwrap_err();
     assert!(error.to_string().contains("signer disconnected"), "{error}");
     assert_reserved();
     rpc.finalized_nonce.store(tx.nonce + 1, Ordering::SeqCst);
@@ -1953,7 +1955,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .limits
         .fee_budget = packet_fee.into();
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request)
+        .sign_redeem_tx(&first, &signer, &request, None)
         .unwrap_err();
     assert!(
         err.to_string().contains("authorized payer fee budget"),
@@ -1967,7 +1969,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .fee_budget = total.into();
     rpc.balance.store(total + packet_fee, Ordering::SeqCst);
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request)
+        .sign_redeem_tx(&first, &signer, &request, None)
         .unwrap_err();
     assert!(err.to_string().contains("free payer balance"), "{err}");
     rpc.balance.store(total * 3, Ordering::SeqCst);
@@ -1978,7 +1980,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .limits
         .max_fee_per_gas = 20u8.into();
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request)
+        .sign_redeem_tx(&first, &signer, &request, None)
         .unwrap_err();
     assert!(
         err.to_string().contains("authorized payer fee budget"),
@@ -1990,7 +1992,9 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .unwrap()
         .limits
         .fee_budget = (total * 2).into();
-    bridge.sign_redeem_tx(&second, &signer, &request).unwrap();
+    bridge
+        .sign_redeem_tx(&second, &signer, &request, None)
+        .unwrap();
     assert!(bridge
         .check_erc20_payer(&first, &payer, false, None)
         .err()
@@ -2070,7 +2074,9 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
     limits.max_fee_per_gas = tx.max_fee_per_gas.clone();
     assert!(quote_erc20_call(tx.data.len(), tx.gas, &limits).is_some());
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits.clone();
-    let error = bridge.sign_redeem_tx(&first, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&first, &signer, &tx, None)
+        .unwrap_err();
     assert!(
         error.to_string().contains("outside the release limits"),
         "{error}"
@@ -2079,14 +2085,16 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
     limits.max_fee_per_gas = 254u8.into();
     limits.signed_bytes = high;
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits.clone();
-    let error = bridge.sign_redeem_tx(&first, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&first, &signer, &tx, None)
+        .unwrap_err();
     assert!(
         error.to_string().contains("outside the release limits"),
         "{error}"
     );
     limits.signed_bytes += 1;
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits;
-    bridge.sign_redeem_tx(&second, &signer, &tx).unwrap();
+    bridge.sign_redeem_tx(&second, &signer, &tx, None).unwrap();
 }
 
 #[test]
@@ -2220,7 +2228,9 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .unwrap()
         .limits
         .fee_budget = &needed + 19u8;
-    let error = bridge.sign_redeem_tx(&first, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&first, &signer, &tx, None)
+        .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
         "{error}"
@@ -2236,7 +2246,9 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .unwrap()
         .limits
         .fee_budget = needed + 20u8;
-    let error = bridge.sign_redeem_tx(&first, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&first, &signer, &tx, None)
+        .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
         "{error}"
@@ -2247,7 +2259,9 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .unwrap()
         .limits
         .fee_budget = &required + 19u8;
-    let error = bridge.sign_redeem_tx(&first, &signer, &tx).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&first, &signer, &tx, None)
+        .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
         "{error}"
@@ -2258,7 +2272,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .unwrap()
         .limits
         .fee_budget = required + 20u8;
-    bridge.sign_redeem_tx(&first, &signer, &tx).unwrap();
+    bridge.sign_redeem_tx(&first, &signer, &tx, None).unwrap();
     let fees = bridge
         .journal
         .payer_fees(&first, chain, &payer, tx.nonce)
@@ -2442,7 +2456,9 @@ fn a_second_ordinary_payer_cannot_sign_or_rebroadcast_an_already_bound_return() 
                 .prepare_payer_signing(&before_binding, chain, &other.address())
                 .unwrap_err(),
             bridge.submit_redeem(&return_id, &signer).unwrap_err(),
-            bridge.sign_redeem_tx(&record, &signer, &next).unwrap_err(),
+            bridge
+                .sign_redeem_tx(&record, &signer, &next, None)
+                .unwrap_err(),
             bridge
                 .journal
                 .prepare_payer_broadcast(&record, chain, &second_packet.raw)
@@ -2524,7 +2540,9 @@ fn ordinary_signer_cannot_return_altered_nonce_or_bid_after_the_fence() {
         key: &key,
         journal: &bridge.journal,
     };
-    let error = bridge.sign_redeem_tx(&rec, &signer, &request).unwrap_err();
+    let error = bridge
+        .sign_redeem_tx(&rec, &signer, &request, None)
+        .unwrap_err();
     assert!(error.to_string().contains("another transaction"), "{error}");
     assert!(bridge
         .journal
@@ -2532,7 +2550,7 @@ fn ordinary_signer_cannot_return_altered_nonce_or_bid_after_the_fence() {
         .list("nb2/payer-sends/v1/")
         .unwrap()
         .is_empty());
-    let exact = bridge.sign_redeem_tx(&rec, &key, &request).unwrap();
+    let exact = bridge.sign_redeem_tx(&rec, &key, &request, None).unwrap();
     assert_eq!(exact.request, request);
 }
 
@@ -2894,7 +2912,7 @@ fn b1_native_ordinary_request_uses_the_admitted_bid() {
         .unwrap();
     assert_eq!(request.max_fee_per_gas, BigUint::from(7u8));
     bridge
-        .apply_admitted_ordinary_bid(&record, &mut request)
+        .apply_admitted_ordinary_bid_with_renewal(&record, &mut request, None)
         .unwrap();
     assert_eq!(request.max_fee_per_gas, BigUint::from(5u8));
     assert_eq!(request.max_priority_fee_per_gas, BigUint::from(1u8));

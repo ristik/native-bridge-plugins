@@ -1645,6 +1645,7 @@ export class NativeBridgeV2 {
     const { fee, peak } = requireB1Envelopes(this.opts.pins.b1Admission?.fee, this.opts.pins.b1Admission?.peak);
     if (renewal && (renewal.returnId !== record.returnId || typeof renewal.expiresMs !== 'bigint' ||
       typeof renewal.throughBlock !== 'bigint' || typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
+      (renewal.checkpointNonce !== undefined && (typeof renewal.checkpointNonce !== 'bigint' || renewal.checkpointNonce < 0n)) ||
       !boundedInt(renewal.maxReplacementsPerNonce, 0, 64))) {
       fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
     }
@@ -2750,6 +2751,7 @@ export class NativeBridgeV2 {
 
   private checkOrdinaryRenewalBudget(record: ReturnRecord, request: TxRequest, signedBytes: number,
     renewal: B1PayerRenewal, caps: RedeemOptions['erc20Policy']): string {
+    if (renewal.checkpointNonce !== undefined) fail('CapacityPreflight', 'checkpoint authorization cannot pay an ordinary settlement');
     checkB1RenewedPayout(request, signedBytes, caps);
     const id = b1PayerRenewalId(renewal, caps);
     const prior = new Map<bigint, bigint>([[request.nonce, request.gas * request.maxFeePerGas]]);

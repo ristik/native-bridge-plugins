@@ -461,6 +461,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         qty64(&call(&*self.rpc, "eth_chainId", json!([]))?, "eth_chainId")
     }
 
+    pub(super) fn has_pending_transaction(&self, hash: &[u8]) -> bool {
+        let expected = hex0x(hash);
+        self.rpc
+            .call("eth_getTransactionByHash", json!([expected]))
+            .is_ok_and(|tx| {
+                tx.get("blockNumber").is_some_and(Value::is_null)
+                    && tx["hash"]
+                        .as_str()
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&expected))
+            })
+    }
+
     pub fn receipt(&self, tx_hash: &[u8]) -> Result<Option<ReceiptJson>> {
         let v = call(
             &*self.rpc,
@@ -525,6 +537,31 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             .is_some_and(|(header, canonical)| header.number_u64() == number && canonical == *hash))
     }
 
+    pub(super) fn certified_execution_at(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        height: u64,
+    ) -> Result<(Header, [u8; 32])> {
+        let (header, hash) = self
+            .header_by_number(height)?
+            .filter(|(h, _)| h.number_u64() == height)
+            .ok_or_else(|| {
+                super::errors::wallet_err(
+                    WalletReason::ProviderFault,
+                    "invalid certified execution header",
+                )
+            })?;
+        let certificate = self.certificate_of_mode(&header, &hash, true, None)?;
+        let uc = verify_evm_uc(trust, &certificate, cfg)?;
+        bind_header(
+            &encode_header(&header),
+            uc.input_record.block_hash.as_deref(),
+            uc.input_record.hash.as_deref(),
+        )?;
+        Ok((header, hash))
+    }
+
     /// Authenticate the segment counter at the certified head or at a retained height.
     pub fn certified_vault_segment(
         &self,
@@ -548,17 +585,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                 "invalid certified vault state proof",
             )
         };
-        let (header, hash) = self
-            .header_by_number(height)?
-            .filter(|(h, _)| h.number_u64() == height)
-            .ok_or_else(invalid)?;
-        let certificate = self.certificate_of_mode(&header, &hash, true, None)?;
-        let uc = verify_evm_uc(trust, &certificate, cfg)?;
-        bind_header(
-            &encode_header(&header),
-            uc.input_record.block_hash.as_deref(),
-            uc.input_record.hash.as_deref(),
-        )?;
+        let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
         let slot = [0u8; 32];
         let proof = call(
             &*self.rpc,

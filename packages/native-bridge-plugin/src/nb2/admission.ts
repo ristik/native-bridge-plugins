@@ -128,6 +128,8 @@ export interface B1PayerRenewal {
   expiresMs: bigint;
   throughBlock: bigint;
   firstTip: bigint;
+  /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
+  checkpointNonce?: bigint;
   maxReplacementsPerNonce: number;
 }
 
@@ -137,7 +139,7 @@ type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'bal
 export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
   return b1CalibrationDigest({
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
-    firstTip: String(renewal.firstTip), maxReplacementsPerNonce: renewal.maxReplacementsPerNonce,
+    firstTip: String(renewal.firstTip), checkpointNonce: String(renewal.checkpointNonce ?? ''), maxReplacementsPerNonce: renewal.maxReplacementsPerNonce,
     maxNonce: String(caps.maxNonce), maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
   });
