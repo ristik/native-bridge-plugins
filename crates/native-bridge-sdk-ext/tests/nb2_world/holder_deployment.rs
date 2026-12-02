@@ -1,0 +1,1146 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use native_bridge_sdk_ext::nb2::abi::address_word;
+use native_bridge_sdk_ext::nb2::bridge::{
+    B1PayerRenewal, Erc20ActivationPins, Erc20RecoveryCheckpoint, Erc20ReturnRecovery,
+    HolderReleaseAdmission, NativeBridgeV2, ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
+};
+use native_bridge_sdk_ext::nb2::config::{
+    asset_uct, config_identities, production_params, Build, Erc20Config,
+};
+use native_bridge_sdk_ext::nb2::crypto::he;
+use native_bridge_sdk_ext::nb2::deposit::{
+    deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
+    ReceiptBacking,
+};
+use native_bridge_sdk_ext::nb2::errors::Rule;
+use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, TxRequest};
+use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
+use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
+use native_bridge_sdk_ext::nb2::recovery::{
+    recovery_generation, recovery_rpc_source, GapEntry, GapPredecessor, RecoveryAuthority,
+    RecoveryDeployment, RecoverySession,
+};
+use native_bridge_sdk_ext::nb2::recovery_cost::{
+    Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryCalibrationRange,
+    RecoveryEntry, RecoveryLimits, RecoveryShape,
+};
+use native_bridge_sdk_ext::nb2::rpc::{EvmReader, RpcError};
+use native_bridge_sdk_ext::nb2::segment::gap_proof_len;
+use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
+use native_bridge_sdk_ext::nb2::tokenops::{
+    certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
+};
+use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
+use native_bridge_sdk_ext::nb2::vaultmodel::{RecipientBehaviour, VerifierAnswer};
+use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
+use num_bigint::BigUint;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::nb2_world::*;
+
+struct CountOwner(LocalOwner, AtomicUsize);
+
+impl OwnerSigner for CountOwner {
+    fn public_key(&self) -> [u8; 33] {
+        self.0.public_key()
+    }
+    fn sign_unlock(&self, message: &[u8; 32]) -> core::result::Result<[u8; 65], String> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.sign_unlock(message)
+    }
+}
+
+struct CountPayer<'a>(&'a dyn EvmSigner, AtomicUsize);
+
+impl EvmSigner for CountPayer<'_> {
+    fn address(&self) -> [u8; 20] {
+        self.0.address()
+    }
+
+    fn sign_transaction(&self, request: &TxRequest) -> core::result::Result<Vec<u8>, String> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.sign_transaction(request)
+    }
+}
+
+struct TestGas;
+
+impl GasModel for TestGas {
+    fn name(&self) -> &str {
+        "holder fixture"
+    }
+    fn redeem_gas_limit(&self, _: &RedeemShape<'_>) -> Option<u64> {
+        Some(1_000_000)
+    }
+    fn deposit_gas_limit(&self) -> u64 {
+        150_000
+    }
+}
+
+struct Calibration(RecoveryDeployment, Vec<RecoveryCalibrationRange>);
+
+impl RecoveryCalibration for Calibration {
+    fn pins(&self) -> [u8; 32] {
+        self.0.pins
+    }
+    fn runtime_hash(&self) -> [u8; 32] {
+        self.0.runtime_hash
+    }
+    fn vault_runtime_hash(&self) -> Option<[u8; 32]> {
+        self.0.vault_runtime_hash
+    }
+    fn ranges(&self) -> &[RecoveryCalibrationRange] {
+        &self.1
+    }
+}
+
+fn sel(name: &str) -> [u8; 4] {
+    arr(&he(&[name.as_bytes()])[..4])
+}
+
+fn world(wuct: bool) -> (World, RecoveryDeployment) {
+    let root = Arc::new(make_root(4));
+    let mut cfg = make_config(&root, 64, 16);
+    let factory = [0x41; 20];
+    let token = [0x42; 20];
+    let token_word = address_word(&token);
+    let generation = [0x43; 32];
+    let graph_pins = [0x44; 32];
+    let vault_template = [0x45; 32];
+    let recovery_template = [0x46; 32];
+    let predict =
+        |salt: &[u8; 32], init: &[u8; 32]| arr::<20>(&he(&[&[0xff], &factory, salt, init])[12..]);
+    let recovery = if wuct {
+        predict(&he(&[&token_word]), &recovery_template)
+    } else {
+        [0x47; 20]
+    };
+    let verifier_code = vec![0x60, 0x48];
+    cfg.verifier_code_hash = he(&[&verifier_code]);
+    if wuct {
+        cfg.vault = predict(&token_word, &vault_template);
+        cfg.erc20 = Some(Erc20Config {
+            token,
+            generation,
+            pins: graph_pins,
+        });
+        cfg.execution_genesis =
+            FakeChain::create(root.clone(), cfg.clone()).with(|chain| chain.blocks[0].hash);
+        (cfg.asset, cfg.ty, cfg.aid) = config_identities(&cfg);
+    }
+    let chain = FakeChain::create(root.clone(), cfg.clone());
+    chain.holder_proofs.store(true, Ordering::SeqCst);
+    let mut pins = pins_of(&chain);
+    pins.build = Build::Production;
+    pins.user_gas_limit = 24_000_000;
+    let helper = [0x49; 20];
+    let registry = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let code = [0x60, 0x4a];
+    let runtime = he(&[&code]);
+    let deployment = RecoveryDeployment {
+        salt: generation,
+        recovery,
+        runtime_hash: runtime,
+        pins: graph_pins,
+        vault_runtime_hash: Some(pins.vault_runtime_code_hash),
+    };
+    chain.with(|state| {
+        for address in [factory, recovery, helper, registry] {
+            state.code.insert(address, code.to_vec());
+        }
+        state.code.insert(cfg.verifier, verifier_code);
+        state.code.insert(cfg.vault, chain.vault_code.clone());
+    });
+    let vault = cfg.vault;
+    let domain = chain.domain();
+    let mut gamma = [
+        u256_64(32).as_slice(),
+        &u256_64(chain.gamma.len() as u64),
+        &chain.gamma,
+    ]
+    .concat();
+    gamma.resize(gamma.len().div_ceil(32) * 32, 0);
+    chain.set_pre(Some(Box::new(move |method, params| {
+        if method != "eth_call" {
+            return None;
+        }
+        let to = params[0]["to"].as_str()?;
+        let data = params[0]["data"].as_str()?;
+        let is = |name| data == hex0x(&sel(name));
+        let answer = if to == hex0x(&vault) && is("config()") {
+            gamma.clone()
+        } else if to == hex0x(&vault) && is("RECOVERY()") {
+            address_word(&recovery).to_vec()
+        } else if to == hex0x(&vault) && is("RECOVERY_RUNTIME()") {
+            runtime.to_vec()
+        } else if to == hex0x(&vault) && is("RECOVERY_PINS()") {
+            graph_pins.to_vec()
+        } else if to == hex0x(&vault) && is("RECOVERY_GENERATION()") {
+            recovery_generation(&generation, &domain).to_vec()
+        } else if to == hex0x(&vault) && wuct && is("state()") {
+            vec![0; 192]
+        } else if to == hex0x(&vault)
+            && data.starts_with(&hex0x(&sel("previewPayout(address,uint256)")))
+        {
+            return Some(Err(RpcError {
+                status: 200,
+                code: 3,
+                message: "execution reverted".into(),
+                data: Some(json!(hex0x(&sel("PayoutPreviewPassed()")))),
+            }));
+        } else if to == hex0x(&recovery) && (is("RECEIPTS()") || is("LINEAGE()")) {
+            address_word(&helper).to_vec()
+        } else if to == hex0x(&recovery)
+            && (is("RECEIPTS_HASH()") || is("LINEAGE_HASH()") || is("REGISTRY_HASH()"))
+        {
+            runtime.to_vec()
+        } else if to == hex0x(&factory) && data.starts_with(&hex0x(&sel("config(address)"))) {
+            gamma.clone()
+        } else if to == hex0x(&factory) && is("VAULT_INITCODE_HASH()") {
+            vault_template.to_vec()
+        } else if to == hex0x(&factory) && is("RECOVERY_INITCODE_HASH()") {
+            recovery_template.to_vec()
+        } else if to == hex0x(&factory) && is("GENERATION()") {
+            generation.to_vec()
+        } else if to == hex0x(&factory) && is("PINS()") {
+            graph_pins.to_vec()
+        } else {
+            return None;
+        };
+        Some(Ok(json!(hex0x(&answer))))
+    })));
+    if wuct {
+        let tx = [0x4b; 32];
+        pins.deployment_block = chain.mine_external_logs(
+            factory,
+            tx,
+            vec![Log {
+                address: factory.to_vec(),
+                topics: [
+                    topic::erc20_activated(),
+                    token_word,
+                    address_word(&vault),
+                    address_word(&recovery),
+                ]
+                .into_iter()
+                .map(|word| word.to_vec())
+                .collect(),
+                data: [domain, pins.vault_runtime_code_hash, runtime].concat(),
+            }],
+        );
+        pins.erc20 = Some(Erc20ActivationPins {
+            factory,
+            factory_runtime_hash: runtime,
+            vault_initcode_hash: vault_template,
+            recovery_initcode_hash: recovery_template,
+            activation_tx: tx,
+            funding_qualified: true,
+        });
+    }
+    let agg = Arc::new(FakeAggregator::new(root.clone()));
+    (
+        World {
+            root,
+            cfg,
+            chain,
+            agg,
+            pins,
+        },
+        deployment,
+    )
+}
+
+fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
+    let amount = 100u64.into();
+    let domain = bridge.domain;
+    let secret = [0x50; 32];
+    let tx = [0x51; 32];
+    let mut topics = vec![topic::deposited(), u256_64(1)];
+    if let Some(erc20) = &world.cfg.erc20 {
+        topics[0] = topic::erc20_deposited();
+        topics.push(address_word(&erc20.token));
+    }
+    let rho = rho_of(&domain, &secret);
+    let first_owner = first_owner_of(&owner.public_key());
+    world
+        .chain
+        .with(|state| state.vault.deposit(&amount, &first_owner, &rho).unwrap());
+    world.chain.mine_external_logs(
+        [0x52; 20],
+        tx,
+        vec![Log {
+            address: world.cfg.vault.to_vec(),
+            topics: topics.iter().map(|word| word.to_vec()).collect(),
+            data: deposited_data(&domain, &amount, &rho, &first_owner),
+        }],
+    );
+    let proof = bridge
+        .evm
+        .receipt_proof(&tx, &world.cfg.vault, &topics[0])
+        .unwrap();
+    let reason = encode_receipt_backing(&ReceiptBacking {
+        d: domain,
+        n: 1,
+        r: secret,
+        proof: proof.proof,
+    });
+    let mint = mint_request(&MintTx {
+        network: world.cfg.network,
+        recipient: signature_predicate(&owner.public_key()),
+        salt: deposit_salt(&domain, 1, &secret).to_vec(),
+        ty: world.cfg.ty.to_vec(),
+        justification: Some(reason),
+        data: Some(value_data(&world.cfg.aid, &amount)),
+        deadline: None,
+    })
+    .unwrap();
+    token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
+}
+
+fn release(world: &World, max_blocks: u64, reference: Option<u64>) -> HolderReleaseAdmission {
+    release_with_arrivals(world, max_blocks, reference, 0)
+}
+
+fn release_with_arrivals(
+    world: &World,
+    max_blocks: u64,
+    reference: Option<u64>,
+    per_period: u64,
+) -> HolderReleaseAdmission {
+    let (parent, hash, _) = native_bridge_sdk_ext::nb2::rpc::EvmReader::new(world.chain.clone())
+        .certified_vault_segment(
+            &world.cfg,
+            &world.root.trust,
+            &world.pins.vault_runtime_code_hash,
+            reference,
+        )
+        .unwrap();
+    let wuct = world.cfg.erc20.is_some();
+    let through = parent.number_u64() + 1579;
+    let fee = json!({
+        "assetClass": if wuct { "erc20-exact" } else { "native-eoa" }, "baseFeeRule": "d2-deployment-bound",
+        "baseFeeCeilingWei": "2000000", "inclusionTipWei": "100000", "replacementFeeCapWei": "2310001",
+        "maxReplacementsPerNonce": 1, "ordinaryAttempts": if wuct {0} else {1},
+        "maxCalls": 80, "maxBlocks": max_blocks, "maxTimeMs": 15_000,
+        "maxBlocksInWindow": {"burst": 80, "periodMs": 1000, "perPeriod": 0},
+        "erc20Reference": {"block": parent.number_u64(), "blockHash": hex(&hash), "baseFeeWei": "7", "throughBlock": through,
+            "ordinaryGasCapacity": 28_000_000, "liveFeeWei": "0", "liveTipWei": "0",
+            "d2": [{"throughBlock": through, "maxOrdinaryGas": 14_000_000, "floorWei": "7", "denominator": 8}]},
+    });
+    let peak = json!({
+        "holderWindowMs": 1000, "observationAgeMs": 12_000, "serviceHorizonMs": 15_000,
+        "advanceMs": 1, "ordinaryMs": 1, "restoreMs": 0, "burnMs": 1, "importMs": 0,
+        "refreshMs": 0, "finalMs": 1, "runMs": 1, "maxRunCalls": 16, "advanceBatch": 3,
+        "arrivals": {"burst": 0, "periodMs": 1000, "perPeriod": per_period},
+    });
+    let digest = |v: &Value| -> [u8; 32] { Sha256::digest(serde_json::to_vec(v).unwrap()).into() };
+    let binding =
+        json!({"admissionBoundsSha256": hex(&digest(&json!({"fee": fee, "peak": peak})))});
+    HolderReleaseAdmission::from_deployment_envelopes(
+        &json!({"schema": "unicity-nb2-fee-v1", "qualification": "qualified", "binding": binding, "bounds": fee}),
+        &json!({"schema": "unicity-nb2-peak-v1", "qualification": "qualified", "binding": binding, "bounds": peak}),
+        digest(&binding),
+    ).unwrap()
+}
+
+fn open(
+    world: &World,
+    store: Arc<dyn JournalStore>,
+    release: HolderReleaseAdmission,
+    deployment: &RecoveryDeployment,
+    caller_attempts: u64,
+    clock_offset: &Arc<AtomicU64>,
+) -> NativeBridgeV2 {
+    let mut opts = world.options("holder", store);
+    opts.backup_holder_return = Some(Box::new(|_| Ok(())));
+    opts.show_holder_price = Some(Box::new(|_| Ok(())));
+    opts.release_specification = Some(
+        HOLDER_COMMITMENT_SPECIFICATION
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    );
+    let chain = world.chain.clone();
+    let offset = clock_offset.clone();
+    opts.now = Some(Box::new(move || {
+        chain.with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000)
+            + offset.load(Ordering::SeqCst)
+    }));
+    opts.gas = Some(Box::new(TestGas));
+    let row = |entry, operations, gaps| RecoveryCalibrationRange {
+        min_receipt_bytes: 0,
+        max: RecoveryShape {
+            entry,
+            operations,
+            gaps,
+            receipt_bytes: 26_489,
+            calldata_bytes: 393_216,
+            pages: 32,
+            opening_bytes: 393_216,
+        },
+        execution: 1_000_000,
+    };
+    let rows = (1..=16)
+        .map(|n| row(RecoveryEntry::Run, n, 0))
+        .chain((1..=3).map(|n| row(RecoveryEntry::AdvanceGaps, 0, n)))
+        .chain((0..3).map(|n| row(RecoveryEntry::RedeemRecovered, 0, n)))
+        .collect();
+    opts.erc20_return_recovery = Some(Erc20ReturnRecovery {
+        deployment: deployment.clone(),
+        calibration: Box::new(Calibration(deployment.clone(), rows)),
+        signing_bounds: Erc20SigningBounds {
+            fee_window_ms: 15_000,
+            progress_window_ms: 0,
+            max_run_calls: 0,
+            advance_window_ms: 0,
+        },
+        // These upstream values deliberately differ from the authenticated release.
+        ordinary_attempts: Some((caller_attempts, 1)),
+        observation_age_ms: 0,
+        holder_release: Some(release),
+        backlog: RecoveryBacklog {
+            signed_start: 0,
+            observed: 0,
+            during_progress: 0,
+            peak_seals: 0,
+            elapsed_ms: 0,
+            receipt_p99_ms: 0,
+            advance_peak_seals: 0,
+            final_inclusion_ms: 0,
+            final_peak_seals: 0,
+            qualified_for_ms: 0,
+            holder_window_ms: 0,
+            holder_window_seals: 0,
+            progress_window_ms: 0,
+            advance_batch: None,
+        },
+        limits: RecoveryLimits {
+            signed_bytes: 524_288,
+            calldata_bytes: 393_216,
+            gas: 24_000_000,
+            chain_id: world.cfg.chain_id,
+            max_nonce: 255,
+            max_fee_per_gas: 2_310_001u64.into(),
+            max_priority_fee_per_gas: 110_001u64.into(),
+            max_transaction_fee: None,
+            balance: u64::MAX.into(),
+            fee_budget: u64::MAX.into(),
+        },
+    });
+    NativeBridgeV2::open(opts).unwrap()
+}
+
+#[test]
+fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewal() {
+    for wuct in [false, true] {
+        let (world, deployment) = world(wuct);
+        let store = World::store();
+        let clock_offset = Arc::new(AtomicU64::new(0));
+        let now = || {
+            world
+                .chain
+                .with(|s| s.blocks[s.blocks.len() - 2].header.timestamp * 1000)
+        };
+        let owner = CountOwner(local_owner(&key("holder owner")), AtomicUsize::new(0));
+        let payer = world.evm_account("holder payer");
+        world.chain.with(|state| {
+            state.nonces.insert(payer.address(), 1);
+        });
+        // Mine a certified parent before opening the bridge for the synthetic deposit.
+        world.chain.with(|state| {
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let bridge = open(
+            &world,
+            store.clone(),
+            release(&world, 90, None),
+            &deployment,
+            9,
+            &clock_offset,
+        );
+        let token = mint(&world, &bridge, &owner);
+        let reference = world
+            .chain
+            .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+        let approved = || release(&world, 90, Some(reference));
+        let bridge = open(
+            &world,
+            store.clone(),
+            approved(),
+            &deployment,
+            9,
+            &clock_offset,
+        );
+        if !wuct {
+            let recovery_only = open(
+                &world,
+                World::store(),
+                approved(),
+                &deployment,
+                0,
+                &clock_offset,
+            );
+            let restricted = recovery_only
+                .plan_return(&token, &payer.address(), &payer.address(), None)
+                .unwrap();
+            assert!(restricted.record.extra["recovery"]["ordinary"].is_null());
+        }
+        let plan = bridge
+            .plan_return(&token, &payer.address(), &payer.address(), None)
+            .unwrap();
+        let schedule = &plan.record.extra["recovery"];
+        assert_eq!(schedule["admission"]["holderWindowMs"], 1000);
+        assert_eq!(schedule["admission"]["firstFee"], "2100000");
+        assert_eq!(
+            schedule["ordinary"]["attemptsBeforeFallback"].as_str(),
+            if wuct { None } else { Some("1") }
+        );
+        let exact: BigUint = schedule["totalFee"].as_str().unwrap().parse().unwrap();
+        let calls: u64 = schedule["calls"].as_str().unwrap().parse().unwrap();
+        // The current vault still has no seals. Renewal funds the Runs, settlement
+        // and any ordinary slot, while the initial burn also reserves Advances.
+        let renewed_calls =
+            schedule["runCuts"].as_array().unwrap().len() as u64 + 1 + u64::from(!wuct);
+        let receipt_bytes = schedule["admission"]["receiptBytes"].as_u64().unwrap() as usize;
+        let advance_payload = 42 + 1 + 4 + receipt_bytes + 2 + 32 + 3 * gap_proof_len(world.cfg.k);
+        let advance_gas = 1_221_000 + 16 * (68 + advance_payload.next_multiple_of(32));
+        let renewed_fee =
+            &exact - BigUint::from(advance_gas) * (calls - renewed_calls) * 2_310_001u64;
+        let refused = |bridge: &NativeBridgeV2, message: &str| {
+            let error = bridge.burn(&plan.return_id, &owner).unwrap_err();
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                bridge
+                    .journal
+                    .ret(&hex(&plan.return_id))
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "planned"
+            );
+            assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+        };
+        world.chain.set_balance(&payer.address(), &exact - 1u8);
+        refused(&bridge, "insufficient");
+        world.chain.set_balance(&payer.address(), exact.clone());
+        let short = open(
+            &world,
+            store.clone(),
+            release(&world, 80, Some(reference)),
+            &deployment,
+            9,
+            &clock_offset,
+        );
+        refused(&short, "does not cover the payout horizon");
+        for base in [8, 7] {
+            world.chain.holder_base_fee.store(base, Ordering::SeqCst);
+            world.chain.with(|state| {
+                world.chain.mine(state, vec![]);
+                world.chain.mine(state, vec![]);
+            });
+            if base == 8 {
+                refused(&bridge, "certified parent exceeds the D2 projection");
+            }
+        }
+        let journal = store.clone();
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                if method == "eth_maxPriorityFeePerGas" {
+                    assert!(
+                        journal.list("nb2/b1-payer/v1/").unwrap().is_empty(),
+                        "remote preflight follows the signing claim"
+                    );
+                }
+                answer
+            })));
+        bridge.burn(&plan.return_id, &owner).unwrap();
+        world.chain.set_post(None);
+        assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+
+        let record = bridge.journal.ret(&hex(&plan.return_id)).unwrap().unwrap();
+        let window = &record.extra["recovery"]["admission"]["feeWindow"];
+        if !wuct {
+            let admission = &record.extra["recovery"]["admission"];
+            let quoted: u64 = admission["admittedAtMs"].as_str().unwrap().parse().unwrap();
+            let deadline = quoted + admission["holderWindowMs"].as_u64().unwrap();
+            let offset = clock_offset.clone();
+            let expires_in = deadline - now();
+            let fees = AtomicUsize::new(0);
+            world
+                .chain
+                .set_post(Some(Box::new(move |method, _, answer| {
+                    if method == "eth_maxPriorityFeePerGas"
+                        && fees.fetch_add(1, Ordering::SeqCst) == 3
+                    {
+                        offset.store(expires_in, Ordering::SeqCst);
+                    }
+                    answer
+                })));
+            let signer = CountPayer(&payer, AtomicUsize::new(0));
+            let error = bridge.submit_redeem(&plan.return_id, &signer).unwrap_err();
+            assert!(
+                error.to_string().contains("original holder window expired"),
+                "{error}"
+            );
+            assert_eq!(now() + clock_offset.load(Ordering::SeqCst), deadline);
+            assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+            world.chain.set_post(None);
+            clock_offset.store(0, Ordering::SeqCst);
+        }
+        let initial_terms = || B1PayerRenewal {
+            return_id: plan.return_id,
+            expires_ms: window["expiresMs"].as_str().unwrap().parse().unwrap(),
+            through_block: window["throughBlock"].as_str().unwrap().parse().unwrap(),
+            first_tip: 100_000u64.into(),
+            base_fee_ceiling_wei: None,
+            fresh_terms: false,
+            max_fee_per_gas: 3_000_000u64.into(),
+            max_priority_fee_per_gas: 200_000u64.into(),
+            max_nonce: 255,
+            fee_budget: exact.clone(),
+            max_transaction_fee: None,
+            max_replacements_per_nonce: 1,
+        };
+        let mut terms = initial_terms();
+        if !wuct {
+            let mut short = initial_terms();
+            short.through_block = world
+                .chain
+                .with(|state| state.blocks.last().unwrap().header.number_u64())
+                + 1;
+            let signer = CountPayer(&payer, AtomicUsize::new(0));
+            let error = bridge
+                .submit_redeem_with_renewal(&plan.return_id, &signer, &short)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("remaining time or blocks"),
+                "{error}"
+            );
+            assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+        }
+        let request = TxRequest {
+            chain_id: world.cfg.chain_id,
+            nonce: 1,
+            gas: 100_000,
+            to: deployment.recovery,
+            value: 0u8.into(),
+            data: sel("run(bytes)").to_vec(),
+            max_fee_per_gas: 0u8.into(),
+            max_priority_fee_per_gas: 0u8.into(),
+        };
+        let result = |b: &NativeBridgeV2, request: &TxRequest, renewal: &B1PayerRenewal| {
+            b.holder_recovery_bid(&plan.return_id, request, &[], false, Some(renewal), None)
+        };
+        let (fee, tip) = result(&bridge, &request, &terms).unwrap();
+        assert_eq!(fee, 2_100_000u64.into());
+        let competing = |b: &NativeBridgeV2, older: &TxRequest, renewal: &B1PayerRenewal| {
+            let older = sign_tx(
+                &payer,
+                &TxRequest {
+                    max_fee_per_gas: fee.clone(),
+                    max_priority_fee_per_gas: tip.clone(),
+                    ..older.clone()
+                },
+            )
+            .unwrap();
+            b.holder_recovery_bid(
+                &plan.return_id,
+                &request,
+                &[&older.raw],
+                true,
+                Some(renewal),
+                None,
+            )
+        };
+        let mut capped = initial_terms();
+        capped.max_nonce = request.nonce + calls - 1;
+        if !wuct {
+            let ordinary = TxRequest {
+                to: world.cfg.vault,
+                gas: schedule["ordinary"]["gas"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+                data: bridge.build_redeem(&plan.return_id).unwrap().calldata,
+                ..request.clone()
+            };
+            assert!(competing(&bridge, &ordinary, &terms)
+                .unwrap_err()
+                .to_string()
+                .contains("replacement may change only fees"));
+            let reopened = open(
+                &world,
+                store.clone(),
+                approved(),
+                &deployment,
+                0,
+                &clock_offset,
+            );
+            capped.expires_ms = now() + renewed_calls - 1;
+            assert!(competing(&reopened, &request, &capped)
+                .unwrap_err()
+                .to_string()
+                .contains("remaining time or blocks"));
+            capped.expires_ms += 1;
+            assert!(competing(&reopened, &request, &capped).is_ok());
+            capped.expires_ms = terms.expires_ms;
+        }
+        let different_run = TxRequest {
+            data: [request.data.as_slice(), &[1]].concat(),
+            ..request.clone()
+        };
+        capped.fee_budget *= 2u8;
+        world
+            .chain
+            .set_balance(&payer.address(), capped.fee_budget.clone());
+        let lower_gas = TxRequest {
+            gas: request.gas - 1,
+            ..request.clone()
+        };
+        capped.max_nonce = 255;
+        let market = Arc::new(AtomicUsize::new(0));
+        let market_reads = market.clone();
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                if method == "eth_maxPriorityFeePerGas" {
+                    market_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                answer
+            })));
+        for incumbent in [&different_run, &lower_gas] {
+            assert!(competing(&bridge, incumbent, &capped)
+                .unwrap_err()
+                .to_string()
+                .contains("replacement may change only fees"));
+        }
+        assert_eq!(market.load(Ordering::SeqCst), 0);
+        world.chain.set_post(None);
+        assert_eq!(
+            competing(&bridge, &request, &capped).unwrap().0,
+            2_310_001u64.into()
+        );
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_at_handoff = reads.clone();
+        let last = terms.through_block;
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                if method == "eth_maxPriorityFeePerGas" {
+                    reads_at_handoff.fetch_add(1, Ordering::SeqCst);
+                }
+                if method == "eth_blockNumber" && reads_at_handoff.load(Ordering::SeqCst) >= 3 {
+                    return json!(format!("0x{last:x}"));
+                }
+                answer
+            })));
+        assert!(result(&bridge, &request, &terms).is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        world.chain.set_post(None);
+        terms.max_replacements_per_nonce = 2;
+        assert!(result(&bridge, &request, &terms)
+            .unwrap_err()
+            .to_string()
+            .contains("outside the authenticated deployment fee policy"));
+        terms.max_replacements_per_nonce = 1;
+        let tx = sign_tx(
+            &payer,
+            &TxRequest {
+                max_fee_per_gas: fee.clone(),
+                max_priority_fee_per_gas: tip.clone(),
+                ..request.clone()
+            },
+        )
+        .unwrap();
+        bridge.journal.retain_payer_send(&record, &tx.raw).unwrap();
+        world.chain.with(|state| state.pool.push(tx.raw.clone()));
+        let reopened = open(
+            &world,
+            store.clone(),
+            approved(),
+            &deployment,
+            9,
+            &clock_offset,
+        );
+        assert_eq!(
+            reopened
+                .holder_recovery_bid(
+                    &plan.return_id,
+                    &request,
+                    &[&tx.raw],
+                    true,
+                    None,
+                    Some(tx.hash)
+                )
+                .unwrap(),
+            (fee, tip)
+        );
+        let (fee, tip) = reopened
+            .holder_recovery_bid(
+                &plan.return_id,
+                &request,
+                &[&tx.raw],
+                true,
+                Some(&terms),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fee, 2_310_001u64.into());
+        let replacement = sign_tx(
+            &payer,
+            &TxRequest {
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: tip,
+                ..request.clone()
+            },
+        )
+        .unwrap();
+        reopened
+            .journal
+            .retain_payer_send(&record, &replacement.raw)
+            .unwrap();
+        world.chain.with(|state| {
+            state.pool.clear();
+            world.chain.mine(state, vec![replacement.raw]);
+            assert_eq!(state.blocks.last().unwrap().receipts[0].status, 0);
+            world.chain.mine(state, vec![]);
+        });
+        world.chain.set_balance(&payer.address(), exact.clone());
+        let next = TxRequest {
+            nonce: 2,
+            ..request
+        };
+        terms.fee_budget = renewed_fee;
+        assert!(result(&reopened, &next, &terms)
+            .unwrap_err()
+            .to_string()
+            .contains("fallback exceed"));
+        // The losing bid at nonce 1 is not a second liability. The mined failure
+        // still costs the greatest exposure at that nonce, with the Run still due.
+        terms.fee_budget += 231_000_099_999u64;
+        assert!(result(&reopened, &next, &terms).is_err());
+        terms.fee_budget += 1u8;
+        assert_eq!(
+            result(&reopened, &next, &terms).unwrap().0,
+            2_100_000u64.into()
+        );
+        world.chain.with(|state| {
+            for _ in 0..16 {
+                world.chain.mine(state, vec![]);
+            }
+        });
+        terms.expires_ms += 30_000;
+        assert!(result(&reopened, &next, &terms).is_err());
+        let maximum = 1u64 << 62;
+        terms.fresh_terms = true;
+        terms.base_fee_ceiling_wei = Some(maximum);
+        terms.max_replacements_per_nonce = 0;
+        terms.max_fee_per_gas = BigUint::from(maximum) + &terms.first_tip;
+        terms.fee_budget = BigUint::from(10u8).pow(30);
+        world
+            .chain
+            .set_balance(&payer.address(), terms.fee_budget.clone());
+        let head = world
+            .chain
+            .with(|state| state.blocks.last().unwrap().header.number_u64());
+        terms.expires_ms = now() + renewed_calls;
+        for blocks in [1, 79] {
+            terms.through_block = head + blocks;
+            assert!(result(&reopened, &next, &terms)
+                .unwrap_err()
+                .to_string()
+                .contains("remaining time or blocks"));
+        }
+        terms.through_block = head + 80;
+        terms.expires_ms -= 1;
+        assert!(result(&reopened, &next, &terms)
+            .unwrap_err()
+            .to_string()
+            .contains("remaining time or blocks"));
+        terms.expires_ms += 1;
+        assert_eq!(
+            result(&reopened, &next, &terms).unwrap().0,
+            terms.max_fee_per_gas
+        );
+        terms.expires_ms = now() + 30_000;
+        terms.through_block += 8;
+        let trust = &world.root.trust;
+        let burned = unhex(record.burned.as_deref().unwrap()).unwrap();
+        let session = RecoverySession::create(
+            &world.chain.gamma,
+            &evidence_of(&burned),
+            RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+            &production_params(),
+            deployment.clone(),
+        )
+        .unwrap();
+        let reader = EvmReader::new(world.chain.clone());
+        let cuts = record.extra["recovery"]["runCuts"].as_array().unwrap();
+        let mut receipts = Vec::new();
+        let mut from = 0;
+        let mut next_nonce = next.nonce;
+        for cut in cuts {
+            let count = cut.as_u64().unwrap() as usize;
+            let run = session
+                .run(
+                    from,
+                    count,
+                    trust,
+                    receipts
+                        .last()
+                        .map(|proof: &Vec<u8>| (receipts.len() as u64, proof.as_slice())),
+                )
+                .unwrap();
+            let mut request = TxRequest {
+                nonce: next_nonce,
+                data: run.calldata,
+                ..next.clone()
+            };
+            (request.max_fee_per_gas, request.max_priority_fee_per_gas) =
+                result(&reopened, &request, &terms).unwrap();
+            let signed = sign_tx(&payer, &request).unwrap();
+            reopened
+                .journal
+                .retain_payer_send(&record, &signed.raw)
+                .unwrap();
+            world.chain.mine_holder_recovery(
+                signed.raw,
+                vec![Log {
+                    address: deployment.recovery.to_vec(),
+                    topics: run
+                        .event
+                        .topics
+                        .iter()
+                        .map(|topic| topic.to_vec())
+                        .collect(),
+                    data: run.event.data.clone(),
+                }],
+            );
+            receipts.push(
+                recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &run.event)
+                    .unwrap(),
+            );
+            let checkpoints: Vec<_> = receipts
+                .iter()
+                .map(|receipt| Erc20RecoveryCheckpoint { receipt, gaps: &[] })
+                .collect();
+            reopened
+                .index_erc20_recovery_progress(&plan.return_id, &checkpoints)
+                .unwrap();
+            from += count;
+            next_nonce += 1;
+        }
+        let restarted = open(&world, store, approved(), &deployment, 9, &clock_offset);
+        let settle = session
+            .gaps(
+                GapEntry::Redeem,
+                trust,
+                &GapPredecessor {
+                    seq: receipts.len() as u64,
+                    receipt: receipts.last().unwrap(),
+                    cursor: None,
+                },
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut request = TxRequest {
+            nonce: next_nonce,
+            to: world.cfg.vault,
+            data: settle.calldata,
+            ..next
+        };
+        (request.max_fee_per_gas, request.max_priority_fee_per_gas) =
+            result(&restarted, &request, &terms).unwrap();
+        let signed = sign_tx(&payer, &request).unwrap();
+        restarted
+            .journal
+            .retain_payer_send(&record, &signed.raw)
+            .unwrap();
+        let paid = topic::paid();
+        let eta = session.redemption_id();
+        let mut verdict = verify_return(
+            &world.chain.gamma,
+            &evidence_of(&burned),
+            trust,
+            &production_params(),
+        )
+        .unwrap();
+        assert_eq!(verdict.asset, world.cfg.asset);
+        // The fixture uses the native vault model for payout accounting after verifying the asset.
+        verdict.asset = asset_uct();
+        world.chain.with(|state| {
+            state
+                .vault
+                .redeem(
+                    &eta,
+                    verdict.min_segment,
+                    &[],
+                    &VerifierAnswer::Ret(verdict_abi(&verdict)),
+                    RecipientBehaviour::Accepts,
+                )
+                .unwrap();
+            assert_eq!(state.vault.state().outstanding, 0u8.into());
+        });
+        world.chain.mine_holder_recovery(
+            signed.raw,
+            vec![Log {
+                address: world.cfg.vault.to_vec(),
+                topics: vec![
+                    paid.to_vec(),
+                    eta.to_vec(),
+                    address_word(&verdict.recipient).to_vec(),
+                ],
+                data: u256(&verdict.amount).to_vec(),
+            }],
+        );
+        for _ in 0..2 {
+            assert!(matches!(restarted.reconcile(&plan.return_id).unwrap(),
+                ReconcileResult::Paid { tx_hash, .. } if tx_hash == signed.hash));
+        }
+        let payouts = world.chain.with(|s| {
+            s.blocks
+                .iter()
+                .flat_map(|b| &b.receipts)
+                .flat_map(|r| &r.logs)
+                .filter(|l| {
+                    l.topics.first().is_some_and(|t| t == &paid)
+                        && l.topics.get(1).is_some_and(|t| t == &eta)
+                })
+                .count()
+        });
+        assert_eq!(payouts, 1);
+        assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn fresh_recovery_prices_the_current_certified_backlog() {
+    check_fresh_recovery_backlog(0);
+}
+
+#[test]
+fn fresh_recovery_reserves_seals_arriving_during_remaining_runs() {
+    check_fresh_recovery_backlog(1);
+}
+
+fn check_fresh_recovery_backlog(per_period: u64) {
+    let (world, deployment) = world(true);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("backlog owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("backlog payer");
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let bridge = open(
+        &world,
+        store.clone(),
+        release_with_arrivals(&world, 90, None, per_period),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &bridge, &owner);
+    let rules = release_with_arrivals(&world, 90, None, per_period);
+    let bridge = open(&world, store, rules, &deployment, 0, &clock_offset);
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let original = bridge
+        .quote_restored_holder_work(&plan.return_id, &[])
+        .unwrap();
+    let (head, now) = world.chain.with(|state| {
+        let vault = state.vault.state();
+        state
+            .vault
+            .set_state(
+                vault.deposits,
+                if per_period == 0 { 67 } else { 68 },
+                0,
+                vault.outstanding,
+                vault.head,
+                vault.previous_head,
+                &[],
+                &[],
+            )
+            .unwrap();
+        for _ in 0..16 {
+            world.chain.mine(state, vec![]);
+        }
+        let head = state.blocks.last().unwrap().header.number_u64();
+        (
+            head,
+            state.blocks[state.blocks.len() - 2].header.timestamp * 1000,
+        )
+    });
+    let current = bridge
+        .quote_restored_holder_work(&plan.return_id, &[])
+        .unwrap();
+    assert!(current.calls > original.calls);
+    assert!(current.total_fee > original.total_fee);
+    let maximum = 1u64 << 62;
+    let cap = BigUint::from(maximum) + 100_000u64;
+    let current_fee = &current.total_fee / 2_310_001u64 * &cap;
+    world
+        .chain
+        .set_balance(&payer.address(), &current_fee * 2u8);
+    let mut terms = B1PayerRenewal {
+        return_id: plan.return_id,
+        expires_ms: now + 30_000,
+        through_block: head + 80,
+        first_tip: 100_000u64.into(),
+        base_fee_ceiling_wei: Some(maximum),
+        fresh_terms: true,
+        max_fee_per_gas: cap.clone(),
+        max_priority_fee_per_gas: 100_000u64.into(),
+        // With an arrival of one, the 68 uncovered seals already use all
+        // 34 Advances (batch three less one arrival per Advance). One more
+        // seal during the remaining Run requires a 35th Advance.
+        max_nonce: current.calls - u64::from(per_period == 0),
+        fee_budget: &current_fee * 2u8,
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 0,
+    };
+    let request = TxRequest {
+        chain_id: world.cfg.chain_id,
+        nonce: 1,
+        gas: 100_000,
+        to: deployment.recovery,
+        value: 0u8.into(),
+        data: sel("run(bytes)").to_vec(),
+        max_fee_per_gas: 0u8.into(),
+        max_priority_fee_per_gas: 0u8.into(),
+    };
+    let bid = |terms: &B1PayerRenewal| {
+        bridge.holder_recovery_bid(&plan.return_id, &request, &[], false, Some(terms), None)
+    };
+    assert!(bid(&terms)
+        .unwrap_err()
+        .to_string()
+        .contains("fallback nonce slots"));
+    terms.max_nonce += 1;
+    let advance_fee = (&current.total_fee - &original.total_fee)
+        / (current.calls - original.calls)
+        / 2_310_001u64
+        * &cap;
+    let required_fee = current_fee + advance_fee * per_period;
+    terms.fee_budget = &required_fee - 1u8;
+    assert!(bid(&terms)
+        .unwrap_err()
+        .to_string()
+        .contains("funded holder budget"));
+    terms.fee_budget = required_fee;
+    assert_eq!(bid(&terms).unwrap().0, cap);
+}

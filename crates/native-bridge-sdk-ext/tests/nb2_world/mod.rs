@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use native_bridge_sdk_ext::nb2::abi::{revert_data, selector, ErrArg};
 use native_bridge_sdk_ext::nb2::bridge::{derive_bridge_key, BridgeOptions, DeploymentPins};
-use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_tag, c_uint};
+use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_arr_v, c_bytes, c_tag, c_uint};
 use native_bridge_sdk_ext::nb2::config::{
-    asset_uct, derive_coin, derive_type, domain_of, encode_config, test_params, Build, Config,
+    asset_uct, derive_coin, derive_type, domain_of, encode_config, production_params, test_params,
+    Build, Config,
 };
 use native_bridge_sdk_ext::nb2::crypto::{he, hu};
 use native_bridge_sdk_ext::nb2::deposit::{deposited_data, topic};
@@ -27,7 +28,9 @@ use native_bridge_sdk_ext::nb2::header::{
 };
 use native_bridge_sdk_ext::nb2::journal::{JournalStore, MemoryJournalStore};
 use native_bridge_sdk_ext::nb2::mpt::build_trie;
-use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc};
+use native_bridge_sdk_ext::nb2::rlp::{
+    rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc, rlp_uint_enc,
+};
 use native_bridge_sdk_ext::nb2::rpc::{JsonRpc, RpcError};
 use native_bridge_sdk_ext::nb2::segment::segment_sealed_data;
 use native_bridge_sdk_ext::nb2::token::leaf_value;
@@ -393,6 +396,9 @@ pub struct FakeChain {
     pub pre: Mutex<Option<PreHook>>,
     /// Rewrite an answer of the chain.
     pub post: Mutex<Option<PostHook>>,
+    pub holder_proofs: AtomicBool,
+    holder_segments: Mutex<HashMap<[u8; 32], u64>>,
+    pub holder_base_fee: AtomicU64,
 }
 
 fn err(status: u16, code: i64, message: &str) -> RpcError {
@@ -429,6 +435,9 @@ impl FakeChain {
             }),
             pre: Mutex::new(None),
             post: Mutex::new(None),
+            holder_proofs: AtomicBool::new(false),
+            holder_segments: Mutex::new(HashMap::new()),
+            holder_base_fee: AtomicU64::new(7),
         };
         {
             let mut st = c.st.lock().unwrap();
@@ -475,8 +484,98 @@ impl FakeChain {
 
     /// Mine one block with the given signed transactions, and certify the previous block (its UC goes in this block's companion).
     pub fn mine(&self, st: &mut ChainState, raws: Vec<Vec<u8>>) {
-        let n = st.blocks.len() as u64;
         let receipts: Vec<Rcpt> = raws.iter().map(|r| self.execute(st, r)).collect();
+        self.mine_receipts(st, &raws, receipts);
+    }
+
+    pub fn mine_external_logs(&self, sender: [u8; 20], tx: [u8; 32], logs: Vec<Log>) -> u64 {
+        self.with(|st| {
+            let n = st.blocks.len() as u64;
+            self.mine_receipts(
+                st,
+                &[],
+                vec![Rcpt {
+                    status: 1,
+                    logs,
+                    tx,
+                    from: sender,
+                    revert: None,
+                    gas: 150_000,
+                }],
+            );
+            self.mine(st, vec![]);
+            n
+        })
+    }
+
+    /// Mine an exact signed packet for the recovery contracts simulated by the holder fixture.
+    pub fn mine_holder_recovery(&self, raw: Vec<u8>, logs: Vec<Log>) {
+        self.with(|st| {
+            let mut receipt = self.execute(st, &raw);
+            assert_eq!(
+                receipt.status, 0,
+                "the world delegates recovery calls to the fixture"
+            );
+            receipt.status = 1;
+            receipt.revert = None;
+            receipt.logs = logs;
+            self.mine_receipts(st, &[raw], vec![receipt]);
+            self.mine(st, vec![]);
+        });
+    }
+
+    fn holder_technical_record() -> Vec<u8> {
+        c_arr(&[
+            &c_uint(1),
+            &c_uint(1),
+            b"\x61a",
+            &c_bytes(&[1]),
+            &c_bytes(&[1]),
+        ])
+    }
+
+    fn holder_root_input(parent: &Block) -> Vec<u8> {
+        let uc = native_bridge_sdk_ext::nb2::trust::decode_uc(parent.uc.as_ref().unwrap()).unwrap();
+        let seal = uc.unicity_seal;
+        let origin = c_arr(&[
+            &c_uint(u64::from(seal.network_id.id())),
+            &c_uint(seal.root_chain_round_number),
+            &c_uint(seal.epoch),
+            &c_uint(seal.timestamp),
+            &c_bytes(&seal.hash),
+            &c_arr(&[]),
+            &c_bytes(uc.technical_record_hash.as_deref().unwrap()),
+            &c_bytes(&uc.shard_configuration_hash),
+        ]);
+        let mut input = vec![c_uint(0); 13];
+        input[0] = c_uint(2);
+        input[7] = c_bytes(&parent.hash);
+        input[8] = origin;
+        c_arr_v(&input)
+    }
+
+    fn holder_state(&self, segment: u64) -> ([u8; 32], Value) {
+        let slot = he(&[&[0; 32]]);
+        let packed = (BigUint::from(segment) << 152usize) + 1u8;
+        let (storage_root, storage) =
+            build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
+        let account = he(&[&self.cfg.vault]);
+        let account_rlp = rlp_list(&[
+            rlp_bytes(&[]),
+            rlp_bytes(&[]),
+            rlp_bytes(&storage_root),
+            rlp_bytes(&he(&[&self.vault_code])),
+        ]);
+        let (state_root, proof) = build_trie(&[(account.to_vec(), account_rlp)], Some(&account));
+        (
+            state_root,
+            json!({"accountProof": proof.iter().map(|p| h(p)).collect::<Vec<_>>(),
+            "storageProof": [{"key": "0x0", "proof": storage.iter().map(|p| h(p)).collect::<Vec<_>>()}]}),
+        )
+    }
+
+    fn mine_receipts(&self, st: &mut ChainState, raws: &[Vec<u8>], receipts: Vec<Rcpt>) {
+        let n = st.blocks.len() as u64;
         let mut cum = 0u64;
         let enc: Vec<(Vec<u8>, Vec<u8>)> = receipts
             .iter()
@@ -516,11 +615,11 @@ impl FakeChain {
         let mut state_pre = b"state".to_vec();
         state_pre.extend_from_slice(&u256_64(n));
         let mut txs_pre = b"txs".to_vec();
-        for r in &raws {
+        for r in raws {
             state_pre.extend_from_slice(r);
             txs_pre.extend_from_slice(r);
         }
-        let header = Header {
+        let mut header = Header {
             parent_hash: if n == 0 {
                 vec![0; 32]
             } else {
@@ -528,7 +627,12 @@ impl FakeChain {
             },
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
-            state_root: sha(&state_pre).to_vec(),
+            state_root: if self.holder_proofs.load(Ordering::SeqCst) {
+                self.holder_state(st.vault.state().segment).0
+            } else {
+                sha(&state_pre)
+            }
+            .to_vec(),
             transactions_root: sha(&txs_pre).to_vec(),
             receipts_root: root.to_vec(),
             logs_bloom: vec![0; 256],
@@ -540,24 +644,40 @@ impl FakeChain {
             extra_data: vec![],
             mix_hash: vec![0; 32],
             nonce: vec![0; 8],
-            base_fee_per_gas: BigUint::from(7u8),
+            base_fee_per_gas: self.holder_base_fee.load(Ordering::SeqCst).into(),
             withdrawals_root: empty_trie_root().to_vec(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             parent_beacon_block_root: vec![0; 32],
         };
-        let hash = he(&[&encode_header(&header)]);
         if n > 0 {
             let ts = header.timestamp;
             let parent = &st.blocks[n as usize - 1];
-            let uc = make_uc(
+            let technical = if self.holder_proofs.load(Ordering::SeqCst) {
+                Self::holder_technical_record()
+            } else {
+                b"technical record".to_vec()
+            };
+            let uc = make_uc_with_technical_record(
                 &self.root,
                 EVM_PARTITION,
                 &parent.header.state_root,
                 &parent.hash,
                 ts,
+                &technical,
             );
             st.blocks[n as usize - 1].uc = Some(uc);
+            if self.holder_proofs.load(Ordering::SeqCst) {
+                header.extra_data =
+                    sha(&Self::holder_root_input(&st.blocks[n as usize - 1])).to_vec();
+            }
+        }
+        let hash = he(&[&encode_header(&header)]);
+        if self.holder_proofs.load(Ordering::SeqCst) {
+            self.holder_segments
+                .lock()
+                .unwrap()
+                .insert(hash, st.vault.state().segment);
         }
         st.blocks.push(Block {
             header,
@@ -569,7 +689,12 @@ impl FakeChain {
 
     /// The verifier inside the vault: the plug-in's own relation (the Solidity verifier is NB2-05's).
     fn verifier_answer(&self, evidence: &[u8]) -> VerifierAnswer {
-        match verify_return(&self.gamma, evidence, &self.root.trust, &test_params()) {
+        let params = if self.holder_proofs.load(Ordering::SeqCst) {
+            production_params()
+        } else {
+            test_params()
+        };
+        match verify_return(&self.gamma, evidence, &self.root.trust, &params) {
             Ok(v) => VerifierAnswer::Ret(verdict_abi(&v)),
             Err(Error::Rule(e)) => VerifierAnswer::Revert(revert_data(e.rule, &[])),
             Err(e) => panic!("fake chain verifier: {e}"),
@@ -586,6 +711,9 @@ impl FakeChain {
         data: &[u8],
     ) -> core::result::Result<Vec<VaultEvent>, Vec<u8>> {
         if to != VAULT {
+            if self.holder_proofs.load(Ordering::SeqCst) {
+                return Err(vec![]);
+            }
             return Ok(vec![]);
         }
         let before = v.events.len();
@@ -808,10 +936,32 @@ impl FakeChain {
                 let i = st.blocks.iter().position(|x| json!(h(&x.hash)) == p[0]);
                 match i {
                     None | Some(0) => Ok(json!({"status": "unknown"})),
-                    Some(i) => Ok(
-                        json!({"status": "found", "companion": {"witnesses": [h(st.blocks[i - 1].uc.as_ref().unwrap()), h(b"technical record")]}}),
-                    ),
+                    Some(i) => {
+                        let technical = if self.holder_proofs.load(Ordering::SeqCst) {
+                            Self::holder_technical_record()
+                        } else {
+                            b"technical record".to_vec()
+                        };
+                        let parent = &st.blocks[i - 1];
+                        let mut reply = json!({"status": "found", "companion": {"witnesses": [h(parent.uc.as_ref().unwrap()), h(&technical)]}});
+                        if self.holder_proofs.load(Ordering::SeqCst) {
+                            reply["companion"]["rootInput"] =
+                                json!(h(&Self::holder_root_input(parent)));
+                        }
+                        Ok(reply)
+                    }
                 }
+            }
+            "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
+                let hash = arr(&unh(&p[2]["blockHash"]));
+                let segment = self
+                    .holder_segments
+                    .lock()
+                    .unwrap()
+                    .get(&hash)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(self.holder_state(segment).1)
             }
             "eth_getLogs" => {
                 let f = &p[0];

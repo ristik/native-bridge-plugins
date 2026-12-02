@@ -24,6 +24,18 @@ pub struct TxRequest {
     pub data: Vec<u8>,
 }
 
+#[cfg(feature = "host")]
+impl TxRequest {
+    pub(crate) fn same_call(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.gas == other.gas
+    }
+}
+
 /// A signed transaction: its exact bytes and hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedTx {

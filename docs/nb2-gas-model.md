@@ -392,18 +392,37 @@ transaction and emitter digest. The private observations remain available as
 calibration inputs for their original deployments.
 
 The fee envelope binds a certified reference block and its base fee to the
-pinned B1 execution and ordinary gas capacity. Pricing uses the B1 protocol
-maximum of `2^62` wei per gas throughout, including any VR fee changes. The block horizon must cover
-at least the 1,579 blocks spanned by the archived return, and the time window
-covers progress, catch-up and final inclusion. The bid includes a positive
-inclusion tip. The production ERC20 path starts with `baseFeeCeiling + tip`.
+pinned B1 execution and ordinary gas capacity. `d2-deployment-bound` uses the
+deployment's qualified base-fee ceiling. Its release binding covers the fee
+evidence, replacement cap and expiry. The bounds cover total ordinary gas and
+effective fee policy, including scheduled VR changes, from the pricing parent
+through final inclusion. `d2-protocol-maximum` retains the `2^62` wei per gas
+ceiling. The ERC20 block horizon must cover at least the 1,579 blocks spanned
+by the archived return. The time window covers progress, catch-up and final
+inclusion. Each fresh nonce starts with `baseFeeCeiling + inclusionTip`.
 Each replacement raises both fields by `floor(previous / 10) + 1`, including
 any still-live same-nonce signed bids. Qualification and admission use the same
 `b1RecoveryBid` helper and price the maximum replacement exposure for each payable nonce. The
 wallet checks that the remaining blocks and time cover the full plan before
 holder signing. EVM signing and rebroadcast check each packet against its
-recorded cap, tip and expiry. Production ERC20 funding uses the reference wallet
-for the deployment-specific signed fee envelope.
+recorded cap, tip and expiry. A fee breach pauses signing and rebroadcast while
+receipt reconciliation continues. Production ERC20 funding uses the reference
+wallet for the deployment-specific signed fee envelope. Rust continuation
+relayers use `holder_recovery_bid` with their journaled packets to price a
+fresh bid or check a saved bid before rebroadcast. Retain each signed recovery
+packet in the payer journal before offering it to the network. A replay passes
+the exact saved bytes with the earlier packets.
+
+An in-window renewal inherits the burn's fee rule and stays within the signed
+deadline and release caps. Once a deployment-bound authorization has expired,
+a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and an
+explicit protocol-maximum ceiling. That authorization funds the remaining
+route with its new bid and preserves the exposure already recorded per nonce.
+
+With a 2,000,000 wei/gas ceiling, a 100,000 wei/gas tip and one replacement,
+the first cap is 2,100,000 wei/gas. The maximum replacement is 2,310,001 wei/gas
+with a 110,001 wei/gas tip. A 24M-gas call reserves 0.000055440024 native units
+at that cap.
 
 The checker uses the SDK's scheduler to quote a complete fresh mint and
 prospective burn within `maxRunCalls`, including opened pages, the mint's two

@@ -46,7 +46,7 @@ import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tok
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { verifyErc20Review } from './erc20-qualification.js';
-import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, qualifyExistingRecovery, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
+import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -965,7 +965,6 @@ export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_00
 /** The CLI routes a signed cold return through the durable packet runner. */
 export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary = false, cold = false): Promise<RecoveryResult | ReconcileResult> {
   rec = (await w.bridge.journal.ret(rec.returnId)) ?? rec;
-  if (cold) rec = await qualifyExistingRecovery(w, rec, policy);
   const used = new Set(rec.sends.map(({ nonce }) => nonce)).size;
   const ordinaryExhausted = rec.recovery?.admission && used >= Number(rec.recovery.ordinary?.attemptsBeforeFallback ?? '0');
   const preferRecovery = cold || hasPeerComplete(w, rec) || ordinaryExhausted || (rec.recovery && !rec.recovery.ordinary);

@@ -143,14 +143,14 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
   await chain.mine([]);
   assert.equal(await bridge.evm.nonce(from, 'finalized'), request.nonce);
   const check = (saved: ReturnRecord) => bridge['checkOrdinaryRenewalBudget'](saved, from, request, raw.length, renewal, caps);
-  assert.equal(check(record), tags.canonical, 'a single attempt fits the budget');
+  assert.equal(await check(record), tags.canonical, 'a single attempt fits the budget');
   for (const tag of Object.values(tags) as string[]) {
     const saved = { ...record, sends: [{ ...send, renewals: [tag] }] };
     await bridge.journal.retForUpdate(record.returnId);
     await bridge.journal.putReturn(saved);
     const reopened = (await bridge.journal.ret(record.returnId))!;
-    assert.throws(() => check(reopened), /exceeds the remaining renewed B1 fee budget/);
-    if (tag === tags.legacyRust) assert.throws(() =>
+    await assert.rejects(() => check(reopened), /exceeds the remaining renewed B1 fee budget/);
+    if (tag === tags.legacyRust) await assert.rejects(() =>
       bridge['checkOrdinaryRenewalBudget'](reopened, from, request, raw.length, renewal, { ...caps, maxTransactionFee: 180_000n }),
     /exceeds the remaining renewed B1 fee budget/);
   }

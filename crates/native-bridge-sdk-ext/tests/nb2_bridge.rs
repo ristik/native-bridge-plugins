@@ -3,6 +3,8 @@
 //! (preflight.test.ts) and the custody fixes of the nbp#76 review (review.test.ts).
 #![cfg(feature = "host")]
 
+#[path = "nb2_world/holder_deployment.rs"]
+mod holder_deployment;
 mod nb2_world;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -680,7 +682,7 @@ impl WitnessWorld {
 }
 
 #[test]
-fn expired_payout_after_transport_loss_reuses_nonce_after_restart() {
+fn stale_payout_reopens_at_the_next_nonce_after_a_certified_failure() {
     let x = WitnessWorld::new();
     let id = x.burned();
     x.w.chain.set_pre(Some(Box::new(|method, _| {
@@ -701,24 +703,34 @@ fn expired_payout_after_transport_loss_reuses_nonce_after_restart() {
     let reopened = open(&x.w, "w", x.store.clone());
     assert_eq!(
         reopened.submit_redeem(&id, &x.payer).unwrap().state(),
+        "pending"
+    );
+    assert_eq!(
+        reopened.journal.ret(&hex(&id)).unwrap().unwrap().sends,
+        pending.sends
+    );
+    let failure = reopened
+        .evm
+        .receipt(&unhex(&pending.sends[0].hash).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(failure.status, "0x0");
+    x.w.chain.mine_empty();
+    assert_eq!(reopened.reconcile(&id).unwrap().state(), "pending");
+    for _ in 0..6 {
+        x.w.chain.mine_empty();
+    }
+    assert_eq!(
+        reopened.submit_redeem(&id, &x.payer).unwrap().state(),
         "paid"
     );
     let paid = reopened.journal.ret(&hex(&id)).unwrap().unwrap();
     assert!(paid.paid.is_some());
     assert_eq!(paid.burned, pending.burned);
     assert_eq!(paid.sends.len(), 2);
-    assert_eq!(paid.sends[0], pending.sends[0]);
-    assert_eq!(paid.sends[1].nonce, pending.sends[0].nonce);
-    assert_ne!(paid.sends[1].raw, pending.sends[0].raw);
-    let old = decode_signed_tx(&unhex(&paid.sends[0].raw).unwrap()).unwrap();
-    let replacement = decode_signed_tx(&unhex(&paid.sends[1].raw).unwrap()).unwrap();
     assert_eq!(
-        old.request.max_fee_per_gas,
-        replacement.request.max_fee_per_gas
-    );
-    assert_eq!(
-        old.request.max_priority_fee_per_gas,
-        replacement.request.max_priority_fee_per_gas
+        paid.sends[1].nonce,
+        (pending.sends[0].nonce.parse::<u64>().unwrap() + 1).to_string()
     );
 }
 
@@ -900,7 +912,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             window(expires, through, now - 1_000, 1);
             assert_expired(bridge.submit_redeem(&id, &signer).unwrap_err());
         }
-        for (admitted, observed) in [(now - 1_001, 1), (now - 1_000, 0)] {
+        for (admitted, observed) in [(now - 1_001, 1), (now - 1_000, 1), (now - 999, 0)] {
             window(u64::MAX, head + 8, admitted, observed);
             let error = bridge.submit_redeem(&id, &signer).unwrap_err();
             assert!(
@@ -915,6 +927,8 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             expires_ms: u64::MAX,
             through_block: head + 8,
             first_tip: big(1),
+            base_fee_ceiling_wei: None,
+            fresh_terms: false,
             max_fee_per_gas: big(15),
             max_priority_fee_per_gas: big(1),
             max_nonce: 20,
@@ -931,7 +945,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 "pending"
             );
         } else {
-            window(u64::MAX, head + 8, now - 1_000, 1);
+            window(u64::MAX, head + 8, now - 999, 1);
             assert_eq!(
                 bridge.submit_redeem(&id, &signer).unwrap().state(),
                 "pending"
@@ -952,6 +966,8 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 expires_ms,
                 through_block,
                 first_tip: big(1),
+                base_fee_ceiling_wei: None,
+                fresh_terms: false,
                 max_fee_per_gas: big(15),
                 max_priority_fee_per_gas: big(1),
                 max_nonce: 20,

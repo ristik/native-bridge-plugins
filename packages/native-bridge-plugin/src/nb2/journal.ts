@@ -176,6 +176,8 @@ export interface ReturnRecord extends Base {
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
+      baseFeeRule?: 'd2-deployment-bound';
+      startingNonce?: Dec;
       /** Absolute expiry and the full remaining block/time allowance at holder signing. */
       feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
     };
@@ -270,16 +272,23 @@ export function continuationReserve(continuation: bigint, ordinary: bigint, atte
   return (attempts > 0n && ordinary > continuation ? ordinary : continuation) + attempts * ordinary;
 }
 
-interface RecoveryProgress { completed: bigint; continuationGas?: bigint }
-interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec }
+interface RecoveryProgress { completed: bigint; continuationGas?: bigint; covered?: bigint }
+interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec; covered?: Dec }
 
 function recoveryProgressOf(value: string): RecoveryProgress {
-  const { completed, continuationGas } = JSON.parse(value) as StoredRecoveryProgress;
-  return { completed: undec(completed), continuationGas: continuationGas === undefined ? undefined : undec(continuationGas) };
+  const { completed, continuationGas, covered } = JSON.parse(value) as StoredRecoveryProgress;
+  return { completed: undec(completed), continuationGas: continuationGas === undefined ? undefined : undec(continuationGas),
+    covered: covered === undefined ? undefined : undec(covered) };
+}
+
+function isLaterRecoveryProgress(next: RecoveryProgress, previous: RecoveryProgress): boolean {
+  if (next.completed !== previous.completed) return next.completed > previous.completed;
+  if (next.covered !== previous.covered) return (next.covered ?? -1n) > (previous.covered ?? -1n);
+  return (next.continuationGas ?? -1n) > (previous.continuationGas ?? -1n);
 }
 
 /** Price other returns at their admitted ceiling. A verified checkpoint can supply the remaining gas. */
-function remainingRecoveryFee(plan: NonNullable<ReturnRecord['recovery']>, progress: RecoveryProgress | undefined,
+export function remainingRecoveryFee(plan: NonNullable<ReturnRecord['recovery']>, progress: RecoveryProgress | undefined,
   ordinaryUsed: bigint): bigint {
   const total = undec(plan.totalFee);
   const savedBid = plan.envelope?.maxFeePerGas ?? plan.ordinary?.maxFeePerGas;
@@ -336,7 +345,7 @@ function isNativeReturn(record: ReturnRecord): boolean {
 }
 
 export function unsupportedErc20Return(): never {
-  return refuse('BadInput', 'unsupported pre-release ERC20 record: start a fresh wallet');
+  return refuse('BadInput', 'this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version');
 }
 
 /** The typed journal over a store, keyed by deployment. */
@@ -550,6 +559,11 @@ export class Journal {
     const payer = this.payerSendPath(request.chainId, from, record);
     const exposure = request.gas * request.maxFeePerGas;
     if (record.recovery?.admission?.feeWindow) {
+      if (record.recovery.admission.baseFeeRule && !await this.payerHistoryComplete(payer)) {
+        const fees = await this.readPayerFeeMaxima(payer);
+        if (fees.size || await this.store.get(`nb2/payer-sends/v1/${payer}`) !== null) unsupportedErc20Return();
+        await this.completePayerHistory(payer);
+      }
       const key = `nb2/payer-bids/v1/${payer}/${request.nonce}/${toHex(hash)}`;
       const bid = JSON.stringify({ fee: dec(request.maxFeePerGas), tip: dec(request.maxPriorityFeePerGas), exposure: dec(exposure) });
       if (!await this.store.putIf(key, null, bid) && await this.store.get(key) !== bid) {
@@ -562,6 +576,12 @@ export class Journal {
 
   private b1PayoutKey(id: Hex): string {
     return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  /** Retain the first fee breach independently of the signed admission and payout state. */
+  public async recordB1FeeBreach(id: Hex, baseFee: bigint, nowMs: number): Promise<void> {
+    const key = `nb2/b1-fee-breach/v1/${toHex(this.domain)}/${id.slice(2)}`;
+    await this.store.putIf(key, null, JSON.stringify({ baseFeeWei: dec(baseFee), observedAtMs: dec(nowMs) }));
   }
 
   public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {
@@ -688,12 +708,38 @@ export class Journal {
     const path = this.payerSendPath(chainId, payer, history);
     const scope = `${chainId}/${toHex(payer)}`;
     await this.requireNonceFenceFeeIndex(scope, await this.store.get(`nb2/payer/v1/${scope}`));
-    const prefix = `nb2/payer-fees/v1/${path}/`;
-    const keys = await this.store.list(prefix);
-    if ((keys.length > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
+    const fees = await this.readPayerFeeMaxima(path);
+    if ((fees.size > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
         !await this.payerHistoryComplete(path)) unsupportedErc20Return();
+    return fees;
+  }
+
+  /** Deployment-bound exposure is scoped to the return and payer, across all authorizations. */
+  public async holderFeeMaxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array, erc20: boolean): Promise<Map<bigint, bigint>> {
+    if (erc20) return this.payerFeeMaxima(record, chainId, payer);
+    if (record.domain !== hex(this.domain)) refuse('BadInput', 'return belongs to another payer journal domain');
+    const history = await this.ret(record.returnId) ?? record;
+    requireExecutionPayer(history, payer);
+    const path = this.payerSendPath(chainId, payer, history);
+    const fees = await this.readPayerFeeMaxima(path);
+    if ((fees.size > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
+        !await this.payerHistoryComplete(path)) unsupportedErc20Return();
+    const staged = await this.stagedB1Payout(history.returnId);
+    const packets = [...history.sends.map(({ raw }) => raw), ...record.sends.map(({ raw }) => raw)];
+    if (staged) packets.push(staged.route === 'ordinary' ? staged.send.raw : staged.raw);
+    for (const raw of packets) {
+      const { from, request } = decodeSignedTx(unhex(raw));
+      if (!eqBytes(from, payer) || request.chainId !== chainId) continue;
+      const fee = request.gas * request.maxFeePerGas;
+      if (fee > (fees.get(request.nonce) ?? 0n)) fees.set(request.nonce, fee);
+    }
+    return fees;
+  }
+
+  private async readPayerFeeMaxima(path: string): Promise<Map<bigint, bigint>> {
+    const prefix = `nb2/payer-fees/v1/${path}/`;
     const fees = new Map<bigint, bigint>();
-    for (const key of keys) {
+    for (const key of await this.store.list(prefix)) {
       const value = await this.store.get(key);
       if (value === null) refuse('JournalNotPersisted', 'signed fee disappeared during payer reconciliation');
       fees.set(undec(key.slice(prefix.length)), undec(value));
@@ -727,12 +773,14 @@ export class Journal {
   }
 
   /** Exact fee caps for every qualified packet that can still compete at this nonce. */
-  public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
-    const fees = await this.payerFeeMaxima(record, chainId, payer);
+  public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint,
+    known?: readonly Hex[], erc20 = true): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
+    const fees = await this.holderFeeMaxima(record, chainId, payer, erc20);
     const prefix = `nb2/payer-bids/v1/${this.payerSendPath(chainId, payer, record)}/${nonce}/`;
     let highest = 0n;
     const bids = [];
     for (const key of await this.store.list(prefix)) {
+      if (known && !known.includes('0x' + key.slice(prefix.length))) fail('CapacityPreflight', 'qualified replacement lacks the signed bid history');
       const stored = await this.store.get(key);
       if (!stored) refuse('JournalNotPersisted', 'signed bid disappeared during payer reconciliation');
       const { fee, tip, exposure } = JSON.parse(stored) as { fee: Dec; tip: Dec; exposure: Dec };
@@ -746,19 +794,16 @@ export class Journal {
 
   /** Publish a replayed checkpoint. Readers independently check execution finality before giving credit. */
   public async indexRecoveryProgress(chainId: bigint, record: ReturnRecord, completed: bigint,
-    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint): Promise<void> {
+    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint, covered?: bigint): Promise<void> {
     const plan = record.recovery;
     if (!plan || completed < 1n) return;
     const path = this.recoveryProgressPath(chainId, record);
     const key = `${path}${dec(block.blockNumber)}/${toHex(block.blockHash)}`;
-    const value = JSON.stringify({ completed: dec(completed), continuationGas: continuationGas === undefined ? undefined : dec(continuationGas) });
+    const value = JSON.stringify({ completed: dec(completed), continuationGas: continuationGas === undefined ? undefined : dec(continuationGas),
+      covered: covered === undefined ? undefined : dec(covered) });
     for (;;) {
       const previous = await this.store.get(key);
-      if (previous !== null) {
-        const saved = recoveryProgressOf(previous);
-        if (saved.completed > completed || (saved.completed === completed && saved.continuationGas !== undefined &&
-          (continuationGas === undefined || saved.continuationGas >= continuationGas))) return;
-      }
+      if (previous !== null && !isLaterRecoveryProgress({ completed, continuationGas, covered }, recoveryProgressOf(previous))) return;
       if (await this.store.putIf(key, previous, value)) return;
     }
   }
@@ -777,8 +822,7 @@ export class Journal {
       const value = await this.store.get(key);
       if (value === null) refuse('JournalNotPersisted', 'recovery checkpoint disappeared during payer reconciliation');
       const candidate = recoveryProgressOf(value);
-      if (progress && (candidate.completed < progress.completed || (candidate.completed === progress.completed &&
-        (candidate.continuationGas ?? 0n) <= (progress.continuationGas ?? 0n)))) continue;
+      if (progress && !isLaterRecoveryProgress(candidate, progress)) continue;
       const [number, hash] = key.slice(path.length).split('/');
       if (await finalizedBlock(undec(number), unhex('0x' + hash))) progress = candidate;
     }

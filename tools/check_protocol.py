@@ -339,27 +339,31 @@ B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
 
 def fee_policy(funding):
     fee = funding['feeHorizon']
-    return {'assetClass': 'erc20-exact', 'baseFeeRule': 'd2-protocol-maximum', 'baseFeeCeilingWei': str(MAX_B1_BASE_FEE),
+    return {'assetClass': 'erc20-exact', 'baseFeeRule': fee.get('baseFeeRule', 'd2-protocol-maximum'),
+            'baseFeeCeilingWei': fee.get('baseFeeCeilingWei', str(MAX_B1_BASE_FEE)),
             'inclusionTipWei': funding['priorityFeePerGas'], 'maxReplacementsPerNonce': funding['maxReplacementsPerNonce'],
             'replacementFeeCapWei': funding['maximumFeePerGas'] if funding['maxReplacementsPerNonce'] else '0',
             'ordinaryAttempts': funding['ordinaryAttempts'], 'maxTimeMs': funding['feeWindowMs'],
             'erc20Reference': {'block': fee['referenceBlock'], 'blockHash': fee['referenceBlockHash'],
                                'baseFeeWei': fee['referenceBaseFeePerGas'], 'throughBlock': fee['throughBlock'],
                                'ordinaryGasCapacity': fee['ordinaryGasCapacity'], 'liveFeeWei': fee['maximumLiveFeePerGas'],
-                               'liveTipWei': fee['maximumLiveTipPerGas']}}
+                               'liveTipWei': fee['maximumLiveTipPerGas'], **({'d2': fee['d2']} if 'd2' in fee else {})}}
 
 
 def check_fee_horizon(funding, caps):
     fee = funding['feeHorizon']
-    fields(fee, {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
+    deployment_bound = fee.get('baseFeeRule') == 'd2-deployment-bound'
+    names = {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
                  'ordinaryGasCapacity', 'blocks', 'throughBlock', 'minimumTipPerGas',
-                 'maximumLiveFeePerGas', 'maximumLiveTipPerGas', 'maximumLiveGasLimit'}, 'fee horizon')
+                 'maximumLiveFeePerGas', 'maximumLiveTipPerGas', 'maximumLiveGasLimit'}
+    fields(fee, names | ({'baseFeeRule', 'baseFeeCeilingWei', 'd2'} if deployment_bound else set()), 'fee horizon')
     assert fee['executionCommit'] == B1_FEE_EXECUTION, 'unsupported ERC20 B1 fee execution pin'
     number = uint(fee['referenceBlock'], 0, 2**64 - 1, 'fee reference block')
     hex_field(fee['referenceBlockHash'], 64, 'fee reference block hash', '0x')
     blocks = uint(fee['blocks'], ERC20_MIN_FEE_BLOCKS, 2**64 - 1 - number, 'fee horizon blocks')
     assert type(fee['throughBlock']) is int and fee['throughBlock'] == number + blocks, 'invalid ERC20 fee horizon end block'
-    decimal(fee['referenceBaseFeePerGas'], 1, MAX_B1_BASE_FEE, 'reference base fee')
+    ceiling = decimal(fee['baseFeeCeilingWei'], 1, MAX_B1_BASE_FEE, 'deployment base fee ceiling') if deployment_bound else MAX_B1_BASE_FEE
+    decimal(fee['referenceBaseFeePerGas'], 1, ceiling, 'reference base fee')
     capacity = uint(fee['ordinaryGasCapacity'], caps['submittedGas'], 2**64 - 1, 'B1 ordinary gas capacity')
     assert capacity % 2 == 0, 'B1 ordinary gas capacity must be divisible by the elasticity'
     tip = decimal(fee['minimumTipPerGas'], 1, 2**256 - 1, 'minimum inclusion tip')

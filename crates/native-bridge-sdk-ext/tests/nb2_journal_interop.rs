@@ -18,8 +18,10 @@ use native_bridge_sdk_ext::nb2::deposit::{
     decode_receipt_backing, encode_receipt_backing, first_owner_of, limits::RECEIPT_LEAF_NODE_BYTES,
 };
 use native_bridge_sdk_ext::nb2::errors::{Rule, WalletReason};
-use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, TxRequest};
-use native_bridge_sdk_ext::nb2::journal::{unhex, unhex_n, MemoryJournalStore};
+use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
+use native_bridge_sdk_ext::nb2::journal::{
+    unhex, unhex_n, Journal, JournalStore, MemoryJournalStore, ReturnRecord,
+};
 use native_bridge_sdk_ext::nb2::tokenops::{local_owner, OwnerSigner};
 use native_bridge_sdk_ext::nb2::util::hex0x;
 use nb2_world::*;
@@ -32,6 +34,37 @@ const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/nb2-journal/
 
 fn big(v: u64) -> BigUint {
     BigUint::from(v)
+}
+
+#[test]
+fn rust_reopens_the_typescript_native_signed_send() {
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DIR}b1-ts-native-send.json")).unwrap())
+            .unwrap();
+    let record: ReturnRecord = serde_json::from_value(fixture["record"].clone()).unwrap();
+    assert_eq!(
+        record.extra["recovery"]["admission"]["baseFeeRule"],
+        "d2-deployment-bound"
+    );
+    let raw = unhex(fixture["raw"].as_str().unwrap()).unwrap();
+    let tx = decode_signed_tx(&raw).unwrap();
+    let scope = format!(
+        "{}/{}/{}/{}",
+        tx.request.chain_id,
+        &hex0x(&tx.from)[2..],
+        &record.base.domain[2..],
+        &record.return_id[2..]
+    );
+    let fee_key = format!("nb2/payer-fees/v1/{scope}/{}", tx.request.nonce);
+    let fee = (big(tx.request.gas) * &tx.request.max_fee_per_gas).to_string();
+    let store = World::store();
+    for (key, value) in fixture["rows"].as_object().unwrap() {
+        assert!(store.put_if(key, None, value.as_str().unwrap()).unwrap());
+    }
+    assert_eq!(store.get(&fee_key).unwrap().as_deref(), Some(fee.as_str()));
+    let journal = Journal::new(store.clone(), unhex_n(&record.base.domain).unwrap());
+    journal.retain_payer_send(&record, &raw).unwrap();
+    assert_eq!(store.get(&fee_key).unwrap().as_deref(), Some(fee.as_str()));
 }
 
 #[test]

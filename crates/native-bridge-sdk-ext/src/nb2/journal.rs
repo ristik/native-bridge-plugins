@@ -31,6 +31,7 @@ use super::util::{from_hex, to_hex};
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
 pub const JOURNAL_VERSION: u64 = 1;
 const ERC20_RETURN_VALIDATION_RETRIES: usize = 3;
+pub(crate) type PayerBids = BTreeMap<[u8; 32], (BigUint, BigUint)>;
 
 /// Open the private B1 journal commitment in either SDK's signed burn.
 pub fn b1_burn_mask(record: &ReturnRecord) -> Result<[u8; 32]> {
@@ -389,6 +390,12 @@ pub struct ReturnRecord {
 }
 
 impl ReturnRecord {
+    pub(crate) fn has_deployment_fee_bound(&self) -> bool {
+        self.extra
+            .get("recovery")
+            .is_some_and(|plan| plan["admission"]["baseFeeRule"] == "d2-deployment-bound")
+    }
+
     fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
         let first = self
             .sends
@@ -511,11 +518,14 @@ pub(crate) fn remaining_recovery_calls(
 struct StoredRecoveryProgress {
     completed: Dec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered: Option<Dec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation_gas: Option<Dec>,
 }
 
 pub(crate) struct RecoveryProgress {
     pub completed: u64,
+    pub covered: Option<u64>,
     pub continuation_gas: Option<BigUint>,
 }
 
@@ -525,18 +535,22 @@ impl RecoveryProgress {
             serde_json::from_str(value).map_err(|e| Error::Other(e.to_string()))?;
         Ok(Self {
             completed: undec64(&saved.completed)?,
+            covered: saved.covered.as_deref().map(undec64).transpose()?,
             continuation_gas: saved.continuation_gas.as_deref().map(undec).transpose()?,
         })
     }
 
     fn preferred_to(&self, previous: &Self) -> bool {
-        self.completed > previous.completed
-            || (self.completed == previous.completed
-                && self.continuation_gas > previous.continuation_gas)
+        (self.completed, self.covered, &self.continuation_gas)
+            > (
+                previous.completed,
+                previous.covered,
+                &previous.continuation_gas,
+            )
     }
 }
 
-fn remaining_recovery_fee(
+pub(crate) fn remaining_recovery_fee(
     plan: &Value,
     progress: Option<&RecoveryProgress>,
     ordinary_used: u64,
@@ -633,7 +647,7 @@ fn is_native_return(record: &ReturnRecord) -> Result<bool> {
 pub(crate) fn unsupported_erc20_return<T>() -> Result<T> {
     refuse(
         WalletReason::BadInput,
-        "unsupported pre-release ERC20 record: start a fresh wallet",
+        "this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version",
     )
 }
 
@@ -899,12 +913,47 @@ impl Journal {
         let tx = decode_signed_tx(raw).map_err(Error::Other)?;
         record.require_execution_payer(&tx.from)?;
         let payer = payer_send_path(tx.request.chain_id, &tx.from, record);
-        let fee = BigUint::from(tx.request.gas) * tx.request.max_fee_per_gas;
+        let fee = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
+        if record.has_deployment_fee_bound() {
+            if !self.payer_history_complete(&payer)? {
+                self.read_payer_fee_maxima(&payer)?;
+                self.complete_payer_history(&payer)?;
+            }
+            let key = format!(
+                "nb2/payer-bids/v1/{payer}/{}/{}",
+                tx.request.nonce,
+                to_hex(&tx.hash)
+            );
+            let bid = format!(
+                r#"{{"fee":"{}","tip":"{}","exposure":"{}"}}"#,
+                tx.request.max_fee_per_gas, tx.request.max_priority_fee_per_gas, fee,
+            );
+            if !self.store.put_if(&key, None, &bid)?
+                && self.store.get(&key)?.as_deref() != Some(&bid)
+            {
+                return refuse(
+                    WalletReason::JournalNotPersisted,
+                    "signed payer bid changed during retention",
+                );
+            }
+        }
         self.retain_payer_maximum(
             &format!("nb2/payer-fees/v1/{payer}/{}", tx.request.nonce),
             &fee,
         )?;
         self.retain_payer_nonce(&format!("nb2/payer-sends/v1/{payer}"), tx.request.nonce)
+    }
+
+    pub(crate) fn record_b1_fee_breach(
+        &self,
+        id: &str,
+        base_fee: &BigUint,
+        now_ms: u64,
+    ) -> Result<()> {
+        let key = format!("nb2/b1-fee-breach/v1/{}/{}", to_hex(&self.domain), &id[2..]);
+        let value = format!(r#"{{"baseFeeWei":"{base_fee}","observedAtMs":"{now_ms}"}}"#);
+        self.store.put_if(&key, None, &value)?;
+        Ok(())
     }
 
     fn retain_payer_nonce(&self, key: &str, nonce: u64) -> Result<()> {
@@ -1151,6 +1200,40 @@ impl Journal {
             &scope,
             self.store.get(&format!("nb2/payer/v1/{scope}"))?.as_deref(),
         )?;
+        self.read_payer_fee_maxima(&path)
+    }
+
+    pub(crate) fn holder_fee_maxima(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        erc20: bool,
+    ) -> Result<BTreeMap<u64, BigUint>> {
+        record.require_execution_payer(payer)?;
+        let mut fees = if erc20 {
+            self.payer_fee_maxima(record, chain_id, payer)?
+        } else {
+            self.read_payer_fee_maxima(&payer_send_path(chain_id, payer, record))?
+        };
+        for send in &record.sends {
+            let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
+            if tx.from != payer || tx.request.chain_id != chain_id {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "ordinary bid history differs from the payer and chain",
+                );
+            }
+            let fee = BigUint::from(tx.request.gas) * tx.request.max_fee_per_gas;
+            let old = fees.entry(tx.request.nonce).or_default();
+            if fee > *old {
+                *old = fee;
+            }
+        }
+        Ok(fees)
+    }
+
+    fn read_payer_fee_maxima(&self, path: &str) -> Result<BTreeMap<u64, BigUint>> {
         let prefix = format!("nb2/payer-fees/v1/{path}/");
         let keys = self.store.list(&prefix)?;
         if (!keys.is_empty()
@@ -1158,7 +1241,7 @@ impl Journal {
                 .store
                 .get(&format!("nb2/payer-sends/v1/{path}"))?
                 .is_some())
-            && !self.payer_history_complete(&path)?
+            && !self.payer_history_complete(path)?
         {
             return unsupported_erc20_return();
         }
@@ -1173,6 +1256,48 @@ impl Journal {
             fees.insert(undec64(&key[prefix.len()..])?, undec(&value)?);
         }
         Ok(fees)
+    }
+
+    pub(crate) fn qualified_payer_bids(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        nonce: u64,
+        erc20: bool,
+    ) -> Result<PayerBids> {
+        let path = payer_send_path(chain_id, payer, record);
+        let fees = if erc20 {
+            self.payer_fee_maxima(record, chain_id, payer)?
+        } else {
+            self.read_payer_fee_maxima(&path)?
+        };
+        let prefix = format!("nb2/payer-bids/v1/{path}/{nonce}/");
+        let mut highest = BigUint::default();
+        let mut bids = BTreeMap::new();
+        for key in self.store.list(&prefix)? {
+            let Some(stored) = self.store.get(&key)? else {
+                return refuse(
+                    WalletReason::JournalNotPersisted,
+                    "signed bid disappeared during payer reconciliation",
+                );
+            };
+            let value: Value =
+                serde_json::from_str(&stored).map_err(|error| Error::Other(error.to_string()))?;
+            let amount = |field| undec(value[field].as_str().unwrap_or(""));
+            highest = highest.max(amount("exposure")?);
+            bids.insert(
+                unhex_n(&format!("0x{}", &key[prefix.len()..]))?,
+                (amount("fee")?, amount("tip")?),
+            );
+        }
+        if fees.get(&nonce).is_some_and(|fee| &highest < fee) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "qualified replacement lacks the signed bid history",
+            );
+        }
+        Ok(bids)
     }
 
     /// Check an existing scope or initialize an empty one before asking the payer to sign.
@@ -1234,6 +1359,7 @@ impl Journal {
         completed: u64,
         receipt: &super::recovery::RecoveryReceipt,
         continuation_gas: Option<BigUint>,
+        covered: Option<u64>,
     ) -> Result<()> {
         let path = self.recovery_progress_path(chain_id, record)?;
         let key = format!(
@@ -1244,9 +1370,11 @@ impl Journal {
         let progress = RecoveryProgress {
             completed,
             continuation_gas,
+            covered,
         };
         let value = serde_json::to_string(&StoredRecoveryProgress {
             completed: dec(completed),
+            covered: covered.map(dec),
             continuation_gas: progress.continuation_gas.as_ref().map(dec),
         })
         .expect("recovery progress encodes");

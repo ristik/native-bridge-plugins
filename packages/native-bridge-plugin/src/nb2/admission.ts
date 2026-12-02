@@ -47,6 +47,7 @@ export interface AdmissionBinding {
   profileSha256: string;
   specification: Readonly<Record<string, string>>;
   calibrationSha256: string;
+  admissionBoundsSha256?: string;
   blockPolicySha256: string;
   receiptRule: string;
   emitterDigest: string;
@@ -79,7 +80,7 @@ export interface FeeEnvelope {
   bounds: null | {
     /** Digest of pinned successful execution/forwarding bounds and token behavior evidence. */
     evidenceSha256: string;
-    baseFeeRule: 'd2-protocol-maximum';
+    baseFeeRule: 'd2-protocol-maximum' | 'd2-deployment-bound';
     baseFeeCeilingWei: string;
     inclusionTipWei: string;
     replacementFeeCapWei: string;
@@ -104,6 +105,8 @@ export interface Erc20FeeReference {
   ordinaryGasCapacity: number;
   liveFeeWei: string;
   liveTipWei: string;
+  /** Child block ranges, starting after block. Gas caps apply to each child's parent. */
+  d2?: { throughBlock: number; maxOrdinaryGas: number; floorWei: string; denominator: number }[];
 }
 
 /** Price the first packet and the highest authorized replacement using the same rule as the signer. */
@@ -124,27 +127,77 @@ export function quoteB1BidCeiling(ceiling: bigint, tip: bigint, replacements: nu
   return { first, maximum };
 }
 
-export function qualifiedErc20Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
+export function b1BaseFeeCeiling(fee: NonNullable<FeeEnvelope['bounds']>): bigint {
+  const ceiling = boundedWei(fee.baseFeeCeilingWei, 1n);
+  if (ceiling <= MAX_BASE_FEE && (fee.baseFeeRule === 'd2-deployment-bound' ||
+      (fee.baseFeeRule === 'd2-protocol-maximum' && ceiling === MAX_BASE_FEE))) return ceiling;
+  return fail('CapacityPreflight', 'invalid D2 base fee ceiling');
+}
+
+/** Validate the release's pricing parent and the fee-policy bounds through last inclusion. */
+export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observed?: { number: bigint; baseFeePerGas: bigint }) {
   const ref = fee.erc20Reference;
-  if (!ref || fee.assetClass !== 'erc20-exact' || fee.baseFeeRule !== 'd2-protocol-maximum' ||
-    fee.baseFeeCeilingWei !== String(MAX_BASE_FEE) || !boundedInt(ref.block, 0) ||
-    !boundedInt(ref.throughBlock, ref.block + 1579) || !/^0x[0-9a-f]{64}$/.test(ref.blockHash) ||
-    !boundedInt(ref.ordinaryGasCapacity, 24_000_000) || ref.ordinaryGasCapacity % 2 !== 0) {
-    fail('CapacityPreflight', 'invalid qualified ERC20 fee reference or block horizon');
+  const deploymentBound = fee.baseFeeRule === 'd2-deployment-bound';
+  const ceiling = b1BaseFeeCeiling(fee);
+  if (!ref || !boundedInt(ref.block, 0) ||
+    !boundedInt(ref.throughBlock, ref.block + (fee.assetClass === 'erc20-exact' ? 1579 : 1)) ||
+    !/^0x[0-9a-f]{64}$/.test(ref.blockHash) || (deploymentBound && !digest(ref.blockHash)) ||
+    !boundedInt(ref.ordinaryGasCapacity, fee.assetClass === 'erc20-exact' ? 24_000_000 : 2) || ref.ordinaryGasCapacity % 2 !== 0) {
+    fail('CapacityPreflight', 'invalid qualified B1 fee reference or block horizon');
   }
   const base = boundedWei(ref.baseFeeWei, 1n);
   const tip = boundedWei(fee.inclusionTipWei, 1n);
   const liveFee = boundedWei(ref.liveFeeWei);
   const liveTip = boundedWei(ref.liveTipWei);
-  if ((liveFee === 0n) !== (liveTip === 0n) || liveTip > liveFee || base > MAX_BASE_FEE) {
+  if ((liveFee === 0n) !== (liveTip === 0n) || liveTip > liveFee || base > ceiling) {
     fail('CapacityPreflight', 'ERC20 fee ceiling cannot cover the full block horizon and replacements');
   }
-  const bids = quoteB1BidCeiling(MAX_BASE_FEE, tip, fee.maxReplacementsPerNonce,
+  if (deploymentBound) {
+    if (!Array.isArray(ref.d2) || ref.d2.length === 0 || ref.throughBlock - ref.block > 100_000) {
+      fail('CapacityPreflight', 'missing D2 gas and fee policy for the full horizon');
+    }
+    let at = ref.block;
+    let bound = base;
+    if (observed && (observed.number < BigInt(at) || observed.number > BigInt(ref.throughBlock) ||
+        (observed.number === BigInt(at) && observed.baseFeePerGas > bound))) {
+      fail('CapacityPreflight', 'certified parent is outside the D2 projection');
+    }
+    const target = BigInt(ref.ordinaryGasCapacity / 2);
+    for (const range of ref.d2) {
+      if (!range || !boundedInt(range.throughBlock, at + 1, ref.throughBlock) ||
+        !boundedInt(range.maxOrdinaryGas, 0, ref.ordinaryGasCapacity) || !boundedInt(range.denominator, 1)) {
+        fail('CapacityPreflight', 'invalid D2 fee policy range');
+      }
+      const floor = boundedWei(range.floorWei, 1n);
+      if (floor > MAX_BASE_FEE) fail('CapacityPreflight', 'D2 floor exceeds the protocol maximum');
+      const excess = BigInt(range.maxOrdinaryGas) - target;
+      const denominator = target * BigInt(range.denominator);
+      for (; at < range.throughBlock; at++) {
+        if (excess > 0n) {
+          const delta = bound * excess / denominator;
+          bound += delta || 1n;
+        }
+        if (bound < floor) bound = floor;
+        if (bound > MAX_BASE_FEE) bound = MAX_BASE_FEE;
+        if (bound > ceiling) fail('CapacityPreflight', 'D2 fee policy exceeds the qualified ceiling');
+        if (observed?.number === BigInt(at + 1) && observed.baseFeePerGas > bound) {
+          fail('CapacityPreflight', 'certified parent exceeds the D2 projection');
+        }
+      }
+    }
+    if (at !== ref.throughBlock) fail('CapacityPreflight', 'D2 fee policy ends before the payout horizon');
+  }
+  const bids = quoteB1BidCeiling(ceiling, tip, fee.maxReplacementsPerNonce,
     liveFee === 0n ? undefined : { maxFeePerGas: liveFee, maxPriorityFeePerGas: liveTip });
   if (boundedWei(fee.replacementFeeCapWei) !== (fee.maxReplacementsPerNonce === 0 ? 0n : bids.maximum.maxFeePerGas)) {
     fail('CapacityPreflight', 'ERC20 replacement fee cap differs from the qualified bid');
   }
-  return { ref, tip, ...bids };
+  return { ref, ceiling, tip, ...bids };
+}
+
+export function qualifiedErc20Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
+  if (fee.assetClass !== 'erc20-exact') fail('CapacityPreflight', 'invalid qualified ERC20 fee policy');
+  return qualifiedB1Fees(fee);
 }
 
 export interface PeakWindowEnvelope {
@@ -180,6 +233,10 @@ export interface B1PayerRenewal {
   expiresMs: bigint;
   throughBlock: bigint;
   firstTip: bigint;
+  /** Omit to inherit the authenticated burn's ceiling. */
+  baseFeeCeilingWei?: bigint;
+  /** Explicit protocol-maximum rescue after the deployment-bound authorization expires. */
+  freshTerms?: true;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
   maxReplacementsPerNonce: number;
@@ -187,11 +244,30 @@ export interface B1PayerRenewal {
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
 
+/** Use the burn's fee rule for ordinary and recovery packets, including renewed authorizations. */
+export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
+  const admission = plan.admission!;
+  const original = { maxFeePerGas: BigInt(admission.firstFee), maxPriorityFeePerGas: BigInt(admission.firstTip) };
+  const originalCaps = { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) };
+  const deployment = admission.baseFeeRule === 'd2-deployment-bound' && renewal?.freshTerms !== true;
+  const ceiling = renewal?.baseFeeCeilingWei ?? (deployment || !renewal ? original.maxFeePerGas - original.maxPriorityFeePerGas : MAX_BASE_FEE);
+  const tip = renewal?.firstTip ?? original.maxPriorityFeePerGas;
+  const caps = renewedCaps && !deployment ? renewedCaps : {
+    maxFeePerGas: renewedCaps && renewedCaps.maxFeePerGas < originalCaps.maxFeePerGas ? renewedCaps.maxFeePerGas : originalCaps.maxFeePerGas,
+    maxPriorityFeePerGas: renewedCaps && renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas
+      ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
+  };
+  return { ceiling, first: { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip },
+    caps, replacementLimit: renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce };
+}
+
 /** The shared TS and Rust authorization encoding in the private payout journal. */
 function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
   return {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
     firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
+    baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
+    freshTerms: renewal.freshTerms,
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -206,7 +282,7 @@ export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): 
 export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined) {
+  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined && renewal.freshTerms === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
       fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];
@@ -236,7 +312,8 @@ export function b1RecoveryBid(first: B1Bid, caps: B1Bid, replacementLimit: numbe
     if (fee > maxFeePerGas) maxFeePerGas = fee;
     if (tip > maxPriorityFeePerGas) maxPriorityFeePerGas = tip;
   }
-  if (maxFeePerGas > caps.maxFeePerGas || maxPriorityFeePerGas > caps.maxPriorityFeePerGas ||
+  if (live.baseFee > first.maxFeePerGas - first.maxPriorityFeePerGas ||
+    maxFeePerGas > caps.maxFeePerGas || maxPriorityFeePerGas > caps.maxPriorityFeePerGas ||
     maxPriorityFeePerGas < live.priority || maxFeePerGas < live.baseFee + maxPriorityFeePerGas) {
     fail('CapacityPreflight', 'B1 bid is outside the authorized limits or cannot cover inclusion');
   }
@@ -253,6 +330,12 @@ export interface AdmissionPrice {
   holderWindowMs: number;
   timeDeadlineMs: number;
   sealDeadline: bigint;
+}
+
+export interface B1PayoutSchedule {
+  calls: bigint;
+  durationMs: bigint;
+  fee: bigint;
 }
 
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
@@ -278,7 +361,7 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   const f = fee.bounds;
   const p = peak.bounds;
-  if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) || f.baseFeeRule !== 'd2-protocol-maximum' || f.baseFeeCeilingWei !== String(MAX_BASE_FEE) ||
+  if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) ||
     !boundedInt(f.maxReplacementsPerNonce, 0, 64) ||
     !boundedInt(f.maxCalls, 1) || !boundedInt(f.maxBlocks, 1, 100_000) || !boundedInt(f.maxTimeMs, 1) ||
     !boundedInt(f.ordinaryAttempts, 0) || !boundedInt(p.holderWindowMs, 1) || !boundedInt(p.observationAgeMs, 1) || !boundedInt(p.serviceHorizonMs, 1) ||
@@ -286,6 +369,13 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
     ![p.burnMs, p.runMs, p.advanceMs, p.finalMs].every((x) => boundedInt(x, 1)) ||
     !boundedInt(p.maxRunCalls, 1) || !boundedInt(p.advanceBatch, 1, 1024)) {
     fail('CapacityPreflight', 'invalid B1 fee or service bounds');
+  }
+  b1BaseFeeCeiling(f);
+  const boundsDigest = fee.binding.admissionBoundsSha256;
+  if ((f.baseFeeRule === 'd2-deployment-bound' || boundsDigest !== undefined || peak.binding.admissionBoundsSha256 !== undefined) &&
+    (f.baseFeeRule !== 'd2-deployment-bound' || boundsDigest !== b1CalibrationDigest({ fee: f, peak: p }) ||
+      peak.binding.admissionBoundsSha256 !== boundsDigest)) {
+    fail('CapacityPreflight', 'D2 deployment fee bounds differ from the release binding');
   }
   return { fee: f, peak: p };
 }

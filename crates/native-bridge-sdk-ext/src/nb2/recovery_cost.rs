@@ -565,6 +565,7 @@ pub struct RecoveryAdmission {
 }
 
 /// Qualified upper time bounds, in milliseconds, through inclusion and usable proof.
+#[derive(Clone)]
 pub struct Erc20SigningBounds {
     pub fee_window_ms: u64,
     /// Includes burn and Run certification, covered restores and any delay before fallback.
@@ -846,6 +847,13 @@ pub fn preflight_recovery_with_signing_bounds(
     let mut total_fee = &settle.fee + &advance.fee * advance_calls;
     for quote in &run {
         total_fee += &quote.fee;
+    }
+    if erc20 && b1 {
+        if let Some((_, ordinary_fee)) =
+            ordinary.and_then(|bound| quote_erc20_call(bound.calldata_bytes, bound.gas, ctx.limits))
+        {
+            total_fee = total_fee.max(ordinary_fee);
+        }
     }
     let (total_fee, prior_attempts) = if erc20 || b1 {
         let Some(bounds) = bounds else {

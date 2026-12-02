@@ -1,4 +1,4 @@
-import { b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, checkB1RenewedPayout, MAX_BASE_FEE, type B1PayerRenewal } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, checkB1RenewedPayout, type B1PayerRenewal, type B1PayoutSchedule } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 /** Durable, key-independent NB2-C return continuation for the reference wallet. */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
@@ -8,13 +8,14 @@ import {
   AmbiguousBroadcast, CERTIFICATION_DEPTH, FAILURE_PROOF_READS, VANISHED_CLAIM_HORIZON, ProofUnavailable, EvmReader, HttpJsonRpc, Nb2Error, RpcError, RecoveryAuthority, RecoverySession, TOPIC, WalletError,
   buildParams, checkRemainingRecoveryRuns, continuationReserve, decodeSignedTx, evidenceOf, executionPayerOf, foldHistory, preflightRecovery, quoteRecovery, quoteRecoveryGapBatch,
   quoteScheduledRecoveryRuns, recoveryCatchUpCalls, recoveryGeneration, remainingOrdinaryAttempts,
-  payerNonceLimit, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, replacementBid, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type Erc20ReturnRecovery, type Erc20SigningBounds,
+  payerNonceLimit, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type Erc20ReturnRecovery, type Erc20SigningBounds,
   type OrdinaryCalibrationRange, type GapPrior, type RecoveryBacklog, type RecoveryCalibration,
   type RecoveryDeployment, type RecoveryEvent, type RecoveryLimits, type RecoveryQuote, type RecoveryReceipt,
   type ReturnAdmission, type ReturnRecord, type ReconcileResult, type TrustInput, type SendRecord, type RedeemOptions, type ReturnEvidence,
   receiptLimitOf, type TxRequest,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
+import { requireFeeOnlyReplacement } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { ascii, beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import type { CertifiedVaultHead } from '../packages/native-bridge-plugin/src/nb2/recovery.js';
 import { fsyncDir, hx, readRetrying, unhex, writeDurable, type Wallet } from './core.js';
@@ -54,8 +55,10 @@ export function readPayerPolicy(path: string): PayerPolicy {
   }
   const r = p.renewal;
   if (r !== undefined && (!r || typeof r.returnId !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.returnId) || !Number.isSafeInteger(r.maxReplacementsPerNonce) ||
-    r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64)) throw new Error('invalid renewed B1 payer authorization');
+    r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64 || (r.freshTerms !== undefined && r.freshTerms !== true))) throw new Error('invalid renewed B1 payer authorization');
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
+    freshTerms: r.freshTerms,
+    baseFeeCeilingWei: r.baseFeeCeilingWei === undefined ? undefined : uint(r.baseFeeCeilingWei),
     firstTip: uint(r.firstTip), checkpointNonce: r.checkpointNonce === undefined ? undefined : uint(r.checkpointNonce), maxReplacementsPerNonce: r.maxReplacementsPerNonce };
   return { gas: uint(p.gas), signedBytes: p.signedBytes, calldataBytes: p.calldataBytes, maxNonce: uint(p.maxNonce),
     maxFeePerGas: uint(p.maxFeePerGas), maxPriorityFeePerGas: uint(p.maxPriorityFeePerGas),
@@ -135,7 +138,7 @@ async function checkGraph(w: Wallet, release: ReleaseRecovery): Promise<void> {
 
 function maxFee(a: bigint, b: bigint): bigint { return a > b ? a : b; }
 
-interface FeeReservations { total: bigint; replacementFee: bigint; attempts: { nonce: bigint; fee: bigint; renewed: boolean }[] }
+interface FeeReservations { total: bigint; cumulative: boolean; replacementFee: bigint; attempts: { nonce: bigint; fee: bigint; renewed: boolean }[] }
 
 async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?: FeeReservations, replacementNonce?: bigint,
   otherReturns: PayerCommitments = { fees: 0n, calls: 0n }, qualified = false): Promise<RecoveryLimits & { currentBid: bigint; liveFees: { baseFee: bigint; priority: bigint } }> {
@@ -147,7 +150,7 @@ async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?:
     otherReturns.finalizedNonce === undefined && !p.renewal ? undefined : evm.balance(payer, 'finalized'),
   ]);
   const outstanding = reserved?.attempts.reduce((sum, tx) => tx.nonce >= minedNonce ? sum + tx.fee : sum, 0n) ?? 0n;
-  const spent = p.renewal
+  const spent = p.renewal && !reserved?.cumulative
     ? reserved?.attempts.reduce((sum, tx) => tx.renewed || tx.nonce >= minedNonce ? sum + tx.fee : sum, 0n) ?? 0n
     : reserved?.total ?? 0n;
   const currentBid = qualified ? 0n : 2n * fees.baseFee + fees.priority;
@@ -174,11 +177,13 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
   const recovery = loadRecovery(w, rec);
   const { journal, cfg } = w.bridge;
   const legacy = uint(recovery?.fees ?? '0');
+  const cumulative = rec.recovery?.admission?.baseFeeRule === 'd2-deployment-bound';
   let byNonce = new Map<bigint, bigint>();
   if (cfg.erc20) {
     await checkRecoveryPayerFees(journal, cfg.chainId, await journal.ret(rec.returnId) ?? rec, recovery);
     byNonce = await journal.payerFeeMaxima(rec, cfg.chainId, payer);
   } else {
+    if (cumulative) byNonce = await journal.holderFeeMaxima(rec, cfg.chainId, payer, false);
     for (const signed of [...ordinary.map((send) => send.raw), ...recoveryPackets(recovery)]) {
       const { request, from } = decodeSignedTx(bytes(signed));
       if (eq(from, payer) && request.chainId === cfg.chainId) {
@@ -187,7 +192,7 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
     }
   }
   const renewed = new Set<bigint>();
-  if (policy?.renewal) {
+  if (policy?.renewal && !cumulative) {
     const ids = b1PayerRenewalIds(policy.renewal, policy);
     for (const send of ordinary) {
       if (!ids.some((id) => send.renewals?.includes(id))) continue;
@@ -202,7 +207,7 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
   const replacementFee = replacing === undefined ? 0n : byNonce.get(replacing) ?? 0n;
   if (replacing !== undefined) byNonce.delete(replacing);
   const attempts = Array.from(byNonce, ([nonce, fee]) => ({ nonce, fee, renewed: renewed.has(nonce) }));
-  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), replacementFee, attempts };
+  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), cumulative, replacementFee, attempts };
 }
 
 function recoveryEmitter(w: Wallet): Uint8Array | undefined {
@@ -322,7 +327,7 @@ export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string
 
 /** Qualify a late ordinary burn for cold continuation under this payer's limits. */
 export async function qualifyExistingRecovery(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<ReturnRecord> {
-  const { result, handoff } = await reconcileForPayout(w, rec, 'recovery', policy, false);
+  const { result } = await reconcileForPayout(w, rec, 'recovery', policy, false);
   if (result.state === 'needs-archive') archiveRequired(result.txHash, result.missing);
   if (result.state === 'vanished') paymentVanished(result.txHash);
   if (result.state === 'route-blocked') routeRequired(result);
@@ -330,7 +335,7 @@ export async function qualifyExistingRecovery(w: Wallet, rec: ReturnRecord, poli
   if (current?.status === 'paid') return current;
   if (!current?.burned) throw new WalletError('NotPending', 'certify the exact burn before choosing recovery');
   if (hasPeerComplete(w, current) || current.recovery) return current;
-  current.recovery = await qualifyLineage(w, current, policy, handoff?.nonce);
+  current.recovery = await qualifyLineage(w, current, policy);
   await w.bridge.journal.putReturn(current);
   return current;
 }
@@ -445,7 +450,7 @@ export async function reconcileReturn(w: Wallet, rec: ReturnRecord, policy?: Pay
   if (journal?.pending?.cut.kind === 'settle') own.push(bytes(journal.pending.raw));
   const settlements = own.map((raw) => decodeSignedTx(raw).hash);
   const evidence: ReturnEvidence = { paid: incoming?.paid, settlements, own, pending: { recovery: recoveryEmitter(w) }, readOnly: !resubmit,
-    b1Renewal: policy?.renewal, b1PayerLimits: policy };
+    retryReceiptLimit: w.retryReceiptLimit, b1Renewal: policy?.renewal, b1PayerLimits: policy };
   const paidResult = (record: ReturnRecord): ReconcileResult =>
     record.paid ? { state: 'paid', txHash: bytes(record.paid.txHash, 32), blockNumber: uint(record.paid.blockNumber) }
       : record.paidProof ? { state: 'pending', txHash: bytes(record.paidProof.txHash, 32) } : { state: 'not-paid' };
@@ -564,14 +569,36 @@ function admittedRecoveryLimits(w: Wallet, rec: ReturnRecord): RecoveryLimits {
   };
 }
 
+function recoveryPayerPolicy(rec: ReturnRecord, policy: PayerPolicy): PayerPolicy {
+  const plan = rec.recovery;
+  const caps = plan?.envelope;
+  if (!plan?.admission || !caps) return policy;
+  const { renewal } = policy;
+  const limit = (caller: bigint, admitted: string) => {
+    const bound = uint(admitted);
+    return caller < bound ? caller : bound;
+  };
+  return { ...policy,
+    gas: limit(policy.gas, caps.gas),
+    maxNonce: renewal ? policy.maxNonce : limit(policy.maxNonce, caps.maxNonce),
+    ...(renewal ? b1PayoutBid(plan, renewal, policy).caps : {
+      maxFeePerGas: limit(policy.maxFeePerGas, caps.maxFeePerGas),
+      maxPriorityFeePerGas: limit(policy.maxPriorityFeePerGas, caps.maxPriorityFeePerGas),
+    }),
+    signedBytes: Math.min(policy.signedBytes, caps.signedBytes), calldataBytes: Math.min(policy.calldataBytes, caps.calldataBytes),
+    feeBudget: renewal ? policy.feeBudget : limit(policy.feeBudget, plan.totalFee),
+  };
+}
+
 async function qualifyRestoredSchedule(w: Wallet, release: ReleaseRecovery, rec: ReturnRecord,
   journal: RecoveryJournal, cursor: Cursor, executionLimits?: RecoveryLimits,
-  renewal?: B1PayerRenewal): Promise<{ calls: bigint; fee: bigint; durationMs: bigint }> {
+  renewal?: B1PayerRenewal, staleSettlement = false): Promise<{ calls: bigint; fee: bigint; durationMs: bigint }> {
   const held = bytes(rec.source);
   const { runCuts, advanceGaps, observed: admittedObserved, progressEnd, admission } = rec.recovery!;
   if (!cursor.gap) checkSchedule(rec, w.bridge.returnHeadroom(held).operations);
   const { cfg, evm } = w.bridge;
-  const limits = executionLimits ?? admittedRecoveryLimits(w, rec);
+  const payerLimits = executionLimits ?? admittedRecoveryLimits(w, rec);
+  const limits = admission && renewal ? { ...payerLimits, ...b1PayoutBid(rec.recovery!, renewal, payerLimits).caps } : payerLimits;
   const gaps = quoteRecoveryGapBatch(cfg.K, advanceGaps, release.calibration, limits, admission?.receiptBytes);
   if (!gaps) {
     throw new Nb2Error('CapacityPreflight', 'portable gap batch or settlement suffix is outside the release limits');
@@ -582,18 +609,22 @@ async function qualifyRestoredSchedule(w: Wallet, release: ReleaseRecovery, rec:
   const { segment } = admission ? await w.bridge.verifyWithTrust(async (trust) =>
     evm.vaultHeadAt(cfg, await evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash)) : await evm.vaultState(cfg.vault);
   const observed = segment > covered ? segment : covered;
-  const runWindow = renewal && w.bridge.b1RemainingRunWindow(cursor.gap ? 0 : runCuts.length - confirmedCuts);
-  const bound = runWindow ? observed + runWindow.arrivals : progressEnd === undefined ? uint(admittedObserved) + release.backlog.duringProgress : uint(progressEnd);
+  const runsLeft = cursor.gap ? 0 : runCuts.length - confirmedCuts;
+  const runWindow = admission && w.bridge.b1RemainingRunWindow(runsLeft);
+  const bound = renewal && runWindow ? observed + runWindow.arrivals : progressEnd === undefined ? uint(admittedObserved) + release.backlog.duringProgress : uint(progressEnd);
   const running = !cursor?.gap && confirmedCuts < runCuts.length;
   if ((cfg.erc20 || admission) && running && observed > bound) throw new Nb2Error('CapacityPreflight', 'observed arrivals exceed the admitted Run endpoint');
   const remaining = running && bound > observed ? bound - covered : observed - covered;
   const backlog = { ...release.backlog, signedStart: covered, observed,
     duringProgress: running && bound > observed ? bound - observed : 0n };
+  const finalArrivals = admission ? uint(admission.finalArrivals) : 0n;
+  // The failed settlement leaves coverage unchanged during its own final-inclusion window.
+  const projectedEnd = covered + remaining + (staleSettlement ? finalArrivals : 0n);
   const gapCalls = admission ? recoveryCatchUpCalls(advanceGaps, {
     ...backlog, advancePeakSeals: uint(admission.advanceArrivals),
     receiptP99Ms: uint(rec.recovery!.receiptP99Ms!), finalInclusionMs: uint(rec.recovery!.finalInclusionMs!),
-    finalPeakSeals: uint(admission.finalArrivals), qualifiedForMs: uint(rec.recovery!.qualifiedForMs!),
-  }, { covered, observed, progressEnd: covered + remaining }) : recoveryCatchUpCalls(advanceGaps, backlog);
+    finalPeakSeals: finalArrivals, qualifiedForMs: uint(rec.recovery!.qualifiedForMs!),
+  }, { covered, observed, progressEnd: projectedEnd }) : recoveryCatchUpCalls(advanceGaps, backlog);
   return { calls: BigInt(running ? runCuts.length - confirmedCuts : 0) + gapCalls + 1n,
     fee: runFee + gapCalls * gaps.advance.fee + gaps.settle.fee,
     durationMs: (runWindow ? BigInt(runWindow.durationMs) : 0n) +
@@ -675,6 +706,15 @@ async function recordReceiptRefusal(w: Wallet, rec: ReturnRecord, journal: Recov
   }
 }
 
+async function savedSettlementIsStale(settlement: boolean, check: () => Promise<void>): Promise<boolean> {
+  try { await check(); }
+  catch (error) {
+    if (settlement && error instanceof Nb2Error && error.rule === 'StaleEndpoint') return true;
+    throw error;
+  }
+  return false;
+}
+
 const pathOf = (w: Wallet, rec: ReturnRecord): string => {
   bytes(rec.returnId, 32);
   return join(w.dir, `recovery-${rec.returnId.slice(2)}.json`);
@@ -713,7 +753,7 @@ async function finishStagedRecovery(w: Wallet, rec: ReturnRecord): Promise<void>
   }
   const payer = executionPayerOf(current);
   if (payer && !eq(payer, tx.from)) throw new WalletError('NotPending', 'staged recovery payout has a different execution payer');
-  if (w.bridge.cfg.erc20) await index.retainPayerSend(current, raw);
+  if (w.bridge.cfg.erc20 || current.recovery.admission.baseFeeRule === 'd2-deployment-bound') await index.retainPayerSend(current, raw);
   await index.indexDurableSend(raw);
   if (!current.executionPayer) {
     current.executionPayer = hx(tx.from);
@@ -734,7 +774,15 @@ export async function checkLocalRecoverySends(w: Wallet): Promise<void> {
   if (w.pins.b1Admission) {
     for (const { record } of await journal.allReturns()) {
       if (record.domain === hx(w.bridge.domain)) await finishStagedRecovery(w, record);
-      for (const raw of recoveryPackets(loadRecovery(w, record))) await journal.indexDurableSend(bytes(raw));
+      for (const raw of recoveryPackets(loadRecovery(w, record))) {
+        const packet = bytes(raw);
+        if (!cfg.erc20 && record.domain === hx(w.bridge.domain) && record.recovery?.admission?.baseFeeRule === 'd2-deployment-bound') {
+          const { from, request } = decodeSignedTx(packet);
+          const payer = executionPayerOf(record);
+          if (request.chainId === cfg.chainId && (!payer || eq(payer, from))) await journal.retainPayerSend(record, packet);
+        }
+        await journal.indexDurableSend(packet);
+      }
     }
   }
 }
@@ -853,14 +901,14 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
       item.head !== (cursor.gap?.cursor && hx(cursor.gap.cursor.head))) throw new Error('saved checkpoint disagrees with the authenticated cut');
     if (progressRecord && (item.cut.kind === 'run' || item.cut.gaps.length === progressRecord.recovery!.advanceGaps)) {
       completed++;
-      await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed));
+      await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed), cursor.gap?.cursor?.next);
     }
   }
   return cursor;
 }
 
 async function recoveryProgressRecord(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal): Promise<ReturnRecord | undefined> {
-  if (!w.bridge.cfg.erc20) return;
+  if (!w.bridge.cfg.erc20 && !rec.recovery?.admission) return;
   const record = journal.complete ? await w.bridge.journal.ret(rec.returnId) : rec;
   if (record?.recovery) return record;
 }
@@ -1114,8 +1162,7 @@ async function lowerRecoverySend(w: Wallet, rec: ReturnRecord, journal?: Recover
   }
 }
 
-async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary' | 'recovery', policy?: PayerPolicy, resubmit = true): Promise<{ record: ReturnRecord; result: ReconcileResult;
-  handoff?: { hash: Uint8Array; nonce: bigint } }> {
+async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary' | 'recovery', policy?: PayerPolicy, resubmit = true): Promise<{ record: ReturnRecord; result: ReconcileResult }> {
   const first = await reconcileReturn(w, rec, policy, undefined, false);
   if (first.result.state === 'paid' || first.result.state === 'needs-archive' || first.result.state === 'vanished') return first;
   rec = first.record;
@@ -1126,17 +1173,16 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
     return { record: rec, result };
   }
   const ordinary = blockedOrdinary(rec);
-  let handoff: { hash: Uint8Array; nonce: bigint } | undefined;
   const localOrdinary = ordinary && first.result.state === 'pending' && !rec.paidProof &&
     eq(first.result.txHash, ordinary.txHash);
   const resumed = localOrdinary && journal?.ordinaryHandoff === hx(ordinary.txHash);
   if (ordinary && route === 'recovery' && !resumed) {
     if (localOrdinary && policy && !journal?.pending) {
-      // a deliberate retry (--retry-receipt-limit) lets the handoff look past a recorded refusal of the stale ordinary send
+      // Drain a stale ordinary packet with its original bytes before starting recovery at the next nonce.
       const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy), w.retryReceiptLimit);
-      if (nonce !== undefined) handoff = { hash: ordinary.txHash, nonce };
+      if (nonce !== undefined && resubmit) return reconcileReturn(w, rec, policy);
     }
-    if (!handoff) return { record: rec, result: ordinary };
+    return { record: rec, result: ordinary };
   }
   if (journal?.pending && route === 'ordinary') {
     const held = activeRecovery(rec, journal);
@@ -1175,52 +1221,60 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       if (chainId !== w.bridge.cfg.chainId || value !== 0n || (!checkpoint && !settlement)) {
         throw new WalletError('BadDeployment', 'saved recovery packet does not call the installed recovery graph');
       }
+      const active = activeRecovery(rec, journal);
+      const session = await openSession(w, release, active);
       if (checkpoint) {
-        const active = activeRecovery(rec, journal);
-        const session = await openSession(w, release, active);
         // A portable Complete can supersede the packet's local predecessor. The signed
         // burn cursor covers its entire sealed suffix independently of that predecessor.
         await checkCheckpointArchive(w, active, session, policy ? readers(w, policy) : [w.bridge.evm]);
       }
       // the durable bridge-receipt guard before the lower-nonce packet goes out again: a recorded refusal is repeated locally, the
       // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
+      for (const { request } of attempts) requireFeeOnlyReplacement(lower.request, request);
       await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
       const admission = rec.recovery?.admission;
       const fees = admission ? await w.bridge.evm.fees() : undefined;
+      const cursor = await replay(w, session, active, journal);
       if (admission && fees && policy && !recoveryBidCovers(lower.request, fees)) {
-        const txHash = await rebidLowerRecovery(w, rec, journal, lower, attempts, policy, uint(epoch));
+        const txHash = await rebidLowerRecovery(w, active, release, journal, cursor, lower, attempts, policy, uint(epoch));
         return { record: rec, result: { state: 'pending', txHash } };
       }
-      await authorizeRecoveryReplay(w, rec, journal, lower, attempts, policy);
-      await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
-      await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
-      await offerRecoveryBytes(w, rec, lower.raw, policy);
+      const schedule = await authorizeRecoveryReplay(w, active, release, journal, cursor, lower, attempts, policy, true);
+      const latestStale = await savedSettlementIsStale(settlement,
+        () => recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request));
+      const stale = await savedSettlementIsStale(settlement, () =>
+        recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
+          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true));
+      if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      await offerRecoveryBytes(w, rec, lower.raw, policy, schedule);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
-  return route === 'recovery' && (resumed || handoff)
-    ? { record: rec, result: { state: 'not-paid' } as const, handoff }
+  return route === 'recovery' && resumed
+    ? { record: rec, result: { state: 'not-paid' } as const }
     : first;
 }
 
-async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy): Promise<void> {
+async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy, schedule?: B1PayoutSchedule): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
   await w.bridge.journal.indexDurableSend(raw);
-  if (w.bridge.cfg.erc20) await w.bridge.checkErc20FeeWindow(rec, false, decodeSignedTx(raw).request, policy?.renewal, policy);
-  await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
+  const { request } = decodeSignedTx(raw);
+  const checkNextBid = eq(request.to, w.bridge.cfg.vault);
+  if (rec.recovery?.admission) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
+    request, caps: checkNextBid && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid,
+  });
+  else await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
 
-async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal,
-  lower: SavedRecoverySend,
+async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: ReleaseRecovery, journal: RecoveryJournal,
+  cursor: Cursor, lower: SavedRecoverySend,
   attempts: readonly SavedRecoverySend[], policy: PayerPolicy, epoch: bigint): Promise<Uint8Array> {
   const { evm, cfg } = w.bridge;
   const { request: saved, from } = lower;
   const { nonce } = saved;
   if (await evm.nonce(from, 'latest') !== nonce) return lower.hash;
-  const admission = rec.recovery!.admission!;
   const original = rec.recovery!.envelope!;
   const renewal = policy.renewal;
   if (!renewal && journal.renewals?.[hx(lower.hash)]?.length) {
@@ -1233,15 +1287,15 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   const limits = { ...policy, maxFeePerGas: cap(policy.maxFeePerGas, original.maxFeePerGas),
     maxPriorityFeePerGas: cap(policy.maxPriorityFeePerGas, original.maxPriorityFeePerGas), maxNonce: cap(policy.maxNonce, original.maxNonce),
     feeBudget: cap(policy.feeBudget, rec.recovery!.totalFee) };
-  const tip = renewal?.firstTip ?? uint(admission.firstTip);
   const bid = async (live: { baseFee: bigint; priority: bigint }) => {
-    const previous = cfg.erc20 ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce)
+    const previous = cfg.erc20 || rec.recovery?.admission?.baseFeeRule
+      ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce, attempts.map(({ hash }) => hx(hash)), !!cfg.erc20)
       : attempts.map(({ request }) => request);
-    return b1RecoveryBid({
-      maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
-    }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, previous);
+    const { first, caps, replacementLimit } = b1PayoutBid(rec.recovery!, renewal, limits);
+    return b1RecoveryBid(first, caps, replacementLimit, live, previous);
   };
   const request = { ...saved, ...await bid(await evm.fees()) };
+  const schedule = await recoveryHandoffSchedule(w, rec, release, journal, cursor, from, request, policy, true);
   const check = async (other?: PayerCommitments) => {
     if (renewal) await w.bridge.checkB1RenewalNonces(from, nonce, attempts.map((tx) => ({ to: tx.request.to, hash: tx.hash })));
     if (await evm.nonce(from, 'latest') !== nonce) throw new Nb2Error('CapacityPreflight', 'lower recovery nonce changed before signing');
@@ -1257,10 +1311,10 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   };
   await recoveryReceiptPreflight(w, rec, journal, from, request);
   if (cfg.erc20) await w.bridge.checkErc20Payer(rec, from, true, undefined, {
-    nonce, remainingCalls: 1n, renewedB1: !!renewal, maxNonce: limits.maxNonce, beforeSigning: check,
+    nonce, remainingCalls: schedule?.calls ?? 1n, renewedB1: !!renewal, maxNonce: limits.maxNonce, beforeSigning: check,
   });
   else await check();
-  await w.bridge.checkB1PayoutWindow(rec, true, renewal);
+  await w.bridge.checkB1PayoutWindow(rec, true, renewal, schedule, { request, caps: limits, checkNextBid: eq(saved.to, cfg.vault) });
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
@@ -1270,7 +1324,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   await finishStagedRecovery(w, rec);
   await recordReceiptRefusal(w, rec, journal, from, request,
     () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true);
-  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy);
+  if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy, schedule);
   return tx.hash;
 }
 
@@ -1297,7 +1351,9 @@ export async function pollOrdinaryPayout(w: Wallet, rec: ReturnRecord, txHash: U
 }
 
 /** Execute at most one new packet. Reconcile the same saved bytes after an ambiguous send. */
-class PendingRecoveryBidTooLow extends Error {}
+class PendingRecoveryBidTooLow extends Error {
+  constructor(readonly stale: boolean) { super('saved recovery bid no longer covers inclusion'); }
+}
 
 function recoveryBidCovers(request: TxRequest, fees: { priority: bigint; baseFee: bigint }): boolean {
   return request.maxPriorityFeePerGas >= fees.priority && request.maxFeePerGas >= fees.baseFee + request.maxPriorityFeePerGas;
@@ -1307,7 +1363,6 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
   const archive = readers(w, policy);
   const first = await reconcileForPayout(w, rec, 'recovery', policy);
   if (first.result.state !== 'not-paid') return first.result;
-  const handoff = first.handoff;
   rec = first.record;
   if (policy.renewal && !rec.recovery?.admission) throw new Nb2Error('CapacityPreflight', 'renewal requires an original B1 admission');
   if (!rec.recovery && !hasPeerComplete(w, rec)) rec = await qualifyExistingRecovery(w, rec, policy);
@@ -1321,37 +1376,40 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
 
   const reconcile = () => reconcileReturn(w, rec, policy).then(({ result }) => result);
   let expired: SavedRecoverySend | undefined;
-  let feeOnly = false;
+  let stale = false;
   if (journal.pending) {
     try {
-      return await reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, false, policy);
+      return await reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, policy);
     } catch (error) {
-      feeOnly = error instanceof PendingRecoveryBidTooLow && rec.recovery?.admission !== undefined;
-      if (!feeOnly && (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint' || journal.pending.cut.kind !== 'settle')) throw error;
+      if (!(error instanceof PendingRecoveryBidTooLow) || !rec.recovery?.admission) throw error;
       const previous = parseRecoverySend(journal.pending.raw);
       if (!eq(previous.from, w.signer.address) || await w.bridge.evm.nonce(previous.from, 'latest') !== previous.request.nonce) {
         return { state: 'pending', txHash: previous.hash };
       }
       expired = previous;
+      stale = error.stale;
     }
   }
 
   {
-    const replacing = expired?.request.nonce ?? handoff?.nonce;
+    const replacing = expired?.request.nonce;
     const current = (await w.bridge.journal.ret(rec.returnId))!;
-    const handoffSend = handoff && current.sends.find((send) => send.hash === hx(handoff.hash));
-    const replacementTarget = expired ?? (handoffSend && parseRecoverySend(handoffSend.raw));
-    const attempts = replacementTarget ? recoveryNonceAttempts(current, journal, w.bridge.cfg.chainId, replacementTarget) : [];
+    const attempts = expired ? recoveryNonceAttempts(current, journal, w.bridge.cfg.chainId, expired) : [];
+    if (expired) for (const { request } of attempts) requireFeeOnlyReplacement(expired.request, request);
     const known = attempts.map((attempt) => ({ to: attempt.request.to, hash: attempt.hash }));
     const admitted = rec.recovery?.admission;
     const renewal = policy.renewal;
     const started = current.sends.some((send) => !send.renewals?.length) ||
       recoveryPackets(journal).some((raw) => !journal.renewals?.[hx(decodeSignedTx(bytes(raw)).hash)]?.length);
+    const reservedNonce = replacing ?? (admitted || w.bridge.cfg.erc20 ? await w.bridge.evm.nonce(w.signer.address) : undefined);
+    const bidsAtNonce = async (nonce: bigint | undefined) => nonce !== undefined && (w.bridge.cfg.erc20 || admitted?.baseFeeRule)
+      ? w.bridge.journal.qualifiedPayerBids(current, w.bridge.cfg.chainId, w.signer.address, nonce, attempts.map(({ hash }) => hx(hash)), !!w.bridge.cfg.erc20)
+      : attempts.map(({ request }) => request);
+    const initialBids = admitted ? await bidsAtNonce(reservedNonce) : [];
     if (admitted) {
       await w.bridge.checkB1PayoutWindow(rec, started, renewal);
       if (renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
     }
-    const reservedNonce = replacing ?? (w.bridge.cfg.erc20 ? await w.bridge.evm.nonce(w.signer.address) : undefined);
     const reservations = await reservedFees(w, current, w.signer.address, undefined, reservedNonce, policy);
     const checkpointNonce = renewal?.checkpointNonce;
     let remainingCalls: bigint;
@@ -1361,7 +1419,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       rec = { ...rec, recovery: await qualifySettlement(w, rec, policy, cursor.gap?.cursor?.next ?? uint(rec.a), replacing) };
       remainingCalls = uint(rec.recovery!.calls);
     } else {
-      ({ calls: remainingCalls } = await qualifyRestoredSchedule(w, release, rec, journal, cursor, undefined, renewal));
+      ({ calls: remainingCalls } = await qualifyRestoredSchedule(w, release, rec, journal, cursor, undefined, renewal, stale));
     }
     let ordinaryUsed = 0n;
     if (w.bridge.cfg.erc20 && current.recovery?.ordinary && current.sends.length) {
@@ -1371,40 +1429,21 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       ordinaryUsed = BigInt(new Set(used.map(({ request }) => request.nonce)).size);
     }
     const ordinaryCalls = remainingOrdinaryAttempts(current.recovery, ordinaryUsed);
-    const caps = rec.recovery?.envelope;
-    const limit = (a: bigint, b: bigint) => a < b ? a : b;
-    const qualifiedPolicy = admitted && caps ? { ...policy,
-      gas: limit(policy.gas, uint(caps.gas)), maxNonce: renewal ? policy.maxNonce : limit(policy.maxNonce, uint(caps.maxNonce)),
-      maxFeePerGas: renewal ? policy.maxFeePerGas : limit(policy.maxFeePerGas, uint(caps.maxFeePerGas)),
-      maxPriorityFeePerGas: renewal ? policy.maxPriorityFeePerGas : limit(policy.maxPriorityFeePerGas, uint(caps.maxPriorityFeePerGas)),
-      signedBytes: Math.min(policy.signedBytes, caps.signedBytes), calldataBytes: Math.min(policy.calldataBytes, caps.calldataBytes),
-      feeBudget: renewal ? policy.feeBudget : limit(policy.feeBudget, uint(rec.recovery!.totalFee)),
-    } : policy;
+    const qualifiedPolicy = recoveryPayerPolicy(rec, policy);
     const limits = await limitsOf(w, qualifiedPolicy, w.signer.address, reservations, replacing,
       await otherErc20Reserves(w, current, w.signer.address), !!admitted);
-    const qualifiedBid = async (live: typeof limits, nonce: bigint | undefined) => {
+    const qualifiedBid = (live: typeof limits, bids: typeof initialBids) => {
       if (!admitted) return;
-      const bids = nonce === undefined ? [] : w.bridge.cfg.erc20
-        ? await w.bridge.journal.qualifiedPayerBids(current, live.chainId, w.signer.address, nonce)
-        : attempts.map(({ request }) => request);
-      const firstTip = renewal?.firstTip ?? uint(admitted.firstTip);
-      return b1RecoveryBid({ maxFeePerGas: renewal ? MAX_BASE_FEE + firstTip : uint(admitted.firstFee), maxPriorityFeePerGas: firstTip },
-        live, renewal?.maxReplacementsPerNonce ?? admitted.maxReplacementsPerNonce, live.liveFees, bids);
+      const { first, caps, replacementLimit } = b1PayoutBid(rec.recovery!, renewal, live);
+      return b1RecoveryBid(first, caps, replacementLimit, live.liveFees, bids);
     };
-    let renewedSchedule = renewal && checkpointNonce === undefined ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, limits, renewal) : undefined;
-    if (renewedSchedule) {
-      await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
-      const reserve = feeOnly ? maxFee(renewedSchedule.fee, reservations.replacementFee) : renewedSchedule.fee + reservations.replacementFee;
-      if (reserve > limits.balance || reserve > limits.feeBudget || (reservedNonce ?? await w.bridge.evm.nonce(w.signer.address)) +
-          renewedSchedule.calls - 1n > limits.maxNonce) throw new Nb2Error('CapacityPreflight', 'renewed payer authorization does not fund the remaining recovery');
-    }
-    Object.assign(limits, await qualifiedBid(limits, replacing));
+    Object.assign(limits, qualifiedBid(limits, initialBids));
     let cut: Cut;
     let quote: RecoveryQuote | null;
     let calldata: Uint8Array;
     let requiredSignerEpoch: bigint;
     let to = release.deployment.recovery;
-    if (feeOnly) {
+    if (expired) {
       const { packet, request } = await openPendingPacket(w, rec, release, s, cursor, journal.pending!);
       cut = journal.pending!.cut;
       const priced = quoteRecovery(packet.shape, release.calibration, limits, !!w.bridge.cfg.erc20);
@@ -1455,17 +1494,10 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     }
     const pendingNonce = await w.bridge.evm.nonce(w.signer.address);
     const nonce = reservedNonce ?? pendingNonce;
+    if (!expired && pendingNonce !== nonce) throw new Nb2Error('CapacityPreflight', 'recovery payer nonce changed before signing');
     if (checkpointNonce !== undefined) {
-      if (nonce !== checkpointNonce || cut.kind === 'settle' || handoff || (expired && !feeOnly)) {
+      if (nonce !== checkpointNonce || cut.kind === 'settle') {
         throw new Nb2Error('CapacityPreflight', 'checkpoint authorization only covers a checkpoint at its specified nonce');
-      }
-      if (quote) {
-        const durationMs = cut.kind === 'run' ? w.bridge.b1RemainingRunWindow(1).durationMs : uint(rec.recovery!.receiptP99Ms);
-        renewedSchedule = { calls: 1n, fee: quote.gas * qualifiedPolicy.maxFeePerGas, durationMs };
-        if (maxFee(renewedSchedule.fee, reservations.replacementFee) > limits.feeBudget ||
-            maxFee(renewedSchedule.fee, reservations.replacementFee) > limits.balance) {
-          throw new Nb2Error('CapacityPreflight', 'renewed payer authorization does not fund this checkpoint');
-        }
       }
     }
     if (quote === null || nonce > limits.maxNonce ||
@@ -1473,14 +1505,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         maxFee(quote.fee, reservations.replacementFee) > limits.balance) {
       throw new Nb2Error('CapacityPreflight', 'packet exceeds the remaining payer limits');
     }
-    const outbidsExpired = expired === undefined || !!admitted || (limits.maxFeePerGas >= replacementBid(expired.request.maxFeePerGas) &&
-      limits.maxPriorityFeePerGas >= replacementBid(expired.request.maxPriorityFeePerGas));
-    if (pendingNonce > nonce && !outbidsExpired) {
-      throw new Nb2Error('CapacityPreflight', 'a pooled settlement replacement exceeds the payer bid limit');
-    }
-    if (cut.kind === 'settle' || expired || handoff) {
+    if (cut.kind === 'settle' || expired) {
       const replaced = expired ? attempts.map(({ hash }) => hash) : [];
-      const competing = await w.bridge.checkSettlement(bytes(rec.returnId, 32), archive, release.deployment.recovery, handoff?.hash, replaced);
+      const competing = await w.bridge.checkSettlement(bytes(rec.returnId, 32), archive, release.deployment.recovery, undefined, replaced);
       if (competing.state === 'paid') retainPayment(w, rec, hx(competing.txHash));
       if (competing.state !== 'not-paid') return competing;
     }
@@ -1491,40 +1518,39 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata };
     // the packet's exact type, gas and fees against the bridge-receipt limit (bft-core#1355), before the ERC20 signing-nonce
     // reservation and before signing; a refusal is kept in the recovery journal beside its checkpoints
-    await recoveryReceiptPreflight(w, rec, journal, w.signer.address, request);
+    await savedSettlementIsStale(stale, () => recoveryReceiptPreflight(w, rec, journal, w.signer.address, request));
     if (!w.bridge.cfg.erc20 && renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
     if (w.bridge.cfg.erc20) {
       const admittedMaxNonce = uint(current.recovery?.envelope?.maxNonce ?? String(policy.maxNonce));
       const maxNonce = qualifiedPolicy.maxNonce < admittedMaxNonce || renewal ? qualifiedPolicy.maxNonce : admittedMaxNonce;
-      const otherPacket = handoff !== undefined || expired !== undefined || reservations.replacementFee > 0n;
-      const recoveryRetry = !feeOnly && otherPacket && (!handoff || ordinaryCalls === 0n) ? 1n : 0n;
+      const otherPacket = expired !== undefined || reservations.replacementFee > 0n;
       await w.bridge.checkErc20Payer(current, w.signer.address, true, undefined, {
-        nonce, renewedB1: !!renewal, remainingCalls: remainingCalls + ordinaryCalls + recoveryRetry, maxNonce, beforeSigning: async (other) => {
+        nonce, renewedB1: !!renewal, remainingCalls: remainingCalls + ordinaryCalls + BigInt(stale), maxNonce, beforeSigning: async (other) => {
           const fees = await reservedFees(w, current, w.signer.address, undefined, nonce, policy);
           const live = await limitsOf(w, { ...qualifiedPolicy, maxNonce }, w.signer.address, fees, replacing, other,
             !!admitted);
-          const bid = await qualifiedBid(live, nonce);
+          const bid = qualifiedBid(live, admitted ? await bidsAtNonce(nonce) : []);
+          if (stale) qualifiedBid(live, []);
           if (bid && (bid.maxFeePerGas !== request.maxFeePerGas || bid.maxPriorityFeePerGas !== request.maxPriorityFeePerGas)) {
             throw new Nb2Error('CapacityPreflight', 'recovery bid changed before signing');
           }
           const fullSchedule = other.contestedDrain || otherPacket || fees.replacementFee > 0n;
+          const pricedSuffix = checkpointNonce === undefined && (admitted || (fullSchedule && !journal.complete))
+            ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, live, renewal, stale) : undefined;
           const suffix = checkpointNonce !== undefined ? { calls: 1n, fee: request.gas * live.maxFeePerGas } :
             journal.complete && !admitted ? { calls: remainingCalls, fee: uint(rec.recovery!.totalFee) }
-            : fullSchedule || admitted ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, live, renewal) : { calls: 1n, fee: quote.fee };
+            : pricedSuffix ?? { calls: 1n, fee: quote.fee };
           if (renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
           const continuation = maxFee(suffix.fee, quote.fee);
           const ordinary = uint(current.recovery?.ordinary?.gas ?? '0') * live.maxFeePerGas;
           const retryCalls = fullSchedule && checkpointNonce === undefined ? ordinaryCalls : 0n;
-          const unusedOrdinary = handoff && retryCalls > 0n ? retryCalls - 1n : retryCalls;
-          const recoveryWins = continuationReserve(continuation, ordinary, retryCalls);
-          // A competing packet can consume this nonce and leave the complete recovery suffix due.
-          const oldWins = !feeOnly && fees.replacementFee > 0n
-            ? fees.replacementFee + continuationReserve(continuation, ordinary, unusedOrdinary) : 0n;
-          const reserve = maxFee(recoveryWins, feeOnly ? fees.replacementFee : oldWins);
-          const calls = suffix.calls + retryCalls + (!feeOnly && fees.replacementFee > 0n && unusedOrdinary === retryCalls ? 1n : 0n);
+          const reserve = stale
+            ? continuationReserve(suffix.fee, ordinary, retryCalls) + maxFee(quote.fee, fees.replacementFee)
+            : maxFee(continuationReserve(continuation, ordinary, retryCalls), fees.replacementFee);
+          const calls = suffix.calls + retryCalls + BigInt(stale);
           const evm = w.bridge.evm;
           const pending = await evm.nonce(w.signer.address);
-          const nonceChanged = expired ? pending > nonce && !outbidsExpired : pending !== nonce;
+          const nonceChanged = !expired && pending !== nonce;
           if (reserve > live.balance || reserve > live.feeBudget || nonce + calls - 1n > live.maxNonce || nonceChanged ||
               (replacing !== undefined && await evm.nonce(w.signer.address, 'latest') !== nonce) ||
               (fees.replacementFee > 0n && await evm.nonce(w.signer.address, 'finalized') > nonce)) {
@@ -1534,12 +1560,16 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
-    if (admitted) await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
+    if (admitted) {
+      const schedule = await recoveryHandoffSchedule(w, current, release, journal, cursor, w.signer.address, request, policy, stale);
+      await w.bridge.checkB1PayoutWindow(rec, started, renewal, schedule, {
+        request, caps: stale ? qualifiedPolicy : policy, checkNextBid: stale,
+      });
+    }
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
       if (expired) (journal.replacedSettlements ??= []).push(journal.pending!.raw);
-      if (handoff) journal.ordinaryHandoff = hx(handoff.hash);
       (journal.signerEpochs ??= {})[hx(tx.hash)] = String(requiredSignerEpoch);
       if (renewal) (journal.renewals ??= {})[hx(tx.hash)] = [b1PayerRenewalId(renewal, policy)];
       journal.pending = { cut, raw: hx(tx.raw), txHash: hx(tx.hash), nonce: String(nonce), priorSeq: String(cursor.prior?.seq ?? 0n) };
@@ -1549,14 +1579,10 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       await w.bridge.journal.stageB1Payout(rec.returnId, { route: 'recovery', raw: hx(tx.raw), continuation: journal });
       await finishStagedRecovery(w, rec);
     } else if (w.bridge.cfg.erc20) await w.bridge.journal.retainPayerSend(current, tx.raw);
-    await recordReceiptRefusal(w, rec, journal, w.signer.address, tx.request,
-      () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }), true);
-    if (handoff) {
-      const evm = w.bridge.evm;
-      if (await evm.nonce(w.signer.address, 'latest') !== nonce || await evm.nonce(w.signer.address) !== nonce) {
-        return { state: 'pending', txHash: handoff.hash };
-      }
-    } else if (expired && await w.bridge.evm.nonce(w.signer.address, 'latest') !== nonce) {
+    await savedSettlementIsStale(stale, () =>
+      recordReceiptRefusal(w, rec, journal, w.signer.address, tx.request,
+        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }), true));
+    if (expired && await w.bridge.evm.nonce(w.signer.address, 'latest') !== nonce) {
       return { state: 'pending', txHash: expired.hash };
     }
     if (!admitted && !current.executionPayer) {
@@ -1576,7 +1602,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       await w.bridge.journal.indexDurableSend(tx.raw);
     }
   }
-  return reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, true, policy);
+  return reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, policy, { stale });
 }
 
 type SavedRecoverySend = ReturnType<typeof decodeSignedTx> & { raw: Uint8Array };
@@ -1594,30 +1620,68 @@ function recoveryNonceAttempts(rec: ReturnRecord, journal: RecoveryJournal | und
     .filter((tx) => tx.request.chainId === chainId && tx.request.nonce === target.request.nonce && eq(tx.from, target.from));
 }
 
-async function authorizeRecoveryReplay(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal,
-  tx: SavedRecoverySend, attempts: readonly SavedRecoverySend[], policy?: PayerPolicy): Promise<void> {
+/** Apply one route quote to a new signature, a replacement, or a saved replay. */
+async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: ReleaseRecovery,
+  journal: RecoveryJournal, cursor: Cursor, payer: Uint8Array, request: TxRequest,
+  policy?: PayerPolicy, drainFirst = false): Promise<B1PayoutSchedule | undefined> {
+  const plan = rec.recovery;
+  if (!plan?.admission) return;
+  const renewal = policy?.renewal;
+  const checkpoint = renewal?.checkpointNonce;
+  const terms = policy && (renewal || drainFirst) ? recoveryPayerPolicy(rec, policy) : undefined;
+  const caps = { ...admittedRecoveryLimits(w, rec), ...terms };
+  const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
+  const isSettle = eq(request.to, w.bridge.cfg.vault);
+  const inclusionTime = (tx: TxRequest) => eq(tx.to, w.bridge.cfg.vault)
+    ? uint(plan.finalInclusionMs)
+    : eq(tx.data.subarray(0, 4), checkpointSelectors[0])
+      ? w.bridge.b1RemainingRunWindow(1).durationMs : uint(plan.receiptP99Ms);
+  const slot = request.gas * (checkpoint === undefined ? bid : request.maxFeePerGas);
+  const exact = { calls: 1n, fee: slot, durationMs: inclusionTime(request) };
+  if (checkpoint !== undefined && (request.nonce !== checkpoint || isSettle)) {
+    throw new Nb2Error('CapacityPreflight', 'checkpoint authorization only covers a checkpoint at its specified nonce');
+  }
+  const continuation = checkpoint === undefined
+    ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, caps, renewal, drainFirst && isSettle) : exact;
+  const route = checkpoint === undefined
+    ? await w.bridge.b1PayoutSchedule(rec, payer, request.nonce, renewal, caps, continuation) ?? continuation : exact;
+  const fees = await reservedFees(w, rec, payer, undefined, request.nonce, policy);
+  const atNonce = maxFee(fees.replacementFee, request.gas * request.maxFeePerGas);
+  if (drainFirst && checkpoint === undefined) {
+    route.calls += 1n;
+    route.durationMs += exact.durationMs;
+    route.fee += atNonce;
+  } else if (atNonce > slot) {
+    route.fee += atNonce - slot;
+  }
+  if (terms) {
+    const live = await limitsOf(w, terms, payer, fees, request.nonce, await otherErc20Reserves(w, rec, payer), true);
+    if (route.fee > live.feeBudget || route.fee > live.balance || request.nonce + route.calls - 1n > live.maxNonce) {
+      throw new Nb2Error('CapacityPreflight', renewal ? 'renewed payer authorization does not fund the remaining recovery' :
+        'original payer authorization does not fund the remaining recovery. Use renewed B1 payer authorization');
+    }
+  }
+  return route;
+}
+
+async function authorizeRecoveryReplay(w: Wallet, rec: ReturnRecord, release: ReleaseRecovery, journal: RecoveryJournal,
+  cursor: Cursor, tx: SavedRecoverySend, attempts: readonly SavedRecoverySend[], policy?: PayerPolicy,
+  drainFirst = false): Promise<B1PayoutSchedule | undefined> {
   const { from, hash, raw, request } = tx;
   const prior = journal.renewals?.[hx(hash)];
   if (!policy?.renewal) {
     if (prior?.length) throw new Nb2Error('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
-    return;
-  }
-  if (policy.renewal.checkpointNonce !== undefined &&
-      (request.nonce !== policy.renewal.checkpointNonce || eq(request.to, w.bridge.cfg.vault))) {
-    throw new Nb2Error('CapacityPreflight', 'checkpoint authorization only covers a checkpoint at its specified nonce');
+    return recoveryHandoffSchedule(w, rec, release, journal, cursor, from, request, policy, drainFirst);
   }
   checkB1RenewedPayout(request, raw.length, policy);
   await w.bridge.checkB1RenewalNonces(from, request.nonce, attempts.map((attempt) => ({ to: attempt.request.to, hash: attempt.hash })));
-  const fees = await reservedFees(w, rec, from, undefined, request.nonce, policy);
-  const spent = fees.attempts.reduce((sum, attempt) => attempt.renewed ? sum + attempt.fee : sum, 0n);
-  if (spent + maxFee(fees.replacementFee, request.gas * request.maxFeePerGas) > policy.feeBudget) {
-    throw new Nb2Error('CapacityPreflight', 'saved payout exceeds the remaining renewed B1 fee budget');
-  }
+  const schedule = await recoveryHandoffSchedule(w, rec, release, journal, cursor, from, request, policy, drainFirst);
   const id = b1PayerRenewalId(policy.renewal, policy);
   if (!prior?.includes(id)) {
     (journal.renewals ??= {})[hx(hash)] = [...(prior ?? []), id];
     saveRecovery(w, rec, journal);
   }
+  return schedule;
 }
 
 async function openPendingPacket(w: Wallet, rec: ReturnRecord, release: ReleaseRecovery, s: RecoverySession,
@@ -1636,7 +1700,7 @@ async function openPendingPacket(w: Wallet, rec: ReturnRecord, release: ReleaseR
 /** Reconcile a durable send without signing. Restore only reads receipts. */
 async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: ReleaseRecovery, s: RecoverySession,
   journal: RecoveryJournal, cursor: Cursor, archive: readonly EvmReader[],
-  reconcile?: () => Promise<ReconcileResult>, preflighted = false, policy?: PayerPolicy): Promise<RecoveryResult> {
+  reconcile?: () => Promise<ReconcileResult>, policy?: PayerPolicy, preflight?: { stale: boolean }): Promise<RecoveryResult> {
   const pending = journal.pending!;
   const { raw, hash, packet, request, from } = await openPendingPacket(w, rec, release, s, cursor, pending);
   const confirm = async (receipt: RecoveryReceipt, txHint = hx(hash)): Promise<RecoveryResult> => {
@@ -1655,7 +1719,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       const cuts = journal.cuts.filter(({ cut }) => cut.kind === 'run' || cut.gaps.length === plan.advanceGaps).length;
       const completed = BigInt(cuts + (journal.complete ? plan.runCuts.length : 0));
       await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord,
-        completed, receipt, checkpointGas(w, release, progressRecord)?.(completed));
+        completed, receipt, checkpointGas(w, release, progressRecord)?.(completed), cursor.gap?.cursor?.next);
     }
     return { state: 'checkpoint', txHash: bytes(txHint, 32) };
   };
@@ -1709,43 +1773,55 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   const b1 = rec.recovery?.admission;
   if (mined === 'missing' && reconcile && pending.failureProofReads === undefined &&
       (!b1 || (!pruned && await w.bridge.evm.nonce(from, 'latest') === request.nonce))) {
-    if (b1) {
-      await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
-      if (pending.cut.kind === 'settle' && !preflighted) {
-        const cfg = w.bridge.cfg;
-        const endpoint = (cursor.gap?.cursor?.next ?? uint(rec.a)) + BigInt(pending.cut.gaps.length);
-        const { segment } = await w.bridge.verifyWithTrust(async (trust) =>
-          w.bridge.evm.vaultHeadAt(cfg, await w.bridge.evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash));
-        if (segment > endpoint + 1n) throw new Nb2Error('StaleEndpoint', 'the saved settlement is outside the retained endpoint');
-        const latest = await w.bridge.evm.vaultState(cfg.vault);
-        if (latest.segment > endpoint + 1n) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
-        // Within the retained range the exact finalized call checks the previous buffer and the claimed endpoint.
-        await recordReceiptRefusal(w, rec, journal, from, request,
-          () => w.bridge.evm.checkReturnImport(cfg, packet.requiredSignerEpoch, { ...request, from }));
-      }
-      if (!recoveryBidCovers(request, await w.bridge.evm.fees())) {
-        throw new PendingRecoveryBidTooLow('saved recovery bid no longer covers inclusion');
-      }
-      await authorizeRecoveryReplay(w, rec, journal, saved, attempts, policy);
+    let schedule: B1PayoutSchedule | undefined;
+    const settlement = pending.cut.kind === 'settle';
+    for (const { request: previous } of attempts) requireFeeOnlyReplacement(request, previous);
+    let stale = preflight?.stale ?? false;
+    let latestBeyondEndpoint = false;
+    if (b1 && pending.cut.kind === 'settle' && !preflight) {
+      const cfg = w.bridge.cfg;
+      const endpoint = (cursor.gap?.cursor?.next ?? uint(rec.a)) + BigInt(pending.cut.gaps.length);
+      const { segment } = await w.bridge.verifyWithTrust(async (trust) =>
+        w.bridge.evm.vaultHeadAt(cfg, await w.bridge.evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash));
+      stale = segment > endpoint + 1n;
+      latestBeyondEndpoint = !stale && (await w.bridge.evm.vaultState(cfg.vault)).segment > endpoint + 1n;
     }
-    if (!preflighted) {
+    if (!preflight) {
       // a resumed packet is simulated exactly again before any rebroadcast, and a known refusal is not retried unchanged (a packet
       // signed in this step was just simulated)
-      await recoveryReceiptPreflight(w, rec, journal, from, request);
-      if (pending.cut.kind !== 'settle') {
+      const latestStale = await savedSettlementIsStale(settlement,
+        () => recoveryReceiptPreflight(w, rec, journal, from, request));
+      if (!settlement) {
         const expected = pending.cut.kind === 'advance' ? pending.cut.gaps : [];
         await checkCheckpointArchive(w, rec, s, archive, cursor.gap?.cursor, expected);
       }
       // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
-      await recordReceiptRefusal(w, rec, journal, from, request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
+      const finalizedStale = await savedSettlementIsStale(settlement, () =>
+        recordReceiptRefusal(w, rec, journal, from, request,
+          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true));
+      stale ||= finalizedStale;
+      if (!stale && (latestStale || latestBeyondEndpoint)) {
+        throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      }
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
+    }
+    if (b1) {
+      await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
+      if (!recoveryBidCovers(request, await w.bridge.evm.fees())) {
+        if (!policy?.renewal && journal.renewals?.[hx(hash)]?.length) {
+          throw new Nb2Error('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
+        }
+        throw new PendingRecoveryBidTooLow(stale);
+      }
+      schedule = await authorizeRecoveryReplay(w, rec, release, journal, cursor, saved, attempts, policy, stale);
     }
     await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
     await w.bridge.journal.indexDurableSend(raw);
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
-    if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
+    if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
+      request, caps: stale && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid: stale,
+    });
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
