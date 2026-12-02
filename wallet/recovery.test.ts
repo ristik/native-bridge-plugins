@@ -153,7 +153,7 @@ async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, 
   }
 }
 
-for (const scenario of ['original', 'renewed', 'ordinary', 'tranches', 'peer', 'stale-bid'] as const) {
+for (const scenario of ['original', 'renewed', 'ordinary', 'deployment-bound', 'tranches', 'peer', 'stale-bid'] as const) {
 test({
   original: 'B1 late second-device restore pays at the original balance and nonce caps',
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
@@ -161,22 +161,28 @@ test({
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
   'stale-bid': 'B1 rebuilds a pending settlement whose endpoint and tip became stale',
   ordinary: 'B1 ordinary payout replays the indexed attempt after restart with zero replacements',
+  'deployment-bound': 'deployment-bound native payout restarts with a pending packet and pays once when fees return',
 }[scenario], { timeout: 90_000 }, async (t) => {
-  const { open, chain, cfg, dir, deployment, manifest, rpc } = await setup(t, scenario === 'ordinary', true);
+  const deploymentBound = scenario === 'deployment-bound';
+  const ordinary = scenario === 'ordinary' || deploymentBound;
+  const { open, chain, cfg, dir, deployment, manifest, rpc } = await setup(t, ordinary, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const q = 64;
   const seals = scenario === 'tranches' ? 128 : 64;
-  const canReplace = scenario === 'peer' || scenario === 'stale-bid';
-  const firstFee = MAX_BASE_FEE + 1n;
+  const canReplace = scenario === 'peer' || scenario === 'stale-bid' || deploymentBound;
+  const sample = JSON.parse(readFileSync(new URL('../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
+  const ceiling = deploymentBound ? BigInt(sample.baseFeeCeilingWei) : MAX_BASE_FEE;
+  const tip = deploymentBound ? BigInt(sample.inclusionTipWei) : 1n;
+  const firstFee = ceiling + tip;
   const lastFee = canReplace ? replacementBid(firstFee) : firstFee;
   doc.recovery.ranges = doc.recovery.ranges.filter(({ max }: { max: { entry: string; gaps: number } }) =>
     max.entry === 'run' || max.gaps < q || max.entry === 'advanceGaps' && max.gaps === q).map((range: any) => ({
     ...range, max: { ...range.max, receiptBytes: 26_489 }, maxSignedBytes: 524_288, maxGas: '24000000',
   }));
-  if (scenario === 'ordinary') Object.assign(doc.recovery.ordinaryRanges[0],
+  if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0],
     { maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
   const word = '0x' + '99'.repeat(32);
-  const binding = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
+  const binding: Record<string, unknown> = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
     specification: HOLDER_COMMITMENT_SPECIFICATION,
@@ -184,24 +190,35 @@ test({
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 } };
   doc.feeEnvelope = { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
-    evidenceSha256: word, assetClass: 'native-eoa', baseFeeRule: 'd2-protocol-maximum', baseFeeCeilingWei: String(MAX_BASE_FEE),
-    inclusionTipWei: '1', replacementFeeCapWei: canReplace ? String(lastFee) : '0', maxReplacementsPerNonce: canReplace ? 1 : 0, maxCalls: scenario === 'tranches' ? 4 : 200, maxBlocks: 200,
-    maxTimeMs: 200_000, maxBlocksInWindow: { burst: 5, periodMs: 1000, perPeriod: 1 }, ordinaryAttempts: scenario === 'ordinary' ? 1 : 0 } };
+    evidenceSha256: word, assetClass: 'native-eoa', baseFeeRule: deploymentBound ? 'd2-deployment-bound' : 'd2-protocol-maximum',
+    baseFeeCeilingWei: String(ceiling), inclusionTipWei: String(tip), replacementFeeCapWei: canReplace ? String(lastFee) : '0',
+    maxReplacementsPerNonce: canReplace ? 1 : 0, maxCalls: scenario === 'tranches' ? 4 : 200, maxBlocks: 200,
+    maxTimeMs: 200_000, maxBlocksInWindow: { burst: 5, periodMs: 1000, perPeriod: 1 }, ordinaryAttempts: ordinary ? 1 : 0 } };
+  if (deploymentBound) {
+    const reference = chain.blocks.at(-2)!;
+    const throughBlock = Number(reference.header.number) + 200;
+    doc.feeEnvelope.bounds.erc20Reference = { block: Number(reference.header.number), blockHash: hx(reference.hash),
+      baseFeeWei: String(reference.header.baseFeePerGas), throughBlock, ordinaryGasCapacity: sample.ordinaryGasCapacity,
+      liveFeeWei: '0', liveTipWei: '0', d2: [{ throughBlock, maxOrdinaryGas: sample.ordinaryGasCapacity / 2,
+        floorWei: String(ceiling), denominator: sample.denominator }] };
+  }
   doc.peakWindowEnvelope = { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
     evidenceSha256: word, holderWindowMs: 128_000, observationAgeMs: 2000, serviceHorizonMs: 200_000,
-    arrivals: { burst: 0, periodMs: 2000, perPeriod: 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: scenario === 'ordinary' ? 1 : 0,
+    arrivals: { burst: 0, periodMs: 2000, perPeriod: 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
     runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: q } };
+  if (deploymentBound) binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: doc.feeEnvelope.bounds, peak: doc.peakWindowEnvelope.bounds });
   doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
   writeFileSync(manifest, JSON.stringify(doc));
   const holder = await open('holder');
   chain.fund(holder.signer.address, 10n ** 29n);
-  const policy = { ...caps, ordinaryAttemptsBeforeFallback: scenario === 'ordinary' ? 1n : 0n, maxFeePerGas: lastFee, maxPriorityFeePerGas: canReplace ? 2n : 1n, maxTransactionFee: 10n ** 28n, feeBudget: 10n ** 29n, feeWindowMs: 200_000n };
+  const policy = { ...caps, ordinaryAttemptsBeforeFallback: ordinary ? 1n : 0n, maxFeePerGas: lastFee,
+    maxPriorityFeePerGas: canReplace ? replacementBid(tip) : tip, maxTransactionFee: 10n ** 28n, feeBudget: 10n ** 29n, feeWindowMs: 200_000n };
   const proposed = await planReturn(holder, 'coin', undefined, undefined, policy);
   const nonce = await holder.bridge.evm.nonce(holder.signer.address);
   const original = { ...policy, feeBudget: proposed.price!.totalFee, maxNonce: nonce + proposed.price!.calls - 1n };
   const file = join(dir, 'b1-private.json');
   const { eta } = await burn(holder, 'coin', undefined, undefined, original, file, () => undefined);
-  if (scenario !== 'ordinary') {
+  if (!ordinary) {
     await sealTestSegments(chain, await open('seals'), seals);
     assert.equal(chain.vault.c, BigInt(seals));
   }
@@ -220,18 +237,18 @@ test({
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: await rpc.call(body.method, body.params) }));
   });
   const clock = () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 + (scenario === 'renewed' ? 1000 : 0);
-  const relay = await open('late-device', scenario === 'ordinary' ? rpc : primary, { seed: key('holder'), now: clock });
+  const relay = await open('late-device', ordinary ? rpc : primary, { seed: key('holder'), now: clock });
   chain.fund(relay.signer.address, scenario === 'tranches' ? policy.feeBudget : original.feeBudget);
   tampered.pending.recovery.admission.admittedAtMs = '1';
   const changed = join(dir, 'b1-tampered.json');
   writeFileSync(changed, JSON.stringify(tampered));
   await assert.rejects(restoreReturn(relay, changed, original), /committed original B1 admission/);
   const restored = await restoreReturn(relay, file, { ...original, archives: ['http://archive.invalid'] });
-  if (scenario !== 'ordinary') assert.ok(reopenedObservation);
+  if (!ordinary) assert.ok(reopenedObservation);
   assert.equal(restored.recovery?.observed, '0');
   assert.equal(restored.recovery?.calls, String(proposed.price!.calls));
   const evidence = evidenceOf(unhex(restored.burned!));
-  if (scenario === 'ordinary') {
+  if (ordinary) {
     const verdict = await verifyReturn(chain.gamma, evidence, relay.trust, PRODUCTION_PARAMS);
     chain.coldCall = async (vault, to) => {
       if (!eq(to, cfg.vault)) return;
@@ -245,6 +262,31 @@ test({
     });
     const sign = t.mock.method(relay.signer, 'signTransaction');
     const initialSend = t.mock.method(relay.bridge.evm, 'sendRaw');
+    if (deploymentBound) {
+      const options = (w: Wallet) => ordinaryPayout(w, restored, original);
+      const id = unhex(restored.returnId);
+      await assert.rejects(relay.bridge.submitRedeem(id, relay.signer, options(relay)), /interrupted after indexing/);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(initialSend.mock.callCount(), 0);
+      const staged = await relay.bridge.journal.stagedB1Payout(restored.returnId);
+      if (staged?.route !== 'ordinary') assert.fail('missing recoverable ordinary payout');
+      assert.equal(decodeSignedTx(unhex(staged.send.raw)).request.maxFeePerGas, firstFee);
+      stop.mock.restore();
+      const restarted = await open('late-device', rpc, { seed: key('holder'), now: clock });
+      t.mock.method(restarted.signer, 'signTransaction', async () => assert.fail('must use the pending payout'));
+      const send = t.mock.method(restarted.bridge.evm, 'sendRaw');
+      let baseFee = ceiling + 1n;
+      restarted.bridge.evm.fees = async () => ({ baseFee, priority: tip });
+      await assert.rejects(restarted.bridge.submitRedeem(id, restarted.signer, options(restarted)), /base fee exceeds the authorized B1 ceiling/);
+      assert.equal(send.mock.callCount(), 0);
+      baseFee = ceiling;
+      await restarted.bridge.submitRedeem(id, restarted.signer, options(restarted));
+      assert.equal((await restarted.bridge.reconcile(id)).state, 'paid');
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(hx(send.mock.calls[0].arguments[0]), staged.send.raw);
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
+      return;
+    }
     let liveHead = await relay.bridge.evm.saneHead();
     const termsAt = (throughBlock: bigint) => ({ ...original, renewal: {
       returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n, throughBlock,

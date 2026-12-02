@@ -31,6 +31,7 @@ use super::util::{from_hex, to_hex};
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
 pub const JOURNAL_VERSION: u64 = 1;
 const ERC20_RETURN_VALIDATION_RETRIES: usize = 3;
+pub(crate) type PayerBids = BTreeMap<[u8; 32], (BigUint, BigUint)>;
 
 /// Open the private B1 journal commitment in either SDK's signed burn.
 pub fn b1_burn_mask(record: &ReturnRecord) -> Result<[u8; 32]> {
@@ -389,6 +390,12 @@ pub struct ReturnRecord {
 }
 
 impl ReturnRecord {
+    pub(crate) fn has_deployment_fee_bound(&self) -> bool {
+        self.extra
+            .get("recovery")
+            .is_some_and(|plan| plan["admission"]["baseFeeRule"] == "d2-deployment-bound")
+    }
+
     fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
         let first = self
             .sends
@@ -899,12 +906,43 @@ impl Journal {
         let tx = decode_signed_tx(raw).map_err(Error::Other)?;
         record.require_execution_payer(&tx.from)?;
         let payer = payer_send_path(tx.request.chain_id, &tx.from, record);
-        let fee = BigUint::from(tx.request.gas) * tx.request.max_fee_per_gas;
+        let fee = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
+        if record.has_deployment_fee_bound() {
+            let key = format!(
+                "nb2/payer-bids/v1/{payer}/{}/{}",
+                tx.request.nonce,
+                to_hex(&tx.hash)
+            );
+            let bid = format!(
+                r#"{{"fee":"{}","tip":"{}","exposure":"{}"}}"#,
+                tx.request.max_fee_per_gas, tx.request.max_priority_fee_per_gas, fee,
+            );
+            if !self.store.put_if(&key, None, &bid)?
+                && self.store.get(&key)?.as_deref() != Some(&bid)
+            {
+                return refuse(
+                    WalletReason::JournalNotPersisted,
+                    "signed payer bid changed during retention",
+                );
+            }
+        }
         self.retain_payer_maximum(
             &format!("nb2/payer-fees/v1/{payer}/{}", tx.request.nonce),
             &fee,
         )?;
         self.retain_payer_nonce(&format!("nb2/payer-sends/v1/{payer}"), tx.request.nonce)
+    }
+
+    pub(crate) fn record_b1_fee_breach(
+        &self,
+        id: &str,
+        base_fee: &BigUint,
+        now_ms: u64,
+    ) -> Result<()> {
+        let key = format!("nb2/b1-fee-breach/v1/{}/{}", to_hex(&self.domain), &id[2..]);
+        let value = format!(r#"{{"baseFeeWei":"{base_fee}","observedAtMs":"{now_ms}"}}"#);
+        self.store.put_if(&key, None, &value)?;
+        Ok(())
     }
 
     fn retain_payer_nonce(&self, key: &str, nonce: u64) -> Result<()> {
@@ -1173,6 +1211,43 @@ impl Journal {
             fees.insert(undec64(&key[prefix.len()..])?, undec(&value)?);
         }
         Ok(fees)
+    }
+
+    pub(crate) fn qualified_payer_bids(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        nonce: u64,
+    ) -> Result<PayerBids> {
+        let fees = self.payer_fee_maxima(record, chain_id, payer)?;
+        let path = payer_send_path(chain_id, payer, record);
+        let prefix = format!("nb2/payer-bids/v1/{path}/{nonce}/");
+        let mut highest = BigUint::default();
+        let mut bids = BTreeMap::new();
+        for key in self.store.list(&prefix)? {
+            let Some(stored) = self.store.get(&key)? else {
+                return refuse(
+                    WalletReason::JournalNotPersisted,
+                    "signed bid disappeared during payer reconciliation",
+                );
+            };
+            let value: Value =
+                serde_json::from_str(&stored).map_err(|error| Error::Other(error.to_string()))?;
+            let amount = |field| undec(value[field].as_str().unwrap_or(""));
+            highest = highest.max(amount("exposure")?);
+            bids.insert(
+                unhex_n(&format!("0x{}", &key[prefix.len()..]))?,
+                (amount("fee")?, amount("tip")?),
+            );
+        }
+        if fees.get(&nonce).is_some_and(|fee| &highest < fee) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "qualified replacement lacks the signed bid history",
+            );
+        }
+        Ok(bids)
     }
 
     /// Check an existing scope or initialize an empty one before asking the payer to sign.

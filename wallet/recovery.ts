@@ -56,6 +56,7 @@ export function readPayerPolicy(path: string): PayerPolicy {
   if (r !== undefined && (!r || typeof r.returnId !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.returnId) || !Number.isSafeInteger(r.maxReplacementsPerNonce) ||
     r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64)) throw new Error('invalid renewed B1 payer authorization');
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
+    baseFeeCeilingWei: r.baseFeeCeilingWei === undefined ? undefined : uint(r.baseFeeCeilingWei),
     firstTip: uint(r.firstTip), checkpointNonce: r.checkpointNonce === undefined ? undefined : uint(r.checkpointNonce), maxReplacementsPerNonce: r.maxReplacementsPerNonce };
   return { gas: uint(p.gas), signedBytes: p.signedBytes, calldataBytes: p.calldataBytes, maxNonce: uint(p.maxNonce),
     maxFeePerGas: uint(p.maxFeePerGas), maxPriorityFeePerGas: uint(p.maxPriorityFeePerGas),
@@ -1207,7 +1208,9 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
 async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
   await w.bridge.journal.indexDurableSend(raw);
-  if (w.bridge.cfg.erc20) await w.bridge.checkErc20FeeWindow(rec, false, decodeSignedTx(raw).request, policy?.renewal, policy);
+  if (w.bridge.cfg.erc20 || rec.recovery?.admission?.baseFeeRule) {
+    await w.bridge.checkErc20FeeWindow(rec, false, decodeSignedTx(raw).request, policy?.renewal, policy);
+  }
   await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
@@ -1238,7 +1241,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
     const previous = cfg.erc20 ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce)
       : attempts.map(({ request }) => request);
     return b1RecoveryBid({
-      maxFeePerGas: renewal ? MAX_BASE_FEE + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
+      maxFeePerGas: renewal ? (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
     }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, previous);
   };
   const request = { ...saved, ...await bid(await evm.fees()) };
@@ -1388,7 +1391,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         ? await w.bridge.journal.qualifiedPayerBids(current, live.chainId, w.signer.address, nonce)
         : attempts.map(({ request }) => request);
       const firstTip = renewal?.firstTip ?? uint(admitted.firstTip);
-      return b1RecoveryBid({ maxFeePerGas: renewal ? MAX_BASE_FEE + firstTip : uint(admitted.firstFee), maxPriorityFeePerGas: firstTip },
+      return b1RecoveryBid({ maxFeePerGas: renewal ? (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + firstTip : uint(admitted.firstFee), maxPriorityFeePerGas: firstTip },
         live, renewal?.maxReplacementsPerNonce ?? admitted.maxReplacementsPerNonce, live.liveFees, bids);
     };
     let renewedSchedule = renewal && checkpointNonce === undefined ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, limits, renewal) : undefined;
@@ -1534,7 +1537,10 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
-    if (admitted) await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
+    if (admitted) {
+      await w.bridge.checkB1PayoutWindow(rec, started, renewal, renewedSchedule);
+      if (admitted.baseFeeRule) await w.bridge.checkErc20FeeWindow(rec, false, request, renewal, policy);
+    }
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {

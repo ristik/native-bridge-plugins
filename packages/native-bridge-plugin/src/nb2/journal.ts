@@ -176,6 +176,7 @@ export interface ReturnRecord extends Base {
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
+      baseFeeRule?: 'd2-deployment-bound';
       /** Absolute expiry and the full remaining block/time allowance at holder signing. */
       feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
     };
@@ -562,6 +563,12 @@ export class Journal {
 
   private b1PayoutKey(id: Hex): string {
     return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  /** Retain the first fee breach independently of the signed admission and payout state. */
+  public async recordB1FeeBreach(id: Hex, baseFee: bigint, nowMs: number): Promise<void> {
+    const key = `nb2/b1-fee-breach/v1/${toHex(this.domain)}/${id.slice(2)}`;
+    await this.store.putIf(key, null, JSON.stringify({ baseFeeWei: dec(baseFee), observedAtMs: dec(nowMs) }));
   }
 
   public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {

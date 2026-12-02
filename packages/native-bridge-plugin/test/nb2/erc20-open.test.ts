@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, type AdmissionBinding } from '../../src/nb2/admission.js';
+import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, type AdmissionBinding, type FeeEnvelope, type PeakWindowEnvelope } from '../../src/nb2/admission.js';
 import { toHex } from '../../src/bytes.js';
 import { addressWord, decodeBytesReturn } from '../../src/nb2/abi.js';
 import { ERC20_PROFILE_HASH, IMPORTED_TIP_PROFILE_HASH, NativeBridgeV2, type RedeemOptions, type ReturnAdmission } from '../../src/nb2/bridge.js';
@@ -304,13 +304,17 @@ test('the second deposit in one certified receipt mints and the bridge prices th
 for (const scenario of ['resume', 'replace', 'peer-complete'] as const) {
 test({
   resume: 'B1 recoverStep resumes a signed Run after indexing with zero replacements',
-  replace: 'B1 recoverStep replaces a pending Run at the authorized cap and certifies one checkpoint',
+  replace: 'deployment-bound WUCT pauses a pending Run above the ceiling, then resumes and certifies one payout',
   'peer-complete': 'B1 ERC20 lower Run after peer Complete requires indexed bids and a live tip before broadcasting',
 }[scenario], async (t) => {
   const replace = scenario !== 'resume';
-  const throughBlock = 1579n;
-  const firstFee = MAX_BASE_FEE + 1n;
+  const deploymentBound = scenario === 'replace';
+  const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
+  const ceiling = deploymentBound ? BigInt(sample.baseFeeCeilingWei) : MAX_BASE_FEE;
+  const firstTip = deploymentBound ? BigInt(sample.inclusionTipWei) : 1n;
+  const firstFee = ceiling + firstTip;
   const replacementFee = replacementBid(firstFee);
+  const replacementTip = replacementBid(firstTip);
   const store = new MemoryJournalStore();
   const { x, owner, held } = await heldPair(store);
   const input = admissionFor(x);
@@ -322,6 +326,23 @@ test({
   x.chain.code.set(toHex(x.cfg.erc20!.token), tokenCode);
   const word = '0x' + '99'.repeat(32);
   const walletRevision = 'a'.repeat(40);
+  const reference = x.chain.blocks[deploymentBound ? x.chain.blocks.length - 2 : 0];
+  const throughBlock = reference.header.number + 1579n;
+  const feeBounds: NonNullable<FeeEnvelope['bounds']> = {
+    evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: deploymentBound ? 'd2-deployment-bound' : 'd2-protocol-maximum',
+    baseFeeCeilingWei: String(ceiling), inclusionTipWei: String(firstTip), replacementFeeCapWei: replace ? String(replacementFee) : '0',
+    maxReplacementsPerNonce: replace ? 1 : 0, maxCalls: 200, maxBlocks: 1579, maxTimeMs: 200_000,
+    maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
+    erc20Reference: { block: Number(reference.header.number), blockHash: hex(deploymentBound ? reference.hash : x.cfg.executionGenesis),
+      baseFeeWei: String(reference.header.baseFeePerGas), throughBlock: Number(throughBlock),
+      ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0',
+      ...(deploymentBound ? { d2: [{ throughBlock: Number(throughBlock), maxOrdinaryGas: sample.ordinaryGasCapacity / 2,
+        floorWei: String(ceiling), denominator: sample.denominator }] } : {}) },
+  };
+  const peakBounds: NonNullable<PeakWindowEnvelope['bounds']> = {
+    evidenceSha256: word, holderWindowMs: 10_000, observationAgeMs: 2000, serviceHorizonMs: 200_000, arrivals: { burst: 0, periodMs: 200, perPeriod: 1 },
+    restoreMs: 1, burnMs: 1, importMs: 1, ordinaryMs: 0, runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: 3,
+  };
   const binding: AdmissionBinding = {
     genesis: hex(x.cfg.executionGenesis), gammaSha256: hex(sha256(opts.pins.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
     verifierRuntime: hex(x.cfg.verifierCodeHash), recoveryRuntime: hex(input.deployment.runtimeHash), recoveryPins: hex(input.deployment.pins),
@@ -329,21 +350,14 @@ test({
     specification: HOLDER_COMMITMENT_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), token: hex(x.cfg.erc20!.token),
     tokenRuntime: hex(HE(tokenCode)),
+    ...(deploymentBound ? { admissionBoundsSha256: b1CalibrationDigest({ fee: feeBounds, peak: peakBounds }) } : {}),
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, signedBytes: 524_288, calldataBytes: 393_216, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
   const bridgeOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(x.chain.blocks.at(-2)!.header.timestamp) * 1000, journal: store, pins: { ...opts.pins, b1Admission: {
     walletRevision, expectedBinding: b1CalibrationDigest(binding),
-    fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
-      evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: 'd2-protocol-maximum', baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: replace ? String(replacementFee) : '0', maxReplacementsPerNonce: replace ? 1 : 0,
-      maxCalls: 200, maxBlocks: Number(throughBlock), maxTimeMs: 200_000, maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
-      erc20Reference: { block: 0, blockHash: hex(x.cfg.executionGenesis), baseFeeWei: String(x.chain.blocks[0].header.baseFeePerGas),
-        throughBlock: Number(throughBlock), ordinaryGasCapacity: 28_000_000, liveFeeWei: '0', liveTipWei: '0' },
-    } },
-    peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
-      evidenceSha256: word, holderWindowMs: 10_000, observationAgeMs: 2000, serviceHorizonMs: 200_000, arrivals: { burst: 0, periodMs: 200, perPeriod: 1 },
-      restoreMs: 1, burnMs: 1, importMs: 1, ordinaryMs: 0, runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: 3,
-    } },
+    fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: feeBounds },
+    peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: peakBounds },
   } } };
   const bridge = await NativeBridgeV2.open(bridgeOptions);
   const header = bridge.evm.headerByNumber.bind(bridge.evm);
@@ -352,15 +366,22 @@ test({
   x.finalized(await bridge.evm.nonce(x.payer.address, 'latest'));
   x.chain.fund(x.payer.address, 10n ** 29n);
   const b1 = { ...input, calibration: { ...input.calibration, ranges }, ordinaryRanges: [], feeWindowMs: 200_000n, ordinaryAttempts: 0n,
-    limits: { ...input.limits, maxFeePerGas: replace ? replacementFee : firstFee, maxPriorityFeePerGas: replace ? 2n : 1n, maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n } };
+    limits: { ...input.limits, maxFeePerGas: replace ? replacementFee : firstFee, maxPriorityFeePerGas: replace ? replacementTip : firstTip,
+      maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n } };
   const plan = await bridge.planReturn(held, recipient, x.payer.address, { admission: { b1 } });
   assert.deepEqual(plan.record.recovery?.runCuts, [1, 1]);
   assert.equal(plan.record.recovery?.advanceGaps, 3);
   assert.equal(plan.record.recovery?.ordinary, undefined);
   assert.equal(plan.price?.maxFeePerGas, replace ? replacementFee : firstFee);
-  assert.equal(plan.price?.maxPriorityFeePerGas, replace ? 2n : 1n);
+  assert.equal(plan.price?.maxPriorityFeePerGas, replace ? replacementTip : firstTip);
+  if (deploymentBound) b1.limits.feeBudget = plan.price!.totalFee;
   const before = x.agg.calls;
   await assert.rejects(bridge.burn(plan.returnId, owner, { b1: { ...b1, limits: { ...b1.limits, feeBudget: plan.price!.totalFee - 1n } } }), { rule: 'CapacityPreflight' });
+  if (deploymentBound) {
+    x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee - 1n);
+    await assert.rejects(bridge.burn(plan.returnId, owner, { b1, showPrice: () => assert.fail('refused price') }), { rule: 'CapacityPreflight' });
+    x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee);
+  }
   x.blockRecipient();
   await assert.rejects(bridge.burn(plan.returnId, owner, { b1 }), { rule: 'CapacityPreflight' });
   assert.equal(x.agg.calls, before);
@@ -391,11 +412,11 @@ test({
 
   const saneHead = bridge.evm.saneHead.bind(bridge.evm);
   let head = await saneHead();
-  let marketTip = 2n;
+  let marketTip = firstTip + 1n;
   const mockHead = t.mock.method(bridge.evm, 'saneHead', async () => head);
-  const mockFees = t.mock.method(bridge.evm, 'fees', async () => ({ baseFee: MAX_BASE_FEE, priority: marketTip }));
+  const mockFees = t.mock.method(bridge.evm, 'fees', async () => ({ baseFee: ceiling, priority: marketTip }));
   await assert.rejects(bridge.burn(plan.returnId, watched, { b1, showPrice: () => undefined }), { rule: 'CapacityPreflight' });
-  marketTip = 1n;
+  marketTip = firstTip;
   await assert.rejects(bridge.burn(plan.returnId, watched, {
     b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks) + 1n; },
   }), { rule: 'CapacityPreflight' });
@@ -406,20 +427,22 @@ test({
   assert.equal(signerCalls, 1);
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
   head = throughBlock - 1n;
-  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n });
+  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip });
   head = throughBlock;
-  const bid = { maxFeePerGas: firstFee, maxPriorityFeePerGas: 1n };
+  const bid = { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip };
   await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid), { rule: 'CapacityPreflight' });
-  const renewal = { returnId: saved.returnId, throughBlock: throughBlock + 1n,
-    expiresMs: BigInt(saved.recovery!.admission!.feeWindow!.expiresMs), firstTip: 1n, maxReplacementsPerNonce: 0 };
-  await bridge.checkErc20FeeWindow(saved, false, bid, renewal, bid);
-  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid, renewal, { ...bid, maxFeePerGas: firstFee - 1n }),
-    { rule: 'CapacityPreflight' });
+  if (!deploymentBound) {
+    const renewal = { returnId: saved.returnId, throughBlock: throughBlock + 1n,
+      expiresMs: BigInt(saved.recovery!.admission!.feeWindow!.expiresMs), firstTip, maxReplacementsPerNonce: 0 };
+    await bridge.checkErc20FeeWindow(saved, false, bid, renewal, bid);
+    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid, renewal, { ...bid, maxFeePerGas: firstFee - 1n }),
+      { rule: 'CapacityPreflight' });
+  }
   mockHead.mock.restore();
   mockFees.mock.restore();
   // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.
-  bridge.evm.fees = async () => ({ baseFee: MAX_BASE_FEE - 1n, priority: 1n });
-  assert.ok(2n * (MAX_BASE_FEE - 1n) + 1n > BigInt(saved.recovery!.envelope!.maxFeePerGas));
+  bridge.evm.fees = async () => ({ baseFee: ceiling - 1n, priority: firstTip });
+  assert.ok(2n * (ceiling - 1n) + firstTip > BigInt(saved.recovery!.envelope!.maxFeePerGas));
   const readCall = bridge.evm.call.bind(bridge.evm);
   const vaultViews = new Map([
     [selector('RECOVERY()'), addressWord(input.deployment.recovery)],
@@ -520,8 +543,9 @@ test({
   }
   const sign = t.mock.method(x.payer, 'signTransaction');
   const initialSend = t.mock.method(bridge.evm, 'sendRaw');
-  let priority = 1n;
-  bridge.evm.fees = async () => ({ baseFee: MAX_BASE_FEE - 1n, priority });
+  let priority = firstTip;
+  let baseFee = ceiling - 1n;
+  bridge.evm.fees = async () => ({ baseFee, priority });
   let prior: { seq: bigint; receipt: Uint8Array } | undefined;
   for (let from = 0; from < 2; from++) {
     const packet = await session.run(from, 1, x.tip.trust, prior);
@@ -539,7 +563,7 @@ test({
       if (staged?.route !== 'recovery') assert.fail('missing recoverable signed Run');
       const original = decodeSignedTx(bytes(staged.raw)).request;
       assert.equal(original.maxFeePerGas, firstFee);
-      assert.equal(original.maxPriorityFeePerGas, 1n);
+      assert.equal(original.maxPriorityFeePerGas, firstTip);
       assert.equal(initialSend.mock.callCount(), 0);
       assert.equal(sign.mock.callCount(), 1);
       const indexed = await bridge.journal.indexedPayerSends(bridge.cfg.chainId, x.payer.address);
@@ -552,7 +576,16 @@ test({
       restarted.evm.fees = bridge.evm.fees;
       wallet.bridge = restarted;
       const sent = t.mock.method(restarted.evm, 'sendRaw');
-      priority = 2n;
+      if (deploymentBound) {
+        baseFee = ceiling + 1n;
+        await assert.rejects(recoverStep(wallet, saved, policy), /base fee exceeds the authorized B1 ceiling/);
+        assert.equal(sign.mock.callCount(), 1);
+        assert.equal(sent.mock.callCount(), 0);
+        const breach = await store.get(`nb2/b1-fee-breach/v1/${toHex(bridge.domain)}/${saved.returnId.slice(2)}`);
+        assert.equal(JSON.parse(breach!).baseFeeWei, String(ceiling + 1n));
+        baseFee = ceiling;
+      }
+      priority = firstTip + 1n;
       const nonce = restarted.evm.nonce.bind(restarted.evm);
       const consumed = t.mock.method(restarted.evm, 'nonce', async (...[payer, at]: Parameters<typeof nonce>) =>
         at === 'latest' ? original.nonce + 1n : nonce(payer, at));
@@ -564,17 +597,27 @@ test({
         await assert.rejects(recoverStep(wallet, saved, policy), { rule: 'CapacityPreflight' });
         assert.equal(sign.mock.callCount(), 1);
         assert.equal(sent.mock.callCount(), 0);
-        priority = 1n;
+        priority = firstTip;
+      }
+      if (deploymentBound) {
+        sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted replacement'); });
+        assert.equal((await recoverStep(wallet, saved, policy)).state, 'pending');
+        assert.equal(sign.mock.callCount(), 2);
+        priority = replacementTip + 1n;
+        await assert.rejects(recoverStep(wallet, saved, policy), /replacement count exceeds the admitted limit/);
+        assert.equal(sign.mock.callCount(), 2);
+        assert.equal(sent.mock.callCount(), 1);
+        priority = replacementTip;
       }
       const result = await recoverStep(wallet, saved, policy);
       assert.equal(result.state, 'checkpoint');
       assert.equal(sign.mock.callCount(), replace ? 2 : 1);
-      assert.equal(sent.mock.callCount(), 1);
-      const raw = sent.mock.calls[0].arguments[0];
+      assert.equal(sent.mock.callCount(), deploymentBound ? 2 : 1);
+      const raw = sent.mock.calls.at(-1)!.arguments[0];
       if (replace) assert.deepEqual(decodeSignedTx(raw).request,
-        { ...original, maxFeePerGas: replacementFee, maxPriorityFeePerGas: 2n });
+        { ...original, maxFeePerGas: replacementFee, maxPriorityFeePerGas: replacementTip });
       else assert.equal(hex(raw), staged.raw);
-      priority = 1n;
+      priority = firstTip;
       assert.equal((await bridge.evm.receipt(result.txHash))?.logs.filter(({ address }) => address === hex(input.deployment.recovery)).length, 1);
       prior = { seq: 1n, receipt: await recoveryRpcSource(bridge.evm, result.txHash)(input.deployment.recovery, packet.event) };
       x.finalized(await bridge.evm.nonce(x.payer.address, 'latest'));
@@ -589,6 +632,12 @@ test({
     topics: [TOPIC.Paid, burned.eta, addressWord(recipient)], data: u256(20n) }] : undefined;
   assert.equal((await recoverStep(wallet, saved, policy)).state, 'paid');
   assert.equal((await bridge.journal.ret(saved.returnId))?.status, 'paid');
+  if (deploymentBound) {
+    assert.equal((await recoverStep(wallet, saved, policy)).state, 'paid');
+    const paid = x.chain.blocks.flatMap(({ receipts }) => receipts.flatMap(({ logs }) => logs))
+      .filter(({ topics }) => topics.length >= 2 && hex(topics[0]) === hex(TOPIC.Paid) && hex(topics[1]) === hex(burned.eta));
+    assert.equal(paid.length, 1);
+  }
 });
 }
 

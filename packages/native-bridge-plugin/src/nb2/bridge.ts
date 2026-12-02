@@ -13,7 +13,7 @@
  *   - a burn's exact request is journaled before it is certified, and the certified burn before success is reported;
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
-import { arrivals, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, decodeB1Held, forwardReserve, MAX_BASE_FEE, ordinaryProofs, qualifiedErc20Fees, quoteB1BidCeiling, type B1Bid, type B1PayerRenewal,
+import { arrivals, B1_RECEIPT_BYTES, b1BaseFeeCeiling, b1BurnMask, b1CalibrationDigest, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, decodeB1Held, forwardReserve, MAX_BASE_FEE, ordinaryProofs, qualifiedB1Fees, quoteB1BidCeiling, type B1Bid, type B1PayerRenewal,
   requireB1Envelopes, wholePathPrice, type AdmissionPrice, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
@@ -1524,15 +1524,18 @@ export class NativeBridgeV2 {
       fail('CapacityPreflight', 'signed start differs from the certified vault head');
     }
     const { priority } = await this.evm.fees();
-    const qualified = erc20 && qualifiedErc20Fees(fee);
+    const deploymentBound = fee.baseFeeRule === 'd2-deployment-bound';
+    const qualified = (erc20 || deploymentBound) && qualifiedB1Fees(fee);
     const minimumTip = boundedWei(fee.inclusionTipWei, 1n);
     const tip = qualified ? qualified.tip : priority > minimumTip ? priority : minimumTip;
     if (qualified) {
       const { ref } = qualified;
       const at = BigInt(ref.block);
-      const anchored = certified.header.number === at ? certified : await this.evm.headerByNumber(at);
+      const anchored = certified.header.number === at ? certified : deploymentBound
+        ? await this.retryingTrust((trust) => this.evm.certifiedExecutionAt(this.cfg, trust, at))
+        : await this.evm.headerByNumber(at);
       if (certified.header.number < at || !anchored || hex(anchored.hash) !== ref.blockHash || anchored.header.baseFeePerGas !== BigInt(ref.baseFeeWei)) {
-        fail('CapacityPreflight', 'certified execution does not cover the qualified ERC20 fee reference');
+        fail('CapacityPreflight', 'certified execution does not cover the qualified B1 fee reference');
       }
     }
     const configured = input.limits;
@@ -1545,7 +1548,7 @@ export class NativeBridgeV2 {
     limits.gas = min(limits.gas, BigInt(binding.ingress.gas));
     limits.maxNonce = min(limits.maxNonce, (1n << 64n) - 2n);
     limits.worstCaseEnvelope = true;
-    const ceiling = boundedWei(fee.baseFeeCeilingWei, 1n);
+    const ceiling = b1BaseFeeCeiling(fee);
     const replacement = boundedWei(fee.replacementFeeCapWei);
     const bids = qualified || quoteB1BidCeiling(ceiling, tip, fee.maxReplacementsPerNonce);
     if (!qualified && (fee.maxReplacementsPerNonce === 0 ? replacement !== 0n : replacement < bids.maximum.maxFeePerGas)) {
@@ -1575,18 +1578,23 @@ export class NativeBridgeV2 {
           ordinary = { gas: dec(gas), calldataBytes, maxFeePerGas: dec(limits.maxFeePerGas), attemptsBeforeFallback: dec(attempts) };
         }
       }
-      if (qualified && (attempts !== BigInt(fee.ordinaryAttempts) || !ordinary)) {
+      if (erc20 && qualified && (attempts !== BigInt(fee.ordinaryAttempts) || !ordinary)) {
         fail('CapacityPreflight', 'qualified ordinary ERC20 return does not fit the complete history or payer limits');
       }
     }
     const effectiveFee = { ...fee, ordinaryAttempts: ordinary ? Number(ordinary.attemptsBeforeFallback) : 0 };
     const reserve = forwardReserve(a, c, schedule.run.length, effectiveFee, peak);
-    // A child can apply a newly effective VR floor, so the protocol clamp, not today's parameters, covers the whole horizon.
-    if (certified.header.baseFeePerGas > MAX_BASE_FEE || reserve.durationMs > input.feeWindowMs) fail('CapacityPreflight', 'fee ceiling or payer time horizon is too short');
+    if (certified.header.baseFeePerGas > ceiling || reserve.durationMs > input.feeWindowMs) fail('CapacityPreflight', 'fee ceiling or payer time horizon is too short');
     if (qualified && certified.header.number + BigInt(reserve.blocks) > BigInt(qualified.ref.throughBlock)) {
-      fail('CapacityPreflight', 'the certified head leaves insufficient qualified ERC20 blocks');
+      fail('CapacityPreflight', 'the certified head leaves insufficient qualified payout blocks');
     }
-    const feeWindow = { throughBlock: dec(qualified ? BigInt(qualified.ref.throughBlock) : certified.header.number + BigInt(fee.maxBlocks)),
+    const releaseThrough = certified.header.number + BigInt(fee.maxBlocks);
+    let throughBlock = releaseThrough;
+    if (qualified) {
+      throughBlock = BigInt(qualified.ref.throughBlock);
+      if (deploymentBound) throughBlock = min(throughBlock, releaseThrough);
+    }
+    const feeWindow = { throughBlock: dec(throughBlock),
       expiresMs: dec(BigInt(admittedAt) + min(input.feeWindowMs, BigInt(fee.maxTimeMs))), blocks: reserve.blocks, durationMs: dec(reserve.durationMs) };
     const funds = await this.b1PayerFunds(record, payer);
     limits.balance = min(limits.balance, funds.balance);
@@ -1596,6 +1604,7 @@ export class NativeBridgeV2 {
     record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(price.calls), totalFee: dec(totalFee),
       runCuts: schedule.run.map(({ shape }) => shape.operations), advanceGaps: peak.advanceBatch,
       admission: { receiptBytes: B1_RECEIPT_BYTES, maxReplacementsPerNonce: fee.maxReplacementsPerNonce, firstFee: dec(bids.first.maxFeePerGas), firstTip: dec(bids.first.maxPriorityFeePerGas),
+        ...(deploymentBound ? { baseFeeRule: 'd2-deployment-bound' as const } : {}),
         admittedAtMs: dec(admittedAt), block: dec(certified.header.number), blockHash: hex(certified.hash), binding: pins.b1Admission!.expectedBinding!,
         holderWindowMs: peak.holderWindowMs, advanceArrivals: dec(arrivals(peak.arrivals, BigInt(peak.advanceMs))), finalArrivals: dec(arrivals(peak.arrivals, BigInt(peak.finalMs) + BigInt(peak.refreshMs))), feeWindow },
       observed: dec(c), progressEnd: dec(reserve.progressEnd), receiptP99Ms: dec(BigInt(peak.advanceMs)),
@@ -1609,21 +1618,29 @@ export class NativeBridgeV2 {
   /** An open block at the boundary can still include a packet in the last qualified block. */
   public async checkErc20FeeWindow(record: ReturnRecord, beforeBurn = false,
     request?: B1Bid, renewal?: B1PayerRenewal, renewedCaps?: B1Bid): Promise<void> {
-    if (!this.cfg.erc20 || !this.requiresB1Admission()) return;
     const admission = record.recovery?.admission;
+    if (!admission?.baseFeeRule && (!this.cfg.erc20 || !this.requiresB1Admission())) return;
     const window = admission?.feeWindow;
     const caps = record.recovery?.envelope;
-    if (!window || !caps) fail('CapacityPreflight', 'return lacks an authenticated ERC20 fee horizon');
+    if (!window || !caps) fail('CapacityPreflight', 'return lacks an authenticated B1 fee horizon');
     const [head, market] = await Promise.all([this.evm.saneHead(), this.evm.fees()]);
     const blocks = beforeBurn ? BigInt(window.blocks) : 1n;
     const duration = beforeBurn ? undec(window.durationMs) : 0n;
     if (head + blocks > (renewal?.throughBlock ?? undec(window.throughBlock)) ||
         BigInt(this.now()) + duration > (renewal?.expiresMs ?? undec(window.expiresMs))) {
-      fail('CapacityPreflight', 'the qualified ERC20 bid does not cover the remaining time or blocks');
+      fail('CapacityPreflight', 'the qualified B1 bid does not cover the remaining time or blocks');
     }
     const first = { maxFeePerGas: undec(admission.firstFee), maxPriorityFeePerGas: undec(admission.firstTip) };
+    if (market.baseFee > (renewal ? renewal.baseFeeCeilingWei ?? MAX_BASE_FEE : first.maxFeePerGas - first.maxPriorityFeePerGas)) {
+      if (admission.baseFeeRule && !beforeBurn && !renewal) await this.journal.recordB1FeeBreach(record.returnId, market.baseFee, this.now());
+      fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
+    }
     const originalCaps = { maxFeePerGas: undec(caps.maxFeePerGas), maxPriorityFeePerGas: undec(caps.maxPriorityFeePerGas) };
-    if (renewal && (!request || !renewedCaps)) fail('CapacityPreflight', 'renewed ERC20 payer authorization requires an exact packet and fee caps');
+    if (renewal && (!request || !renewedCaps)) fail('CapacityPreflight', 'renewed B1 payer authorization requires an exact packet and fee caps');
+    if (renewal?.baseFeeCeilingWei !== undefined &&
+        (request!.maxFeePerGas > originalCaps.maxFeePerGas || request!.maxPriorityFeePerGas > originalCaps.maxPriorityFeePerGas)) {
+      fail('CapacityPreflight', 'renewed payout exceeds the deployment replacement limits');
+    }
     b1RecoveryBid(request ?? first, renewal ? renewedCaps! : originalCaps, 0, market);
   }
 
@@ -1632,7 +1649,7 @@ export class NativeBridgeV2 {
     if (!admission?.feeWindow || !this.cfg.erc20) return;
     const [competing, live] = await Promise.all([this.journal.qualifiedPayerBids(record, this.cfg.chainId, payer, request.nonce), this.evm.fees()]);
     const caps = record.recovery!.envelope!;
-    const first = renewal ? { maxFeePerGas: MAX_BASE_FEE + renewal.firstTip, maxPriorityFeePerGas: renewal.firstTip }
+    const first = renewal ? { maxFeePerGas: (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + renewal.firstTip, maxPriorityFeePerGas: renewal.firstTip }
       : { maxFeePerGas: undec(admission.firstFee), maxPriorityFeePerGas: undec(admission.firstTip) };
     const originalCaps = { maxFeePerGas: undec(caps.maxFeePerGas), maxPriorityFeePerGas: undec(caps.maxPriorityFeePerGas) };
     const required = b1RecoveryBid(first, renewal ? renewedCaps! : originalCaps,
@@ -1688,6 +1705,7 @@ export class NativeBridgeV2 {
     const { fee, peak } = requireB1Envelopes(this.opts.pins.b1Admission?.fee, this.opts.pins.b1Admission?.peak);
     if (renewal && (renewal.returnId !== record.returnId || typeof renewal.expiresMs !== 'bigint' ||
       typeof renewal.throughBlock !== 'bigint' || typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
+      (renewal.baseFeeCeilingWei !== undefined && (typeof renewal.baseFeeCeilingWei !== 'bigint' || renewal.baseFeeCeilingWei < 1n || renewal.baseFeeCeilingWei > MAX_BASE_FEE)) ||
       (renewal.checkpointNonce !== undefined && (typeof renewal.checkpointNonce !== 'bigint' || renewal.checkpointNonce < 0n)) ||
       !boundedInt(renewal.maxReplacementsPerNonce, 0, 64))) {
       fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
@@ -1698,6 +1716,26 @@ export class NativeBridgeV2 {
     const window = admission.feeWindow;
     const releaseExpiry = undec(admission.admittedAtMs) + BigInt(fee.maxTimeMs);
     const releaseThrough = undec(admission.block) + BigInt(fee.maxBlocks);
+    if (admission.baseFeeRule === 'd2-deployment-bound') {
+      const pins = this.opts.pins.b1Admission!;
+      if (admission.binding !== pins.expectedBinding || b1CalibrationDigest(pins.fee!.binding) !== pins.expectedBinding ||
+        fee.baseFeeRule !== admission.baseFeeRule ||
+        (renewal?.baseFeeCeilingWei !== undefined && (renewal.baseFeeCeilingWei > b1BaseFeeCeiling(fee) ||
+          renewal.firstTip !== boundedWei(fee.inclusionTipWei, 1n) || renewal.maxReplacementsPerNonce > fee.maxReplacementsPerNonce ||
+          renewal.throughBlock > BigInt(fee.erc20Reference!.throughBlock) ||
+          renewal.expiresMs > releaseExpiry))) {
+        fail('CapacityPreflight', 'B1 payer terms are outside the authenticated deployment fee policy');
+      }
+      const ceiling = renewal ? renewal.baseFeeCeilingWei ?? MAX_BASE_FEE : undec(admission.firstFee) - undec(admission.firstTip);
+      const live = await this.evm.fees();
+      if (block.header.baseFeePerGas > ceiling || live.baseFee > ceiling) {
+        const base = block.header.baseFeePerGas > live.baseFee ? block.header.baseFeePerGas : live.baseFee;
+        if (!renewal) await this.journal.recordB1FeeBreach(record.returnId, base, this.now());
+        fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
+      }
+    } else if (renewal?.baseFeeCeilingWei !== undefined) {
+      fail('CapacityPreflight', 'deployment-bound renewal requires a deployment-bound admission');
+    }
     const originalExpiry = window ? undec(window.expiresMs) : releaseExpiry;
     const originalThrough = window ? undec(window.throughBlock) : releaseThrough;
     const expiresMs = renewal?.expiresMs ?? (originalExpiry < releaseExpiry ? originalExpiry : releaseExpiry);
@@ -2072,6 +2110,7 @@ export class NativeBridgeV2 {
             await this.checkErc20FeeWindow(rec, true);
             if (this.now() >= price.timeDeadlineMs) fail('CapacityPreflight', 'the displayed admission quote expired');
             await claimB1.beginSigning();
+            if (rec.recovery!.admission!.baseFeeRule) await this.checkErc20FeeWindow(rec, true);
             if (this.now() >= price.timeDeadlineMs) fail('CapacityPreflight', 'the displayed admission quote expired');
           }
           signing = true;
@@ -2303,7 +2342,7 @@ export class NativeBridgeV2 {
           }
           if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
         }, replace, qualified && {
-          first: renewal ? { maxFeePerGas: MAX_BASE_FEE + renewal.firstTip, maxPriorityFeePerGas: renewal.firstTip } :
+          first: renewal ? { maxFeePerGas: (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + renewal.firstTip, maxPriorityFeePerGas: renewal.firstTip } :
             { maxFeePerGas: undec(qualified.firstFee), maxPriorityFeePerGas: undec(qualified.firstTip) },
           caps: renewedLimits || { maxFeePerGas: undec(fresh.recovery!.ordinary!.maxFeePerGas),
             maxPriorityFeePerGas: undec(fresh.recovery!.envelope!.maxPriorityFeePerGas) },

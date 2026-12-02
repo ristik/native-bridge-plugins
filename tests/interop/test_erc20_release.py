@@ -275,6 +275,23 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         fee['authorizedBudget'] = str(10**30)
         self.check()
 
+    def test_deployment_bound_funding_uses_the_scheduled_floor_and_shared_bid(self):
+        self.complete()
+        sample = json.loads((Path(__file__).resolve().parents[1] / 'nb2-journal/d2-deployment-bound.json').read_text())
+        funding = self.release['qualifiedBounds']['inclusionAndFunding']
+        fee = funding['feeHorizon']
+        fee.update(baseFeeRule='d2-deployment-bound', baseFeeCeilingWei=sample['baseFeeCeilingWei'],
+                   minimumTipPerGas=sample['inclusionTipWei'], ordinaryGasCapacity=sample['ordinaryGasCapacity'],
+                   referenceBaseFeePerGas=sample['referenceBaseFeeWei'])
+        fee['d2'] = [{'throughBlock': fee['throughBlock'], 'maxOrdinaryGas': sample['ordinaryGasCapacity'] // 2,
+                      'floorWei': sample['baseFeeCeilingWei'], 'denominator': sample['denominator']}]
+        funding.update(maximumFeePerGas=sample['replacementFeeCapWei'], maximumPriorityFeePerGas=sample['replacementTipWei'],
+                       priorityFeePerGas=sample['inclusionTipWei'], maxReplacementsPerNonce=sample['maxReplacementsPerNonce'])
+        self.check()
+        fee['d2'][0]['floorWei'] = '2000001'
+        with self.assertRaisesRegex(AssertionError, 'D2 fee policy exceeds the qualified ceiling'):
+            self.check()
+
     def test_qualification_rejects_live_bid_that_the_shared_signer_cannot_include(self):
         self.complete()
         fee = self.release['qualifiedBounds']['inclusionAndFunding']

@@ -2766,6 +2766,7 @@ fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
     policy.observation_age_ms = 10_000;
     policy.holder_release = Some(HolderReleaseAdmission {
         binding: [3; 32],
+        deployment_bound: None,
         inclusion_tip: 1u8.into(),
         max_replacements_per_nonce: 0,
         max_calls: 100,
@@ -2776,6 +2777,82 @@ fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
     });
     bridge.holder_commitment = true;
     bridge.backup_holder_return = Some(Box::new(|_| panic!("a refused burn must not call backup")));
+}
+
+#[test]
+fn deployment_bound_bids_match_the_published_example_and_preserve_the_replacement_limit() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/d2-deployment-bound.json"
+    ))
+    .unwrap();
+    let amount = |key| undec(sample[key].as_str().unwrap()).unwrap();
+    let fee = json!({
+        "baseFeeRule": "d2-deployment-bound", "baseFeeCeilingWei": sample["baseFeeCeilingWei"],
+        "inclusionTipWei": sample["inclusionTipWei"], "maxReplacementsPerNonce": sample["maxReplacementsPerNonce"],
+        "replacementFeeCapWei": sample["replacementFeeCapWei"],
+        "maxTimeMs": 5000, "maxCalls": 8, "maxBlocks": 1579,
+        "maxBlocksInWindow": {"burst": 5, "periodMs": 1000, "perPeriod": 1},
+        "erc20Reference": {"block": 20, "blockHash": hex(&[3; 32]), "baseFeeWei": sample["referenceBaseFeeWei"],
+            "throughBlock": 1599, "liveFeeWei": "0", "liveTipWei": "0"},
+    });
+    let peak = json!({ "holderWindowMs": 1000 });
+    let digest = |v: &Value| -> [u8; 32] { Sha256::digest(serde_json::to_vec(v).unwrap()).into() };
+    let binding =
+        json!({ "admissionBoundsSha256": hex(&digest(&json!({"fee": fee, "peak": peak}))) });
+    let expected = digest(&binding);
+    let mut fee_envelope = json!({"schema": "unicity-nb2-fee-v1", "qualification": "qualified", "binding": binding, "bounds": fee});
+    let peak_envelope = json!({"schema": "unicity-nb2-peak-v1", "qualification": "qualified", "binding": binding, "bounds": peak});
+    let release =
+        HolderReleaseAdmission::from_deployment_envelopes(&fee_envelope, &peak_envelope, expected)
+            .unwrap();
+    let first = release.first_fee();
+    let maximum = release.maximum_bid().unwrap();
+    assert_eq!(first, amount("firstFeeWei"));
+    assert_eq!(maximum.0, amount("replacementFeeCapWei"));
+    assert_eq!(maximum.1, amount("replacementTipWei"));
+    assert_eq!(
+        &maximum.0 * sample["gas"].as_u64().unwrap(),
+        amount("maximumExposureWei")
+    );
+    fee_envelope["bounds"]["maxTimeMs"] = json!(5001);
+    assert!(HolderReleaseAdmission::from_deployment_envelopes(
+        &fee_envelope,
+        &peak_envelope,
+        expected
+    )
+    .is_err());
+    assert!(HolderReleaseAdmission::from_deployment_envelopes(
+        &fee_envelope,
+        &peak_envelope,
+        [7; 32]
+    )
+    .is_err());
+
+    let (bridge, _, held) = return_bridge(24_000_001, u64::MAX, u64::MAX, Arc::new(NeverSign));
+    let mut record = bridge
+        .plan_return(&held, &[0xab; 20], &[0xcd; 20], Some(0))
+        .unwrap()
+        .record;
+    let plan = record.extra.get_mut("recovery").unwrap();
+    plan["admission"] = json!({"firstFee": dec(&first), "firstTip": dec(&release.inclusion_tip), "maxReplacementsPerNonce": 1});
+    plan["envelope"]["maxFeePerGas"] = json!(dec(&maximum.0));
+    plan["envelope"]["maxPriorityFeePerGas"] = json!(dec(&maximum.1));
+    let mut request = bridge
+        .transaction_request(&[0xcd; 20], &[0xab; 20], &[], 0u8.into(), 100_000, None)
+        .unwrap();
+    let prior = PayerBids::from([([1; 32], (first, release.inclusion_tip))]);
+    bridge
+        .apply_holder_bid(plan, &plan["envelope"], &mut request, None, &prior)
+        .unwrap();
+    assert_eq!(request.max_fee_per_gas, maximum.0);
+    assert_eq!(request.max_priority_fee_per_gas, maximum.1);
+    let mut prior = prior;
+    prior.insert([2; 32], maximum);
+    assert!(bridge
+        .apply_holder_bid(plan, &plan["envelope"], &mut request, None, &prior)
+        .unwrap_err()
+        .to_string()
+        .contains("replacement count"));
 }
 
 #[test]
@@ -2920,7 +2997,7 @@ fn b1_native_ordinary_request_uses_the_admitted_bid() {
         .unwrap();
     assert_eq!(request.max_fee_per_gas, BigUint::from(7u8));
     bridge
-        .apply_admitted_ordinary_bid_with_renewal(&record, &mut request, None)
+        .apply_admitted_ordinary_bid_with_renewal(&record, &[0xcd; 20], &mut request, None)
         .unwrap();
     assert_eq!(request.max_fee_per_gas, BigUint::from(5u8));
     assert_eq!(request.max_priority_fee_per_gas, BigUint::from(1u8));
@@ -2945,6 +3022,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         expires_ms: n("expiresMs"),
         through_block: n("throughBlock"),
         first_tip: amount("firstTip"),
+        base_fee_ceiling_wei: None,
         max_fee_per_gas: amount("maxFeePerGas"),
         max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
         max_nonce: n("maxNonce"),
