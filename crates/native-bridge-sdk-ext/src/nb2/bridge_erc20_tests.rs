@@ -17,6 +17,7 @@ const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/vecto
 
 struct Chain {
     recovery: [u8; 20],
+    token: [u8; 20],
     blocked: AtomicBool,
     probes: AtomicUsize,
     balance: AtomicU64,
@@ -32,6 +33,7 @@ struct Chain {
 const RECEIPT_HELPER: [u8; 20] = [0x76; 20];
 const LINEAGE_HELPER: [u8; 20] = [0x77; 20];
 const REGISTRY_HELPER: [u8; 20] = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+const TOKEN_CODE: &[u8] = &[0x60, 0x78];
 
 fn finalized_header() -> Value {
     let zero = hex0x(&[0; 32]);
@@ -56,6 +58,7 @@ impl JsonRpc for Chain {
                         json!("0x600f")
                     }
                     Some(i) => json!(hex0x(&[0x60, i as u8])),
+                    None if params[0] == hex0x(&self.token) => json!(hex0x(TOKEN_CODE)),
                     None if params[0] == hex0x(&self.recovery) => {
                         if self.vector_runtime.load(Ordering::SeqCst) {
                             json!(hex0x(b"erc20-recovery-runtime"))
@@ -272,6 +275,7 @@ fn return_bridge(
     let recovery = arr(&bytes(&doc["Assets"][0]["Recovery"]));
     let rpc = Arc::new(Chain {
         recovery,
+        token: cfg.erc20.as_ref().unwrap().token,
         blocked: AtomicBool::new(false),
         probes: AtomicUsize::new(0),
         balance: AtomicU64::new(balance),
@@ -2762,13 +2766,25 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
 
 fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
     let policy = bridge.erc20_return_recovery.as_mut().unwrap();
+    let binding = json!({
+        "genesis": hex(&bridge.cfg.execution_genesis),
+        "gammaSha256": hex(&Sha256::digest(&bridge.pins.gamma)),
+        "vaultRuntime": hex(&bridge.pins.vault_runtime_code_hash),
+        "verifierRuntime": hex(&bridge.cfg.verifier_code_hash),
+        "profileSha256": hex(&bridge.cfg.semantic_profile_hash),
+        "recoveryRuntime": hex(&policy.deployment.runtime_hash),
+        "recoveryPins": hex(&policy.deployment.pins),
+        "token": hex(&bridge.cfg.erc20.as_ref().unwrap().token),
+        "tokenRuntime": hex(&he(&[TOKEN_CODE])),
+    });
     policy.backlog.holder_window_ms = 1000;
     policy.backlog.advance_batch = Some(3);
     policy.backlog.advance_peak_seals = 2;
     policy.limits.max_fee_per_gas = BigUint::from((1u64 << 62) + 1);
     policy.observation_age_ms = 10_000;
     policy.holder_release = Some(HolderReleaseAdmission {
-        binding: [3; 32],
+        binding: release_json_digest(&binding).unwrap(),
+        deployment_binding: Some(binding),
         deployment_bound: None,
         inclusion_tip: 1u8.into(),
         max_replacements_per_nonce: 0,

@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
-    B1PayerRenewal, Erc20ActivationPins, Erc20RecoveryCheckpoint, Erc20ReturnRecovery,
-    HolderReleaseAdmission, NativeBridgeV2, ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
+    B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
+    Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2, ReconcileResult,
+    HOLDER_COMMITMENT_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
@@ -14,7 +15,7 @@ use native_bridge_sdk_ext::nb2::deposit::{
     deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
     ReceiptBacking,
 };
-use native_bridge_sdk_ext::nb2::errors::Rule;
+use native_bridge_sdk_ext::nb2::errors::{Error, Rule};
 use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
@@ -127,10 +128,10 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
             generation,
             pins: graph_pins,
         });
-        cfg.execution_genesis =
-            FakeChain::create(root.clone(), cfg.clone()).with(|chain| chain.blocks[0].hash);
-        (cfg.asset, cfg.ty, cfg.aid) = config_identities(&cfg);
     }
+    cfg.execution_genesis =
+        FakeChain::create(root.clone(), cfg.clone()).with(|chain| chain.blocks[0].hash);
+    (cfg.asset, cfg.ty, cfg.aid) = config_identities(&cfg);
     let chain = FakeChain::create(root.clone(), cfg.clone());
     chain.holder_proofs.store(true, Ordering::SeqCst);
     let mut pins = pins_of(&chain);
@@ -388,6 +389,25 @@ fn open(
     caller_attempts: u64,
     clock_offset: &Arc<AtomicU64>,
 ) -> NativeBridgeV2 {
+    NativeBridgeV2::open(holder_options(
+        world,
+        store,
+        release,
+        deployment,
+        caller_attempts,
+        clock_offset,
+    ))
+    .unwrap()
+}
+
+fn holder_options(
+    world: &World,
+    store: Arc<dyn JournalStore>,
+    release: HolderReleaseAdmission,
+    deployment: &RecoveryDeployment,
+    caller_attempts: u64,
+    clock_offset: &Arc<AtomicU64>,
+) -> BridgeOptions {
     let mut opts = world.options("holder", store);
     opts.backup_holder_return = Some(Box::new(|_| Ok(())));
     opts.show_holder_price = Some(Box::new(|_| Ok(())));
@@ -464,7 +484,7 @@ fn open(
             fee_budget: u64::MAX.into(),
         },
     });
-    NativeBridgeV2::open(opts).unwrap()
+    opts
 }
 
 #[test]
@@ -537,6 +557,178 @@ fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
             assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn legacy_holder_admission_requires_deployment_binding_and_resumes_signed_work() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("legacy holder")), AtomicUsize::new(0));
+    let payer = world.evm_account("legacy payer").address();
+    let funding = BigUint::from(10u8).pow(30);
+    world.chain.set_balance(&payer, funding.clone());
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let (fee, _) = deployment_envelopes(&world, &deployment, 90, None, 0);
+    let mut binding = fee["binding"].clone();
+    binding
+        .as_object_mut()
+        .unwrap()
+        .remove("admissionBoundsSha256");
+    let expected = digest(&binding);
+    let options = |deployment_binding, binding| {
+        let release = HolderReleaseAdmission {
+            binding,
+            deployment_binding,
+            deployment_bound: None,
+            inclusion_tip: 1u8.into(),
+            max_replacements_per_nonce: 0,
+            max_calls: 80,
+            max_blocks: 90,
+            blocks_burst: 80,
+            blocks_period_ms: 1000,
+            blocks_per_period: 0,
+        };
+        let mut opts = holder_options(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        let policy = opts.erc20_return_recovery.as_mut().unwrap();
+        policy.ordinary_attempts = None;
+        policy.observation_age_ms = 12_000;
+        policy.signing_bounds.progress_window_ms = 16;
+        policy.signing_bounds.max_run_calls = 16;
+        policy.signing_bounds.advance_window_ms = 1;
+        policy.backlog.holder_window_ms = 1000;
+        policy.backlog.final_inclusion_ms = 1;
+        policy.backlog.qualified_for_ms = 15_000;
+        policy.backlog.advance_batch = Some(3);
+        policy.limits.max_fee_per_gas = ((1u64 << 62) + 1).into();
+        policy.limits.max_priority_fee_per_gas = 1u8.into();
+        policy.limits.balance = funding.clone();
+        policy.limits.fee_budget = funding.clone();
+        opts
+    };
+    let mut opts = options(Some(binding.clone()), expected);
+    opts.backup_holder_return = Some(Box::new(|_| Err(Error::Other("backup paused".into()))));
+    let approved = NativeBridgeV2::open(opts).unwrap();
+    let token = mint(&world, &approved, &owner);
+    let plan = approved.plan_return(&token, &payer, &payer, None).unwrap();
+
+    let mut incomplete = binding.clone();
+    incomplete.as_object_mut().unwrap().remove("vaultRuntime");
+    let mut foreign = binding;
+    foreign["vaultRuntime"] = json!(hex(&[0x91; 32]));
+    for (fields, pinned, detail) in [
+        (None, expected, "lacks its deployment binding"),
+        (
+            Some(incomplete.clone()),
+            digest(&incomplete),
+            "binding differs from the deployment",
+        ),
+        (
+            Some(foreign.clone()),
+            expected,
+            "binding differs from the pinned digest",
+        ),
+        (
+            Some(foreign.clone()),
+            digest(&foreign),
+            "binding differs from the deployment",
+        ),
+    ] {
+        let bridge = NativeBridgeV2::open(options(fields, pinned)).unwrap();
+        for error in [
+            bridge
+                .plan_return(&token, &payer, &payer, None)
+                .unwrap_err(),
+            bridge.burn(&plan.return_id, &owner).unwrap_err(),
+        ] {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(detail), "{error}");
+        }
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+    }
+
+    let error = approved.burn(&plan.return_id, &owner).unwrap_err();
+    assert!(error.to_string().contains("backup paused"), "{error}");
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+    let resumed = NativeBridgeV2::open(options(None, expected)).unwrap();
+    resumed.burn(&plan.return_id, &owner).unwrap();
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+    assert!(
+        resumed
+            .quote_restored_holder_work(&plan.return_id, &[])
+            .unwrap()
+            .calls
+            > 0
+    );
+}
+
+#[test]
+fn native_holder_admission_checks_rpc_block_zero_again_before_signing() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("native holder")), AtomicUsize::new(0));
+    let payer = world.evm_account("native payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &Arc::new(AtomicU64::new(0)),
+    );
+    let token = mint(&world, &bridge, &owner);
+    let plan = bridge.plan_return(&token, &payer, &payer, None).unwrap();
+
+    for missing in [false, true] {
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, params, mut answer| {
+                if method == "eth_getBlockByNumber" && params[0] == "0x0" {
+                    if missing {
+                        return Value::Null;
+                    }
+                    // Keep the advertised hash and change the header that determines it.
+                    answer["extraData"] = json!("0x01");
+                }
+                answer
+            })));
+        for error in [
+            bridge
+                .plan_return(&token, &payer, &payer, None)
+                .unwrap_err(),
+            bridge.burn(&plan.return_id, &owner).unwrap_err(),
+        ] {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(
+                error
+                    .to_string()
+                    .contains("RPC execution genesis differs from the release"),
+                "{error}"
+            );
+        }
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+    }
+    world.chain.set_post(None);
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
 }
 
 #[test]

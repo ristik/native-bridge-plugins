@@ -224,7 +224,6 @@ const FEE_ONLY_REPLACEMENT: &str =
 
 /// Fee terms from the independently pinned release's `d2-deployment-bound` envelope.
 pub struct D2DeploymentBound {
-    admission_binding: serde_json::Value,
     authenticated_quote: [u8; 32],
     base_fee_ceiling_wei: u64,
     reference_block: u64,
@@ -311,7 +310,11 @@ impl D2DeploymentBound {
 }
 
 pub struct HolderReleaseAdmission {
+    /// Independently pinned digest of the published release binding.
     pub binding: [u8; 32],
+    /// The published binding object, authenticated against `binding` at new-burn admission.
+    /// Older signed returns can resume with only the digest.
+    pub deployment_binding: Option<serde_json::Value>,
     /// None selects the legacy protocol maximum. The binding must commit to these terms when present.
     pub deployment_bound: Option<D2DeploymentBound>,
     pub inclusion_tip: BigUint,
@@ -321,6 +324,15 @@ pub struct HolderReleaseAdmission {
     pub blocks_burst: u64,
     pub blocks_period_ms: u64,
     pub blocks_per_period: u64,
+}
+
+fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    Ok(Sha256::digest(
+        serde_json::to_vec(&sorted).map_err(|error| Error::Other(error.to_string()))?,
+    )
+    .into())
 }
 
 impl HolderReleaseAdmission {
@@ -340,14 +352,6 @@ impl HolderReleaseAdmission {
                 "invalid deployment-bound B1 envelope",
             )
         };
-        let hash = |value: &serde_json::Value| -> Result<[u8; 32]> {
-            let mut sorted = value.clone();
-            sorted.sort_all_objects();
-            Ok(Sha256::digest(
-                serde_json::to_vec(&sorted).map_err(|error| Error::Other(error.to_string()))?,
-            )
-            .into())
-        };
         let published = json!({ "fee": bounds, "peak": peak["bounds"] });
         if fee["schema"] != "unicity-nb2-fee-v1"
             || peak["schema"] != "unicity-nb2-peak-v1"
@@ -355,8 +359,9 @@ impl HolderReleaseAdmission {
             || peak["qualification"] != "qualified"
             || bounds["baseFeeRule"] != "d2-deployment-bound"
             || binding != &peak["binding"]
-            || binding["admissionBoundsSha256"].as_str() != Some(&hex(&hash(&published)?))
-            || hash(binding)? != expected_binding
+            || binding["admissionBoundsSha256"].as_str()
+                != Some(&hex(&release_json_digest(&published)?))
+            || release_json_digest(binding)? != expected_binding
         {
             return Err(bad().into());
         }
@@ -461,7 +466,6 @@ impl HolderReleaseAdmission {
             return Err(bad().into());
         }
         let deployment_bound = D2DeploymentBound {
-            admission_binding: binding.clone(),
             authenticated_quote: [0; 32],
             base_fee_ceiling_wei,
             reference_block,
@@ -505,6 +509,7 @@ impl HolderReleaseAdmission {
         deployment_bound.check_parent(reference_block, &reference_base_fee_wei.into())?;
         let mut release = Self {
             binding: expected_binding,
+            deployment_binding: Some(binding.clone()),
             deployment_bound: Some(deployment_bound),
             inclusion_tip: amount(&bounds["inclusionTipWei"])?,
             max_replacements_per_nonce: usize::try_from(integer(
@@ -2812,8 +2817,8 @@ impl NativeBridgeV2 {
             .holder_commitment
             .then(|| self.holder_release())
             .transpose()?;
-        if let Some(terms) = release.and_then(|release| release.deployment_bound.as_ref()) {
-            self.check_holder_release_deployment(&terms.admission_binding, &quote.deployment)?;
+        if let Some(release) = release {
+            self.check_holder_release_deployment(release, &quote.deployment)?;
         }
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
@@ -3424,9 +3429,21 @@ impl NativeBridgeV2 {
 
     fn check_holder_release_deployment(
         &self,
-        binding: &serde_json::Value,
+        release: &HolderReleaseAdmission,
         deployment: &RecoveryDeployment,
     ) -> Result<()> {
+        let Some(binding) = &release.deployment_binding else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release lacks its deployment binding",
+            );
+        };
+        if release_json_digest(binding)? != release.binding {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release deployment binding differs from the pinned digest",
+            );
+        }
         let token = self.cfg.erc20.as_ref().map(|erc20| erc20.token);
         // Γ includes the vault address. The runtime hash is pinned separately.
         if binding["gammaSha256"] != hex(&Sha256::digest(&self.pins.gamma))
@@ -3459,6 +3476,16 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "holder release token runtime differs from the deployment",
+            );
+        }
+        if token.is_none()
+            && !self.evm.header_by_number(0)?.is_some_and(|(header, hash)| {
+                header.number_u64() == 0 && hash == self.cfg.execution_genesis
+            })
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "RPC execution genesis differs from the release",
             );
         }
         Ok(())
