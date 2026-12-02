@@ -281,7 +281,7 @@ function recoveryProgressOf(value: string): RecoveryProgress {
 }
 
 /** Price other returns at their admitted ceiling. A verified checkpoint can supply the remaining gas. */
-function remainingRecoveryFee(plan: NonNullable<ReturnRecord['recovery']>, progress: RecoveryProgress | undefined,
+export function remainingRecoveryFee(plan: NonNullable<ReturnRecord['recovery']>, progress: RecoveryProgress | undefined,
   ordinaryUsed: bigint): bigint {
   const total = undec(plan.totalFee);
   const savedBid = plan.envelope?.maxFeePerGas ?? plan.ordinary?.maxFeePerGas;
@@ -552,6 +552,11 @@ export class Journal {
     const payer = this.payerSendPath(request.chainId, from, record);
     const exposure = request.gas * request.maxFeePerGas;
     if (record.recovery?.admission?.feeWindow) {
+      if (record.recovery.admission.baseFeeRule && !await this.payerHistoryComplete(payer)) {
+        const fees = await this.readPayerFeeMaxima(payer);
+        if (fees.size || await this.store.get(`nb2/payer-sends/v1/${payer}`) !== null) unsupportedErc20Return();
+        await this.completePayerHistory(payer);
+      }
       const key = `nb2/payer-bids/v1/${payer}/${request.nonce}/${toHex(hash)}`;
       const bid = JSON.stringify({ fee: dec(request.maxFeePerGas), tip: dec(request.maxPriorityFeePerGas), exposure: dec(exposure) });
       if (!await this.store.putIf(key, null, bid) && await this.store.get(key) !== bid) {

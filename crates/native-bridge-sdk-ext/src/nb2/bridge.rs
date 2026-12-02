@@ -4420,6 +4420,16 @@ impl NativeBridgeV2 {
                 other => other?,
             };
             let gas = (rtx.gas_limit.saturating_mul(gas_bump)).min(self.pins.user_gas_limit);
+            if self.holder_commitment
+                && expired
+                    .as_ref()
+                    .is_some_and(|(old, _)| old.request.gas != gas)
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "ordinary replacement changes the signed gas limit",
+                );
+            }
             let replacement = if let Some((old, underpriced)) = &expired {
                 let mut bid = old.request.clone();
                 let nonce = dec(bid.nonce);
@@ -4484,13 +4494,7 @@ impl NativeBridgeV2 {
                 self.journal
                     .prepare_payer_broadcast(&fresh, self.cfg.chain_id, &tx.raw)?;
             }
-            self.check_b1_payout_window_with_progress(
-                &fresh,
-                renewal,
-                false,
-                Some(&tx.request),
-                None,
-            )?;
+            self.check_ordinary_handoff(&fresh, &signer.address(), &tx.request, renewal)?;
             let Some(r) = self.broadcast_and_wait(&tx)? else {
                 return Ok(ReconcileResult::Pending {
                     tx_hash: tx.hash.to_vec(),
@@ -4907,10 +4911,7 @@ impl NativeBridgeV2 {
                 continue;
             };
             let cost = BigUint::from(incumbent.gas) * fee;
-            if incumbent.to == request.to
-                && incumbent.data == request.data
-                && incumbent.value == request.value
-            {
+            if same_call(incumbent) {
                 competing.same_call = competing.same_call.max(cost);
             } else {
                 let alternative = if incumbent.to == self.cfg.vault
@@ -5110,29 +5111,35 @@ impl NativeBridgeV2 {
             .erc20_return_recovery
             .as_ref()
             .expect("holder recovery policy");
-        let ordinary_ms = policy.ordinary_attempts.map_or(0, |(_, ms)| ms);
-        let advance_ms = policy.backlog.receipt_p99_ms;
-        let final_ms = policy.backlog.final_inclusion_ms;
-        let run_ms = policy
+        let release = policy
             .holder_release
             .as_ref()
-            .and_then(|release| release.deployment_bound.as_ref())
-            .map_or_else(
-                || {
-                    policy
-                        .signing_bounds
-                        .progress_window_ms
-                        .div_ceil(policy.signing_bounds.max_run_calls.max(1) as u64)
-                },
-                |terms| terms.run_ms,
-            );
+            .and_then(|release| release.deployment_bound.as_ref());
+        let advance_ms = undec64(plan["receiptP99Ms"].as_str().unwrap_or("0"))?;
+        let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or("0"))?;
+        let (ordinary_ms, run_ms) = release.map_or((0, 0), |terms| {
+            (
+                terms.ordinary_attempts.map_or(0, |(_, ms)| ms),
+                terms.run_ms,
+            )
+        });
         let runs =
             (plan["runCuts"].as_array().map_or(0, Vec::len) as u64).saturating_sub(completed);
         let advances = required_calls.saturating_sub(ordinary_left + runs + 1);
-        route.duration_ms = u128::from(runs) * u128::from(run_ms)
-            + u128::from(advances) * u128::from(advance_ms)
-            + u128::from(ordinary_left) * u128::from(ordinary_ms)
-            + u128::from(final_ms);
+        route.duration_ms = if release.is_some() {
+            u128::from(runs) * u128::from(run_ms)
+                + u128::from(advances) * u128::from(advance_ms)
+                + u128::from(ordinary_left) * u128::from(ordinary_ms)
+                + u128::from(final_ms)
+        } else {
+            // Older burns commit to the total inclusion window rather than individual Run
+            // and ordinary timings. Retain that bound when pricing their remaining route.
+            u128::from(undec64(
+                plan["admission"]["feeWindow"]["durationMs"]
+                    .as_str()
+                    .unwrap_or("0"),
+            )?)
+        };
         let same_call = competing
             .as_ref()
             .map_or(at_nonce, |other| other.same_call.clone());
@@ -5404,6 +5411,31 @@ impl NativeBridgeV2 {
         Ok(None)
     }
 
+    fn check_ordinary_handoff(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        request: &TxRequest,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<()> {
+        let plan = record.extra.get("recovery");
+        let remaining = if self.holder_commitment
+            || plan
+                .is_some_and(|plan| plan["envelope"].is_object() && plan["admission"].is_object())
+        {
+            let fees = self.journal.holder_fee_maxima(
+                record,
+                self.cfg.chain_id,
+                payer,
+                self.cfg.erc20.is_some(),
+            )?;
+            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees, None)?)
+        } else {
+            None
+        };
+        self.check_b1_payout_window_with_progress(record, renewal, false, Some(request), remaining)
+    }
+
     fn sign_redeem_tx(
         &self,
         record: &ReturnRecord,
@@ -5413,16 +5445,6 @@ impl NativeBridgeV2 {
     ) -> Result<SignedTx> {
         if let Some(terms) = renewal {
             self.check_b1_renewed_request(record, &signer.address(), request, terms)?;
-        }
-        if record.has_deployment_fee_bound() {
-            let payer = signer.address();
-            let fees = self.journal.holder_fee_maxima(
-                record,
-                self.cfg.chain_id,
-                &payer,
-                self.cfg.erc20.is_some(),
-            )?;
-            self.check_holder_fee_budget(record, &payer, request, renewal, fees, None)?;
         }
         if self.cfg.erc20.is_none() {
             if self.holder_commitment {
@@ -5463,7 +5485,7 @@ impl NativeBridgeV2 {
                     );
                 }
             }
-            self.check_b1_payout_window_with_progress(record, renewal, false, Some(request), None)?;
+            self.check_ordinary_handoff(record, &signer.address(), request, renewal)?;
             let tx = sign_tx(signer, request)?;
             if record.has_deployment_fee_bound() {
                 self.journal.retain_payer_send(record, &tx.raw)?;
@@ -5525,7 +5547,7 @@ impl NativeBridgeV2 {
                 ..Default::default()
             },
         )?;
-        self.check_b1_payout_window_with_progress(record, renewal, false, Some(request), None)?;
+        self.check_ordinary_handoff(record, &payer, request, renewal)?;
         let tx = sign_tx(signer, request)?;
         self.journal.retain_payer_send(record, &tx.raw)?;
         Ok(tx)
@@ -6001,22 +6023,7 @@ impl NativeBridgeV2 {
                     self.journal
                         .prepare_payer_broadcast(rec, self.cfg.chain_id, &raw)?;
                 }
-                if rec.has_deployment_fee_bound() {
-                    let fees = self.journal.holder_fee_maxima(
-                        rec,
-                        self.cfg.chain_id,
-                        &tx.from,
-                        self.cfg.erc20.is_some(),
-                    )?;
-                    self.check_holder_fee_budget(rec, &tx.from, &tx.request, renewal, fees, None)?;
-                }
-                self.check_b1_payout_window_with_progress(
-                    rec,
-                    renewal,
-                    false,
-                    Some(&tx.request),
-                    None,
-                )?;
+                self.check_ordinary_handoff(rec, &tx.from, &tx.request, renewal)?;
             }
             if let Err(error) = self.send_raw_tolerant(&raw) {
                 if return_record.is_some()

@@ -590,6 +590,22 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             max_replacements_per_nonce: 1,
         };
         let mut terms = initial_terms();
+        if !wuct {
+            let mut short = initial_terms();
+            short.through_block = world
+                .chain
+                .with(|state| state.blocks.last().unwrap().header.number_u64())
+                + 1;
+            let signer = CountPayer(&payer, AtomicUsize::new(0));
+            let error = bridge
+                .submit_redeem_with_renewal(&plan.return_id, &signer, &short)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("remaining time or blocks"),
+                "{error}"
+            );
+            assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+        }
         let request = TxRequest {
             chain_id: world.cfg.chain_id,
             nonce: 1,
@@ -605,7 +621,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         };
         let (fee, tip) = result(&bridge, &request, &terms).unwrap();
         assert_eq!(fee, 2_100_000u64.into());
-        let competing = |older: &TxRequest, renewal: &B1PayerRenewal| {
+        let competing = |b: &NativeBridgeV2, older: &TxRequest, renewal: &B1PayerRenewal| {
             let older = sign_tx(
                 &payer,
                 &TxRequest {
@@ -615,7 +631,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
                 },
             )
             .unwrap();
-            bridge.holder_recovery_bid(
+            b.holder_recovery_bid(
                 &plan.return_id,
                 &request,
                 &[&older.raw],
@@ -638,9 +654,25 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
                 ..request.clone()
             };
             assert_eq!(
-                competing(&ordinary, &capped).unwrap().0,
+                competing(&bridge, &ordinary, &capped).unwrap().0,
                 2_310_001u64.into()
             );
+            let reopened = open(
+                &world,
+                store.clone(),
+                approved(),
+                &deployment,
+                0,
+                &clock_offset,
+            );
+            capped.expires_ms = now() + calls - 1;
+            assert!(competing(&reopened, &ordinary, &capped)
+                .unwrap_err()
+                .to_string()
+                .contains("remaining time or blocks"));
+            capped.expires_ms += 1;
+            assert!(competing(&reopened, &ordinary, &capped).is_ok());
+            capped.expires_ms = terms.expires_ms;
         }
         let different_run = TxRequest {
             data: [request.data.as_slice(), &[1]].concat(),
@@ -650,13 +682,19 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         world
             .chain
             .set_balance(&payer.address(), capped.fee_budget.clone());
-        assert!(competing(&different_run, &capped)
-            .unwrap_err()
-            .to_string()
-            .contains("fallback nonce slots"));
+        let lower_gas = TxRequest {
+            gas: request.gas - 1,
+            ..request.clone()
+        };
+        for incumbent in [&different_run, &lower_gas] {
+            assert!(competing(&bridge, incumbent, &capped)
+                .unwrap_err()
+                .to_string()
+                .contains("fallback nonce slots"));
+        }
         capped.max_nonce += 1;
         assert_eq!(
-            competing(&different_run, &capped).unwrap().0,
+            competing(&bridge, &different_run, &capped).unwrap().0,
             2_310_001u64.into()
         );
         let reads = Arc::new(AtomicUsize::new(0));

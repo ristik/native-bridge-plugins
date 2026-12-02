@@ -332,6 +332,12 @@ export interface AdmissionPrice {
   sealDeadline: bigint;
 }
 
+export interface B1PayoutSchedule {
+  calls: bigint;
+  durationMs: bigint;
+  fee: bigint;
+}
+
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
   return typeof x === 'number' && Number.isSafeInteger(x) && x >= min && x <= max;
 }
