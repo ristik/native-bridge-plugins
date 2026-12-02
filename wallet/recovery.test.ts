@@ -159,19 +159,20 @@ test({
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
-  'stale-bid': 'B1 raises only fees and replays a dropped stale settlement before paying at the next nonce',
+  'stale-bid': 'deployment-bound stale settlement needs another nonce and can replay a fee-only bump at the higher tip',
   ordinary: 'B1 ordinary payout replays the indexed attempt after restart with zero replacements',
   'deployment-bound': 'deployment-bound native payout restarts with a pending packet and pays once when fees return',
   'deployment-recovery': 'deployment-bound recovery enforces the final holder deadline and cumulative budget across renewals',
 }[scenario], { timeout: 90_000 }, async (t) => {
   const cumulative = scenario === 'deployment-recovery';
-  const deploymentBound = scenario === 'deployment-bound' || cumulative;
-  const ordinary = scenario === 'ordinary' || deploymentBound;
+  const staleBid = scenario === 'stale-bid';
+  const ordinary = scenario === 'ordinary' || scenario === 'deployment-bound' || cumulative;
+  const deploymentBound = scenario === 'deployment-bound' || cumulative || staleBid;
   const { open, chain, cfg, dir, deployment, manifest, rpc } = await setup(t, ordinary, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const q = 64;
   const seals = cumulative ? 0 : scenario === 'tranches' ? 128 : 64;
-  const canReplace = scenario === 'peer' || scenario === 'stale-bid' || deploymentBound;
+  const canReplace = scenario === 'peer' || deploymentBound;
   const sample = JSON.parse(readFileSync(new URL('../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
   const ceiling = deploymentBound ? BigInt(sample.baseFeeCeilingWei) : MAX_BASE_FEE;
   const tip = deploymentBound ? BigInt(sample.inclusionTipWei) : 1n;
@@ -207,7 +208,7 @@ test({
   doc.peakWindowEnvelope = { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
     evidenceSha256: word, holderWindowMs: cumulative ? 128_000 : 128_001,
     observationAgeMs: cumulative ? 200_000 : 2000, serviceHorizonMs: 200_000,
-    arrivals: { burst: 0, periodMs: 2001, perPeriod: cumulative ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
+    arrivals: { burst: 0, periodMs: 2001, perPeriod: cumulative || staleBid ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
     runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: q } };
   if (deploymentBound) binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: doc.feeEnvelope.bounds, peak: doc.peakWindowEnvelope.bounds });
   doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
@@ -629,36 +630,54 @@ test({
     vault.redeem(main.eta, BigInt(seals), new Uint8Array(), { ret: verdictAbi({ ...main, minSegment: BigInt(seals) }) });
     return [];
   };
-  if (scenario === 'stale-bid') {
-    terms = { ...policy, renewal: { returnId: restored.returnId, firstTip: tip, maxReplacementsPerNonce: 1,
-      throughBlock: (await relay.bridge.evm.saneHead()) + 50n, expiresMs: BigInt(clock()) + 50_000n } };
+  if (staleBid) {
     chain.fund(relay.signer.address, policy.feeBudget);
     const sent = t.mock.method(relay.bridge.evm, 'sendRaw');
     sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave settlement pending'); });
-    assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
-    const original = decodeSignedTx(sent.mock.calls[0].arguments[0]);
-    const market = t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
-    sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave fee-only replacement pending'); });
-    assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
-    const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
-    assert.deepEqual(replacement.request, { ...original.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: 2n });
-    market.mock.restore();
+    assert.equal((await resumePayout(relay, restored, original)).state, 'pending');
+    const saved = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+    assert.equal(saved.request.nonce, original.maxNonce);
+    assert.equal(saved.request.nonce, BigInt(restored.recovery!.envelope!.maxNonce));
     await sealTestSegments(chain, await open('rollover'), 2);
     const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
       [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
     const start = BigInt(seals);
     chain.coldCall = async (vault, to, data) => {
       if (!eq(to, cfg.vault)) return;
-      const history = eq(data, replacement.request.data) ? new Uint8Array() :
+      const history = eq(data, saved.request.data) ? new Uint8Array() :
         buildHistory(segments.slice(seals), eta, start, vault.c, segments[seals].before).history;
       vault.redeem(main.eta, start, history, { ret: verdictAbi({ ...main, minSegment: start }) });
       return [];
     };
     const sign = t.mock.method(relay.signer, 'signTransaction');
+    const balance = await relay.bridge.evm.balance(relay.signer.address);
+    await assert.rejects(resumePayout(relay, restored, policy), /Use renewed B1 payer authorization/);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(await relay.bridge.evm.balance(relay.signer.address), balance);
+    assert.equal(await relay.bridge.evm.nonce(relay.signer.address, 'latest'), saved.request.nonce);
+
+    const window = restored.recovery!.admission!.feeWindow!;
+    // Reserve the failed replay, one Advance for the uncovered seals, and payout.
+    const renewedMaxNonce = saved.request.nonce + 2n;
+    terms = { ...policy, maxNonce: renewedMaxNonce, renewal: {
+      returnId: restored.returnId, firstTip: tip, maxReplacementsPerNonce: 1,
+      throughBlock: BigInt(window.throughBlock), expiresMs: BigInt(window.expiresMs),
+    } };
+    const market = t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: tip + 1n }));
+    await assert.rejects(resumePayout(relay, restored, { ...terms, maxNonce: renewedMaxNonce - 1n }),
+      /renewed payer authorization does not fund the remaining recovery/);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(sent.mock.callCount(), 1);
+    sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave fee-only replacement pending'); });
+    assert.equal((await resumePayout(relay, restored, terms)).state, 'pending');
+    const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
+    assert.deepEqual(replacement.request, { ...saved.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: replacementBid(tip) });
     assert.equal((await resumePayout(relay, restored, terms)).state, 'retry');
     assert.deepEqual(sent.mock.calls[2].arguments[0], sent.mock.calls[1].arguments[0]);
     assert.equal((await relay.bridge.evm.receipt(replacement.hash))?.status, '0x0');
-    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(sign.mock.callCount(), 1);
+    market.mock.restore();
     const paid = await resumePayout(relay, restored, terms);
     assert.equal(sent.mock.callCount(), 4);
     const payout = decodeSignedTx(sent.mock.calls[3].arguments[0]);
