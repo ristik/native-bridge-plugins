@@ -1952,7 +1952,7 @@ export class NativeBridgeV2 {
         'the last qualified settlement inclusion block has closed');
     }
     const blocksLeft = (paidBlock - endpoint.tip.height) * interval;
-    return { inclusionBlock, paidBlock, durationMs: min(timeLeft, blocksLeft), draining: false };
+    return { inclusionBlock, paidBlock, durationMs: min(timeLeft, blocksLeft) };
   }
 
   /** Price the remaining signed route using the release timings and the payer's applicable fee cap. */
