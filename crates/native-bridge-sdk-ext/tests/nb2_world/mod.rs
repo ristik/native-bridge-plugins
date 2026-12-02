@@ -1206,6 +1206,7 @@ pub fn pins_of(chain: &FakeChain) -> DeploymentPins {
         gamma: chain.gamma.clone(),
         build: Build::Test,
         vault_runtime_code_hash: he(&[&chain.vault_code]),
+        seal_spacing_blocks: Some(0),
         max_encoded_tx_bytes: 524_288,
         user_gas_limit: 60_000_000,
         gas_reserve: 500_000,

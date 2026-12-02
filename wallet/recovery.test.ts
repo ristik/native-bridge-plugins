@@ -129,7 +129,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   const rpc = rpcOn(chain);
   const manifest = join(dir, 'release.json');
   writeFileSync(manifest, JSON.stringify({
-    pins: { gamma: hx(chain.gamma), build: production ? 'production' : 'test', vaultRuntimeCodeHash: hx(deployment.vaultRuntimeHash),
+    pins: { gamma: hx(chain.gamma), build: production ? 'production' : 'test', vaultRuntimeCodeHash: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 0,
       maxEncodedTxBytes: 524288, userGasLimit: '24000000', gasReserve: '500000', returnReserveSegments: 64,
       deploymentBlock: activation?.block ?? 1, stateReadOnly: false,
       ...(activation && { erc20: { factory: hx(factory), factoryRuntimeHash: hx(HE(code)), vaultInitcodeHash: hx(vaultInitcodeHash),
@@ -230,7 +230,7 @@ test({
   if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0],
     { maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
   const word = '0x' + '99'.repeat(32);
-  const binding: Record<string, unknown> = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
+  const binding: Record<string, unknown> = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 0,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
     specification: HOLDER_COMMITMENT_SPECIFICATION,
@@ -807,7 +807,7 @@ test({
   const reference = chain.blocks.at(-2)!;
   const throughBlock = Number(reference.header.number) + (wuct ? 1579 : 200);
   const binding: Record<string, unknown> = {
-    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
+    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 11,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION, blockRateSha256: b1CalibrationDigest(doc.blockRate),

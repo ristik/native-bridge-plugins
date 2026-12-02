@@ -88,6 +88,8 @@ pub struct DeploymentPins {
     pub gamma: Vec<u8>,
     pub build: Build,
     pub vault_runtime_code_hash: [u8; 32],
+    /// Immutable deployment spacing. New holder burns require a digest-bound value, including explicit zero.
+    pub seal_spacing_blocks: Option<u64>,
     pub max_encoded_tx_bytes: u64,
     pub user_gas_limit: u64,
     pub gas_reserve: u64,
@@ -3107,6 +3109,12 @@ impl NativeBridgeV2 {
                     VaultProofSlots::Archive,
                 )
             })?;
+            if self.pins.seal_spacing_blocks != Some(terms.map_or(0, |terms| terms.spacing)) {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "holder policy seal spacing differs from the authenticated deployment",
+                );
+            }
             self.check_vault_pacing(segment, last_seal)?;
             let now = self.now_ms();
             self.check_holder_observation_age(header.timestamp, now, quote.observation_age_ms)?;
@@ -4326,6 +4334,16 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "holder release deployment binding differs from the pinned digest",
+            );
+        }
+        if !self
+            .pins
+            .seal_spacing_blocks
+            .is_some_and(|spacing| binding["sealSpacingBlocks"].as_u64() == Some(spacing))
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release lacks matching authenticated deployment seal spacing",
             );
         }
         let token = self.cfg.erc20.as_ref().map(|erc20| erc20.token);

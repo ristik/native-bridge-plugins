@@ -415,6 +415,7 @@ fn deployment_envelopes(
         "genesis": hex(&world.cfg.execution_genesis),
         "gammaSha256": hex(&Sha256::digest(&world.pins.gamma)),
         "vaultRuntime": hex(&world.pins.vault_runtime_code_hash),
+        "sealSpacingBlocks": world.pins.seal_spacing_blocks,
         "verifierRuntime": hex(&world.cfg.verifier_code_hash),
         "profileSha256": hex(&world.cfg.semantic_profile_hash),
         "recoveryRuntime": hex(&deployment.runtime_hash),
@@ -775,6 +776,67 @@ fn native_holder_admission_checks_rpc_block_zero_again_before_signing() {
     }
     world.chain.set_post(None);
     bridge.burn(&plan.return_id, &owner).unwrap();
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_holder_release_requires_an_authenticated_zero_spacing_before_the_first_seal() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("unsealed owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("unsealed payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    world.chain.set_balance(&payer, u64::MAX.into());
+    let unpaced = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &unpaced, &owner);
+    let admitted = unpaced.plan_return(&token, &payer, &payer, None).unwrap();
+    assert_eq!(admitted.c_obs, 0);
+
+    let (mut fee, mut peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
+    fee["binding"]["sealSpacingBlocks"] = json!(11);
+    peak["binding"] = fee["binding"].clone();
+    for (spacing, detail) in [
+        (Some(11), "holder policy seal spacing differs"),
+        (
+            Some(0),
+            "lacks matching authenticated deployment seal spacing",
+        ),
+        (None, "lacks matching authenticated deployment seal spacing"),
+    ] {
+        let release =
+            HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+                .unwrap();
+        let mut opts = holder_options(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        opts.pins.seal_spacing_blocks = spacing;
+        let bridge = NativeBridgeV2::open(opts).unwrap();
+        let planning = bridge.plan_return(&token, &payer, &payer, None);
+        let burn = bridge.burn(&admitted.return_id, &owner);
+        for error in [planning.unwrap_err(), burn.unwrap_err()] {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(detail), "{error}");
+        }
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+    }
+    unpaced.burn(&admitted.return_id, &owner).unwrap();
     assert_eq!(owner.1.load(Ordering::SeqCst), 1);
 }
 
@@ -1878,7 +1940,8 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         [(false, 0, 2), (true, 0, 16), (true, 0, 120), (true, 1, 0)]
     {
         let tranches = uncovered == 120;
-        let (world, deployment) = world(wuct);
+        let (mut world, deployment) = world(wuct);
+        world.pins.seal_spacing_blocks = Some(11);
         let store = World::store();
         let clock_offset = Arc::new(AtomicU64::new(0));
         let owner = CountOwner(local_owner(&key("paced owner")), AtomicUsize::new(0));

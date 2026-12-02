@@ -41,6 +41,7 @@ export interface AdmissionBinding {
   genesis: string;
   gammaSha256: string;
   vaultRuntime: string;
+  sealSpacingBlocks?: number;
   verifierRuntime: string;
   recoveryRuntime: string;
   recoveryPins: string;

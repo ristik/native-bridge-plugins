@@ -345,6 +345,7 @@ test({
   };
   const binding: AdmissionBinding = {
     genesis: hex(x.cfg.executionGenesis), gammaSha256: hex(sha256(opts.pins.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
+    sealSpacingBlocks: 0,
     verifierRuntime: hex(x.cfg.verifierCodeHash), recoveryRuntime: hex(input.deployment.runtimeHash), recoveryPins: hex(input.deployment.pins),
     profileSha256: hex(x.cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION,
@@ -354,7 +355,7 @@ test({
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, signedBytes: 524_288, calldataBytes: 393_216, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
-  const bridgeOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(x.chain.blocks.at(-2)!.header.timestamp) * 1000, journal: store, pins: { ...opts.pins, b1Admission: {
+  const bridgeOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(x.chain.blocks.at(-2)!.header.timestamp) * 1000, journal: store, pins: { ...opts.pins, sealSpacingBlocks: 0, b1Admission: {
     walletRevision, expectedBinding: b1CalibrationDigest(binding),
     fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: feeBounds },
     peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: peakBounds },

@@ -190,6 +190,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   const pins = new Uint8Array(32).fill(0x59);
   const binding: AdmissionBinding = {
     genesis: hex(cfg.executionGenesis), gammaSha256: hex(sha256(chain.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
+    sealSpacingBlocks: blockRate?.sealSpacingBlocks ?? 0,
     verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
     receiptRule: digest, emitterDigest: digest, blockPolicySha256: digest, calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
     specification: HOLDER_COMMITMENT_SPECIFICATION,
@@ -230,7 +231,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
         signature: hex(concat(sig.subarray(1), sig.subarray(0, 1))) } as T;
     },
   };
-  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now, ...(paced && { certifiedTipRpc, certifiedTipPublicKey: tipKey }), pins: { ...opts.pins, b1Admission: {
+  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now, ...(paced && { certifiedTipRpc, certifiedTipPublicKey: tipKey }), pins: { ...opts.pins, sealSpacingBlocks: binding.sealSpacingBlocks, b1Admission: {
     walletRevision, blockRate, expectedBinding: b1CalibrationDigest(binding), fee: { schema: 'unicity-nb2-fee-v1', binding, qualification: 'qualified', bounds: checkedFee },
     peak: { schema: 'unicity-nb2-peak-v1', binding, qualification: 'qualified', bounds: checkedPeak },
   } } };
@@ -397,6 +398,31 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   chain.balances.set(toHex(payer.address), gasBudget - 1n);
   let signed = 0;
   const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+  if (policy === 'legacy') {
+    await t.test('requires authenticated zero spacing before the first seal', async () => {
+      assert.equal(chain.vault.state().segment, 0n);
+      const release = strictOptions.pins.b1Admission!;
+      const pacedBinding = { ...binding, sealSpacingBlocks: 11 };
+      chain.balances.set(toHex(payer.address), live);
+      for (const sealSpacingBlocks of [11, 0, undefined]) {
+        const other = await NativeBridgeV2.open({ ...strictOptions, pins: {
+          ...strictOptions.pins, sealSpacingBlocks, b1Admission: {
+            ...release, expectedBinding: b1CalibrationDigest(pacedBinding),
+            fee: { ...release.fee!, binding: pacedBinding }, peak: { ...release.peak!, binding: pacedBinding },
+          },
+        } });
+        other.evm.call = strict.evm.call;
+        other.evm.fees = strict.evm.fees;
+        const expected = { rule: 'CapacityPreflight', message: sealSpacingBlocks === 11
+          ? /holder policy seal spacing differs/ : /lacks matching authenticated deployment seal spacing/ };
+        await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
+        await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission, showPrice: () => {} }), expected);
+        assert.equal(signed, 0);
+        assert.equal(agg.calls, burned);
+      }
+      chain.balances.set(toHex(payer.address), gasBudget - 1n);
+    });
+  }
   await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('refused price') }), refusal);
   assert.equal(signed, 0);
   assert.equal(agg.calls, burned);
