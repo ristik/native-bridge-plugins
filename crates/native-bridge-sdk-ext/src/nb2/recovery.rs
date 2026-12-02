@@ -46,6 +46,26 @@ fn blob(data: &[u8]) -> Vec<u8> {
     cat(&[&(data.len() as u32).to_be_bytes(), data])
 }
 
+/// The ABI `bytes` argument of a cold call, without checking its padding.
+fn cold_body(calldata: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| -> Option<usize> {
+        let word = calldata.get(at..at + 32)?;
+        if word[..24].iter().any(|&b| b != 0) {
+            return None;
+        }
+        usize::try_from(u64::from_be_bytes(word[24..].try_into().ok()?)).ok()
+    };
+    if word(4)? != 32 {
+        return None;
+    }
+    calldata.get(68..68usize.checked_add(word(36)?)?)
+}
+
+fn take_blob(data: &[u8]) -> Option<&[u8]> {
+    let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    data.get(4..4usize.checked_add(len)?)
+}
+
 fn cold_call(signature: &[u8], body: Vec<u8>) -> Result<Vec<u8>> {
     if 68 + body.len().div_ceil(32) * 32 > CALLDATA_CAP {
         return fail_d(Rule::InputTooLarge, "cold calldata");
@@ -571,6 +591,106 @@ impl RecoverySession {
 
     pub fn redemption_id(&self) -> Hash {
         self.verdict.eta
+    }
+
+    /// Bind a candidate Run or Advance to this session at its finalized progress. Rebuild the
+    /// packet from the candidate's predecessor receipt and gap witnesses, which packet
+    /// construction authenticates, and require byte equality.
+    pub(crate) fn check_checkpoint(
+        &self,
+        trust: &TrustInput,
+        calldata: &[u8],
+        run_cuts: &[usize],
+        (completed, covered): (usize, Option<u64>),
+        start_head: Hash,
+    ) -> Result<()> {
+        let mismatch = || {
+            fail_d(
+                Rule::CapacityPreflight,
+                "checkpoint does not continue the authorized recovery session",
+            )
+        };
+        let Some(rest) = cold_body(calldata).and_then(|body| body.strip_prefix(&self.header[..]))
+        else {
+            return mismatch();
+        };
+        let rebuilt = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
+            if covered.is_some() || completed >= run_cuts.len() {
+                return mismatch();
+            }
+            let from = run_cuts[..completed].iter().sum::<usize>();
+            let prior = if completed == 0 {
+                None
+            } else {
+                // [1] || predecessor state with its sequence || blob(receipt)
+                let receipt = from
+                    .checked_sub(1)
+                    .and_then(|i| self.ops.get(i))
+                    .and_then(|op| op.after.as_ref())
+                    .and_then(|state| rest.get(1 + 8 + state.len()..))
+                    .and_then(take_blob);
+                let Some(receipt) = receipt else {
+                    return mismatch();
+                };
+                Some((completed as u64, receipt))
+            };
+            self.run(from, run_cuts[completed], trust, prior)?.calldata
+        } else if calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
+            if completed < run_cuts.len() || (completed == run_cuts.len()) != covered.is_none() {
+                return mismatch();
+            }
+            // kind || blob(receipt) || count || start head on the first Advance || witnesses
+            let Some(receipt) = rest.get(1..).and_then(take_blob) else {
+                return mismatch();
+            };
+            let after = &rest[1 + 4 + receipt.len()..];
+            let width = gap_proof_len(self.cfg.k);
+            let anchor = if covered.is_none() { 32 } else { 0 };
+            let gaps = match (after.get(..2), after.get(2 + anchor..)) {
+                (Some(count), Some(witnesses))
+                    if width > 0
+                        && witnesses.len()
+                            == usize::from(u16::from_be_bytes([count[0], count[1]])) * width =>
+                {
+                    witnesses
+                        .chunks_exact(width)
+                        .map(<[u8]>::to_vec)
+                        .collect::<Vec<_>>()
+                }
+                _ => return mismatch(),
+            };
+            let cursor = match covered {
+                None => None,
+                Some(next) => {
+                    self.authority.accept(trust, &self.cfg)?;
+                    let proof = decode_deposit_proof(receipt)?;
+                    let log = verify_receipt_log_at(
+                        &self.cfg,
+                        &self.authority.checkpoint()?,
+                        &proof,
+                        &self.deployment.recovery,
+                    )?;
+                    let Some(&head) = log.data.last_chunk::<32>() else {
+                        return mismatch();
+                    };
+                    Some(GapCursor { next, head })
+                }
+            };
+            let prior = GapPredecessor {
+                seq: completed as u64,
+                receipt,
+                cursor,
+            };
+            let start = covered.is_none().then_some(start_head);
+            self.gaps(GapEntry::Advance, trust, &prior, &gaps, start)?
+                .calldata
+        } else {
+            return mismatch();
+        };
+        if rebuilt != calldata {
+            return mismatch();
+        }
+        Ok(())
     }
 
     fn event(&self, kind: EventKind, data: Vec<u8>) -> RecoveryEvent {

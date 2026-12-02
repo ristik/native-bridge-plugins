@@ -310,6 +310,47 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
     token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
 }
 
+/// Burn another holder return in an identical, independent world. Its session is valid under
+/// the same configuration, trust and deployment, but belongs to another return.
+fn foreign_burn(wuct: bool) -> Vec<u8> {
+    let (world, deployment) = world(wuct);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("foreign owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("foreign payer");
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        9,
+        &clock_offset,
+    );
+    let token = mint(&world, &bridge, &owner);
+    let reference = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+    let bridge = open(
+        &world,
+        store,
+        release(&world, &deployment, 90, Some(reference)),
+        &deployment,
+        9,
+        &clock_offset,
+    );
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let record = bridge.journal.ret(&hex(&plan.return_id)).unwrap().unwrap();
+    unhex(record.burned.as_deref().unwrap()).unwrap()
+}
+
 fn release(
     world: &World,
     deployment: &RecoveryDeployment,
@@ -2257,6 +2298,16 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             ));
 
             let run_count = receipts.len();
+            let foreign = tranches.then(|| {
+                RecoverySession::create(
+                    &world.chain.gamma,
+                    &evidence_of(&foreign_burn(wuct)),
+                    RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+                    &production_params(),
+                    deployment.clone(),
+                )
+                .unwrap()
+            });
             let mut cursor = None;
             let mut nonce = settlement.nonce + 1;
             let mut chunks = gaps.chunks_exact(3);
@@ -2308,6 +2359,39 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                         .unwrap_err()
                         .to_string()
                         .contains("drain authorization requires"));
+                }
+                if let Some(other) = foreign.as_ref().filter(|_| nonce < settlement.nonce + 3) {
+                    // Another return's valid checkpoint, and this Advance moved into the other
+                    // session, are refused at the authorized nonce before any signature.
+                    let signed = count_payer.1.load(Ordering::SeqCst);
+                    let run = other
+                        .run(0, other.operation_count().min(16), trust, None)
+                        .unwrap();
+                    let mut moved = request.data.clone();
+                    moved[68..110].copy_from_slice(&run.calldata[68..110]);
+                    assert_ne!(moved, request.data);
+                    for data in [moved, run.calldata] {
+                        let error = reopened
+                            .holder_recovery_bid(
+                                &admitted.return_id,
+                                &TxRequest {
+                                    data,
+                                    ..request.clone()
+                                },
+                                &[],
+                                true,
+                                Some(&tranche),
+                                None,
+                            )
+                            .unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("does not continue the authorized recovery session"),
+                            "{error}"
+                        );
+                    }
+                    assert_eq!(count_payer.1.load(Ordering::SeqCst), signed);
                 }
                 (request.max_fee_per_gas, request.max_priority_fee_per_gas) = reopened
                     .holder_recovery_bid(

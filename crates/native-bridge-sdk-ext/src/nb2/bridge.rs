@@ -5891,6 +5891,42 @@ impl NativeBridgeV2 {
             {
                 return fail_d(Rule::CapacityPreflight, "checkpoint authorization only covers a checkpoint at its specified finalized nonce");
             }
+            // A fresh nonce has no signed bytes to compare. Bind the calldata to this return's
+            // session at its finalized checkpoint before pricing it.
+            let progress = self.journal.finalized_recovery_progress(
+                self.cfg.chain_id,
+                &record,
+                Some(&|number, hash| self.evm.is_finalized_block(number, hash)),
+            )?;
+            let completed = usize::try_from(progress.as_ref().map_or(0, |p| p.completed))
+                .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?;
+            let covered = progress.as_ref().and_then(|p| p.covered);
+            let cuts = recovery_run_cuts(plan)?;
+            let burned = unhex(record.burned.as_deref().unwrap_or(""))?;
+            let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
+            let start_head = unhex_n(&record.start_head)?;
+            self.retrying_trust(|trust| {
+                let session = RecoverySession::create(
+                    &self.pins.gamma,
+                    &evidence_of(&burned),
+                    RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+                    &build_params(self.pins.build),
+                    policy.deployment.clone(),
+                )?;
+                if session.redemption_id() != eta {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "checkpoint session has the wrong redemption ID",
+                    );
+                }
+                session.check_checkpoint(
+                    trust,
+                    &request.data,
+                    &cuts,
+                    (completed, covered),
+                    start_head,
+                )
+            })?;
         }
         let durable = self.holder_payer_bids(&record, &payer, request.nonce)?;
         let mut bids = durable.clone();
