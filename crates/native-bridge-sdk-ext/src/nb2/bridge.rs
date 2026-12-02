@@ -5928,11 +5928,7 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    if self.final_settlement_terms().is_some() {
-                        VaultProofSlots::Paced
-                    } else {
-                        VaultProofSlots::Archive
-                    },
+                    VaultProofSlots::Archive,
                 )?;
                 let Some(head) = observation.head.filter(|_| observation.segment > start) else {
                     return refuse(
@@ -5940,6 +5936,29 @@ impl NativeBridgeV2 {
                         "the certified vault has no sealed segment beyond the checkpoint",
                     );
                 };
+                // The pinned vault writes slot 5 at every paced seal. A single seal could
+                // leave it unset only at block zero, where its height is also zero.
+                match (observation.last_seal, self.final_settlement_terms()) {
+                    (Some(_), None) => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "the certified vault requires paced settlement terms",
+                        );
+                    }
+                    (None, Some(_)) => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "the certified vault has no paced last-seal height",
+                        );
+                    }
+                    (None, None) if observation.segment == 1 && self.pins.deployment_block == 0 => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "cannot establish vault pacing after a possible block-zero seal",
+                        );
+                    }
+                    _ => {}
+                }
                 let logs = self.evm.segment_logs(
                     &self.cfg.vault,
                     from_block,

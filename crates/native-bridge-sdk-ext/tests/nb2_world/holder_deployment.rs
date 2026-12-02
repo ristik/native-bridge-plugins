@@ -15,7 +15,7 @@ use native_bridge_sdk_ext::nb2::deposit::{
     deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
     ReceiptBacking,
 };
-use native_bridge_sdk_ext::nb2::errors::{Error, Rule};
+use native_bridge_sdk_ext::nb2::errors::{Error, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::header::bind_header;
@@ -1549,6 +1549,15 @@ fn mine_holder_runs(
 
 #[test]
 fn unpaced_vault_accepts_single_checkpoint_advance_renewal() {
+    check_single_checkpoint_advance_renewal(false);
+}
+
+#[test]
+fn paced_vault_refuses_single_checkpoint_advance_with_legacy_envelope() {
+    check_single_checkpoint_advance_renewal(true);
+}
+
+fn check_single_checkpoint_advance_renewal(paced_vault: bool) {
     let (world, deployment) = world(false);
     let owner = CountOwner(local_owner(&key("unpaced owner")), AtomicUsize::new(0));
     let payer = world.evm_account("unpaced payer");
@@ -1613,11 +1622,17 @@ fn unpaced_vault_accepts_single_checkpoint_advance_renewal() {
     let mut gaps = Vec::new();
     let batch = record.extra["recovery"]["advanceGaps"].as_u64().unwrap();
     for segment in start.segment..start.segment + batch {
+        if paced_vault && segment > start.segment {
+            // Mining the seal and its certifying child accounts for two of the eleven blocks.
+            for _ in 0..9 {
+                world.chain.mine_empty();
+            }
+        }
         let ids: Vec<_> = (0..world.cfg.k).map(|id| u256_64(id + 1)).collect();
         let tree = GapTree::build(&ids).unwrap();
         let after = next_head(&bridge.domain, segment, &head, &tree.root());
         gaps.push(tree.prove(&session.redemption_id()).unwrap());
-        world.chain.with(|state| {
+        let seal_block = world.chain.with(|state| {
             state
                 .vault
                 .set_state(
@@ -1631,7 +1646,14 @@ fn unpaced_vault_accepts_single_checkpoint_advance_renewal() {
                     &[],
                 )
                 .unwrap();
+            state.blocks.len() as u64
         });
+        if paced_vault {
+            world
+                .chain
+                .holder_last_seal
+                .store(seal_block, Ordering::SeqCst);
+        }
         world.chain.mine_external_logs(
             payer.address(),
             he(&[b"unpaced seal", &u256_64(segment)]),
@@ -1689,18 +1711,38 @@ fn unpaced_vault_accepts_single_checkpoint_advance_renewal() {
             if method == "eth_getProof" && params[1] != json!([hex0x(&u256_64(0))]) {
                 assert_eq!(
                     params[1],
-                    json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))))
+                    json!([0, 1, 2, 5].map(|slot| hex0x(&u256_64(slot))))
                 );
                 observed.store(true, Ordering::SeqCst);
             }
             answer
         })));
-    assert_eq!(
-        bridge
-            .holder_recovery_bid(&admitted.return_id, &request, &[], true, Some(&terms), None)
-            .unwrap(),
-        (fee, terms.first_tip)
-    );
+    let bid =
+        || bridge.holder_recovery_bid(&admitted.return_id, &request, &[], true, Some(&terms), None);
+    if paced_vault {
+        let error = bid().unwrap_err();
+        assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+        assert!(
+            error
+                .to_string()
+                .contains("requires paced settlement terms"),
+            "{error}"
+        );
+    } else {
+        assert_eq!(bid().unwrap(), (fee, terms.first_tip.clone()));
+        world
+            .chain
+            .set_post(Some(Box::new(|method, params, mut answer| {
+                if method == "eth_getProof" && params[1][3] == hex0x(&u256_64(5)) {
+                    answer["storageProof"][3]["proof"] = json!([]);
+                }
+                answer
+            })));
+        assert!(matches!(
+            bid(),
+            Err(Error::Wallet(error)) if error.reason == WalletReason::ProviderFault
+        ));
+    }
     assert!(read_archive.load(Ordering::SeqCst));
 }
 

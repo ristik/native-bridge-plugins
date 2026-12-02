@@ -1,7 +1,6 @@
 //! Ethereum Merkle-Patricia trie (`mpt.ts`): the strict inclusion check of bft-core `nb2ref/mpt.go` (an unhashed key of any
-//! length, the nodes exactly the root-to-leaf path in order, every hash reference consuming the next node, an embedded node
-//! consuming none, the key consumed completely, no duplicate, unused or out-of-order node), and a builder of a whole trie with the
-//! path of one key, which the wallet uses to turn a block's receipts into a receipt-trie proof.
+//! length, every hash reference consuming the next node and an embedded node consuming none). A lookup also proves absence
+//! when the path ends at an empty branch or a different key. The builder produces the trie and exact path for one key.
 
 use alloc::vec::Vec;
 
@@ -39,18 +38,34 @@ fn hex_prefix(it: &RlpItem<'_>) -> Option<(Vec<u8>, bool)> {
 
 /// The value stored at `key` under `root`.
 pub fn mpt_verify(root: &[u8], key: &[u8], nodes: &[Vec<u8>]) -> Result<Vec<u8>, MptError> {
+    mpt_lookup(root, key, nodes)?.ok_or(MptError)
+}
+
+/// Authenticate a value or its absence under `root`. Incomplete or invalid paths are errors.
+pub(super) fn mpt_lookup(
+    root: &[u8],
+    key: &[u8],
+    nodes: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, MptError> {
+    if nodes.is_empty() {
+        return if root == he(&[&rlp_bytes(&[])]) {
+            Ok(None)
+        } else {
+            Err(MptError)
+        };
+    }
     let nib_owned = nibbles(key);
     let mut nib: &[u8] = &nib_owned;
-    if nodes.is_empty() || he(&[&nodes[0]]) != root {
+    if he(&[&nodes[0]]) != root {
         return Err(MptError);
     }
     let mut cur = rlp_decode(&nodes[0]).map_err(|_| MptError)?;
     let mut used = 1usize;
-    let finish = |used: usize, v: &[u8]| {
+    let finish = |used: usize, v: Option<&[u8]>| {
         if used != nodes.len() {
             Err(MptError)
         } else {
-            Ok(v.to_vec())
+            Ok(v.map(<[u8]>::to_vec))
         }
     };
     loop {
@@ -61,32 +76,32 @@ pub fn mpt_verify(root: &[u8], key: &[u8], nodes: &[Vec<u8>]) -> Result<Vec<u8>,
         if cur.kids.len() == 17 {
             if nib.is_empty() {
                 let v = &cur.kids[16];
-                if v.list || v.str.is_empty() {
+                if v.list {
                     return Err(MptError);
                 }
-                return finish(used, v.str);
+                return finish(used, (!v.str.is_empty()).then_some(v.str));
             }
             child = cur.kids[nib[0] as usize].clone();
             nib = &nib[1..];
             if !child.list && child.str.is_empty() {
-                return Err(MptError);
+                return finish(used, None);
             }
         } else if cur.kids.len() == 2 {
             let (path, leaf) = hex_prefix(&cur.kids[0]).ok_or(MptError)?;
-            if path.len() > nib.len() || path.iter().zip(nib.iter()).any(|(a, b)| a != b) {
-                return Err(MptError);
-            }
-            nib = &nib[path.len()..];
             let v = &cur.kids[1];
             if leaf {
-                if !nib.is_empty() || v.list || v.str.is_empty() {
+                if v.list || v.str.is_empty() {
                     return Err(MptError);
                 }
-                return finish(used, v.str);
+                return finish(used, (nib == path).then_some(v.str));
             }
-            if path.is_empty() {
+            if path.is_empty() || (v.list && v.raw.len() >= 32) || (!v.list && v.str.len() != 32) {
                 return Err(MptError);
             }
+            let Some(rest) = nib.strip_prefix(path.as_slice()) else {
+                return finish(used, None);
+            };
+            nib = rest;
             child = v.clone();
         } else {
             return Err(MptError);
@@ -150,7 +165,6 @@ fn build(
     target: Option<&[u8]>,
     path: &mut Vec<Vec<u8>>,
 ) -> Vec<u8> {
-    let on_path = target.is_some_and(|t| entries.iter().any(|e| e.k == t));
     let node = if entries.len() == 1 && entries[0].k.len() >= depth {
         rlp_list(&[
             rlp_bytes(&compact(&entries[0].k[depth..], true)),
@@ -179,11 +193,10 @@ fn build(
             }
         }
         if cp > 0 {
-            let child = build(entries, depth + cp, target, path);
-            rlp_list(&[
-                rlp_bytes(&compact(&deeper[0].k[depth..depth + cp], false)),
-                reference(&child),
-            ])
+            let prefix = &deeper[0].k[depth..depth + cp];
+            let child_target = target.filter(|key| key.get(depth..depth + cp) == Some(prefix));
+            let child = build(entries, depth + cp, child_target, path);
+            rlp_list(&[rlp_bytes(&compact(prefix, false)), reference(&child)])
         } else {
             let mut items = Vec::with_capacity(17);
             for n in 0..16u8 {
@@ -192,7 +205,8 @@ fn build(
                 items.push(if group.is_empty() {
                     rlp_bytes(&[])
                 } else {
-                    reference(&build(&group, depth + 1, target, path))
+                    let child_target = target.filter(|key| key.get(depth) == Some(&n));
+                    reference(&build(&group, depth + 1, child_target, path))
                 });
             }
             items.push(rlp_bytes(if here.len() == 1 { here[0].v } else { &[] }));
@@ -200,13 +214,13 @@ fn build(
         }
     };
     // the proof carries every hash-referenced node of the path (an embedded one travels inside its parent); the root always
-    if on_path && (node.len() >= 32 || depth == 0) {
+    if target.is_some() && (node.len() >= 32 || depth == 0) {
         path.push(node.clone());
     }
     node
 }
 
-/// Build the trie of `entries` (distinct keys): its root and the root-to-leaf path of `target` (empty if `target` is None).
+/// Build the trie of `entries` (distinct keys) and a proof of inclusion or absence for `target`.
 pub fn build_trie(
     entries: &[(Vec<u8>, Vec<u8>)],
     target: Option<&[u8]>,
