@@ -310,7 +310,11 @@ impl D2DeploymentBound {
 }
 
 pub struct HolderReleaseAdmission {
+    /// Independently pinned digest of the published release binding.
     pub binding: [u8; 32],
+    /// The published binding object, authenticated against `binding` at new-burn admission.
+    /// Older signed returns can resume with only the digest.
+    pub deployment_binding: Option<serde_json::Value>,
     /// None selects the legacy protocol maximum. The binding must commit to these terms when present.
     pub deployment_bound: Option<D2DeploymentBound>,
     pub inclusion_tip: BigUint,
@@ -320,6 +324,15 @@ pub struct HolderReleaseAdmission {
     pub blocks_burst: u64,
     pub blocks_period_ms: u64,
     pub blocks_per_period: u64,
+}
+
+fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    Ok(Sha256::digest(
+        serde_json::to_vec(&sorted).map_err(|error| Error::Other(error.to_string()))?,
+    )
+    .into())
 }
 
 impl HolderReleaseAdmission {
@@ -339,14 +352,6 @@ impl HolderReleaseAdmission {
                 "invalid deployment-bound B1 envelope",
             )
         };
-        let hash = |value: &serde_json::Value| -> Result<[u8; 32]> {
-            let mut sorted = value.clone();
-            sorted.sort_all_objects();
-            Ok(Sha256::digest(
-                serde_json::to_vec(&sorted).map_err(|error| Error::Other(error.to_string()))?,
-            )
-            .into())
-        };
         let published = json!({ "fee": bounds, "peak": peak["bounds"] });
         if fee["schema"] != "unicity-nb2-fee-v1"
             || peak["schema"] != "unicity-nb2-peak-v1"
@@ -354,8 +359,9 @@ impl HolderReleaseAdmission {
             || peak["qualification"] != "qualified"
             || bounds["baseFeeRule"] != "d2-deployment-bound"
             || binding != &peak["binding"]
-            || binding["admissionBoundsSha256"].as_str() != Some(&hex(&hash(&published)?))
-            || hash(binding)? != expected_binding
+            || binding["admissionBoundsSha256"].as_str()
+                != Some(&hex(&release_json_digest(&published)?))
+            || release_json_digest(binding)? != expected_binding
         {
             return Err(bad().into());
         }
@@ -503,6 +509,7 @@ impl HolderReleaseAdmission {
         deployment_bound.check_parent(reference_block, &reference_base_fee_wei.into())?;
         let mut release = Self {
             binding: expected_binding,
+            deployment_binding: Some(binding.clone()),
             deployment_bound: Some(deployment_bound),
             inclusion_tip: amount(&bounds["inclusionTipWei"])?,
             max_replacements_per_nonce: usize::try_from(integer(
@@ -2806,11 +2813,17 @@ impl NativeBridgeV2 {
                 "a qualified holder window is required",
             );
         }
+        let release = self
+            .holder_commitment
+            .then(|| self.holder_release())
+            .transpose()?;
+        if let Some(release) = release {
+            self.check_holder_release_deployment(release, &quote.deployment)?;
+        }
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
         let other = self.check_admission_payer(record, payer)?;
-        let observation = if self.holder_commitment {
-            let release = self.holder_release()?;
+        let observation = if let Some(release) = release {
             // Even before opening the certified head, the signed holder window owes at least 64 new seals.
             if let Some(net) = quote
                 .backlog
@@ -3409,6 +3422,70 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "current fees exceed the continuation bid limits",
+            );
+        }
+        Ok(())
+    }
+
+    fn check_holder_release_deployment(
+        &self,
+        release: &HolderReleaseAdmission,
+        deployment: &RecoveryDeployment,
+    ) -> Result<()> {
+        let Some(binding) = &release.deployment_binding else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release lacks its deployment binding",
+            );
+        };
+        if release_json_digest(binding)? != release.binding {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release deployment binding differs from the pinned digest",
+            );
+        }
+        let token = self.cfg.erc20.as_ref().map(|erc20| erc20.token);
+        // Γ includes the vault address. The runtime hash is pinned separately.
+        if binding["gammaSha256"] != hex(&Sha256::digest(&self.pins.gamma))
+            || binding["vaultRuntime"] != hex(&self.pins.vault_runtime_code_hash)
+            || binding["genesis"] != hex(&self.cfg.execution_genesis)
+            || binding["verifierRuntime"] != hex(&self.cfg.verifier_code_hash)
+            || binding["profileSha256"] != hex(&self.cfg.semantic_profile_hash)
+            || binding["recoveryRuntime"] != hex(&deployment.runtime_hash)
+            || binding["recoveryPins"] != hex(&deployment.pins)
+            || binding.get("token") != Some(&json!(token.map(|token| hex(&token))))
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release binding differs from the deployment",
+            );
+        }
+        let token_runtime = if let Some(token) = token {
+            let code = self.evm.code(&token)?;
+            if code.is_empty() {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "qualified token runtime is missing",
+                );
+            }
+            json!(hex(&he(&[&code])))
+        } else {
+            serde_json::Value::Null
+        };
+        if binding.get("tokenRuntime") != Some(&token_runtime) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release token runtime differs from the deployment",
+            );
+        }
+        if token.is_none()
+            && !self.evm.header_by_number(0)?.is_some_and(|(header, hash)| {
+                header.number_u64() == 0 && hash == self.cfg.execution_genesis
+            })
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "RPC execution genesis differs from the release",
             );
         }
         Ok(())
