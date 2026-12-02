@@ -116,8 +116,13 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
       !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
     throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
   }
+  const blockRate = release.blockRate as NonNullable<DeploymentPins['b1Admission']>['blockRate'];
+  if (qualifiedAdmission && peak?.qualification === 'qualified' &&
+      (p.sealSpacingBlocks ?? 0) !== (blockRate?.sealSpacingBlocks ?? 0)) {
+    throw new Nb2Error('CapacityPreflight', 'paced deployment and qualified settlement spacing differ');
+  }
   return {
-    ...(qualifiedAdmission ? { b1Admission: { fee, peak, ...localB1Identity() } }
+    ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
@@ -141,6 +146,8 @@ export interface Connection {
   trustBundle: string;
   trustPin: string;
   rpc: string;
+  certifiedTipRpc?: string;
+  certifiedTipPublicKey?: string;
   aggregator: string;
 }
 
@@ -151,11 +158,20 @@ export interface WalletConfig extends Connection {
 }
 
 /** A connection with the manifest's neighbours as defaults: the bundle and pin the manifest names, the gateway's /aggregator route, a sibling of the RPC path (the release names no aggregator URL). */
-export function connectionOf(o: { release: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string }): Connection {
+export function connectionOf(o: { release: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string; certifiedTipRpc?: string; certifiedTipPublicKey?: string }): Connection {
   const invalidRpc = 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.';
   let rpcUrl: URL;
   try { rpcUrl = new URL(o.rpc); } catch { throw new Error(invalidRpc); }
   if (rpcUrl.protocol !== 'http:' && rpcUrl.protocol !== 'https:') throw new Error(invalidRpc);
+  if (o.certifiedTipRpc) {
+    const tip = new URL(o.certifiedTipRpc);
+    if (!['http:', 'https:'].includes(tip.protocol) || tip.href === rpcUrl.href) {
+      throw new Error('Use an independent HTTP or HTTPS RPC for --certified-tip-rpc');
+    }
+  }
+  if (o.certifiedTipPublicKey && !/^0x0[23][0-9a-f]{64}$/.test(o.certifiedTipPublicKey)) {
+    throw new Error('Use a lowercase hex compressed secp256k1 key for --certified-tip-key');
+  }
   const release = resolve(o.release);
   const m = JSON.parse(readFileSync(release, 'utf8')) as { trust?: { bundle?: string } };
   const here = dirname(release);
@@ -164,6 +180,8 @@ export function connectionOf(o: { release: string; rpc: string; trustBundle?: st
     trustBundle: resolve(o.trustBundle ?? join(here, m.trust?.bundle ?? 'trust-base.bundle.cbor')),
     trustPin: resolve(o.trustPin ?? join(here, 'trust-base.genesis.entryid')),
     rpc: o.rpc,
+    certifiedTipRpc: o.certifiedTipRpc,
+    certifiedTipPublicKey: o.certifiedTipPublicKey,
     aggregator: o.aggregator ?? `${rpcUrl.origin}/aggregator`,
   };
 }
@@ -388,6 +406,8 @@ export interface OpenOptions {
   wrapRpc?: (rpc: HttpJsonRpc) => JsonRpc;
   /** test seams: another RPC and aggregator than the connection's, and a gas model in place of the plug-in's default */
   rpc?: JsonRpc;
+  certifiedTipRpc?: JsonRpc;
+  certifiedTipPublicKey?: Uint8Array;
   aggregator?: Aggregator;
   trustSource?: ITrustBaseSource;
   gas?: GasModel;
@@ -544,6 +564,10 @@ export class Wallet {
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
     this.bridge = await NativeBridgeV2.open({
       pins: this.pins, trust: this.trust, rpc: opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http), aggregator: this.aggregator,
+      certifiedTipRpc: opts.certifiedTipRpc ?? (this.conn.certifiedTipRpc
+        ? new HttpJsonRpc(this.conn.certifiedTipRpc, { retries: 0, timeoutMs: 5000 }) : undefined),
+      certifiedTipPublicKey: opts.certifiedTipPublicKey ??
+        (this.conn.certifiedTipPublicKey ? unhex(this.conn.certifiedTipPublicKey) : undefined),
       journal: new FileJournalStore(join(this.dir, 'journal.json')),
       bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
       // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal

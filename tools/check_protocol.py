@@ -234,11 +234,11 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
     assert peak['advanceMs'] == arrivals['advanceWindowMs'], 'B1 advanceWindowMs mismatch'
     assert peak['ordinaryMs'] == funding['ordinaryInclusionMs'], 'B1 ordinaryInclusionMs mismatch'
     assert peak['serviceHorizonMs'] <= arrivals['qualifiedForMs'], 'B1 service horizon exceeds the qualified window'
-    final_ms = peak['finalMs'] + peak['refreshMs']
+    final_ms = int(reserve['final'])
     advances = int(reserve['advances'])
     progress_ms = int(reserve['durationMs']) - peak['holderWindowMs'] - advances * peak['advanceMs'] - final_ms
     assert progress_ms <= funding['progressWindowMs'], 'B1 progress exceeds the qualified window'
-    assert final_ms <= arrivals['finalInclusionMs'], 'B1 final inclusion exceeds the qualified window'
+    assert final_ms <= arrivals['finalInclusionMs'], 'B1 final settlement exceeds the qualified window'
     assert reserve['blocks'] <= funding['feeHorizon']['blocks'], 'B1 schedule exceeds the qualified block range'
     assert manifest['predecessorReceiptBytes'] == caps['predecessorReceiptBytes'], 'B1 predecessor receipt cap mismatch'
     limits = {'userGasLimit': 'submittedGas', 'maxEncodedTxBytes': 'signedBytes'}

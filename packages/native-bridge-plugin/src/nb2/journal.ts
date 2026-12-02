@@ -178,6 +178,7 @@ export interface ReturnRecord extends Base {
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
       baseFeeRule?: 'd2-deployment-bound';
       startingNonce?: Dec;
+      finalSettlement?: { inclusionBlock: Dec; paidBlock: Dec };
       /** Absolute expiry and the full remaining block/time allowance at holder signing. */
       feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
     };
@@ -770,6 +771,12 @@ export class Journal {
     let prior = 0n;
     for (const fee of fees.values()) prior += fee;
     return { prior, atNonce };
+  }
+
+  public async hasQualifiedPayerBid(record: ReturnRecord, chainId: bigint, raw: Uint8Array): Promise<boolean> {
+    const { from, request, hash } = decodeSignedTx(raw);
+    const path = this.payerSendPath(chainId, from, record);
+    return request.chainId === chainId && await this.store.get(`nb2/payer-bids/v1/${path}/${request.nonce}/${toHex(hash)}`) !== null;
   }
 
   /** Exact fee caps for every qualified packet that can still compete at this nonce. */

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use super::abi::{decode_bytes_return, decode_state_return, selector, RawLog, VaultState};
 use super::config::Config;
-use super::crypto::he;
+use super::crypto::{he, hu, verify_unlock_digest};
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
 use super::header::{bind_header, encode_header, Header};
@@ -27,6 +27,14 @@ use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_uint, rlp_u
 use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
+
+pub(super) struct CertifiedVaultObservation {
+    pub header: Header,
+    pub hash: [u8; 32],
+    pub segment: u64,
+    pub last_seal: Option<u64>,
+    pub head: Option<[u8; 32]>,
+}
 
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
 
@@ -562,6 +570,43 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok((header, hash))
     }
 
+    pub(super) fn attested_certified_tip(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        key: &[u8; 33],
+        max_lag: u64,
+    ) -> Result<(Header, [u8; 32], u64)> {
+        let reply = call(
+            &*self.rpc,
+            "unicity_getCertifiedTipV1",
+            json!([hex0x(&cfg.execution_genesis)]),
+        )?;
+        let number = qty64(&reply["number"], "tip number")?;
+        let hash: [u8; 32] = fixed_of(&reply["hash"], 32, "tip hash")?
+            .try_into()
+            .unwrap();
+        let valid_until = qty64(&reply["validUntilMs"], "tip expiry")?;
+        let signature = fixed_of(&reply["signature"], 65, "tip signature")?;
+        let digest = hu(&[
+            b"nb2/certified-tip/v1",
+            &cfg.execution_genesis,
+            &number.to_be_bytes(),
+            &hash,
+            &max_lag.to_be_bytes(),
+            &valid_until.to_be_bytes(),
+        ]);
+        verify_unlock_digest(key, &digest, &signature)?;
+        let (header, certified_hash) = self.certified_execution_at(cfg, trust, number)?;
+        if hash != certified_hash {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "attested tip differs from the certified block",
+            );
+        }
+        Ok((header, hash, valid_until))
+    }
+
     /// Authenticate the segment counter at the certified head or at a retained height.
     pub fn certified_vault_segment(
         &self,
@@ -570,6 +615,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
     ) -> Result<(Header, [u8; 32], u64)> {
+        let observation = self.certified_vault_observation(cfg, trust, runtime, height, false)?;
+        Ok((observation.header, observation.hash, observation.segment))
+    }
+
+    pub(super) fn certified_vault_observation(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        runtime: &[u8; 32],
+        height: Option<u64>,
+        paced: bool,
+    ) -> Result<CertifiedVaultObservation> {
         let height = match height {
             Some(height) => height,
             None => self.block_number()?.checked_sub(1).ok_or_else(|| {
@@ -586,12 +643,16 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        let slot = [0u8; 32];
+        let slots: &[_] = if paced { &[0, 1, 2, 5] } else { &[0] };
+        let keys: Vec<_> = slots
+            .iter()
+            .map(|slot| hex0x(&super::util::u256_64(*slot)))
+            .collect();
         let proof = call(
             &*self.rpc,
             "eth_getProof",
             json!([
-                hex0x(&cfg.vault), [hex0x(&slot)], {"blockHash": hex0x(&hash), "requireCanonical": true}
+                hex0x(&cfg.vault), keys, {"blockHash": hex0x(&hash), "requireCanonical": true}
             ]),
         )?;
         let nodes = |value: &Value| -> Result<Vec<Vec<u8>>> {
@@ -630,18 +691,55 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         }
         let rows = proof["storageProof"]
             .as_array()
-            .filter(|v| v.len() == 1)
+            .filter(|v| v.len() == slots.len())
             .ok_or_else(invalid)?;
-        let value = mpt_verify(
-            account.kids[2].str,
-            &he(&[&slot]),
-            &nodes(&rows[0]["proof"])?,
-        )
-        .map_err(|_| invalid())?;
-        let packed =
-            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
+        let row = |slot| {
+            let matching = |candidate: &&Value| {
+                qty64(&candidate["key"], "vault storage key").ok() == Some(slot)
+            };
+            rows.iter().find(matching).ok_or_else(invalid)
+        };
+        let read_slot = |slot, row: &Value| {
+            let value = mpt_verify(
+                account.kids[2].str,
+                &he(&[&super::util::u256_64(slot)]),
+                &nodes(&row["proof"])?,
+            )
+            .map_err(|_| invalid())?;
+            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
+        };
+        let packed = read_slot(0, if paced { row(0)? } else { &rows[0] })?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
-        Ok((header, hash, to_u64(&segment).ok_or_else(invalid)?))
+        let segment = to_u64(&segment).ok_or_else(invalid)?;
+        let head = if paced {
+            row(1)?;
+            row(2)?;
+            row(5)?;
+            let index = 1 + segment % 2;
+            let head = read_slot(index, row(index)?)?;
+            if head == BigUint::default() {
+                return Err(invalid());
+            }
+            Some(super::util::u256(&head))
+        } else {
+            None
+        };
+        let last_seal = if paced && segment != 0 {
+            Some(
+                to_u64(&read_slot(5, row(5)?)?)
+                    .filter(|n| *n > 0 && *n <= height)
+                    .ok_or_else(invalid)?,
+            )
+        } else {
+            None
+        };
+        Ok(CertifiedVaultObservation {
+            header,
+            hash,
+            segment,
+            last_seal,
+            head,
+        })
     }
 
     /// The certificate of block N: witness 0 of the companion of its child N+1 (section 12.7). Not yet served while the child

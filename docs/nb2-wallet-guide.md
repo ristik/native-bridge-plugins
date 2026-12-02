@@ -125,8 +125,21 @@ the private backup. If the remaining work exceeds one qualified window, include 
 `checkpointNonce` in the renewal to authorize a Run or Advance at that nonce. Wait for the
 certified checkpoint before authorizing the next nonce. Use settlement terms for the final payout.
 
-Rust callers can supply renewed terms to `submit_redeem_with_renewal` or
-`reconcile_with_renewal`. Certified payment can be read with `reconcile` after expiry.
+If a saved settlement blocks the first checkpoint and its endpoint is provably stale, use a
+renewal with `freshTerms: true`, an explicit `baseFeeCeilingWei` in wei, and a `drain` object.
+Set `drain.nonce` to the saved nonce as a decimal string and `drain.txHash` to the exact signed
+transaction hash recorded in the journal. Set the fee caps and `feeBudget` for this call and
+include its certifying child block in `throughBlock` and `expiresMs`. Omit `checkpointNonce` and
+`settlement` from this renewal. The wallet verifies the saved packet and the current certified
+endpoint before replaying or replacing its fees. This call can spend gas to clear the nonce.
+Wait for its certified failure, then use a new `checkpointNonce` renewal for each checkpoint
+and fresh `settlement` limits for the paying packet. A whole-route renewal still needs enough
+time and blocks to certify payment after clearing that nonce.
+
+Rust callers supply `B1PayerRenewal.drain` or `checkpoint_nonce` to `holder_recovery_bid`.
+Pass the signed journal bytes with a drain and verify the certified failure before authorizing
+the next nonce. Use `submit_redeem_with_renewal` or `reconcile_with_renewal` for ordinary renewals,
+and `reconcile` to read certified payment after expiry.
 
 Run and Advance checkpoints also need a reader that serves `eth_getProof` by block hash for the
 vault account and its head slots. If the primary RPC does not serve it, include a proof-capable

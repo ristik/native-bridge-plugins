@@ -99,7 +99,7 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   const fee = pins.b1Admission?.fee;
   const peak = pins.b1Admission?.peak;
   assert(fee && peak, 'missing B1 fee and service envelopes');
-  const policy = requireB1Envelopes(fee, peak);
+  const policy = requireB1Envelopes(fee, peak, pins.b1Admission?.blockRate);
   assert(batch === 3 && policy.peak.maxRunCalls <= 32, 'unsupported ERC20 B1 recovery class');
   assert.equal(batch, policy.peak.advanceBatch, 'B1 Advance batch differs from the qualified calls');
   const policyBids = qualifiedErc20Fees(policy.fee);
@@ -160,7 +160,7 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   const b1Reserve = forwardReserve(0n, observed, policy.peak.maxRunCalls, policy.fee, policy.peak);
   return {
     fundingQualified: pins.erc20.fundingQualified, gasReserve: pins.gasReserve, userGasLimit: pins.userGasLimit,
-    feeEnvelope: fee, b1Reserve, peakBounds: policy.peak, predecessorReceiptBytes: B1_RECEIPT_BYTES,
+    feeEnvelope: fee, b1Reserve, peakBounds: peak.bounds, predecessorReceiptBytes: B1_RECEIPT_BYTES,
     maxEncodedTxBytes: pins.maxEncodedTxBytes, returnReserveSegments: pins.returnReserveSegments,
     semanticProfileSha256: hx(cfg.semanticProfileHash).slice(2),
     deployment: { chainId: cfg.chainId, executionGenesis: hx(cfg.executionGenesis), rootPin: hx(cfg.rootGenesis),

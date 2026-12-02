@@ -13,12 +13,12 @@ import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawL
 import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
 import { Nb2Error, WalletError, fail, refuse } from './errors.js';
 import { bindHeader, decodeHeader, encodeHeader, type Header } from './header.js';
-import { HE, HU } from './crypto.js';
+import { HE, HU, verifyUnlockDigest } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
 import { checkCompanion } from './rules.js';
-import { array, isBytes, isUint, scanNative, u256 } from './cbor.js';
+import { array, isBytes, isUint, scanNative, ascii, u64, u256 } from './cbor.js';
 
 import type { CertifiedVaultHead, RecoveryEvent, RecoveryReceiptSource } from './recovery.js';
 import { decodeUc, verifyEvmUc, type TrustInput } from './trust.js';
@@ -41,7 +41,7 @@ const READ_METHODS = new Set([
   'eth_getBlockByHash', 'eth_getBlockByNumber', 'eth_getBlockReceipts', 'eth_getCode', 'eth_getLogs', 'eth_getProof',
   'eth_getRawTransactionByBlockHashAndIndex', 'eth_getStorageAt', 'eth_getTransactionByHash',
   'eth_getTransactionCount', 'eth_getTransactionReceipt', 'eth_maxPriorityFeePerGas', 'eth_syncing',
-  'net_version', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
+  'net_version', 'unicity_getCertifiedTipV1', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
 ]);
 
 /** Methods the wallet can safely repeat on a transport error. */
@@ -714,13 +714,28 @@ export class EvmReader {
     return block;
   }
 
+  /** Verify the release service's live-tip attestation and the execution certificate it names. */
+  public async attestedCertifiedTip(cfg: Config, trust: TrustInput, key: Uint8Array, maxLag: number) {
+    const reply = await this.rpc.call<{ number: unknown; hash: unknown; validUntilMs: unknown; signature: unknown }>(
+      'unicity_getCertifiedTipV1', [hexOf(cfg.executionGenesis)]);
+    const number = qtyOf(reply.number, 'tip number');
+    const hash = fixedOf(reply.hash, 32, 'tip hash');
+    const validUntilMs = qtyOf(reply.validUntilMs, 'tip expiry');
+    const signature = fixedOf(reply.signature, 65, 'tip signature');
+    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(number), hash, u64(maxLag), u64(validUntilMs));
+    verifyUnlockDigest(key, digest, signature);
+    const block = await this.certifiedExecutionAt(cfg, trust, number);
+    if (!eq(block.hash, hash)) fail('CapacityPreflight', 'attested tip differs from the certified block');
+    return { ...block, validUntilMs };
+  }
+
   /** Open the pinned vault's accounting and head slots at an already UC-authenticated header. */
-  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array): Promise<CertifiedVaultHead> {
+  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, paced = false): Promise<CertifiedVaultHead & { lastSeal?: bigint }> {
     // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
     // slots 1 and 2 hold the alternating heads. Pin every proof read to the same block.
-    const slots = [u256(0), u256(1), u256(2)];
+    const slots = [0n, 1n, 2n, ...(paced ? [5n] : [])];
     const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>(
-      'eth_getProof', [hexOf(cfg.vault), slots.map(hexOf), { blockHash: hexOf(block.hash), requireCanonical: true }]);
+      'eth_getProof', [hexOf(cfg.vault), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
     if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified vault state');
     const nodesOf = (nodes: unknown): Uint8Array[] => {
       if (!Array.isArray(nodes) || nodes.length > 65 || nodes.some((n) => typeof n !== 'string' || n.length > 2050)) {
@@ -736,20 +751,26 @@ export class EvmReader {
         throw new Error('vault account does not match the pinned runtime');
       }
       if (!Array.isArray(proof.storageProof) || proof.storageProof.length !== slots.length) throw new Error('wrong storage slots');
-      const values = new Map<bigint, bigint>();
+      const paths = new Map<bigint, unknown>();
       for (const row of proof.storageProof) {
         if (typeof row.key !== 'string' || !/^0x[0-9a-f]{1,64}$/i.test(row.key)) throw new Error('wrong storage key');
         const slot = BigInt(row.key);
-        if (slot >= BigInt(slots.length) || values.has(slot)) throw new Error('unexpected or duplicate storage key');
-        const value = mptLookup(storageRoot.str, HE(slots[Number(slot)]), nodesOf(row.proof));
+        if (!slots.includes(slot) || paths.has(slot)) throw new Error('unexpected or duplicate storage key');
+        paths.set(slot, row.proof);
+      }
+      const readSlot = (slot: bigint) => {
+        const value = mptLookup(storageRoot.str, HE(u256(slot)), nodesOf(paths.get(slot)));
         const word = value === null ? 0n : rlpUint(rlpDecode(value));
         if (word === null || (value !== null && word === 0n)) throw new Error('noncanonical storage value');
-        values.set(slot, word);
-      }
-      const segment = (values.get(0n)! >> 152n) & ((1n << 48n) - 1n);
-      const head = values.get(1n + segment % 2n)!;
+        return word;
+      };
+      const segment = (readSlot(0n) >> 152n) & ((1n << 48n) - 1n);
+      const head = readSlot(1n + segment % 2n);
+      readSlot(2n - segment % 2n);
       if (head === 0n) throw new Error('active vault head is absent');
-      return { segment, head: u256(head) };
+      const lastSeal = paced && segment !== 0n ? readSlot(5n) : undefined;
+      if (lastSeal !== undefined && (lastSeal === 0n || lastSeal > block.header.number)) throw new Error('invalid last seal height');
+      return { segment, head: u256(head), lastSeal };
     } catch (e) {
       return refuse('ProviderFault', `vault state proof does not verify: ${(e as Error).message}`);
     }

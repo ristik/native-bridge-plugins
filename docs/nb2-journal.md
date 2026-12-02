@@ -197,7 +197,9 @@ digest of compact UTF-8 JSON with keys sorted lexicographically. The object cont
 `maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
 Numbers are unsigned decimal strings, with the replacement count as a JSON
 integer and an absent transaction cap as an empty string. A checkpoint
-authorization also contains its `checkpointNonce` as a decimal string.
+authorization also contains its `checkpointNonce` as a decimal string. A drain
+authorization includes the `drain` object with its decimal `nonce` and signed
+`txHash`.
 
 Readers also recognize the older TypeScript whole-return hash with an empty
 `checkpointNonce` and the older Rust Keccak-256 hash of a JSON array containing
@@ -257,3 +259,20 @@ The order covers a send mined between two reads, and backends of a load-balanced
  "amount":"100","ownerKey":"0x02…","firstOwner":"0xd9987883014101582102…","rho":"0x9a…","status":"submitted","backedUp":true,
  "sends":[{"hash":"0x4f…","raw":"0x02f8…","nonce":"0","gas":"147516","at":"1763200000000"}],"plannedBlock":"1204"}
 ```
+
+Paced recovery stores its settlement window under
+`nb2/v1/<D>/settlement-window/<returnId>`. Both identifiers are lowercase
+hexadecimal without `0x`. The object holds `inclusionBlock`, `paidBlock` and
+`expiresMs` as decimal strings. The window uses the certified endpoint and
+observation time from before packet preparation. The compare-and-swap precedes
+simulation and signing. A child row under this key, scoped to the payer window
+and the Keccak-256 of exact settlement calldata, retains the packet's own
+certified block, segment, observation time and deadlines. Fee-only replacements
+reuse that row. The original window still limits a refreshed packet.
+
+A paced rescue includes `settlement` in its payer authorization and renewal
+digest. Its absolute `inclusionBlock`, `paidBlock`, and `expiresMs` are decimal
+strings. The packet rows are scoped by these limits. The `rescue` child record
+retains them for portable Complete export and receipt polling. A second device
+must use an explicit authorization and its original limits. Certified Paid
+can still close the return after expiry.

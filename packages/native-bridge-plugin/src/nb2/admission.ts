@@ -48,6 +48,7 @@ export interface AdmissionBinding {
   specification: Readonly<Record<string, string>>;
   calibrationSha256: string;
   admissionBoundsSha256?: string;
+  blockRateSha256?: string;
   blockPolicySha256: string;
   receiptRule: string;
   emitterDigest: string;
@@ -217,7 +218,7 @@ export interface PeakWindowEnvelope {
     ordinaryMs: number;
     runMs: number;
     advanceMs: number;
-    finalMs: number;
+    finalMs?: number;
     refreshMs: number;
     maxRunCalls: number;
     advanceBatch: number;
@@ -225,7 +226,36 @@ export interface PeakWindowEnvelope {
   measurements?: unknown;
 }
 
+/** Published deployment policy authenticated by both admission envelope bindings. */
+export interface BlockRate {
+  sealSpacingBlocks: number;
+  certifiedBlockInterval: { policy: string; minimumMs: number } | null;
+  observationLagBlocks: number | null;
+  observationFreshness: { tipSourcePolicySha256: string; maxTipLagBlocks: number; walletCheck: string; walletRevision: string } | null;
+  finalSettlement: { inclusionBlocksAfterEligibility: number; paidBlocksAfterEligibility: number; maxCertifiedBlockIntervalMs: number } | null;
+  sealArrivals: { burst: number; periodMs: number; perPeriod: number } | null;
+}
+
+type FinalSettlement = {
+  sealSpacingBlocks: number;
+  maxCertifiedBlockIntervalMs: number;
+  tipSourcePolicySha256: string;
+  tipMaxLagBlocks: number;
+};
+
+type B1PeakBounds = NonNullable<PeakWindowEnvelope['bounds']> & { finalSettlement?: FinalSettlement };
+
 export interface B1Bid { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+
+export interface B1SettlementLimits {
+  inclusionBlock: bigint;
+  paidBlock: bigint;
+  expiresMs: bigint;
+}
+
+export function b1SettlementFields(limits: B1SettlementLimits) {
+  return { inclusionBlock: String(limits.inclusionBlock), paidBlock: String(limits.paidBlock), expiresMs: String(limits.expiresMs) };
+}
 
 /** An explicit payer authorization for the remaining work of one existing return. */
 export interface B1PayerRenewal {
@@ -237,8 +267,12 @@ export interface B1PayerRenewal {
   baseFeeCeilingWei?: bigint;
   /** Explicit protocol-maximum rescue after the deployment-bound authorization expires. */
   freshTerms?: true;
+  /** Absolute settlement limits for a paced rescue, through observable certified Paid. */
+  settlement?: B1SettlementLimits;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
+  /** Authorize one proven-stale settlement anchored to a durable signed packet. */
+  drain?: { nonce: bigint; txHash: string };
   maxReplacementsPerNonce: number;
 }
 
@@ -266,8 +300,9 @@ function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
   return {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
     firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
+    drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
-    freshTerms: renewal.freshTerms,
+    freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -282,7 +317,8 @@ export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): 
 export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined && renewal.freshTerms === undefined) {
+  if (renewal.checkpointNonce === undefined && !renewal.drain && renewal.baseFeeCeilingWei === undefined &&
+      renewal.freshTerms === undefined && renewal.settlement === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
       fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];
@@ -330,12 +366,16 @@ export interface AdmissionPrice {
   holderWindowMs: number;
   timeDeadlineMs: number;
   sealDeadline: bigint;
+  /** Height deadlines if settlement starts at the quoted endpoint. */
+  finalSettlement?: { inclusionBlock: bigint; paidBlock: bigint };
 }
 
 export interface B1PayoutSchedule {
   calls: bigint;
   durationMs: bigint;
   fee: bigint;
+  /** Qualified time for the calls between a known failed settlement and the paying call. */
+  drainBeforeFinalMs?: bigint;
 }
 
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
@@ -351,7 +391,7 @@ export function boundedWei(x: unknown, min = 0n): bigint {
 
 const digest = (x: unknown): boolean => typeof x === 'string' && /^(0x)?[0-9a-f]{64}$/.test(x) && !/^(0x)?0+$/.test(x);
 
-export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindowEnvelope | undefined) {
+export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindowEnvelope | undefined, rate?: BlockRate) {
   if (fee?.schema !== 'unicity-nb2-fee-v1' || peak?.schema !== 'unicity-nb2-peak-v1' ||
     fee.qualification !== 'qualified' || peak.qualification !== 'qualified' || !fee.bounds || !peak.bounds) {
     fail('CapacityPreflight', 'the release has no qualified B1 fee and service bounds');
@@ -366,7 +406,8 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
     !boundedInt(f.maxCalls, 1) || !boundedInt(f.maxBlocks, 1, 100_000) || !boundedInt(f.maxTimeMs, 1) ||
     !boundedInt(f.ordinaryAttempts, 0) || !boundedInt(p.holderWindowMs, 1) || !boundedInt(p.observationAgeMs, 1) || !boundedInt(p.serviceHorizonMs, 1) ||
     ![p.restoreMs, p.importMs, p.ordinaryMs, p.refreshMs].every((x) => boundedInt(x, 0)) ||
-    ![p.burnMs, p.runMs, p.advanceMs, p.finalMs].every((x) => boundedInt(x, 1)) ||
+    ![p.burnMs, p.runMs, p.advanceMs].every((x) => boundedInt(x, 1)) ||
+    (!rate?.sealSpacingBlocks && !boundedInt(p.finalMs, 1)) ||
     !boundedInt(p.maxRunCalls, 1) || !boundedInt(p.advanceBatch, 1, 1024)) {
     fail('CapacityPreflight', 'invalid B1 fee or service bounds');
   }
@@ -377,7 +418,34 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
       peak.binding.admissionBoundsSha256 !== boundsDigest)) {
     fail('CapacityPreflight', 'D2 deployment fee bounds differ from the release binding');
   }
-  return { fee: f, peak: p };
+  if (!rate?.sealSpacingBlocks && !fee.binding.blockRateSha256 && !peak.binding.blockRateSha256) {
+    return { fee: f, peak: { ...p, finalSettlement: undefined } };
+  }
+  const spacing = rate?.sealSpacingBlocks;
+  const interval = rate?.certifiedBlockInterval;
+  const final = rate?.finalSettlement;
+  const source = rate?.observationFreshness;
+  const implied = rate?.sealArrivals;
+  if (!rate || f.baseFeeRule !== 'd2-deployment-bound' ||
+      fee.binding.blockRateSha256 !== b1CalibrationDigest(rate) || peak.binding.blockRateSha256 !== fee.binding.blockRateSha256 ||
+      !boundedInt(spacing, 2) || interval?.policy !== 'v1' || !boundedInt(interval.minimumMs, 1) ||
+      rate.observationLagBlocks !== 1 || !source || source.walletCheck !== 'certified-tip-ancestry-v1' ||
+      typeof source.walletRevision !== 'string' || !/^[0-9a-f]{40}$/.test(source.walletRevision) ||
+      source.walletRevision !== fee.binding.walletRevision || !digest(source.tipSourcePolicySha256) ||
+      !source.tipSourcePolicySha256.startsWith('0x') ||
+      !boundedInt(source.maxTipLagBlocks, 0, 1) ||
+      !final || final.inclusionBlocksAfterEligibility !== 1 || final.paidBlocksAfterEligibility !== 2 ||
+      !boundedInt(final.maxCertifiedBlockIntervalMs, interval.minimumMs) ||
+      !boundedInt((spacing + 2) * final.maxCertifiedBlockIntervalMs, 1) ||
+      implied?.burst !== 0 || implied?.perPeriod !== 1 || implied?.periodMs !== (spacing - 1) * interval.minimumMs ||
+      !boundedInt(p.arrivals?.burst, 0) || !boundedInt(p.arrivals?.perPeriod, 1) || !boundedInt(p.arrivals?.periodMs, 1, implied.periodMs) ||
+      !boundedInt(f.maxBlocksInWindow?.burst, 1) || !boundedInt(f.maxBlocksInWindow?.periodMs, 1, interval.minimumMs) ||
+      !boundedInt(f.maxBlocksInWindow?.perPeriod, 1)) {
+    fail('CapacityPreflight', 'invalid paced settlement or certified tip policy');
+  }
+  const finalSettlement = { sealSpacingBlocks: spacing, maxCertifiedBlockIntervalMs: final.maxCertifiedBlockIntervalMs,
+    tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
+  return { fee: f, peak: { ...p, finalSettlement } };
 }
 
 type ArrivalBound = NonNullable<PeakWindowEnvelope['bounds']>['arrivals'];
@@ -455,16 +523,33 @@ export function checkB1Receipt(proof: DepositProof): void {
   checkAuthorityWidth(proof.uc);
 }
 
-/** Price the signed anchor through the last inclusion, taking observed samples out of the service arithmetic. */
-export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonNullable<FeeEnvelope['bounds']>, peak: NonNullable<PeakWindowEnvelope['bounds']>) {
+export function settlementHeights(height: bigint, lastSeal: bigint | undefined, terms: Pick<FinalSettlement, 'sealSpacingBlocks'>) {
+  const next = height + 1n;
+  const spaced = lastSeal === undefined ? next : lastSeal + BigInt(terms.sealSpacingBlocks);
+  const earliest = next > spaced ? next : spaced;
+  return { inclusionBlock: earliest + 1n, paidBlock: earliest + 2n };
+}
+
+function finalSettlementReserve(peak: B1PeakBounds) {
+  const terms = peak.finalSettlement;
+  if (terms) {
+    // At H = S the endpoint reserves L + 2 blocks. Its next seal is at E and the
+    // second cannot arrive before E + L, after the last successful inclusion.
+    return { final: settlementHeights(0n, 0n, terms).paidBlock * BigInt(terms.maxCertifiedBlockIntervalMs), finalArrivals: 1n };
+  }
+  const final = BigInt(peak.finalMs!) + BigInt(peak.refreshMs);
+  return { final, finalArrivals: arrivals(peak.arrivals, final) };
+}
+
+/** Price the signed anchor through observable certified payment. */
+export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonNullable<FeeEnvelope['bounds']>, peak: B1PeakBounds) {
   if (a < 0n || c < a || c > MAX_SEGMENT || !boundedInt(runCalls, 0, peak.maxRunCalls)) fail('CapacityPreflight', 'unqualified head or Run schedule');
   const W = BigInt(peak.holderWindowMs);
   const P = BigInt(peak.restoreMs) + BigInt(peak.burnMs) + BigInt(peak.importMs) + BigInt(peak.ordinaryMs) * BigInt(fee.ordinaryAttempts)
     + BigInt(runCalls) * BigInt(peak.runMs);
   const tau = BigInt(peak.advanceMs);
-  const final = BigInt(peak.finalMs) + BigInt(peak.refreshMs);
+  const { final, finalArrivals } = finalSettlementReserve(peak);
   const b = arrivals(peak.arrivals, tau);
-  const finalArrivals = arrivals(peak.arrivals, final);
   const progressArrivals = arrivals(peak.arrivals, P);
   const advances = recoveryCatchUpCalls(peak.advanceBatch, {
     signedStart: a, observed: c, duringProgress: progressArrivals, holderWindowMs: W,
@@ -477,7 +562,7 @@ export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonN
   if (calls > BigInt(fee.maxCalls) || blocks < calls || blocks > BigInt(fee.maxBlocks)) {
     fail('CapacityPreflight', 'recovery exceeds segment, call, time or block horizon');
   }
-  return { advances, durationMs, calls, blocks: Number(blocks), progressEnd: c + 64n + progressArrivals };
+  return { advances, durationMs, calls, final, finalArrivals, blocks: Number(blocks), progressEnd: c + 64n + progressArrivals };
 }
 
 /** Per-nonce bids already contain the maximum exposure of any same-nonce replacement. */

@@ -3,38 +3,44 @@ use std::sync::Arc;
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
-    B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
-    Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2, ReconcileResult,
-    HOLDER_COMMITMENT_SPECIFICATION,
+    B1Drain, B1PayerRenewal, B1SettlementLimits, BridgeOptions, Erc20ActivationPins,
+    Erc20RecoveryCheckpoint, Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2,
+    ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
 };
-use native_bridge_sdk_ext::nb2::crypto::he;
+use native_bridge_sdk_ext::nb2::crypto::{he, hu, sign_recoverable};
 use native_bridge_sdk_ext::nb2::deposit::{
     deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
     ReceiptBacking,
 };
 use native_bridge_sdk_ext::nb2::errors::{Error, Rule};
-use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, TxRequest};
+use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
+use native_bridge_sdk_ext::nb2::header::bind_header;
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
+use native_bridge_sdk_ext::nb2::mpt::mpt_verify;
 use native_bridge_sdk_ext::nb2::recovery::{
-    recovery_generation, recovery_rpc_source, GapEntry, GapPredecessor, RecoveryAuthority,
-    RecoveryDeployment, RecoverySession,
+    recovery_generation, recovery_rpc_source, GapCursor, GapEntry, GapPacket, GapPredecessor,
+    RecoveryAuthority, RecoveryDeployment, RecoverySession,
 };
 use native_bridge_sdk_ext::nb2::recovery_cost::{
     Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryCalibrationRange,
     RecoveryEntry, RecoveryLimits, RecoveryShape,
 };
-use native_bridge_sdk_ext::nb2::rpc::{EvmReader, RpcError};
-use native_bridge_sdk_ext::nb2::segment::gap_proof_len;
+use native_bridge_sdk_ext::nb2::rlp::rlp_index_key;
+use native_bridge_sdk_ext::nb2::rpc::{encode_receipt_json, EvmReader, JsonRpc, RpcError};
+use native_bridge_sdk_ext::nb2::segment::{
+    encode_history, gap_proof_len, segment_sealed_data, GapTree,
+};
 use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
 use native_bridge_sdk_ext::nb2::tokenops::{
     certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
 };
+use native_bridge_sdk_ext::nb2::trust::verify_evm_uc;
 use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
-use native_bridge_sdk_ext::nb2::vaultmodel::{RecipientBehaviour, VerifierAnswer};
+use native_bridge_sdk_ext::nb2::vaultmodel::{RecipientBehaviour, VaultEvent, VerifierAnswer};
 use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
 use num_bigint::BigUint;
 use serde_json::{json, Value};
@@ -302,6 +308,47 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
     })
     .unwrap();
     token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
+}
+
+/// Burn another holder return in an identical, independent world. Its session is valid under
+/// the same configuration, trust and deployment, but belongs to another return.
+fn foreign_burn(wuct: bool) -> Vec<u8> {
+    let (world, deployment) = world(wuct);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("foreign owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("foreign payer");
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        9,
+        &clock_offset,
+    );
+    let token = mint(&world, &bridge, &owner);
+    let reference = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+    let bridge = open(
+        &world,
+        store,
+        release(&world, &deployment, 90, Some(reference)),
+        &deployment,
+        9,
+        &clock_offset,
+    );
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let record = bridge.journal.ret(&hex(&plan.return_id)).unwrap().unwrap();
+    unhex(record.burned.as_deref().unwrap()).unwrap()
 }
 
 fn release(
@@ -899,6 +946,9 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             first_tip: 100_000u64.into(),
             base_fee_ceiling_wei: None,
             fresh_terms: false,
+            settlement: None,
+            checkpoint_nonce: None,
+            drain: None,
             max_fee_per_gas: 3_000_000u64.into(),
             max_priority_fee_per_gas: 200_000u64.into(),
             max_nonce: 255,
@@ -1401,6 +1451,9 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         first_tip: 100_000u64.into(),
         base_fee_ceiling_wei: Some(maximum),
         fresh_terms: true,
+        settlement: None,
+        checkpoint_nonce: None,
+        drain: None,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         // With an arrival of one, the 68 uncovered seals already use all
@@ -1441,4 +1494,1180 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         .contains("funded holder budget"));
     terms.fee_budget = required_fee;
     assert_eq!(bid(&terms).unwrap().0, cap);
+}
+
+struct TipRpc {
+    chain: Arc<FakeChain>,
+    signing_key: [u8; 32],
+    policy_lag: u64,
+    gap: Arc<AtomicU64>,
+    after_one_read: Arc<AtomicU64>,
+    valid_until: Arc<AtomicU64>,
+}
+
+impl JsonRpc for TipRpc {
+    fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+        if method != "unicity_getCertifiedTipV1" {
+            return self.chain.call(method, params);
+        }
+        let genesis = self.chain.cfg.execution_genesis;
+        assert_eq!(params, json!([hex(&genesis)]));
+        let gap = self.gap.load(Ordering::SeqCst);
+        let new_gap = self.after_one_read.swap(u64::MAX, Ordering::SeqCst);
+        if new_gap != u64::MAX {
+            self.gap.store(new_gap, Ordering::SeqCst);
+        }
+        let (number, hash) = self.chain.with(|state| {
+            let block = &state.blocks[state.blocks.len() - 4 + gap as usize];
+            (block.header.number_u64(), block.hash)
+        });
+        let until = self.valid_until.load(Ordering::SeqCst);
+        let digest = hu(&[
+            b"nb2/certified-tip/v1",
+            &genesis,
+            &number.to_be_bytes(),
+            &hash,
+            &self.policy_lag.to_be_bytes(),
+            &until.to_be_bytes(),
+        ]);
+        Ok(json!({
+            "number": format!("0x{number:x}"), "hash": hex(&hash),
+            "validUntilMs": format!("0x{until:x}"),
+            "signature": hex(&sign_recoverable(&self.signing_key, &digest)),
+        }))
+    }
+}
+
+#[test]
+fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
+    for (wuct, policy_lag, uncovered) in
+        [(false, 0, 2), (true, 0, 16), (true, 0, 120), (true, 1, 0)]
+    {
+        let tranches = uncovered == 120;
+        let (world, deployment) = world(wuct);
+        let store = World::store();
+        let clock_offset = Arc::new(AtomicU64::new(0));
+        let owner = CountOwner(local_owner(&key("paced owner")), AtomicUsize::new(0));
+        let payer = world.evm_account("paced payer");
+        world.chain.with(|state| {
+            state.nonces.insert(payer.address(), 1);
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let initial = open(
+            &world,
+            store.clone(),
+            release(&world, &deployment, 200, None),
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        let token = mint(&world, &initial, &owner);
+        let (mut fee, mut peak) = deployment_envelopes(&world, &deployment, 200, None, 1);
+        let tip_key = key("independent paced tip");
+        fee["bounds"]["ordinaryAttempts"] = json!(0);
+        fee["bounds"]["maxTimeMs"] = json!(120_000);
+        fee["bounds"]["maxBlocksInWindow"] = json!({"burst": 1, "periodMs": 1000, "perPeriod": 1});
+        peak["bounds"]["serviceHorizonMs"] = json!(120_000);
+        peak["bounds"]["observationAgeMs"] = json!(300_000);
+        peak["bounds"]["advanceMs"] = json!(1000);
+        peak["bounds"]["arrivals"]["periodMs"] = json!(10_000);
+        peak["bounds"]["finalMs"] = json!(65_000);
+        let tip_public_key = local_owner(&tip_key).public_key();
+        let wallet_revision = "a".repeat(40);
+        let rate = json!({
+            "sealSpacingBlocks": 11,
+            "certifiedBlockInterval": {"policy": "v1", "minimumMs": 1000},
+            "observationLagBlocks": 1,
+            "observationFreshness": {
+                "tipSourcePolicySha256": hex(&digest(&json!({"publicKey": hex(&tip_public_key)}))),
+                "maxTipLagBlocks": policy_lag, "walletCheck": "certified-tip-ancestry-v1", "walletRevision": wallet_revision
+            },
+            "finalSettlement": {"inclusionBlocksAfterEligibility": 1, "paidBlocksAfterEligibility": 2, "maxCertifiedBlockIntervalMs": 5000},
+            "sealArrivals": {"burst": 0, "periodMs": 10000, "perPeriod": 1},
+        });
+        fee["binding"]["blockRateSha256"] = json!(hex(&digest(&rate)));
+        fee["binding"]["walletRevision"] = json!(wallet_revision);
+        fee["binding"]["admissionBoundsSha256"] = json!(hex(&digest(
+            &json!({"fee": fee["bounds"], "peak": peak["bounds"]})
+        )));
+        peak["binding"] = fee["binding"].clone();
+        let expected = digest(&fee["binding"]);
+        let doc = json!({"pins": {"sealSpacingBlocks": 11}, "feeEnvelope": fee, "peakWindowEnvelope": peak, "blockRate": rate});
+        let mut modified = doc.clone();
+        modified["blockRate"]["finalSettlement"]["paidBlocksAfterEligibility"] = json!(3);
+        assert!(HolderReleaseAdmission::from_deployment_release(&modified, expected).is_err());
+        assert!(HolderReleaseAdmission::from_deployment_envelopes(
+            &doc["feeEnvelope"],
+            &doc["peakWindowEnvelope"],
+            expected,
+        )
+        .is_err());
+        let release = HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap();
+        let mut opts = holder_options(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        opts.erc20_return_recovery
+            .as_mut()
+            .unwrap()
+            .signing_bounds
+            .fee_window_ms = 120_000;
+        world.chain.with(|state| {
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let height = world
+            .chain
+            .with(|state| state.blocks[state.blocks.len() - 4].header.number_u64());
+        let primary_head = Arc::new(AtomicU64::new(height + 1));
+        let head = primary_head.clone();
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                let head = head.load(Ordering::SeqCst);
+                if method == "eth_blockNumber" && head != 0 {
+                    json!(format!("0x{head:x}"))
+                } else {
+                    answer
+                }
+            })));
+        let gap = Arc::new(AtomicU64::new(1 - policy_lag));
+        let after_one_read = Arc::new(AtomicU64::new(u64::MAX));
+        let valid_until = Arc::new(AtomicU64::new(u64::MAX));
+        opts.certified_tip_public_key = Some(tip_public_key);
+        opts.certified_tip_rpc = Some(Arc::new(TipRpc {
+            chain: world.chain.clone(),
+            signing_key: tip_key,
+            policy_lag,
+            gap: gap.clone(),
+            after_one_read: after_one_read.clone(),
+            valid_until: valid_until.clone(),
+        }));
+        let move_on_price = Arc::new(AtomicU64::new(u64::MAX));
+        let move_tip = move_on_price.clone();
+        opts.show_holder_price = Some(Box::new(move |price| {
+            assert_eq!(price.final_settlement, Some((height + 2, height + 3)));
+            after_one_read.store(move_tip.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        }));
+        let tip_rpc = opts.certified_tip_rpc.clone();
+        let bridge = NativeBridgeV2::open(opts).unwrap();
+        let plan = || bridge.plan_return(&token, &payer.address(), &payer.address(), None);
+        let admitted = plan().unwrap();
+        assert_eq!(
+            admitted.record.extra["recovery"]["finalInclusionMs"],
+            "65000"
+        );
+        assert_eq!(
+            admitted.record.extra["recovery"]["admission"]["finalArrivals"],
+            "1"
+        );
+        gap.store(2 - policy_lag, Ordering::SeqCst);
+        assert!(plan()
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert!(bridge
+            .burn(&admitted.return_id, &owner)
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        gap.store(1 - policy_lag, Ordering::SeqCst);
+        valid_until.store(1, Ordering::SeqCst);
+        assert!(plan()
+            .unwrap_err()
+            .to_string()
+            .contains("certified tip is expired"));
+        valid_until.store(u64::MAX, Ordering::SeqCst);
+        move_on_price.store(2 - policy_lag, Ordering::SeqCst);
+        assert!(bridge
+            .burn(&admitted.return_id, &owner)
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        move_on_price.store(u64::MAX, Ordering::SeqCst);
+        gap.store(1 - policy_lag, Ordering::SeqCst);
+        bridge.burn(&admitted.return_id, &owner).unwrap();
+        assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+
+        primary_head.store(0, Ordering::SeqCst);
+        gap.store(2, Ordering::SeqCst);
+        if policy_lag == 0 {
+            let record = bridge
+                .journal
+                .ret(&hex(&admitted.return_id))
+                .unwrap()
+                .unwrap();
+            let burned = unhex(record.burned.as_deref().unwrap()).unwrap();
+            let trust = &world.root.trust;
+            let session = RecoverySession::create(
+                &world.chain.gamma,
+                &evidence_of(&burned),
+                RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+                &production_params(),
+                deployment.clone(),
+            )
+            .unwrap();
+            let mut request = TxRequest {
+                chain_id: world.cfg.chain_id,
+                nonce: 1,
+                gas: 100_000,
+                to: deployment.recovery,
+                value: BigUint::default(),
+                data: Vec::new(),
+                max_fee_per_gas: 2_100_000u64.into(),
+                max_priority_fee_per_gas: 100_000u64.into(),
+            };
+            let reader = EvmReader::new(world.chain.clone());
+            let mut receipts: Vec<Vec<u8>> = Vec::new();
+            let mut from = 0;
+            for cut in record.extra["recovery"]["runCuts"].as_array().unwrap() {
+                let count = cut.as_u64().unwrap() as usize;
+                let run = session
+                    .run(
+                        from,
+                        count,
+                        trust,
+                        receipts
+                            .last()
+                            .map(|proof| (receipts.len() as u64, proof.as_slice())),
+                    )
+                    .unwrap();
+                request.data = run.calldata;
+                let signed = sign_tx(&payer, &request).unwrap();
+                bridge
+                    .journal
+                    .retain_payer_send(&record, &signed.raw)
+                    .unwrap();
+                world.chain.mine_holder_recovery(
+                    signed.raw,
+                    vec![Log {
+                        address: deployment.recovery.to_vec(),
+                        topics: run
+                            .event
+                            .topics
+                            .iter()
+                            .map(|topic| topic.to_vec())
+                            .collect(),
+                        data: run.event.data.clone(),
+                    }],
+                );
+                receipts.push(
+                    recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &run.event)
+                        .unwrap(),
+                );
+                request.nonce += 1;
+                from += count;
+            }
+            let checkpoints: Vec<_> = receipts
+                .iter()
+                .map(|receipt| Erc20RecoveryCheckpoint { receipt, gaps: &[] })
+                .collect();
+            bridge
+                .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
+                .unwrap();
+
+            let endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+            let predecessor = GapPredecessor {
+                seq: receipts.len() as u64,
+                receipt: receipts.last().unwrap(),
+                cursor: None,
+            };
+            let packet = session
+                .gaps(GapEntry::Redeem, trust, &predecessor, &[], None)
+                .unwrap();
+            let settlement = TxRequest {
+                to: world.cfg.vault,
+                data: packet.calldata.clone(),
+                ..request.clone()
+            };
+            let count_payer = CountPayer(&payer, AtomicUsize::new(0));
+            let sign = |renewal| {
+                let (max_fee_per_gas, max_priority_fee_per_gas) = bridge.holder_recovery_bid(
+                    &admitted.return_id,
+                    &settlement,
+                    &[],
+                    true,
+                    renewal,
+                    None,
+                )?;
+                sign_tx(
+                    &count_payer,
+                    &TxRequest {
+                        max_fee_per_gas,
+                        max_priority_fee_per_gas,
+                        ..settlement.clone()
+                    },
+                )
+            };
+            world.chain.with(|state| world.chain.mine(state, vec![]));
+            bridge
+                .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
+                .unwrap();
+            let original = sign(None).unwrap();
+            bridge
+                .journal
+                .retain_payer_send(&record, &original.raw)
+                .unwrap();
+            assert!(bridge.evm.receipt(&original.hash).unwrap().is_none());
+            world.chain.with(|state| world.chain.mine(state, vec![]));
+            assert!(bridge
+                .holder_recovery_bid(
+                    &admitted.return_id,
+                    &settlement,
+                    &[&original.raw],
+                    true,
+                    None,
+                    Some(original.hash),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("last qualified settlement inclusion block has closed"));
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
+
+            let mut portable = holder_options(
+                &world,
+                World::store(),
+                HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
+                &deployment,
+                0,
+                &clock_offset,
+            );
+            portable.certified_tip_rpc = tip_rpc.clone();
+            portable.certified_tip_public_key = Some(tip_public_key);
+            let portable = NativeBridgeV2::open(portable).unwrap();
+            portable.journal.put_return(&record).unwrap();
+            portable
+                .quote_restored_holder_work(&admitted.return_id, &checkpoints)
+                .unwrap();
+            let portable_endpoint = portable.certified_settlement_endpoint().unwrap().unwrap();
+            if !wuct {
+                assert!(portable
+                    .bind_final_settlement(&admitted.return_id, &packet, &portable_endpoint, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fresh payer consent is required"));
+            }
+
+            let head = world
+                .chain
+                .with(|state| state.blocks.last().unwrap().header.number_u64());
+            let capped = 1u64 << 62;
+            let mut renewal = B1PayerRenewal {
+                return_id: admitted.return_id,
+                expires_ms: 0,
+                through_block: head + 200,
+                first_tip: 100_000u64.into(),
+                base_fee_ceiling_wei: Some(capped),
+                fresh_terms: true,
+                settlement: None,
+                checkpoint_nonce: None,
+                drain: None,
+                max_fee_per_gas: (BigUint::from(capped) + 100_000u64) * 2u8,
+                max_priority_fee_per_gas: 200_000u64.into(),
+                max_nonce: 200,
+                fee_budget: BigUint::from(10u8).pow(30),
+                max_transaction_fee: None,
+                max_replacements_per_nonce: 1,
+            };
+            let wall = world
+                .chain
+                .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000);
+            renewal.expires_ms = wall + 100_000;
+            renewal.settlement = Some(B1SettlementLimits {
+                inclusion_block: head + 1,
+                paid_block: head + 2,
+                expires_ms: wall + 15_000,
+            });
+            if tranches {
+                let drain = B1PayerRenewal {
+                    settlement: None,
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: original.hash,
+                    }),
+                    ..renewal.clone()
+                };
+                assert!(bridge
+                    .holder_recovery_bid(
+                        &admitted.return_id,
+                        &settlement,
+                        &[&original.raw],
+                        true,
+                        Some(&drain),
+                        Some(original.hash)
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires a proven-stale settlement"));
+            }
+            let ready = bridge.certified_settlement_endpoint().unwrap().unwrap();
+            assert!(bridge
+                .bind_final_settlement(&admitted.return_id, &packet, &ready, Some(&renewal))
+                .unwrap_err()
+                .to_string()
+                .contains("require an expired deployment-bound authorization"));
+
+            clock_offset.store(120_000, Ordering::SeqCst);
+            renewal.expires_ms += 120_000;
+            renewal.settlement.as_mut().unwrap().expires_ms += 120_000;
+            world
+                .chain
+                .set_balance(&payer.address(), renewal.fee_budget.clone());
+            let rescue_endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+            let pending = sign_tx(&payer, &settlement).unwrap();
+            world.chain.with(|state| state.pool.push(pending.raw));
+            assert!(bridge
+                .bind_final_settlement(
+                    &admitted.return_id,
+                    &packet,
+                    &rescue_endpoint,
+                    Some(&renewal)
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile outstanding payer nonces"));
+            world.chain.with(|state| state.pool.clear());
+            let restart = || {
+                let mut options = holder_options(
+                    &world,
+                    store.clone(),
+                    HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
+                    &deployment,
+                    0,
+                    &clock_offset,
+                );
+                options.certified_tip_rpc = tip_rpc.clone();
+                options.certified_tip_public_key = Some(tip_public_key);
+                NativeBridgeV2::open(options).unwrap()
+            };
+            let reopened = restart();
+            let bid = |hash| {
+                reopened.holder_recovery_bid(
+                    &admitted.return_id,
+                    &settlement,
+                    &[&original.raw],
+                    true,
+                    Some(&renewal),
+                    hash,
+                )
+            };
+            let old = decode_signed_tx(&original.raw).unwrap().request;
+            assert_eq!(
+                bid(Some(original.hash)).unwrap(),
+                (
+                    old.max_fee_per_gas.clone(),
+                    old.max_priority_fee_per_gas.clone()
+                )
+            );
+            let (max_fee_per_gas, max_priority_fee_per_gas) = bid(None).unwrap();
+            let replacement = sign_tx(
+                &count_payer,
+                &TxRequest {
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                    ..settlement.clone()
+                },
+            )
+            .unwrap();
+            let replacement = decode_signed_tx(&replacement.raw).unwrap().request;
+            assert!(replacement.max_fee_per_gas > old.max_fee_per_gas);
+            assert_eq!(
+                replacement,
+                TxRequest {
+                    max_fee_per_gas: replacement.max_fee_per_gas.clone(),
+                    max_priority_fee_per_gas: replacement.max_priority_fee_per_gas.clone(),
+                    ..old
+                }
+            );
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
+
+            world.chain.with(|state| {
+                for _ in 0..2 {
+                    world.chain.mine(state, vec![]);
+                }
+            });
+            assert!(wall + 122_000 < renewal.expires_ms);
+            let newer = portable.certified_settlement_endpoint().unwrap().unwrap();
+            if !wuct {
+                assert!(portable
+                    .bind_final_settlement(&admitted.return_id, &packet, &newer, Some(&renewal))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("last qualified settlement inclusion block has closed"));
+            }
+            assert!(bid(None)
+                .unwrap_err()
+                .to_string()
+                .contains("last qualified settlement inclusion block has closed"));
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
+
+            let eta = session.redemption_id();
+            let mut verdict = verify_return(
+                &world.chain.gamma,
+                &evidence_of(&burned),
+                trust,
+                &production_params(),
+            )
+            .unwrap();
+            assert_eq!(verdict.asset, world.cfg.asset);
+            // The fixture uses the native vault model for payout accounting.
+            verdict.asset = asset_uct();
+            let answer = VerifierAnswer::Ret(verdict_abi(&verdict));
+            let start_head = endpoint.head();
+            let mut gaps = Vec::new();
+            for index in 0..uncovered {
+                let (block, log) = world.chain.with(|state| {
+                    if index > 0 {
+                        for _ in 0..9 {
+                            world.chain.mine(state, vec![]);
+                        }
+                    }
+                    for i in 0..world.cfg.k {
+                        let id = he(&[&u256_64(index * world.cfg.k + i + 1)]);
+                        state
+                            .vault
+                            .deposit(&1u8.into(), &first_owner_of(&owner.public_key()), &id)
+                            .unwrap();
+                        let mut dummy = verdict.clone();
+                        dummy.eta = id;
+                        dummy.min_segment = index;
+                        dummy.amount = 1u8.into();
+                        state
+                            .vault
+                            .redeem(
+                                &id,
+                                index,
+                                &[],
+                                &VerifierAnswer::Ret(verdict_abi(&dummy)),
+                                RecipientBehaviour::Accepts,
+                            )
+                            .unwrap();
+                    }
+                    let VaultEvent::SegmentSealed {
+                        segment,
+                        before,
+                        after,
+                        ids,
+                    } = state.vault.events.last().unwrap()
+                    else {
+                        panic!("expected a seal");
+                    };
+                    gaps.push(GapTree::build(ids).unwrap().prove(&eta).unwrap());
+                    let block = state.blocks.len() as u64;
+                    world.chain.holder_last_seal.store(block, Ordering::SeqCst);
+                    (
+                        block,
+                        Log {
+                            address: world.cfg.vault.to_vec(),
+                            topics: vec![
+                                topic::segment_sealed().to_vec(),
+                                u256_64(*segment).to_vec(),
+                            ],
+                            data: segment_sealed_data(before, after, ids),
+                        },
+                    )
+                });
+                assert_eq!(
+                    world.chain.mine_external_logs(
+                        payer.address(),
+                        he(&[&u256_64(block)]),
+                        vec![log]
+                    ),
+                    block
+                );
+            }
+            // Restart after the seal spacing has already elapsed, with the old call absent from the pool.
+            for _ in 0..11 {
+                world.chain.mine_empty();
+            }
+            let reopened = restart();
+            assert!(reader.receipt(&original.hash).unwrap().is_none());
+            assert_eq!(
+                reader.nonce(&payer.address(), "pending").unwrap(),
+                settlement.nonce
+            );
+            assert_eq!(
+                reopened
+                    .certified_settlement_endpoint()
+                    .unwrap()
+                    .unwrap()
+                    .segment(),
+                verdict.min_segment + uncovered
+            );
+            world.chain.with(|state| {
+                assert!(matches!(
+                    state.vault.redeem(&eta, verdict.min_segment, &[], &answer, RecipientBehaviour::Accepts),
+                    Err(Error::Rule(error)) if error.rule == Rule::StaleEndpoint
+                ));
+            });
+            let (height, wall) = world.chain.with(|state| {
+                let header = &state.blocks[state.blocks.len() - 2].header;
+                (header.number_u64(), header.timestamp * 1000 + 120_000)
+            });
+            renewal.through_block = height + 200;
+            renewal.expires_ms = wall + 125_000;
+            renewal.settlement = Some(B1SettlementLimits {
+                inclusion_block: height + 40,
+                paid_block: height + 41,
+                expires_ms: wall + 120_000,
+            });
+            let replay = |terms: &B1PayerRenewal| {
+                reopened.holder_recovery_bid(
+                    &admitted.return_id,
+                    &settlement,
+                    &[&original.raw],
+                    true,
+                    Some(terms),
+                    Some(original.hash),
+                )
+            };
+            let sends = || {
+                world.chain.with(|state| {
+                    state
+                        .calls
+                        .iter()
+                        .filter(|method| *method == "eth_sendRawTransaction")
+                        .count()
+                })
+            };
+            let attempts = sends();
+            let signatures = count_payer.1.load(Ordering::SeqCst);
+            let limits = renewal.settlement.unwrap();
+            let mut drain = renewal.clone();
+            if tranches {
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unqualified catch-up horizon"));
+                let checkpoint = B1PayerRenewal {
+                    checkpoint_nonce: Some(settlement.nonce),
+                    settlement: None,
+                    ..renewal.clone()
+                };
+                assert!(replay(&checkpoint)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("checkpoint authorization only covers a checkpoint"));
+                drain = B1PayerRenewal {
+                    expires_ms: wall + 10_000,
+                    through_block: height + 3,
+                    base_fee_ceiling_wei: Some(2_000_000),
+                    settlement: None,
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: original.hash,
+                    }),
+                    max_nonce: settlement.nonce,
+                    max_fee_per_gas: old.max_fee_per_gas.clone(),
+                    max_priority_fee_per_gas: old.max_priority_fee_per_gas.clone(),
+                    fee_budget: BigUint::from(old.gas) * &old.max_fee_per_gas,
+                    ..renewal.clone()
+                };
+                let wrong = B1PayerRenewal {
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: [1; 32],
+                    }),
+                    ..drain.clone()
+                };
+                assert!(replay(&wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact saved settlement"));
+                let short = B1PayerRenewal {
+                    expires_ms: wall + 9_999,
+                    ..drain.clone()
+                };
+                assert!(replay(&short)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not cover certified failure"));
+                let underfunded = B1PayerRenewal {
+                    fee_budget: &drain.fee_budget - 1u8,
+                    ..drain.clone()
+                };
+                assert!(replay(&underfunded)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds the authorized fee budget"));
+                let replacement = B1PayerRenewal {
+                    max_fee_per_gas: 3_000_000u64.into(),
+                    max_priority_fee_per_gas: 200_000u64.into(),
+                    fee_budget: BigUint::from(old.gas) * 3_000_000u64,
+                    ..drain.clone()
+                };
+                assert!(
+                    reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &settlement,
+                            &[&original.raw],
+                            true,
+                            Some(&replacement),
+                            None
+                        )
+                        .unwrap()
+                        .0
+                        > old.max_fee_per_gas
+                );
+            } else {
+                for settlement in [
+                    B1SettlementLimits {
+                        inclusion_block: height + 1,
+                        paid_block: height + 2,
+                        ..limits
+                    },
+                    B1SettlementLimits {
+                        inclusion_block: height + 5,
+                        paid_block: height + 6,
+                        ..limits
+                    },
+                    B1SettlementLimits {
+                        expires_ms: wall + 25_000,
+                        ..limits
+                    },
+                ] {
+                    renewal.settlement = Some(settlement);
+                    assert!(replay(&renewal).unwrap_err().to_string().contains(
+                    "stale settlement leaves too little time or too few blocks for certified Paid"
+                ));
+                    assert_eq!(sends(), attempts);
+                    assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
+                }
+                renewal.settlement = Some(limits);
+                let first_tip = std::mem::replace(&mut renewal.first_tip, 1u8.into());
+                world.chain.set_post(Some(Box::new(|method, _, answer| {
+                    if method == "eth_maxPriorityFeePerGas" {
+                        json!("0x2")
+                    } else {
+                        answer
+                    }
+                })));
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot cover inclusion"));
+                world.chain.set_post(None);
+                renewal.first_tip = first_tip;
+
+                let max_nonce = renewal.max_nonce;
+                // The saved failure plus one Advance and settlement fits. Reserve
+                // the second Advance allowed by a seal during the failed call.
+                renewal.max_nonce = settlement.nonce + 2;
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fallback nonce slots"));
+                renewal.max_nonce = max_nonce;
+            }
+            assert_eq!(sends(), attempts);
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
+            assert_eq!(
+                replay(&drain).unwrap(),
+                (old.max_fee_per_gas, old.max_priority_fee_per_gas)
+            );
+            assert_eq!(reader.send_raw(&original.raw).unwrap(), original.hash);
+            let failed = reader.receipt(&original.hash).unwrap().unwrap();
+            assert_eq!(failed.status, "0x0");
+            let block_hash = unhex(&failed.block_hash).unwrap();
+            let (header, raw) = reader.header_by_hash(&block_hash).unwrap();
+            let certificate = reader.certificate_of(&header, &block_hash).unwrap();
+            let uc = verify_evm_uc(trust, &certificate, &world.cfg).unwrap();
+            bind_header(
+                &raw,
+                uc.input_record.block_hash.as_deref(),
+                uc.input_record.hash.as_deref(),
+            )
+            .unwrap();
+            let path = reader.receipt_path(&header, &block_hash, 0).unwrap();
+            assert_eq!(
+                mpt_verify(&header.receipts_root, &rlp_index_key(0), &path).unwrap(),
+                encode_receipt_json(&failed).unwrap()
+            );
+            assert!(matches!(
+                reopened.reconcile(&admitted.return_id).unwrap(),
+                ReconcileResult::NotPaid { .. }
+            ));
+
+            let run_count = receipts.len();
+            let foreign = tranches.then(|| {
+                RecoverySession::create(
+                    &world.chain.gamma,
+                    &evidence_of(&foreign_burn(wuct)),
+                    RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+                    &production_params(),
+                    deployment.clone(),
+                )
+                .unwrap()
+            });
+            let mut cursor = None;
+            let mut nonce = settlement.nonce + 1;
+            let mut chunks = gaps.chunks_exact(3);
+            for witnesses in &mut chunks {
+                let prior = GapPredecessor {
+                    seq: receipts.len() as u64,
+                    receipt: receipts.last().unwrap(),
+                    cursor: cursor.take(),
+                };
+                let advance = session
+                    .gaps(
+                        GapEntry::Advance,
+                        trust,
+                        &prior,
+                        witnesses,
+                        prior.cursor.is_none().then_some(start_head),
+                    )
+                    .unwrap();
+                let mut request = TxRequest {
+                    nonce,
+                    to: deployment.recovery,
+                    data: advance.calldata,
+                    ..settlement.clone()
+                };
+                let tranche = if tranches {
+                    B1PayerRenewal {
+                        checkpoint_nonce: Some(nonce),
+                        settlement: None,
+                        max_nonce: nonce,
+                        through_block: reader.block_number().unwrap() + 50,
+                        expires_ms: world.chain.with(|state| {
+                            state.blocks[state.blocks.len() - 2].header.timestamp * 1000
+                        }) + 130_000,
+                        ..renewal.clone()
+                    }
+                } else {
+                    renewal.clone()
+                };
+                if tranches {
+                    assert!(reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &request,
+                            &[],
+                            true,
+                            Some(&drain),
+                            None
+                        )
+                        .unwrap_err()
+                        .to_string()
+                        .contains("drain authorization requires"));
+                }
+                if let Some(other) = foreign.as_ref().filter(|_| nonce < settlement.nonce + 3) {
+                    // Another return's valid checkpoint, and this Advance moved into the other
+                    // session, are refused at the authorized nonce before any signature.
+                    let signed = count_payer.1.load(Ordering::SeqCst);
+                    let run = other
+                        .run(0, other.operation_count().min(16), trust, None)
+                        .unwrap();
+                    let mut moved = request.data.clone();
+                    moved[68..110].copy_from_slice(&run.calldata[68..110]);
+                    assert_ne!(moved, request.data);
+                    // A well-formed Advance in this session with a short batch, or with a
+                    // witness for a segment the vault never sealed, is refused as well.
+                    let rebuilt = |witnesses: &[Vec<u8>]| {
+                        let prior = GapPredecessor {
+                            seq: prior.seq,
+                            receipt: prior.receipt,
+                            cursor: prior.cursor.as_ref().map(|c| GapCursor {
+                                next: c.next,
+                                head: c.head,
+                            }),
+                        };
+                        session
+                            .gaps(
+                                GapEntry::Advance,
+                                trust,
+                                &prior,
+                                witnesses,
+                                prior.cursor.is_none().then_some(start_head),
+                            )
+                            .unwrap()
+                            .calldata
+                    };
+                    let mut ids: Vec<[u8; 32]> = (0..world.cfg.k)
+                        .map(|i| he(&[b"unsealed", &u256_64(i)]))
+                        .collect();
+                    ids.sort();
+                    let mut forged = witnesses.to_vec();
+                    forged[0] = GapTree::build(&ids).unwrap().prove(&eta).unwrap();
+                    for (data, refusal) in [
+                        (moved, "does not continue the authorized recovery session"),
+                        (
+                            run.calldata,
+                            "does not continue the authorized recovery session",
+                        ),
+                        (
+                            rebuilt(&witnesses[..2]),
+                            "Advance must cover the admitted gap batch",
+                        ),
+                        (
+                            rebuilt(&forged),
+                            "Advance witnesses differ from the certified vault history",
+                        ),
+                    ] {
+                        let error = reopened
+                            .holder_recovery_bid(
+                                &admitted.return_id,
+                                &TxRequest {
+                                    data,
+                                    ..request.clone()
+                                },
+                                &[],
+                                true,
+                                Some(&tranche),
+                                None,
+                            )
+                            .unwrap_err();
+                        assert!(error.to_string().contains(refusal), "{error}");
+                    }
+                    // A listing that withholds the newest certified seal cannot end the archive
+                    // early, even though the authorized Advance's own witnesses are genuine.
+                    let newest = verdict.min_segment + uncovered - 1;
+                    let sent = sends();
+                    world
+                        .chain
+                        .with(|state| state.faults.hide_segments.insert(newest));
+                    let error = reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &request,
+                            &[],
+                            true,
+                            Some(&tranche),
+                            None,
+                        )
+                        .unwrap_err();
+                    world
+                        .chain
+                        .with(|state| state.faults.hide_segments.remove(&newest));
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("no SegmentSealed log of segment {newest}")),
+                        "{error}"
+                    );
+                    assert_eq!(sends(), sent);
+                    assert_eq!(count_payer.1.load(Ordering::SeqCst), signed);
+                }
+                (request.max_fee_per_gas, request.max_priority_fee_per_gas) = reopened
+                    .holder_recovery_bid(
+                        &admitted.return_id,
+                        &request,
+                        &[],
+                        true,
+                        Some(&tranche),
+                        None,
+                    )
+                    .unwrap();
+                let signed = sign_tx(&count_payer, &request).unwrap();
+                reopened
+                    .journal
+                    .retain_payer_send(&record, &signed.raw)
+                    .unwrap();
+                let event = advance.event.unwrap();
+                world.chain.mine_holder_recovery(
+                    signed.raw,
+                    vec![Log {
+                        address: deployment.recovery.to_vec(),
+                        topics: event.topics.iter().map(|topic| topic.to_vec()).collect(),
+                        data: event.data.clone(),
+                    }],
+                );
+                receipts.push(
+                    recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &event)
+                        .unwrap(),
+                );
+                let checkpoints: Vec<_> = receipts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, receipt)| {
+                        let covered = index
+                            .checked_sub(run_count)
+                            .map(|i| &gaps[3 * i..3 * (i + 1)])
+                            .unwrap_or(&[]);
+                        Erc20RecoveryCheckpoint {
+                            receipt,
+                            gaps: covered,
+                        }
+                    })
+                    .collect();
+                reopened
+                    .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
+                    .unwrap();
+                cursor = Some(GapCursor {
+                    next: advance.next,
+                    head: advance.head.unwrap(),
+                });
+                nonce += 1;
+            }
+            let refreshed = reopened.certified_settlement_endpoint().unwrap().unwrap();
+            let prepared_at = reader.block_number().unwrap() - 1;
+            if tranches {
+                let now = world
+                    .chain
+                    .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000)
+                    + 120_000;
+                renewal.through_block = prepared_at + 50;
+                renewal.expires_ms = now + 30_000;
+                renewal.settlement = Some(B1SettlementLimits {
+                    inclusion_block: prepared_at + 2,
+                    paid_block: prepared_at + 3,
+                    expires_ms: now + 15_000,
+                });
+            }
+            let prior = GapPredecessor {
+                seq: receipts.len() as u64,
+                receipt: receipts.last().unwrap(),
+                cursor,
+            };
+            let updated = session
+                .gaps(
+                    GapEntry::Redeem,
+                    trust,
+                    &prior,
+                    chunks.remainder(),
+                    prior.cursor.is_none().then_some(start_head),
+                )
+                .unwrap();
+            reopened
+                .bind_final_settlement(&admitted.return_id, &updated, &refreshed, Some(&renewal))
+                .unwrap();
+            let mut next = TxRequest {
+                nonce,
+                data: updated.calldata,
+                ..settlement
+            };
+            assert_eq!(
+                reopened
+                    .check_final_settlement(&admitted.return_id, &next.data, Some(&renewal), false)
+                    .unwrap(),
+                Some((prepared_at + 2, prepared_at + 3, 15_000))
+            );
+            (next.max_fee_per_gas, next.max_priority_fee_per_gas) = reopened
+                .holder_recovery_bid(&admitted.return_id, &next, &[], true, Some(&renewal), None)
+                .unwrap();
+            let paid = sign_tx(&count_payer, &next).unwrap();
+            reopened
+                .journal
+                .retain_payer_send(&record, &paid.raw)
+                .unwrap();
+            world.chain.with(|state| {
+                state
+                    .vault
+                    .redeem(
+                        &eta,
+                        verdict.min_segment,
+                        &encode_history(&start_head, &gaps),
+                        &answer,
+                        RecipientBehaviour::Accepts,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state
+                        .vault
+                        .events
+                        .iter()
+                        .filter(
+                            |event| matches!(event, VaultEvent::Paid { eta: id, .. } if id == &eta)
+                        )
+                        .count(),
+                    1
+                );
+            });
+            world.chain.mine_holder_recovery(
+                paid.raw,
+                vec![Log {
+                    address: world.cfg.vault.to_vec(),
+                    topics: vec![
+                        topic::paid().to_vec(),
+                        eta.to_vec(),
+                        address_word(&verdict.recipient).to_vec(),
+                    ],
+                    data: u256(&verdict.amount).to_vec(),
+                }],
+            );
+            assert!(
+                matches!(reopened.reconcile(&admitted.return_id).unwrap(), ReconcileResult::Paid { tx_hash, .. } if tx_hash == paid.hash)
+            );
+            assert_eq!(
+                world.chain.with(|state| state.vault.state().segment),
+                verdict.min_segment + uncovered
+            );
+            continue;
+        }
+        let seal = world.chain.with(|state| {
+            let seal = state.blocks.len() as u64;
+            world.chain.holder_last_seal.store(seal, Ordering::SeqCst);
+            let v = state.vault.state();
+            state
+                .vault
+                .set_state(
+                    v.deposits,
+                    1,
+                    63,
+                    v.outstanding,
+                    v.head,
+                    v.previous_head,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+            seal
+        });
+        let endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+        let packet = GapPacket {
+            required_signer_epoch: 0,
+            shape: RecoveryShape {
+                entry: RecoveryEntry::RedeemRecovered,
+                calldata_bytes: 4,
+                operations: 0,
+                pages: 0,
+                gaps: 0,
+                receipt_bytes: 0,
+                opening_bytes: 0,
+            },
+            calldata: sel("redeemRecovered(bytes)").to_vec(),
+            event: None,
+            next: endpoint.segment(),
+            head: Some(endpoint.head()),
+        };
+        bridge
+            .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
+            .unwrap();
+        let limit = |waiting| {
+            bridge.check_final_settlement(&admitted.return_id, &packet.calldata, None, waiting)
+        };
+        assert_eq!(limit(false).unwrap(), Some((seal + 12, seal + 13, 65_000)));
+        let mine = |count| {
+            world.chain.with(|state| {
+                for _ in 0..count {
+                    world.chain.mine(state, vec![]);
+                }
+            })
+        };
+        mine(11 - policy_lag);
+        assert_eq!(limit(false).unwrap().unwrap().0, seal + 12);
+        mine(1);
+        assert!(limit(false)
+            .unwrap_err()
+            .to_string()
+            .contains("inclusion block has closed"));
+        mine(policy_lag);
+        assert_eq!(limit(true).unwrap().unwrap().1, seal + 13);
+        mine(1);
+        assert!(limit(true)
+            .unwrap_err()
+            .to_string()
+            .contains("certified Paid was not observable"));
+    }
 }
