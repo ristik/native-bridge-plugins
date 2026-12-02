@@ -1,4 +1,4 @@
-import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, checkB1RenewedPayout, type B1PayerRenewal, type B1PayoutSchedule } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1SettlementFields, b1RecoveryBid, checkB1RenewedPayout, type B1PayerRenewal, type B1PayoutSchedule } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 /** Durable, key-independent NB2-C return continuation for the reference wallet. */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
@@ -58,6 +58,9 @@ export function readPayerPolicy(path: string): PayerPolicy {
     r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64 || (r.freshTerms !== undefined && r.freshTerms !== true))) throw new Error('invalid renewed B1 payer authorization');
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
     freshTerms: r.freshTerms,
+    settlement: r.settlement === undefined ? undefined : {
+      inclusionBlock: uint(r.settlement?.inclusionBlock), paidBlock: uint(r.settlement?.paidBlock), expiresMs: uint(r.settlement?.expiresMs),
+    },
     baseFeeCeilingWei: r.baseFeeCeilingWei === undefined ? undefined : uint(r.baseFeeCeilingWei),
     firstTip: uint(r.firstTip), checkpointNonce: r.checkpointNonce === undefined ? undefined : uint(r.checkpointNonce), maxReplacementsPerNonce: r.maxReplacementsPerNonce };
   return { gas: uint(p.gas), signedBytes: p.signedBytes, calldataBytes: p.calldataBytes, maxNonce: uint(p.maxNonce),
@@ -404,7 +407,9 @@ export async function publishReturnBackup(w: Wallet, rec: ReturnRecord, file: st
     recipient, a, startHead, fromBlock, sealReceipt, burnTx, burnRequest, certificationLocator,
     ...(rec.b1Opening ? { b1Opening: rec.b1Opening, recovery: rec.recovery } : {}) };
   const endpoint = saved?.complete ?? saved?.cuts.find((item) => item.cut.kind === 'run' && item.state === undefined);
-  const complete = endpoint && { seq: endpoint.seq, location: endpoint.location };
+  const complete = endpoint && { seq: endpoint.seq, location: endpoint.location,
+    settlement: await w.bridge.retainedSettlementRescue(rec.returnId) ?? saved?.complete?.settlement };
+
   const payer = boundPayer(rec, saved);
   const ordinary = blockedOrdinary(rec);
   const active = !rec.paid && (saved?.pending || saved?.superseded?.length || (!complete && payer) ||
@@ -519,7 +524,7 @@ export async function importReturn(w: Wallet, backup: Backup, policy?: PayerPoli
           const superseded = [...(local?.superseded ?? [])];
           if (local?.pending) superseded.push(local.pending.raw);
           const journal: RecoveryJournal = {
-            ...initialJournal(session, incoming, release), complete: { seq: endpoint.seq, location: endpoint.location },
+            ...initialJournal(session, incoming, release), complete: { seq: endpoint.seq, location: endpoint.location, settlement: backup.complete?.settlement },
             fees: local?.fees, attempts: local?.attempts, signerEpochs: local?.signerEpochs, ordinaryHandoff: local?.ordinaryHandoff, renewals: local?.renewals, replacedSettlements: local?.replacedSettlements, superseded: superseded.length ? superseded : undefined,
           };
           if ((await w.bridge.journal.ret(verified.returnId))?.burnRequest) saveRecovery(w, verified, journal);
@@ -650,7 +655,7 @@ function checkpointGas(w: Wallet, release: ReleaseRecovery, record: ReturnRecord
 
 type Cut = { kind: 'run'; count: number } | { kind: 'advance'; gaps: string[] } | { kind: 'settle'; gaps: string[] };
 interface Location { txHash: string; blockNumber: string; blockHash: string; txIndex: string; logIndex: string; proof: string }
-interface PortableComplete { seq: string; location: Location }
+interface PortableComplete { seq: string; location: Location; settlement?: ReturnType<typeof b1SettlementFields> }
 interface RecoveryJournal {
   version: 1;
   /** A packet the bridge-receipt limit refused (bft-core#1355): the digest of its exact simulated inputs, kept across resume. */
@@ -1231,6 +1236,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       // the durable bridge-receipt guard before the lower-nonce packet goes out again: a recorded refusal is repeated locally, the
       // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
       for (const { request } of attempts) requireFeeOnlyReplacement(lower.request, request);
+      if (settlement) await w.bridge.resumeFinalSettlement(rec, lower.raw, attempts.map(({ raw }) => raw), policy?.renewal);
       await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
       const admission = rec.recovery?.admission;
       const fees = admission ? await w.bridge.evm.fees() : undefined;
@@ -1816,6 +1822,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       saveRecovery(w, rec, journal);
     }
     if (b1) {
+      if (settlement) await w.bridge.resumeFinalSettlement(rec, raw, attempts.map(({ raw }) => raw), policy?.renewal);
       await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
       if (!recoveryBidCovers(request, await w.bridge.evm.fees())) {
         if (!policy?.renewal && journal.renewals?.[hx(hash)]?.length) {

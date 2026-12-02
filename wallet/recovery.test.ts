@@ -24,7 +24,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { FakeChain, FakeAggregator, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
-import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
+import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -720,7 +720,9 @@ test({
 });
 }
 
-test('paced recovery signs under the prepared endpoint, and portable Complete requires fresh consent', async (t) => {
+for (const restart of [false, true]) {
+test(restart ? 'paced recovery resumes a durable settlement at the same nonce after restart'
+  : 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete', async (t) => {
   const { open, chain, cfg, deployment, manifest, dir, rpc } = await setup(t, false, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const tipKey = key('paced wallet tip');
@@ -799,6 +801,34 @@ test('paced recovery signs under the prepared endpoint, and portable Complete re
     return [];
   };
   assert.equal((await recoverStep(holder, rec, policy)).state, 'checkpoint');
+  const rescue = (): PayerPolicy => {
+    const height = chain.blocks.at(-2)!.header.number;
+    return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
+      returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 100_000n,
+      throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
+      settlement: { inclusionBlock: height + 2n, paidBlock: height + 3n, expiresMs: BigInt(now()) + 15_000n },
+    } };
+  };
+  if (restart) {
+    const interrupted = t.mock.method(holder.bridge.evm, 'sendRaw', async (_raw: Uint8Array) => { throw new RpcError(429, 0, 'interrupt after journaling'); });
+    assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+    assert.equal(interrupted.mock.callCount(), 1);
+    const saved = decodeSignedTx(interrupted.mock.calls[0].arguments[0]);
+    const journal = JSON.parse(readFileSync(join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
+    assert.equal(journal.pending.raw, hx(interrupted.mock.calls[0].arguments[0]));
+    assert.equal(await holder.bridge.evm.receipt(saved.hash), null);
+    clockOffset = 120_000;
+    const reopened = await open('holder', rpc, tip);
+    t.mock.method(reopened.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
+    const signed = t.mock.method(reopened.signer, 'signTransaction');
+    const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
+    assert.equal((await recoverStep(reopened, rec, rescue())).state, 'paid');
+    assert.equal(signed.mock.callCount(), 1);
+    assert.equal(sent.mock.callCount(), 1);
+    const replacement = decodeSignedTx(sent.mock.calls[0].arguments[0]).request;
+    assert.deepEqual(replacement, { ...saved.request, maxFeePerGas: MAX_BASE_FEE + 1n, maxPriorityFeePerGas: 2n });
+    return;
+  }
   const sign = t.mock.method(holder.signer, 'signTransaction');
   const preparedAt = chain.blocks.at(-2)!.header.number;
   const prepare = RecoverySession.prototype.gaps;
@@ -829,16 +859,34 @@ test('paced recovery signs under the prepared endpoint, and portable Complete re
   await assert.rejects(recoverStep(relay, restored, policy), /fresh payer consent is required/);
   assert.equal(relaySign.mock.callCount(), 0);
 
-  const rescue = (): PayerPolicy => ({ ...policy, maxFeePerGas: MAX_BASE_FEE + 1n, renewal: {
-    returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 100_000n,
-    throughBlock: chain.blocks.at(-1)!.header.number + 200n, firstTip: 1n, maxReplacementsPerNonce: 0,
-  } });
   await assert.rejects(recoverStep(holder, rec, rescue()), /require an expired deployment-bound authorization/);
   clockOffset = 120_000;
+  const first = rescue();
+  const stopped = t.mock.method(holder.bridge, 'preflightReceiptLimit', async () => { throw new Error('stop before rescue signature'); });
+  await assert.rejects(recoverStep(holder, rec, first), /stop before rescue signature/);
+  stopped.mock.restore();
+  assert.equal(sign.mock.callCount(), 0);
+  const rescueBackup = join(dir, 'paced-rescue-complete.json');
+  await publishReturnBackup(holder, (await holder.bridge.journal.ret(rec.returnId))!, rescueBackup);
+  const exported = JSON.parse(readFileSync(rescueBackup, 'utf8')).complete.settlement;
+  assert.deepEqual(exported, Object.fromEntries(Object.entries(first.renewal!.settlement!).map(([k, v]) => [k, String(v)])));
+  await chain.mine([]);
+  await chain.mine([]);
+  assert.ok(BigInt(now()) < first.renewal!.expiresMs);
+  const consentFile = join(dir, 'first-rescue-policy.json');
+  writeFileSync(consentFile, JSON.stringify(first, (_key, value) => typeof value === 'bigint' ? String(value) : value));
+  const carried = readPayerPolicy(consentFile);
+  assert.deepEqual(carried.renewal!.settlement, first.renewal!.settlement);
+  const second = await open('second rescue device', rpc, { ...tip, seed: key('holder') });
+  const returned = await restoreReturn(second, rescueBackup, carried);
+  const secondSign = t.mock.method(second.signer, 'signTransaction');
+  await assert.rejects(recoverStep(second, returned, carried), /last qualified settlement inclusion block has closed/);
+  assert.equal(secondSign.mock.callCount(), 0);
   assert.equal((await recoverStep(holder, rec, rescue())).state, 'paid');
   assert.equal(sign.mock.callCount(), 1);
   assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 1);
 });
+}
 
 test('a deposit with an oversized certified receipt cannot mint offline', async (t) => {
   const { w, chain, cfg, aggregator } = await setup(t);

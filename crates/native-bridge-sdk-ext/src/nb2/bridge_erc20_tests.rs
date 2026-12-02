@@ -3054,6 +3054,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         first_tip: amount("firstTip"),
         base_fee_ceiling_wei: None,
         fresh_terms: false,
+        settlement: None,
         max_fee_per_gas: amount("maxFeePerGas"),
         max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
         max_nonce: n("maxNonce"),

@@ -268,7 +268,9 @@ and the Keccak-256 of exact settlement calldata, retains the packet's own
 certified block, segment, observation time and deadlines. Fee-only replacements
 reuse that row. The original window still limits a refreshed packet.
 
-A rescue window additionally stores `rescueUntilMs` and `rescueThroughBlock`
-from its explicit payer authorization. It opens after expiry and reconciliation
-of outstanding sends. A portable Complete without local authorization requires
-fresh payer consent. Certified Paid can still close the return after expiry.
+A paced rescue includes `settlement` in its payer authorization and renewal
+digest. Its absolute `inclusionBlock`, `paidBlock`, and `expiresMs` are decimal
+strings. The packet rows are scoped by these limits. The `rescue` child record
+retains them for portable Complete export and receipt polling. A second device
+must use an explicit authorization and its original limits. Certified Paid
+can still close the return after expiry.

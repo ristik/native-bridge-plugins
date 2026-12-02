@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
-    B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
-    Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2, ReconcileResult,
-    HOLDER_COMMITMENT_SPECIFICATION,
+    B1PayerRenewal, B1SettlementLimits, BridgeOptions, Erc20ActivationPins,
+    Erc20RecoveryCheckpoint, Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2,
+    ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
@@ -16,7 +16,7 @@ use native_bridge_sdk_ext::nb2::deposit::{
     ReceiptBacking,
 };
 use native_bridge_sdk_ext::nb2::errors::{Error, Rule};
-use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, TxRequest};
+use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
 use native_bridge_sdk_ext::nb2::recovery::{
@@ -899,6 +899,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             first_tip: 100_000u64.into(),
             base_fee_ceiling_wei: None,
             fresh_terms: false,
+            settlement: None,
             max_fee_per_gas: 3_000_000u64.into(),
             max_priority_fee_per_gas: 200_000u64.into(),
             max_nonce: 255,
@@ -1401,6 +1402,7 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         first_tip: 100_000u64.into(),
         base_fee_ceiling_wei: Some(maximum),
         fresh_terms: true,
+        settlement: None,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         // With an arrival of one, the 68 uncovered seals already use all
@@ -1548,7 +1550,14 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         )
         .is_err());
         let release = HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap();
-        let mut opts = holder_options(&world, store, release, &deployment, 0, &clock_offset);
+        let mut opts = holder_options(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        );
         opts.erc20_return_recovery
             .as_mut()
             .unwrap()
@@ -1738,12 +1747,26 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             bridge
                 .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
                 .unwrap();
+            let original = sign(None).unwrap();
+            bridge
+                .journal
+                .retain_payer_send(&record, &original.raw)
+                .unwrap();
+            assert!(bridge.evm.receipt(&original.hash).unwrap().is_none());
             world.chain.with(|state| world.chain.mine(state, vec![]));
-            assert!(sign(None)
+            assert!(bridge
+                .holder_recovery_bid(
+                    &admitted.return_id,
+                    &settlement,
+                    &[&original.raw],
+                    true,
+                    None,
+                    Some(original.hash),
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("last qualified settlement inclusion block has closed"));
-            assert_eq!(count_payer.1.load(Ordering::SeqCst), 0);
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
 
             let mut portable = holder_options(
                 &world,
@@ -1753,7 +1776,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 0,
                 &clock_offset,
             );
-            portable.certified_tip_rpc = tip_rpc;
+            portable.certified_tip_rpc = tip_rpc.clone();
             portable.certified_tip_public_key = Some(tip_public_key);
             let portable = NativeBridgeV2::open(portable).unwrap();
             portable.journal.put_return(&record).unwrap();
@@ -1778,6 +1801,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 first_tip: 100_000u64.into(),
                 base_fee_ceiling_wei: Some(capped),
                 fresh_terms: true,
+                settlement: None,
                 max_fee_per_gas: (BigUint::from(capped) + 100_000u64) * 2u8,
                 max_priority_fee_per_gas: 200_000u64.into(),
                 max_nonce: 200,
@@ -1789,6 +1813,11 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .chain
                 .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000);
             renewal.expires_ms = wall + 100_000;
+            renewal.settlement = Some(B1SettlementLimits {
+                inclusion_block: head + 1,
+                paid_block: head + 2,
+                expires_ms: wall + 15_000,
+            });
             let ready = bridge.certified_settlement_endpoint().unwrap().unwrap();
             assert!(bridge
                 .bind_final_settlement(&admitted.return_id, &packet, &ready, Some(&renewal))
@@ -1798,6 +1827,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
 
             clock_offset.store(120_000, Ordering::SeqCst);
             renewal.expires_ms += 120_000;
+            renewal.settlement.as_mut().unwrap().expires_ms += 120_000;
             world
                 .chain
                 .set_balance(&payer.address(), renewal.fee_budget.clone());
@@ -1815,38 +1845,74 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .to_string()
                 .contains("reconcile outstanding payer nonces"));
             world.chain.with(|state| state.pool.clear());
-            bridge
-                .bind_final_settlement(
+            let mut reopened = holder_options(
+                &world,
+                store.clone(),
+                HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
+                &deployment,
+                0,
+                &clock_offset,
+            );
+            reopened.certified_tip_rpc = tip_rpc;
+            reopened.certified_tip_public_key = Some(tip_public_key);
+            let reopened = NativeBridgeV2::open(reopened).unwrap();
+            let bid = |hash| {
+                reopened.holder_recovery_bid(
                     &admitted.return_id,
-                    &packet,
-                    &rescue_endpoint,
+                    &settlement,
+                    &[&original.raw],
+                    true,
                     Some(&renewal),
+                    hash,
                 )
-                .unwrap();
-            let rescue_packet = sign(Some(&renewal)).unwrap();
-            assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
+            };
+            let old = decode_signed_tx(&original.raw).unwrap().request;
+            assert_eq!(
+                bid(Some(original.hash)).unwrap(),
+                (
+                    old.max_fee_per_gas.clone(),
+                    old.max_priority_fee_per_gas.clone()
+                )
+            );
+            let (max_fee_per_gas, max_priority_fee_per_gas) = bid(None).unwrap();
+            let replacement = sign_tx(
+                &count_payer,
+                &TxRequest {
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                    ..settlement.clone()
+                },
+            )
+            .unwrap();
+            let replacement = decode_signed_tx(&replacement.raw).unwrap().request;
+            assert!(replacement.max_fee_per_gas > old.max_fee_per_gas);
+            assert_eq!(
+                replacement,
+                TxRequest {
+                    max_fee_per_gas: replacement.max_fee_per_gas.clone(),
+                    max_priority_fee_per_gas: replacement.max_priority_fee_per_gas.clone(),
+                    ..old
+                }
+            );
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
+
             world.chain.with(|state| {
                 for _ in 0..2 {
                     world.chain.mine(state, vec![]);
                 }
             });
-            let newer = bridge.certified_settlement_endpoint().unwrap().unwrap();
-            bridge
+            assert!(wall + 122_000 < renewal.expires_ms);
+            let newer = portable.certified_settlement_endpoint().unwrap().unwrap();
+            assert!(portable
                 .bind_final_settlement(&admitted.return_id, &packet, &newer, Some(&renewal))
-                .unwrap();
-            assert!(bridge
-                .holder_recovery_bid(
-                    &admitted.return_id,
-                    &settlement,
-                    &[&rescue_packet.raw],
-                    true,
-                    Some(&renewal),
-                    None,
-                )
                 .unwrap_err()
                 .to_string()
                 .contains("last qualified settlement inclusion block has closed"));
-            assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
+            assert!(bid(None)
+                .unwrap_err()
+                .to_string()
+                .contains("last qualified settlement inclusion block has closed"));
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
             continue;
         }
         let seal = world.chain.with(|state| {

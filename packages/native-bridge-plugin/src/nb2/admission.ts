@@ -247,6 +247,16 @@ type B1PeakBounds = NonNullable<PeakWindowEnvelope['bounds']> & { finalSettlemen
 
 export interface B1Bid { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
 
+export interface B1SettlementLimits {
+  inclusionBlock: bigint;
+  paidBlock: bigint;
+  expiresMs: bigint;
+}
+
+export function b1SettlementFields(limits: B1SettlementLimits) {
+  return { inclusionBlock: String(limits.inclusionBlock), paidBlock: String(limits.paidBlock), expiresMs: String(limits.expiresMs) };
+}
+
 /** An explicit payer authorization for the remaining work of one existing return. */
 export interface B1PayerRenewal {
   returnId: string;
@@ -257,6 +267,8 @@ export interface B1PayerRenewal {
   baseFeeCeilingWei?: bigint;
   /** Explicit protocol-maximum rescue after the deployment-bound authorization expires. */
   freshTerms?: true;
+  /** Absolute settlement limits for a paced rescue, through observable certified Paid. */
+  settlement?: B1SettlementLimits;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
   maxReplacementsPerNonce: number;
@@ -287,7 +299,7 @@ function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
     firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
-    freshTerms: renewal.freshTerms,
+    freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -302,7 +314,7 @@ export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): 
 export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined && renewal.freshTerms === undefined) {
+  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined && renewal.freshTerms === undefined && renewal.settlement === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
       fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];

@@ -773,6 +773,12 @@ export class Journal {
     return { prior, atNonce };
   }
 
+  public async hasQualifiedPayerBid(record: ReturnRecord, chainId: bigint, raw: Uint8Array): Promise<boolean> {
+    const { from, request, hash } = decodeSignedTx(raw);
+    const path = this.payerSendPath(chainId, from, record);
+    return request.chainId === chainId && await this.store.get(`nb2/payer-bids/v1/${path}/${request.nonce}/${toHex(hash)}`) !== null;
+  }
+
   /** Exact fee caps for every qualified packet that can still compete at this nonce. */
   public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint,
     known?: readonly Hex[], erc20 = true): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {

@@ -483,13 +483,23 @@ refreshed terminal packet must also fit the original window. Wallets continue
 to reconcile certified payment evidence after a deadline expires.
 
 After the original payer authorization expires, explicit `freshTerms` may
-open a new settlement window once outstanding sends have been reconciled.
-A portable Complete without the original journal's window and signing claim
-requires fresh payer consent after expiry before starting settlement.
+fund a rescue once payment and outstanding sends have been checked. The
+payer authorization for a paced rescue includes `settlement.inclusionBlock`,
+`settlement.paidBlock`, and `settlement.expiresMs` as absolute limits within
+the certified packet window. The same authorization keeps those limits on
+every device. A resolved Complete backup carries the retained limits, and
+the receiving wallet still takes payer consent from its explicit policy.
+
+An exact signed and journaled settlement can use fresh terms at the existing
+unused nonce. The wallet verifies the prior bids and receipts and keeps the
+call unchanged. A replay uses the same signed bytes. A replacement changes
+only the fees.
 
 Rust relayers capture `certified_settlement_endpoint` before preparing the
 witnesses, call `bind_final_settlement` with that endpoint and the assembled
 packet, then use `holder_recovery_bid` to price signatures and replacements.
+For a same-nonce rescue, supply the durable signed bytes as earlier packets
+to `holder_recovery_bid`. It rechecks and binds their exact call itself.
 After reconciling receipts, use `check_final_settlement` with the exact
 calldata to check the certified Paid deadline.
 
