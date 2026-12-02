@@ -655,8 +655,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
+        // The gateway admits these two key lists, including for a segment-only read.
         let slots: &[_] = match proof_slots {
-            VaultProofSlots::Segment => &[0],
+            VaultProofSlots::Segment => &[0, 1, 2],
             VaultProofSlots::Archive | VaultProofSlots::Paced => &[0, 1, 2, 5],
         };
         let paced = matches!(proof_slots, VaultProofSlots::Paced);
@@ -728,12 +729,12 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             let value = lookup_slot(slot, row)?.ok_or_else(invalid)?;
             rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
         };
-        let packed = read_slot(0, if read_head { row(0)? } else { &rows[0] })?;
+        row(1)?;
+        row(2)?;
+        let packed = read_slot(0, row(0)?)?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
         let segment = to_u64(&segment).ok_or_else(invalid)?;
         let head = if read_head {
-            row(1)?;
-            row(2)?;
             let index = 1 + segment % 2;
             let head = read_slot(index, row(index)?)?;
             if head == BigUint::default() {

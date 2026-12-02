@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
@@ -1703,17 +1703,13 @@ fn check_single_checkpoint_advance_renewal(paced_vault: bool) {
     world
         .chain
         .set_balance(&payer.address(), terms.fee_budget.clone());
-    let read_archive = Arc::new(AtomicBool::new(false));
-    let observed = read_archive.clone();
+    let proof_slots = Arc::new(Mutex::new(Vec::new()));
+    let observed = proof_slots.clone();
     world
         .chain
         .set_post(Some(Box::new(move |method, params, answer| {
-            if method == "eth_getProof" && params[1] != json!([hex0x(&u256_64(0))]) {
-                assert_eq!(
-                    params[1],
-                    json!([0, 1, 2, 5].map(|slot| hex0x(&u256_64(slot))))
-                );
-                observed.store(true, Ordering::SeqCst);
+            if method == "eth_getProof" {
+                observed.lock().unwrap().push(params[1].clone());
             }
             answer
         })));
@@ -1743,7 +1739,13 @@ fn check_single_checkpoint_advance_renewal(paced_vault: bool) {
             Err(Error::Wallet(error)) if error.reason == WalletReason::ProviderFault
         ));
     }
-    assert!(read_archive.load(Ordering::SeqCst));
+    let proof_slots = proof_slots.lock().unwrap();
+    let archive = json!([0, 1, 2, 5].map(|slot| hex0x(&u256_64(slot))));
+    let segment = json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))));
+    assert!(proof_slots.contains(&archive));
+    if !paced_vault {
+        assert!(proof_slots.contains(&segment));
+    }
 }
 
 struct TipRpc {

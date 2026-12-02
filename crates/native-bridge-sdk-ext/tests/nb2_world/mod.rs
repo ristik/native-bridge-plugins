@@ -558,7 +558,7 @@ impl FakeChain {
         c_arr_v(&input)
     }
 
-    fn holder_state(
+    pub fn holder_state(
         &self,
         segment: u64,
         last_seal: u64,
@@ -985,6 +985,10 @@ impl FakeChain {
                 }
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
+                let slots: Vec<_> = p[1].as_array().unwrap().iter().map(qn).collect();
+                if !matches!(slots.as_slice(), [0, 1, 2] | [0, 1, 2, 5]) {
+                    return Err(err(400, 0, "unsupported vault proof slots"));
+                }
                 let hash = arr(&unh(&p[2]["blockHash"]));
                 let (segment, last_seal, head) = self
                     .holder_segments
@@ -993,7 +997,6 @@ impl FakeChain {
                     .get(&hash)
                     .copied()
                     .unwrap_or_default();
-                let slots: Vec<_> = p[1].as_array().unwrap().iter().map(qn).collect();
                 Ok(self.holder_state(segment, last_seal, head, &slots).1)
             }
             "eth_getLogs" => {
