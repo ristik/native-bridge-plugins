@@ -241,8 +241,25 @@ pub struct D2DeploymentBound {
     ordinary_progress_seals: u64,
     observation_age_ms: u64,
     run_ms: u64,
+    arrivals: SealArrivalBound,
     signing: Erc20SigningBounds,
     backlog: RecoveryBacklog,
+}
+
+struct SealArrivalBound {
+    burst: u64,
+    period_ms: u64,
+    per_period: u64,
+}
+
+impl SealArrivalBound {
+    fn over(&self, ms: u64) -> u64 {
+        if ms == 0 {
+            return 0;
+        }
+        self.burst
+            .saturating_add(ms.div_ceil(self.period_ms).saturating_mul(self.per_period))
+    }
 }
 
 struct D2Interval {
@@ -406,12 +423,10 @@ impl HolderReleaseAdmission {
         if period == 0 {
             return Err(bad().into());
         }
-        let arrivals = |ms: u64| {
-            if ms == 0 {
-                0
-            } else {
-                burst.saturating_add(ms.div_ceil(period).saturating_mul(per_period))
-            }
+        let arrivals = SealArrivalBound {
+            burst,
+            period_ms: period,
+            per_period,
         };
         let runs = timings("maxRunCalls")?;
         let batch = timings("advanceBatch")?;
@@ -460,7 +475,7 @@ impl HolderReleaseAdmission {
             observation_age_ms: age,
             run_ms,
             ordinary_attempts: (attempts > 0).then_some((attempts, ordinary_ms)),
-            ordinary_progress_seals: arrivals(before_ordinary.saturating_add(refresh)),
+            ordinary_progress_seals: arrivals.over(before_ordinary.saturating_add(refresh)),
             signing: Erc20SigningBounds {
                 fee_window_ms: service,
                 progress_window_ms: progress,
@@ -470,19 +485,20 @@ impl HolderReleaseAdmission {
             backlog: RecoveryBacklog {
                 signed_start: 0,
                 observed: 0,
-                during_progress: arrivals(progress),
+                during_progress: arrivals.over(progress),
                 peak_seals: 0,
                 elapsed_ms: period,
                 receipt_p99_ms: advance,
-                advance_peak_seals: arrivals(advance),
+                advance_peak_seals: arrivals.over(advance),
                 final_inclusion_ms: final_ms,
-                final_peak_seals: arrivals(final_ms),
+                final_peak_seals: arrivals.over(final_ms),
                 qualified_for_ms: service,
                 holder_window_ms: holder,
-                holder_window_seals: arrivals(holder),
+                holder_window_seals: arrivals.over(holder),
                 progress_window_ms: progress,
                 advance_batch: Some(batch as usize),
             },
+            arrivals,
         };
         deployment_bound.check_parent(reference_block, &reference_base_fee_wei.into())?;
         let mut release = Self {
@@ -708,6 +724,7 @@ fn remaining_recovery_advances(
     completed: usize,
     covered: Option<u64>,
     holder: Option<&RestoredHolderBacklog>,
+    renewed_run_arrivals: Option<u64>,
 ) -> Result<u64> {
     let Some(RestoredHolderBacklog {
         backlog,
@@ -721,16 +738,14 @@ fn remaining_recovery_advances(
     if completed > runs && covered.is_none() {
         return unsupported_erc20_return();
     }
+    let covered = covered.unwrap_or(backlog.signed_start);
+    let observed = (*observed).max(covered);
     let target = if completed < runs {
-        *progress_end
+        renewed_run_arrivals.map_or(*progress_end, |arrivals| observed.saturating_add(arrivals))
     } else {
-        *observed
+        observed
     };
-    recovery_catch_up_calls(
-        batch,
-        backlog,
-        Some((covered.unwrap_or(backlog.signed_start), *observed, target)),
-    )
+    recovery_catch_up_calls(batch, backlog, Some((covered, observed, target)))
 }
 
 /// The bridge's inputs.
@@ -5066,6 +5081,10 @@ impl NativeBridgeV2 {
             .erc20_return_recovery
             .as_ref()
             .expect("holder recovery policy");
+        let release = policy
+            .holder_release
+            .as_ref()
+            .and_then(|release| release.deployment_bound.as_ref());
         let ordinary_gas = undec64(plan["ordinary"]["gas"].as_str().unwrap_or("0"))?;
         let (required_calls, reserved, slot_gas, certified_backlog_block) = if ordinary {
             (
@@ -5088,6 +5107,11 @@ impl NativeBridgeV2 {
                 completed,
                 progress.as_ref().and_then(|progress| progress.covered),
                 holder.as_ref(),
+                release.filter(|_| renewal.is_some()).map(|terms| {
+                    terms
+                        .arrivals
+                        .over(((cuts.len() - runs) as u64).saturating_mul(terms.run_ms))
+                }),
             )?;
             let mut limits = policy.limits.clone();
             limits.gas = undec64(envelope["gas"].as_str().unwrap_or(""))?;
@@ -5162,10 +5186,6 @@ impl NativeBridgeV2 {
             duration_ms: 0,
             certified_backlog_block,
         };
-        let release = policy
-            .holder_release
-            .as_ref()
-            .and_then(|release| release.deployment_bound.as_ref());
         let advance_ms = undec64(plan["receiptP99Ms"].as_str().unwrap_or("0"))?;
         let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or("0"))?;
         let (ordinary_ms, run_ms) = release.map_or((0, 0), |terms| {
@@ -5393,6 +5413,7 @@ impl NativeBridgeV2 {
                     completed,
                     covered,
                     holder.as_ref(),
+                    None,
                 )?;
                 let gas = quotes.run.iter().skip(completed).fold(
                     BigUint::from(remaining) * quotes.advance + quotes.settle,
@@ -6018,6 +6039,7 @@ impl NativeBridgeV2 {
             }
         }
         if mined <= last_nonce {
+            let mut stale = false;
             if let Some((rec, renewal)) = return_record {
                 if renewal.is_none() && last.extra.contains_key("renewals") {
                     return fail_d(
@@ -6026,23 +6048,19 @@ impl NativeBridgeV2 {
                     );
                 }
                 if let Err(error) = self.check_ordinary_import(rec, Some(&raw)) {
-                    if error
+                    if !error
                         .rule()
                         .is_some_and(|rule| rule.rule == Rule::StaleEndpoint)
                     {
-                        return Ok(
-                            if !seen
-                                && mined == tx.request.nonce
-                                && mined == last_nonce
-                                && self.evm.nonce(&tx.from, "latest")? == last_nonce
-                            {
-                                Landed::Replace(Box::new(tx), false)
-                            } else {
-                                Landed::Pending
-                            },
-                        );
+                        return Err(error);
                     }
-                    return Err(error);
+                    if seen
+                        || tx.request.nonce != last_nonce
+                        || self.evm.nonce(&tx.from, "latest")? != last_nonce
+                    {
+                        return Ok(Landed::Pending);
+                    }
+                    stale = true;
                 }
                 self.ordinary_bid_history(rec, &tx.from, &tx.request)?;
                 self.check_b1_payout_window(rec, renewal)?;
@@ -6074,6 +6092,7 @@ impl NativeBridgeV2 {
             }
             if let Err(error) = self.send_raw_tolerant(&raw) {
                 if return_record.is_some()
+                    && !stale
                     && !seen
                     && matches!(&error, Error::Other(message) if message.to_ascii_lowercase().contains("replacement transaction underpriced"))
                     && self.evm.nonce(&tx.from, "latest")? == tx.request.nonce

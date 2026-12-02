@@ -15,7 +15,7 @@ import {
   receiptLimitOf, type TxRequest,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
-import { refusePayoutReplacement, requireFeeOnlyReplacement } from '../packages/native-bridge-plugin/src/nb2/evm.js';
+import { requireFeeOnlyReplacement } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { ascii, beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import type { CertifiedVaultHead } from '../packages/native-bridge-plugin/src/nb2/recovery.js';
 import { fsyncDir, hx, readRetrying, unhex, writeDurable, type Wallet } from './core.js';
@@ -450,7 +450,7 @@ export async function reconcileReturn(w: Wallet, rec: ReturnRecord, policy?: Pay
   if (journal?.pending?.cut.kind === 'settle') own.push(bytes(journal.pending.raw));
   const settlements = own.map((raw) => decodeSignedTx(raw).hash);
   const evidence: ReturnEvidence = { paid: incoming?.paid, settlements, own, pending: { recovery: recoveryEmitter(w) }, readOnly: !resubmit,
-    b1Renewal: policy?.renewal, b1PayerLimits: policy };
+    retryReceiptLimit: w.retryReceiptLimit, b1Renewal: policy?.renewal, b1PayerLimits: policy };
   const paidResult = (record: ReturnRecord): ReconcileResult =>
     record.paid ? { state: 'paid', txHash: bytes(record.paid.txHash, 32), blockNumber: uint(record.paid.blockNumber) }
       : record.paidProof ? { state: 'pending', txHash: bytes(record.paidProof.txHash, 32) } : { state: 'not-paid' };
@@ -680,6 +680,15 @@ async function recordReceiptRefusal(w: Wallet, rec: ReturnRecord, journal: Recov
     }
     throw e;
   }
+}
+
+async function savedSettlementIsStale(settlement: boolean, check: () => Promise<void>): Promise<boolean> {
+  try { await check(); }
+  catch (error) {
+    if (settlement && error instanceof Nb2Error && error.rule === 'StaleEndpoint') return true;
+    throw error;
+  }
+  return false;
 }
 
 const pathOf = (w: Wallet, rec: ReturnRecord): string => {
@@ -1145,9 +1154,9 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
   const resumed = localOrdinary && journal?.ordinaryHandoff === hx(ordinary.txHash);
   if (ordinary && route === 'recovery' && !resumed) {
     if (localOrdinary && policy && !journal?.pending) {
-      // Exact reconciliation may find the ordinary send stale, but its signed nonce is still reserved.
+      // Drain a stale ordinary packet with its original bytes before starting recovery at the next nonce.
       const nonce = await w.bridge.expiredOrdinaryNonce(bytes(rec.returnId, 32), w.signer.address, readers(w, policy), w.retryReceiptLimit);
-      if (nonce !== undefined) refusePayoutReplacement();
+      if (nonce !== undefined && resubmit) return reconcileReturn(w, rec, policy);
     }
     return { record: rec, result: ordinary };
   }
@@ -1207,9 +1216,12 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         return { record: rec, result: { state: 'pending', txHash } };
       }
       const schedule = await authorizeRecoveryReplay(w, active, release, journal, cursor, lower, attempts, policy, true);
-      await recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request);
-      await recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true);
+      const latestStale = await savedSettlementIsStale(settlement,
+        () => recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request));
+      const stale = await savedSettlementIsStale(settlement, () =>
+        recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
+          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true));
+      if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
       await offerRecoveryBytes(w, rec, lower.raw, policy, schedule);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
@@ -1339,13 +1351,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     try {
       return await reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, false, policy);
     } catch (error) {
-      const feeOnly = error instanceof PendingRecoveryBidTooLow && rec.recovery?.admission !== undefined;
-      if (!feeOnly && (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint' || journal.pending.cut.kind !== 'settle')) throw error;
+      if (!(error instanceof PendingRecoveryBidTooLow) || !rec.recovery?.admission) throw error;
       const previous = parseRecoverySend(journal.pending.raw);
       if (!eq(previous.from, w.signer.address) || await w.bridge.evm.nonce(previous.from, 'latest') !== previous.request.nonce) {
         return { state: 'pending', txHash: previous.hash };
       }
-      if (!feeOnly) refusePayoutReplacement();
       expired = previous;
     }
   }
@@ -1612,7 +1622,7 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
   if (drainFirst && checkpoint === undefined) {
     route.calls += 1n;
     route.durationMs += exact.durationMs;
-    route.fee += maxFee(slot, atNonce);
+    route.fee += atNonce;
   } else if (atNonce > slot) {
     route.fee += atNonce - slot;
   }
@@ -1735,39 +1745,44 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   if (mined === 'missing' && reconcile && pending.failureProofReads === undefined &&
       (!b1 || (!pruned && await w.bridge.evm.nonce(from, 'latest') === request.nonce))) {
     let schedule: B1PayoutSchedule | undefined;
+    const settlement = pending.cut.kind === 'settle';
     for (const { request: previous } of attempts) requireFeeOnlyReplacement(request, previous);
-    if (b1) {
-      if (pending.cut.kind === 'settle' && !preflighted) {
-        const cfg = w.bridge.cfg;
-        const endpoint = (cursor.gap?.cursor?.next ?? uint(rec.a)) + BigInt(pending.cut.gaps.length);
-        const { segment } = await w.bridge.verifyWithTrust(async (trust) =>
-          w.bridge.evm.vaultHeadAt(cfg, await w.bridge.evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash));
-        if (segment > endpoint + 1n) throw new Nb2Error('StaleEndpoint', 'the saved settlement is outside the retained endpoint');
-        const latest = await w.bridge.evm.vaultState(cfg.vault);
-        if (latest.segment > endpoint + 1n) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
-        // Within the retained range the exact finalized call checks the previous buffer and the claimed endpoint.
-        await recordReceiptRefusal(w, rec, journal, from, request,
-          () => w.bridge.evm.checkReturnImport(cfg, packet.requiredSignerEpoch, { ...request, from }));
-      }
-      await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
-      if (!recoveryBidCovers(request, await w.bridge.evm.fees())) {
-        throw new PendingRecoveryBidTooLow('saved recovery bid no longer covers inclusion');
-      }
-      schedule = await authorizeRecoveryReplay(w, rec, release, journal, cursor, saved, attempts, policy);
+    let stale = false;
+    let latestBeyondEndpoint = false;
+    if (b1 && pending.cut.kind === 'settle' && !preflighted) {
+      const cfg = w.bridge.cfg;
+      const endpoint = (cursor.gap?.cursor?.next ?? uint(rec.a)) + BigInt(pending.cut.gaps.length);
+      const { segment } = await w.bridge.verifyWithTrust(async (trust) =>
+        w.bridge.evm.vaultHeadAt(cfg, await w.bridge.evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash));
+      stale = segment > endpoint + 1n;
+      latestBeyondEndpoint = !stale && (await w.bridge.evm.vaultState(cfg.vault)).segment > endpoint + 1n;
     }
     if (!preflighted) {
       // a resumed packet is simulated exactly again before any rebroadcast, and a known refusal is not retried unchanged (a packet
       // signed in this step was just simulated)
-      await recoveryReceiptPreflight(w, rec, journal, from, request);
-      if (pending.cut.kind !== 'settle') {
+      const latestStale = await savedSettlementIsStale(settlement,
+        () => recoveryReceiptPreflight(w, rec, journal, from, request));
+      if (!settlement) {
         const expected = pending.cut.kind === 'advance' ? pending.cut.gaps : [];
         await checkCheckpointArchive(w, rec, s, archive, cursor.gap?.cursor, expected);
       }
       // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
-      await recordReceiptRefusal(w, rec, journal, from, request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true);
+      const finalizedStale = await savedSettlementIsStale(settlement, () =>
+        recordReceiptRefusal(w, rec, journal, from, request,
+          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true));
+      stale ||= finalizedStale;
+      if (!stale && (latestStale || latestBeyondEndpoint)) {
+        throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      }
       (journal.signerEpochs ??= {})[hx(hash)] = String(packet.requiredSignerEpoch);
       saveRecovery(w, rec, journal);
+    }
+    if (b1) {
+      await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal);
+      if (!stale && !recoveryBidCovers(request, await w.bridge.evm.fees())) {
+        throw new PendingRecoveryBidTooLow('saved recovery bid no longer covers inclusion');
+      }
+      schedule = await authorizeRecoveryReplay(w, rec, release, journal, cursor, saved, attempts, policy, stale);
     }
     await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
     await w.bridge.journal.indexDurableSend(raw);

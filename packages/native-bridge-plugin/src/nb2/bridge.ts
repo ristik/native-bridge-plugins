@@ -2543,8 +2543,8 @@ export class NativeBridgeV2 {
   }
 
   /**
-   * Check whether the same payer can use an expired ordinary send's free nonce for continuation. A recorded bridge-receipt refusal of the
-   * send is repeated locally unless `retryReceiptLimit` (the caller's deliberate retry): then the stale-endpoint and nonce checks decide.
+   * Identify an unused nonce held by a stale signed ordinary send. The payer can
+   * replay that packet to consume the nonce before switching routes.
    */
   public expiredOrdinaryNonce(returnId: Uint8Array, payer: Uint8Array, archives: readonly EvmReader[],
     retryReceiptLimit = false): Promise<bigint | undefined> {
@@ -2789,7 +2789,7 @@ export class NativeBridgeV2 {
     if (!available && unavailable) throw unavailable;
   }
 
-  /** Before signing again, reconcile the exact send. A finalized stale call may only be replaced at its unused nonce. */
+  /** Reconcile the exact send before signing again, including replay of an expired call at its unused nonce. */
   private async reconcileSend(rec: ReturnRecord, archives: readonly EvmReader[], resubmit: boolean, onExpired?: (tx: TxRequest, underpriced: boolean) => void,
     retryReceiptLimit = false, authorization?: ReturnEvidence): Promise<ReconcileResult> {
     const send = rec.sends.at(-1);
@@ -2862,16 +2862,18 @@ export class NativeBridgeV2 {
         try { await this.preflightReceiptLimit(rec, from, request, retryReceiptLimit); }
         catch (error) { if (!(error instanceof Nb2Error)) throw error; }
       }
+      let stale = false;
       try { await this.checkOrdinaryImport(rec, raw); }
       catch (error) {
         if (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint') throw error;
-        if (onExpired && await this.evm.nonce(from, 'latest') === request.nonce) {
+        stale = true;
+        if (await this.evm.nonce(from, 'latest') !== request.nonce) return { state: 'pending', txHash };
+        if (!resubmit && onExpired) {
           onExpired(request, false);
           return { state: 'not-paid' };
         }
-        return { state: 'pending', txHash };
       }
-      await this.clearReceiptLimit(rec);
+      if (!stale) await this.clearReceiptLimit(rec);
       if (resubmit) {
         const renewal = authorization?.b1Renewal;
         if (!renewal && send.renewals?.length) fail('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
@@ -2896,7 +2898,7 @@ export class NativeBridgeV2 {
         try { await this.evm.sendRaw(raw); }
         catch (error) {
           if (error instanceof RpcError && error.rateLimited) return { state: 'pending', txHash };
-          if (onExpired && error instanceof RpcError && /replacement transaction underpriced/i.test(error.message) &&
+          if (!stale && onExpired && error instanceof RpcError && /replacement transaction underpriced/i.test(error.message) &&
               await this.evm.nonce(from, 'latest') === request.nonce) {
             onExpired(request, true);
             return { state: 'not-paid' };

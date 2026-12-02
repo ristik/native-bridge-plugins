@@ -27,6 +27,7 @@ use native_bridge_sdk_ext::nb2::recovery_cost::{
     RecoveryEntry, RecoveryLimits, RecoveryShape,
 };
 use native_bridge_sdk_ext::nb2::rpc::{EvmReader, RpcError};
+use native_bridge_sdk_ext::nb2::segment::gap_proof_len;
 use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
 use native_bridge_sdk_ext::nb2::tokenops::{
     certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
@@ -300,6 +301,15 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
 }
 
 fn release(world: &World, max_blocks: u64, reference: Option<u64>) -> HolderReleaseAdmission {
+    release_with_arrivals(world, max_blocks, reference, 0)
+}
+
+fn release_with_arrivals(
+    world: &World,
+    max_blocks: u64,
+    reference: Option<u64>,
+    per_period: u64,
+) -> HolderReleaseAdmission {
     let (parent, hash, _) = native_bridge_sdk_ext::nb2::rpc::EvmReader::new(world.chain.clone())
         .certified_vault_segment(
             &world.cfg,
@@ -324,7 +334,7 @@ fn release(world: &World, max_blocks: u64, reference: Option<u64>) -> HolderRele
         "holderWindowMs": 1000, "observationAgeMs": 12_000, "serviceHorizonMs": 15_000,
         "advanceMs": 1, "ordinaryMs": 1, "restoreMs": 0, "burnMs": 1, "importMs": 0,
         "refreshMs": 0, "finalMs": 1, "runMs": 1, "maxRunCalls": 16, "advanceBatch": 3,
-        "arrivals": {"burst": 0, "periodMs": 1000, "perPeriod": 0},
+        "arrivals": {"burst": 0, "periodMs": 1000, "perPeriod": per_period},
     });
     let digest = |v: &Value| -> [u8; 32] { Sha256::digest(serde_json::to_vec(v).unwrap()).into() };
     let binding =
@@ -491,6 +501,15 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         );
         let exact: BigUint = schedule["totalFee"].as_str().unwrap().parse().unwrap();
         let calls: u64 = schedule["calls"].as_str().unwrap().parse().unwrap();
+        // The current vault still has no seals. Renewal funds the Runs, settlement
+        // and any ordinary slot, while the initial burn also reserves Advances.
+        let renewed_calls =
+            schedule["runCuts"].as_array().unwrap().len() as u64 + 1 + u64::from(!wuct);
+        let receipt_bytes = schedule["admission"]["receiptBytes"].as_u64().unwrap() as usize;
+        let advance_payload = 42 + 1 + 4 + receipt_bytes + 2 + 32 + 3 * gap_proof_len(world.cfg.k);
+        let advance_gas = 1_221_000 + 16 * (68 + advance_payload.next_multiple_of(32));
+        let renewed_fee =
+            &exact - BigUint::from(advance_gas) * (calls - renewed_calls) * 2_310_001u64;
         let refused = |bridge: &NativeBridgeV2, message: &str| {
             let error = bridge.burn(&plan.return_id, &owner).unwrap_err();
             assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
@@ -665,7 +684,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
                 0,
                 &clock_offset,
             );
-            capped.expires_ms = now() + calls - 1;
+            capped.expires_ms = now() + renewed_calls - 1;
             assert!(competing(&reopened, &request, &capped)
                 .unwrap_err()
                 .to_string()
@@ -799,6 +818,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             nonce: 2,
             ..request
         };
+        terms.fee_budget = renewed_fee;
         assert!(result(&reopened, &next, &terms)
             .unwrap_err()
             .to_string()
@@ -831,7 +851,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         let head = world
             .chain
             .with(|state| state.blocks.last().unwrap().header.number_u64());
-        terms.expires_ms = now() + calls;
+        terms.expires_ms = now() + renewed_calls;
         for blocks in [1, 79] {
             terms.through_block = head + blocks;
             assert!(result(&reopened, &next, &terms)
@@ -1004,6 +1024,15 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
 
 #[test]
 fn fresh_recovery_prices_the_current_certified_backlog() {
+    check_fresh_recovery_backlog(0);
+}
+
+#[test]
+fn fresh_recovery_reserves_seals_arriving_during_remaining_runs() {
+    check_fresh_recovery_backlog(1);
+}
+
+fn check_fresh_recovery_backlog(per_period: u64) {
     let (world, deployment) = world(true);
     let store = World::store();
     let owner = CountOwner(local_owner(&key("backlog owner")), AtomicUsize::new(0));
@@ -1017,13 +1046,13 @@ fn fresh_recovery_prices_the_current_certified_backlog() {
     let bridge = open(
         &world,
         store.clone(),
-        release(&world, 90, None),
+        release_with_arrivals(&world, 90, None, per_period),
         &deployment,
         0,
         &clock_offset,
     );
     let token = mint(&world, &bridge, &owner);
-    let rules = release(&world, 90, None);
+    let rules = release_with_arrivals(&world, 90, None, per_period);
     let bridge = open(&world, store, rules, &deployment, 0, &clock_offset);
     let plan = bridge
         .plan_return(&token, &payer.address(), &payer.address(), None)
@@ -1038,7 +1067,7 @@ fn fresh_recovery_prices_the_current_certified_backlog() {
             .vault
             .set_state(
                 vault.deposits,
-                67,
+                if per_period == 0 { 67 } else { 68 },
                 0,
                 vault.outstanding,
                 vault.head,
@@ -1059,14 +1088,14 @@ fn fresh_recovery_prices_the_current_certified_backlog() {
     let current = bridge
         .quote_restored_holder_work(&plan.return_id, &[])
         .unwrap();
-    assert_eq!(current.calls, original.calls + 1);
+    assert!(current.calls > original.calls);
     assert!(current.total_fee > original.total_fee);
     let maximum = 1u64 << 62;
     let cap = BigUint::from(maximum) + 100_000u64;
     let current_fee = &current.total_fee / 2_310_001u64 * &cap;
     world
         .chain
-        .set_balance(&payer.address(), current_fee.clone());
+        .set_balance(&payer.address(), &current_fee * 2u8);
     let mut terms = B1PayerRenewal {
         return_id: plan.return_id,
         expires_ms: now + 30_000,
@@ -1076,8 +1105,11 @@ fn fresh_recovery_prices_the_current_certified_backlog() {
         fresh_terms: true,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
-        max_nonce: original.calls,
-        fee_budget: current_fee.clone(),
+        // With an arrival of one, the 68 uncovered seals already use all
+        // 34 Advances (batch three less one arrival per Advance). One more
+        // seal during the remaining Run requires a 35th Advance.
+        max_nonce: current.calls - u64::from(per_period == 0),
+        fee_budget: &current_fee * 2u8,
         max_transaction_fee: None,
         max_replacements_per_nonce: 0,
     };
@@ -1099,11 +1131,16 @@ fn fresh_recovery_prices_the_current_certified_backlog() {
         .to_string()
         .contains("fallback nonce slots"));
     terms.max_nonce += 1;
-    terms.fee_budget = &current_fee - 1u8;
+    let advance_fee = (&current.total_fee - &original.total_fee)
+        / (current.calls - original.calls)
+        / 2_310_001u64
+        * &cap;
+    let required_fee = current_fee + advance_fee * per_period;
+    terms.fee_budget = &required_fee - 1u8;
     assert!(bid(&terms)
         .unwrap_err()
         .to_string()
         .contains("funded holder budget"));
-    terms.fee_budget = current_fee;
+    terms.fee_budget = required_fee;
     assert_eq!(bid(&terms).unwrap().0, cap);
 }

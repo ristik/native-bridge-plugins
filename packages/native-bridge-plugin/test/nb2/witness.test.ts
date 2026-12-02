@@ -171,11 +171,9 @@ test('a stale ordinary payout keeps its signed nonce until its failure is certif
   chain.call = call;
   await pay(8, evmAccount(chain, 'independent payer'));
   const reopened = await NativeBridgeV2.open(options('w', store));
-  const calls = chain.calls.length;
-  await assert.rejects(reopened.submitRedeem(id, payer), /replacement may change only fees/);
-  assert.ok(!chain.calls.slice(calls).includes('eth_maxPriorityFeePerGas'));
+  assert.equal((await reopened.submitRedeem(id, payer)).state, 'pending');
   assert.deepEqual((await reopened.journal.ret(keyOf))!.sends, [first]);
-  await chain.mine([fromHex(first.raw.slice(2))!]);
+  assert.equal((await reopened.evm.receipt(fromHex(first.hash.slice(2))!))?.status, '0x0');
   await chain.mine([]);
   assert.equal((await reopened.submitRedeem(id, payer)).state, 'paid');
   const paid = (await reopened.journal.ret(keyOf))!;

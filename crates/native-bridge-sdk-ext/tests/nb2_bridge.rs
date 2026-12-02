@@ -701,20 +701,21 @@ fn stale_payout_reopens_at_the_next_nonce_after_a_certified_failure() {
     x.w.chain.set_pre(None);
     x.pay_as(8, &x.w.evm_account("independent payer"));
     let reopened = open(&x.w, "w", x.store.clone());
-    assert!(reopened
-        .submit_redeem(&id, &x.payer)
-        .unwrap_err()
-        .to_string()
-        .contains("replacement may change only fees"));
+    assert_eq!(
+        reopened.submit_redeem(&id, &x.payer).unwrap().state(),
+        "pending"
+    );
     assert_eq!(
         reopened.journal.ret(&hex(&id)).unwrap().unwrap().sends,
         pending.sends
     );
-    x.w.chain.with(|state| {
-        x.w.chain
-            .mine(state, vec![unhex(&pending.sends[0].raw).unwrap()]);
-        x.w.chain.mine(state, vec![]);
-    });
+    let failure = reopened
+        .evm
+        .receipt(&unhex(&pending.sends[0].hash).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(failure.status, "0x0");
+    x.w.chain.mine_empty();
     assert_eq!(reopened.reconcile(&id).unwrap().state(), "pending");
     for _ in 0..6 {
         x.w.chain.mine_empty();

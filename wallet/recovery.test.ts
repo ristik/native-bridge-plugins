@@ -159,7 +159,7 @@ test({
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
-  'stale-bid': 'B1 raises only fees and refuses a stale settlement replacement before pricing',
+  'stale-bid': 'B1 raises only fees and replays a dropped stale settlement before paying at the next nonce',
   ordinary: 'B1 ordinary payout replays the indexed attempt after restart with zero replacements',
   'deployment-bound': 'deployment-bound native payout restarts with a pending packet and pays once when fees return',
   'deployment-recovery': 'deployment-bound recovery enforces the final holder deadline and cumulative budget across renewals',
@@ -642,13 +642,31 @@ test({
     assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
     const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
     assert.deepEqual(replacement.request, { ...original.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: 2n });
+    market.mock.restore();
     await sealTestSegments(chain, await open('rollover'), 2);
+    const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
+      [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+    const start = BigInt(seals);
+    chain.coldCall = async (vault, to, data) => {
+      if (!eq(to, cfg.vault)) return;
+      const history = eq(data, replacement.request.data) ? new Uint8Array() :
+        buildHistory(segments.slice(seals), eta, start, vault.c, segments[seals].before).history;
+      vault.redeem(main.eta, start, history, { ret: verdictAbi({ ...main, minSegment: start }) });
+      return [];
+    };
     const sign = t.mock.method(relay.signer, 'signTransaction');
-    const marketCalls = market.mock.callCount();
-    await assert.rejects(recoverStep(relay, restored, terms), /replacement may change only fees/);
-    assert.equal(market.mock.callCount(), marketCalls);
+    assert.equal((await resumePayout(relay, restored, terms)).state, 'retry');
+    assert.deepEqual(sent.mock.calls[2].arguments[0], sent.mock.calls[1].arguments[0]);
+    assert.equal((await relay.bridge.evm.receipt(replacement.hash))?.status, '0x0');
     assert.equal(sign.mock.callCount(), 0);
-    assert.equal(sent.mock.callCount(), 2);
+    const paid = await resumePayout(relay, restored, terms);
+    assert.equal(sent.mock.callCount(), 4);
+    const payout = decodeSignedTx(sent.mock.calls[3].arguments[0]);
+    assert.equal(payout.request.nonce, replacement.request.nonce + 1n);
+    assert.ok(!eq(payout.request.data, replacement.request.data));
+    const mined = chain.blocks.flatMap((block) => block.receipts).find(({ tx }) => eq(tx, payout.hash));
+    assert.equal(paid.state, 'paid', mined?.revert ? hx(mined.revert) : undefined);
+    assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
     return;
   }
   output = await recoverStep(relay, restored, terms);
@@ -1131,7 +1149,7 @@ test('a Run with only its first fee authorized leaves the payer free for another
   await assert.rejects(recoverStep(w, first, caps), /outstanding ERC20 return/);
 });
 
-test('a stale ordinary send cannot become a recovery call at the same nonce even with headroom', async (t) => {
+test('a live signed ordinary send blocks recovery at the same nonce even with headroom', async (t) => {
   const { w, cfg, chain, deployment } = await setup(t);
   await burn(w, 'coin', undefined, undefined, caps);
   const rec = await w.returnRecord('coin');
@@ -1150,10 +1168,10 @@ test('a stale ordinary send cannot become a recovery call at the same nonce even
   await journal.putReturn(rec);
   w.bridge.cfg.erc20 = { token: new Uint8Array(20).fill(1), generation: deployment.salt, pins: deployment.pins };
   chain.fund(payer, 10n ** 25n);
-  t.mock.method(w.bridge, 'expiredOrdinaryNonce', async () => nonce);
+  t.mock.method(w.bridge, 'expiredOrdinaryNonce', async () => undefined);
   const sign = t.mock.method(w.signer, 'signTransaction');
   const fees = t.mock.method(w.bridge.evm, 'fees');
-  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: 10n ** 25n }), /replacement may change only fees/);
+  assert.equal((await recoverStep(w, rec, { ...caps, feeBudget: 10n ** 25n })).state, 'route-blocked');
   assert.equal(sign.mock.callCount(), 0);
   assert.equal(fees.mock.callCount(), 0);
   assert.deepEqual(await journal.store.list('nb2/payer/v1/'), []);
@@ -1918,10 +1936,14 @@ test('recovery waits for a stale ordinary nonce to finalize and then pays once',
   await roll(63);
   let drop = true;
   let pooled = false;
+  const sent: string[] = [];
   const interrupted: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
-    if (method === 'eth_sendRawTransaction' && drop) {
-      drop = false;
-      throw new Error('ordinary transport failed before delivery');
+    if (method === 'eth_sendRawTransaction') {
+      if (drop) {
+        drop = false;
+        throw new Error('ordinary transport failed before delivery');
+      }
+      sent.push(params[0] as string);
     }
     if (method === 'eth_getTransactionCount' && params[1] === 'pending' && pooled) {
       return ('0x' + (BigInt(await rpc.call<string>(method, params)) + 1n).toString(16)) as T;
@@ -1936,13 +1958,13 @@ test('recovery waits for a stale ordinary nonce to finalize and then pays once',
   const original = (await payer.bridge.journal.ret(rec.returnId))!.sends[0];
   await roll(2);
   payer = await open('holder', interrupted);
-  await assert.rejects(resumePayout(payer, rec, caps, true), { rule: 'CapacityExceeded' });
   assert.equal(await payer.bridge.evm.nonce(payer.signer.address), BigInt(original.nonce));
   pooled = true;
-  await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
+  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'route-blocked');
   pooled = false;
-  await assert.rejects(resumePayout(payer, rec, caps, false, true), /replacement may change only fees/);
-  await chain.mine([unhex(original.raw)]);
+  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'pending');
+  assert.deepEqual(sent, [original.raw]);
+  assert.equal((await payer.bridge.evm.receipt(unhex(original.hash)))?.status, '0x0');
   await chain.mine([]);
   const journal = () => JSON.parse(readFileSync(join(payer.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
   const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(payer.trust, async () => undefined), TEST_PARAMS, deployment);
@@ -2056,25 +2078,21 @@ test('a deliberate retry cannot replace a receipt-refused ordinary payout with d
   assert.equal((await payer.bridge.journal.ret(rec.returnId))!.receiptLimit?.length, 4300);
   refuseFinal = false;
   await roll(2);
-  // the deliberate ordinary retry finds the send stale and the rebuilt payout over capacity
+  // A default recovery attempt repeats the recorded refusal locally.
   payer = await open('holder', interrupted);
-  payer.retryReceiptLimit = true;
-  await assert.rejects(resumePayout(payer, rec, caps, true), { rule: 'CapacityExceeded' });
-  assert.equal(await payer.bridge.evm.nonce(payer.signer.address), BigInt(original.nonce));
-  // a default recovery attempt repeats the recorded refusal locally and hands nothing off
-  payer = await open('holder', interrupted);
-  assert.equal((await payer.bridge.journal.ret(rec.returnId))!.receiptLimit?.length, 4300, 'the stale retry cleared nothing');
+  assert.equal((await payer.bridge.journal.ret(rec.returnId))!.receiptLimit?.length, 4300);
   await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'ReceiptLimit' });
-  // a deliberate recovery retry looks past it: the stale-endpoint and nonce checks hand the nonce to continuation
+  // A deliberate retry may broadcast the saved packet once the refusal clears.
   payer = await open('holder', interrupted);
   payer.retryReceiptLimit = true;
   pooled = true;
-  await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
+  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'route-blocked');
   pooled = false;
   const sign = t.mock.method(payer.signer, 'signTransaction');
-  await assert.rejects(resumePayout(payer, rec, caps, false, true), /replacement may change only fees/);
+  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'pending');
   assert.equal(sign.mock.callCount(), 0);
   assert.equal((await payer.bridge.journal.ret(rec.returnId))!.sends[0].raw, original.raw);
+  assert.equal((await payer.bridge.evm.receipt(unhex(original.hash)))?.status, '0x0');
 });
 
 test('route switching refuses unresolved signed sends in either direction after pool eviction', async (t) => {
