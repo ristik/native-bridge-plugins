@@ -846,9 +846,23 @@ test({
     const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
     if (scenario === 'stale') {
       const terms = rescue();
-      await assert.rejects(recoverStep(reopened, rec, { ...terms, maxNonce: saved.request.nonce }),
+      const { renewal } = terms;
+      const limits = renewal!.settlement!;
+      const height = chain.blocks.at(-2)!.header.number;
+      for (const settlement of [
+        { ...limits, inclusionBlock: height + 1n, paidBlock: height + 2n },
+        { ...limits, inclusionBlock: height + 5n, paidBlock: height + 6n },
+        { ...limits, expiresMs: BigInt(now()) + 25_000n },
+      ]) {
+        await assert.rejects(recoverStep(reopened, rec, { ...terms, renewal: { ...renewal!, settlement } }),
+          /stale settlement leaves too little time or too few blocks for certified Paid/);
+        assert.equal(sent.mock.callCount(), 0);
+        assert.equal(signed.mock.callCount(), 0);
+      }
+      await assert.rejects(recoverStep(reopened, rec, { ...terms, maxNonce: saved.request.nonce + 2n }),
         /renewed payer authorization does not fund the remaining recovery/);
       assert.equal(sent.mock.callCount(), 0);
+      assert.equal(signed.mock.callCount(), 0);
       assert.equal((await recoverStep(reopened, rec, terms)).state, 'retry');
       assert.equal(sent.mock.callCount(), 1);
       assert.equal(signed.mock.callCount(), 0);

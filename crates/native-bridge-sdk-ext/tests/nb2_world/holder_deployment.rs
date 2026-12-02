@@ -1495,7 +1495,7 @@ impl JsonRpc for TipRpc {
 
 #[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
-    for (wuct, policy_lag) in [(false, 0), (true, 1)] {
+    for (wuct, policy_lag) in [(false, 0), (true, 0), (true, 1)] {
         let (world, deployment) = world(wuct);
         let store = World::store();
         let clock_offset = Arc::new(AtomicU64::new(0));
@@ -1651,7 +1651,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
 
         primary_head.store(0, Ordering::SeqCst);
         gap.store(2, Ordering::SeqCst);
-        if !wuct {
+        if policy_lag == 0 {
             let record = bridge
                 .journal
                 .ret(&hex(&admitted.return_id))
@@ -1667,65 +1667,75 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 deployment.clone(),
             )
             .unwrap();
-            let complete = session
-                .run(0, session.operation_count(), trust, None)
-                .unwrap();
-            let request = TxRequest {
+            let mut request = TxRequest {
                 chain_id: world.cfg.chain_id,
                 nonce: 1,
                 gas: 100_000,
                 to: deployment.recovery,
                 value: BigUint::default(),
-                data: complete.calldata,
+                data: Vec::new(),
                 max_fee_per_gas: 2_100_000u64.into(),
                 max_priority_fee_per_gas: 100_000u64.into(),
             };
-            let signed = sign_tx(&payer, &request).unwrap();
-            bridge
-                .journal
-                .retain_payer_send(&record, &signed.raw)
-                .unwrap();
-            world.chain.mine_holder_recovery(
-                signed.raw,
-                vec![Log {
-                    address: deployment.recovery.to_vec(),
-                    topics: complete
-                        .event
-                        .topics
-                        .iter()
-                        .map(|topic| topic.to_vec())
-                        .collect(),
-                    data: complete.event.data.clone(),
-                }],
-            );
             let reader = EvmReader::new(world.chain.clone());
-            let receipt =
-                recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &complete.event)
+            let mut receipts: Vec<Vec<u8>> = Vec::new();
+            let mut from = 0;
+            for cut in record.extra["recovery"]["runCuts"].as_array().unwrap() {
+                let count = cut.as_u64().unwrap() as usize;
+                let run = session
+                    .run(
+                        from,
+                        count,
+                        trust,
+                        receipts
+                            .last()
+                            .map(|proof| (receipts.len() as u64, proof.as_slice())),
+                    )
                     .unwrap();
-            let checkpoints = [Erc20RecoveryCheckpoint {
-                receipt: &receipt,
-                gaps: &[],
-            }];
+                request.data = run.calldata;
+                let signed = sign_tx(&payer, &request).unwrap();
+                bridge
+                    .journal
+                    .retain_payer_send(&record, &signed.raw)
+                    .unwrap();
+                world.chain.mine_holder_recovery(
+                    signed.raw,
+                    vec![Log {
+                        address: deployment.recovery.to_vec(),
+                        topics: run
+                            .event
+                            .topics
+                            .iter()
+                            .map(|topic| topic.to_vec())
+                            .collect(),
+                        data: run.event.data.clone(),
+                    }],
+                );
+                receipts.push(
+                    recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &run.event)
+                        .unwrap(),
+                );
+                request.nonce += 1;
+                from += count;
+            }
+            let checkpoints: Vec<_> = receipts
+                .iter()
+                .map(|receipt| Erc20RecoveryCheckpoint { receipt, gaps: &[] })
+                .collect();
             bridge
                 .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                 .unwrap();
 
             let endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+            let predecessor = GapPredecessor {
+                seq: receipts.len() as u64,
+                receipt: receipts.last().unwrap(),
+                cursor: None,
+            };
             let packet = session
-                .gaps(
-                    GapEntry::Redeem,
-                    trust,
-                    &GapPredecessor {
-                        seq: 1,
-                        receipt: &receipt,
-                        cursor: None,
-                    },
-                    &[],
-                    None,
-                )
+                .gaps(GapEntry::Redeem, trust, &predecessor, &[], None)
                 .unwrap();
             let settlement = TxRequest {
-                nonce: 2,
                 to: world.cfg.vault,
                 data: packet.calldata.clone(),
                 ..request.clone()
@@ -1790,11 +1800,13 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .quote_restored_holder_work(&admitted.return_id, &checkpoints)
                 .unwrap();
             let portable_endpoint = portable.certified_settlement_endpoint().unwrap().unwrap();
-            assert!(portable
-                .bind_final_settlement(&admitted.return_id, &packet, &portable_endpoint, None)
-                .unwrap_err()
-                .to_string()
-                .contains("fresh payer consent is required"));
+            if !wuct {
+                assert!(portable
+                    .bind_final_settlement(&admitted.return_id, &packet, &portable_endpoint, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fresh payer consent is required"));
+            }
 
             let head = world
                 .chain
@@ -1909,11 +1921,13 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             });
             assert!(wall + 122_000 < renewal.expires_ms);
             let newer = portable.certified_settlement_endpoint().unwrap().unwrap();
-            assert!(portable
-                .bind_final_settlement(&admitted.return_id, &packet, &newer, Some(&renewal))
-                .unwrap_err()
-                .to_string()
-                .contains("last qualified settlement inclusion block has closed"));
+            if !wuct {
+                assert!(portable
+                    .bind_final_settlement(&admitted.return_id, &packet, &newer, Some(&renewal))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("last qualified settlement inclusion block has closed"));
+            }
             assert!(bid(None)
                 .unwrap_err()
                 .to_string()
@@ -1921,13 +1935,16 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
 
             let eta = session.redemption_id();
-            let verdict = verify_return(
+            let mut verdict = verify_return(
                 &world.chain.gamma,
                 &evidence_of(&burned),
                 trust,
                 &production_params(),
             )
             .unwrap();
+            assert_eq!(verdict.asset, world.cfg.asset);
+            // The fixture uses the native vault model for payout accounting.
+            verdict.asset = asset_uct();
             let answer = VerifierAnswer::Ret(verdict_abi(&verdict));
             let start_head = endpoint.head();
             let mut gaps = Vec::new();
@@ -2027,13 +2044,68 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     Some(original.hash),
                 )
             };
+            let sends = || {
+                world.chain.with(|state| {
+                    state
+                        .calls
+                        .iter()
+                        .filter(|method| *method == "eth_sendRawTransaction")
+                        .count()
+                })
+            };
+            let attempts = sends();
+            let signatures = count_payer.1.load(Ordering::SeqCst);
+            let limits = renewal.settlement.unwrap();
+            for settlement in [
+                B1SettlementLimits {
+                    inclusion_block: last_seal + 1,
+                    paid_block: last_seal + 2,
+                    ..limits
+                },
+                B1SettlementLimits {
+                    inclusion_block: last_seal + 5,
+                    paid_block: last_seal + 6,
+                    ..limits
+                },
+                B1SettlementLimits {
+                    expires_ms: wall + 25_000,
+                    ..limits
+                },
+            ] {
+                renewal.settlement = Some(settlement);
+                assert!(replay(&renewal).unwrap_err().to_string().contains(
+                    "stale settlement leaves too little time or too few blocks for certified Paid"
+                ));
+                assert_eq!(sends(), attempts);
+                assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
+            }
+            renewal.settlement = Some(limits);
+            let first_tip = std::mem::replace(&mut renewal.first_tip, 1u8.into());
+            world.chain.set_post(Some(Box::new(|method, _, answer| {
+                if method == "eth_maxPriorityFeePerGas" {
+                    json!("0x2")
+                } else {
+                    answer
+                }
+            })));
+            assert!(replay(&renewal)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot cover inclusion"));
+            world.chain.set_post(None);
+            renewal.first_tip = first_tip;
+
             let max_nonce = renewal.max_nonce;
-            renewal.max_nonce = settlement.nonce;
+            // The saved failure plus one Advance and settlement fits. Reserve
+            // the second Advance allowed by a seal during the failed call.
+            renewal.max_nonce = settlement.nonce + 2;
             assert!(replay(&renewal)
                 .unwrap_err()
                 .to_string()
                 .contains("fallback nonce slots"));
             renewal.max_nonce = max_nonce;
+            assert_eq!(sends(), attempts);
+            assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
             assert_eq!(
                 replay(&renewal).unwrap(),
                 (old.max_fee_per_gas, old.max_priority_fee_per_gas)
@@ -2066,11 +2138,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .gaps(
                     GapEntry::Redeem,
                     trust,
-                    &GapPredecessor {
-                        seq: 1,
-                        receipt: &receipt,
-                        cursor: None,
-                    },
+                    &predecessor,
                     &gaps,
                     Some(start_head),
                 )

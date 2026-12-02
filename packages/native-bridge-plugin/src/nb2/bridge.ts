@@ -1892,9 +1892,10 @@ export class NativeBridgeV2 {
 
   /** Check the original window and the endpoint bound to this packet. Fee-only replacements share its calldata. */
   public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false,
-    drainNonce?: bigint) {
+    drainNonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>) {
     if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
-    const terms = this.b1Envelopes().peak.finalSettlement!;
+    const { fee, peak } = this.b1Envelopes();
+    const terms = peak.finalSettlement!;
     const key = this.settlementKey(returnId);
     const rescue = this.rescueSettlement(renewal);
     let authorized = rescue && b1SettlementFields(rescue);
@@ -1914,6 +1915,9 @@ export class NativeBridgeV2 {
     const window = JSON.parse(raw) as SettlementWindow;
     const packet = JSON.parse(bound) as SettlementWindow & { segment: string; height: string; blockHash: string };
     const endpoint = (await this.certifiedSettlementEndpoint())!;
+    const max = (a: bigint, b: bigint) => a > b ? a : b;
+    const liveHead = drain !== null && !awaitingPaid
+      ? max(await this.evm.saneHead(), endpoint.tip.latestPossibleHeight + 1n) : undefined;
     const now = BigInt(this.now());
     if (now >= endpoint.tip.validUntilMs) fail('CapacityPreflight', 'certified tip expired during settlement refresh');
     const segment = undec(packet.segment);
@@ -1927,13 +1931,28 @@ export class NativeBridgeV2 {
     const inclusionBlock = min(undec(window.inclusionBlock), undec(packet.inclusionBlock));
     const paidBlock = min(undec(window.paidBlock), undec(packet.paidBlock));
     const timeLeft = min(undec(window.expiresMs), undec(packet.expiresMs)) - now;
-    const actionTime = awaitingPaid ? timeLeft : timeLeft - BigInt(terms.maxCertifiedBlockIntervalMs);
+    const interval = BigInt(terms.maxCertifiedBlockIntervalMs);
+    if (liveHead !== undefined) {
+      if (route?.drainBeforeFinalMs === undefined || route.calls < 2n) {
+        fail('CapacityPreflight', 'stale settlement requires a budget for the remaining route');
+      }
+      // The drain and payout each need inclusion and a certifying child. The
+      // intervening route also needs both blocks per call or its longer allowance.
+      const interim = 2n * (route.calls - 2n);
+      const paidAt = liveHead + 4n + max(interim, arrivals(fee.maxBlocksInWindow, route.drainBeforeFinalMs));
+      const durationMs = 4n * interval + max(interim * interval, route.drainBeforeFinalMs);
+      if (paidAt - 1n > inclusionBlock || paidAt > paidBlock || durationMs > timeLeft) {
+        fail('CapacityPreflight', 'stale settlement leaves too little time or too few blocks for certified Paid');
+      }
+      return { inclusionBlock, paidBlock, durationMs, draining: true };
+    }
+    const actionTime = awaitingPaid ? timeLeft : timeLeft - interval;
     if (actionTime <= 0n || (awaitingPaid ? endpoint.tip.height >= paidBlock : endpoint.tip.latestPossibleHeight >= inclusionBlock)) {
       fail('CapacityPreflight', awaitingPaid ? 'certified Paid was not observable by the settlement deadline' :
         'the last qualified settlement inclusion block has closed');
     }
-    const blocksLeft = (paidBlock - endpoint.tip.height) * BigInt(terms.maxCertifiedBlockIntervalMs);
-    return { inclusionBlock, paidBlock, durationMs: min(timeLeft, blocksLeft) };
+    const blocksLeft = (paidBlock - endpoint.tip.height) * interval;
+    return { inclusionBlock, paidBlock, durationMs: min(timeLeft, blocksLeft), draining: false };
   }
 
   /** Price the remaining signed route using the release timings and the payer's applicable fee cap. */

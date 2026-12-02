@@ -370,6 +370,8 @@ export interface B1PayoutSchedule {
   calls: bigint;
   durationMs: bigint;
   fee: bigint;
+  /** Qualified time for the calls between a known failed settlement and the paying call. */
+  drainBeforeFinalMs?: bigint;
 }
 
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {

@@ -918,7 +918,7 @@ fn remaining_recovery_advances(
     completed: usize,
     covered: Option<u64>,
     holder: Option<&RestoredHolderBacklog>,
-    renewed_run_arrivals: Option<u64>,
+    projected_arrivals: Option<u64>,
 ) -> Result<u64> {
     let Some(RestoredHolderBacklog {
         backlog,
@@ -934,11 +934,14 @@ fn remaining_recovery_advances(
     }
     let covered = covered.unwrap_or(backlog.signed_start);
     let observed = (*observed).max(covered);
-    let target = if completed < runs {
-        renewed_run_arrivals.map_or(*progress_end, |arrivals| observed.saturating_add(arrivals))
-    } else {
-        observed
-    };
+    let target = projected_arrivals.map_or(
+        if completed < runs {
+            *progress_end
+        } else {
+            observed
+        },
+        |arrivals| observed.saturating_add(arrivals),
+    );
     recovery_catch_up_calls(batch, backlog, Some((covered, observed, target)))
 }
 
@@ -3727,7 +3730,7 @@ impl NativeBridgeV2 {
         calldata: &[u8],
         renewal: Option<&B1PayerRenewal>,
         awaiting_paid: bool,
-        drain_nonce: Option<u64>,
+        drain: Option<(u64, HolderPayoutWindow)>,
     ) -> Result<Option<(u64, u64, u64)>> {
         let Some(terms) = self.final_settlement_terms() else {
             return Ok(None);
@@ -3765,13 +3768,20 @@ impl NativeBridgeV2 {
             None => read(&key)?,
         };
         let mut packet_key = lookup(rescue);
-        if let Some(nonce) = drain_nonce {
+        if let Some((nonce, _)) = drain {
             packet_key.push_str(&format!("/drain/{nonce}"));
         }
         let packet = read(&packet_key)?;
         let endpoint = self
             .certified_settlement_endpoint()?
             .expect("paced settlement");
+        let live_head = drain
+            .map(|_| {
+                self.evm
+                    .block_number()
+                    .map(|head| head.max(endpoint.latest.saturating_add(1)))
+            })
+            .transpose()?;
         let now = self.now_ms();
         if now >= endpoint.valid_until {
             return fail_d(
@@ -3786,7 +3796,7 @@ impl NativeBridgeV2 {
             let height = field(&packet, "height")?;
             let current = endpoint.observation.header.number_u64();
             let end = segment.saturating_add(1);
-            let matches = if drain_nonce.is_some() {
+            let matches = if drain.is_some() {
                 endpoint.segment() > end
             } else {
                 (segment..=end).contains(&endpoint.segment())
@@ -3805,6 +3815,30 @@ impl NativeBridgeV2 {
         let inclusion = bound("inclusionBlock")?;
         let paid = bound("paidBlock")?;
         let expires = bound("expiresMs")?;
+        if let (Some((_, route)), Some(head)) = (drain, live_head) {
+            // The drain and payout each need inclusion and a certifying child. The
+            // intervening route also needs both blocks per call or its longer allowance.
+            let interim = u128::from(route.calls.saturating_sub(2)) * 2;
+            let allowance = if route.duration_ms == 0 {
+                0
+            } else {
+                self.holder_release()?
+                    .check_upper_horizon(0, route.duration_ms)?
+            };
+            let paid_at = u128::from(head) + 4 + interim.max(allowance);
+            let interval = u128::from(terms.max_interval_ms);
+            let duration = 4 * interval + (interim * interval).max(route.duration_ms);
+            if paid_at - 1 > u128::from(inclusion)
+                || paid_at > u128::from(paid)
+                || u128::from(now) + duration > u128::from(expires)
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "stale settlement leaves too little time or too few blocks for certified Paid",
+                );
+            }
+            return Ok(Some((inclusion, paid, duration as u64)));
+        }
         let action_expiry = if awaiting_paid {
             expires
         } else {
@@ -5857,16 +5891,22 @@ impl NativeBridgeV2 {
         }
         let mut remaining =
             self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure, draining)?;
-        let drain_nonce = draining.then_some(packet.nonce);
+        let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or("0"))?;
+        let before_final = remaining.duration_ms.saturating_sub(u128::from(final_ms));
+        let drain = draining.then_some((
+            packet.nonce,
+            HolderPayoutWindow {
+                duration_ms: before_final,
+                ..remaining
+            },
+        ));
         let settlement = if packet.to == self.cfg.vault {
-            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain_nonce)?
+            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain)?
         } else {
             None
         };
         if let Some((_, _, duration)) = settlement {
-            let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or(""))?;
-            remaining.duration_ms =
-                remaining.duration_ms - u128::from(final_ms) + u128::from(duration);
+            remaining.duration_ms = u128::from(duration) + if draining { 0 } else { before_final };
         }
         self.check_b1_payout_window_with_progress(
             &record,
@@ -5875,8 +5915,14 @@ impl NativeBridgeV2 {
             Some(&packet),
             Some(remaining),
         )?;
+        if draining {
+            // The saved bid can still be viable when the authorization's first
+            // bid at the next nonce falls below the market.
+            let mut next = packet.clone();
+            self.apply_holder_bid(plan, envelope, &mut next, renewal, &BTreeMap::new())?;
+        }
         if settlement.is_some() {
-            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain_nonce)?;
+            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain)?;
         }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
     }
@@ -5969,6 +6015,19 @@ impl NativeBridgeV2 {
             let runs = completed.min(cuts.len());
             let batch = plan["advanceGaps"].as_u64().unwrap_or(0) as usize;
             let holder = self.restored_holder_backlog(record, policy)?;
+            let projected_arrivals = if draining {
+                holder
+                    .as_ref()
+                    .map(|holder| holder.backlog.final_peak_seals)
+            } else {
+                release
+                    .filter(|_| renewal.is_some() && runs < cuts.len())
+                    .map(|terms| {
+                        terms
+                            .arrivals
+                            .over(((cuts.len() - runs) as u64).saturating_mul(terms.run_ms))
+                    })
+            };
             let advances = remaining_recovery_advances(
                 batch,
                 cuts.len(),
@@ -5976,11 +6035,7 @@ impl NativeBridgeV2 {
                 completed,
                 progress.as_ref().and_then(|progress| progress.covered),
                 holder.as_ref(),
-                release.filter(|_| renewal.is_some()).map(|terms| {
-                    terms
-                        .arrivals
-                        .over(((cuts.len() - runs) as u64).saturating_mul(terms.run_ms))
-                }),
+                projected_arrivals,
             )?;
             let mut limits = policy.limits.clone();
             limits.gas = undec64(envelope["gas"].as_str().unwrap_or(""))?;
