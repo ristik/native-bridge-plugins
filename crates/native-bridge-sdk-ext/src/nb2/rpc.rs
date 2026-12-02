@@ -28,6 +28,12 @@ use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
 
+pub(super) enum VaultProofSlots {
+    Segment,
+    Archive,
+    Paced,
+}
+
 pub(super) struct CertifiedVaultObservation {
     pub header: Header,
     pub hash: [u8; 32],
@@ -615,7 +621,13 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
     ) -> Result<(Header, [u8; 32], u64)> {
-        let observation = self.certified_vault_observation(cfg, trust, runtime, height, false)?;
+        let observation = self.certified_vault_observation(
+            cfg,
+            trust,
+            runtime,
+            height,
+            VaultProofSlots::Segment,
+        )?;
         Ok((observation.header, observation.hash, observation.segment))
     }
 
@@ -625,7 +637,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         trust: &TrustInput,
         runtime: &[u8; 32],
         height: Option<u64>,
-        paced: bool,
+        proof_slots: VaultProofSlots,
     ) -> Result<CertifiedVaultObservation> {
         let height = match height {
             Some(height) => height,
@@ -643,7 +655,13 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        let slots: &[_] = if paced { &[0, 1, 2, 5] } else { &[0] };
+        let slots: &[_] = match proof_slots {
+            VaultProofSlots::Segment => &[0],
+            VaultProofSlots::Archive => &[0, 1, 2],
+            VaultProofSlots::Paced => &[0, 1, 2, 5],
+        };
+        let paced = matches!(proof_slots, VaultProofSlots::Paced);
+        let read_head = !matches!(proof_slots, VaultProofSlots::Segment);
         let keys: Vec<_> = slots
             .iter()
             .map(|slot| hex0x(&super::util::u256_64(*slot)))
@@ -708,13 +726,12 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             .map_err(|_| invalid())?;
             rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
         };
-        let packed = read_slot(0, if paced { row(0)? } else { &rows[0] })?;
+        let packed = read_slot(0, if read_head { row(0)? } else { &rows[0] })?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
         let segment = to_u64(&segment).ok_or_else(invalid)?;
-        let head = if paced {
+        let head = if read_head {
             row(1)?;
             row(2)?;
-            row(5)?;
             let index = 1 + segment % 2;
             let head = read_slot(index, row(index)?)?;
             if head == BigUint::default() {
@@ -724,12 +741,17 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         } else {
             None
         };
-        let last_seal = if paced && segment != 0 {
-            Some(
-                to_u64(&read_slot(5, row(5)?)?)
-                    .filter(|n| *n > 0 && *n <= height)
-                    .ok_or_else(invalid)?,
-            )
+        let last_seal = if paced {
+            let seal = row(5)?;
+            if segment != 0 {
+                Some(
+                    to_u64(&read_slot(5, seal)?)
+                        .filter(|n| *n > 0 && *n <= height)
+                        .ok_or_else(invalid)?,
+                )
+            } else {
+                None
+            }
         } else {
             None
         };

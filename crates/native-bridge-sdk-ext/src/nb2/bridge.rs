@@ -57,7 +57,10 @@ use super::recovery_cost::{
     quote_erc20_call, recovery_catch_up_calls, AdmissionContext, Erc20OrdinaryBound,
     Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix,
 };
-use super::rpc::{CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError};
+use super::rpc::{
+    CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
+    VaultProofSlots,
+};
 use super::rules::{
     burn_index, capacity_exceeded, capacity_preflight, check_state_read, topic_index,
     verify_seal_receipt, Preflight, PreflightResult, SealReceipt,
@@ -3101,7 +3104,11 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    terms.is_some(),
+                    if terms.is_some() {
+                        VaultProofSlots::Paced
+                    } else {
+                        VaultProofSlots::Segment
+                    },
                 )
             })?;
             let now = self.now_ms();
@@ -3442,7 +3449,7 @@ impl NativeBridgeV2 {
                 trust,
                 &self.pins.vault_runtime_code_hash,
                 None,
-                true,
+                VaultProofSlots::Paced,
             )
         })?;
         let (tip, latest, valid_until) = self
@@ -5921,7 +5928,11 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    true,
+                    if self.final_settlement_terms().is_some() {
+                        VaultProofSlots::Paced
+                    } else {
+                        VaultProofSlots::Archive
+                    },
                 )?;
                 let Some(head) = observation.head.filter(|_| observation.segment > start) else {
                     return refuse(

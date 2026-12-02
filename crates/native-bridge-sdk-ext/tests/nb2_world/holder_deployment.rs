@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
@@ -19,7 +19,7 @@ use native_bridge_sdk_ext::nb2::errors::{Error, Rule};
 use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::header::bind_header;
-use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
+use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore, ReturnRecord};
 use native_bridge_sdk_ext::nb2::mpt::mpt_verify;
 use native_bridge_sdk_ext::nb2::recovery::{
     recovery_generation, recovery_rpc_source, GapCursor, GapEntry, GapPacket, GapPredecessor,
@@ -32,7 +32,7 @@ use native_bridge_sdk_ext::nb2::recovery_cost::{
 use native_bridge_sdk_ext::nb2::rlp::rlp_index_key;
 use native_bridge_sdk_ext::nb2::rpc::{encode_receipt_json, EvmReader, JsonRpc, RpcError};
 use native_bridge_sdk_ext::nb2::segment::{
-    encode_history, gap_proof_len, segment_sealed_data, GapTree,
+    encode_history, gap_proof_len, next_head, segment_sealed_data, GapTree,
 };
 use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
 use native_bridge_sdk_ext::nb2::tokenops::{
@@ -1496,6 +1496,214 @@ fn check_fresh_recovery_backlog(per_period: u64) {
     assert_eq!(bid(&terms).unwrap().0, cap);
 }
 
+fn mine_holder_runs(
+    world: &World,
+    bridge: &NativeBridgeV2,
+    record: &ReturnRecord,
+    payer: &dyn EvmSigner,
+    session: &RecoverySession,
+    request: &mut TxRequest,
+) -> Vec<Vec<u8>> {
+    let trust = &world.root.trust;
+    let mut receipts: Vec<Vec<u8>> = Vec::new();
+    let mut from = 0;
+    let schedule = &record.extra["recovery"];
+    for cut in schedule["runCuts"].as_array().unwrap() {
+        let count = cut.as_u64().unwrap() as usize;
+        let run = session
+            .run(
+                from,
+                count,
+                trust,
+                receipts
+                    .last()
+                    .map(|proof| (receipts.len() as u64, proof.as_slice())),
+            )
+            .unwrap();
+        request.data = run.calldata;
+        let signed = sign_tx(payer, request).unwrap();
+        bridge
+            .journal
+            .retain_payer_send(record, &signed.raw)
+            .unwrap();
+        world.chain.mine_holder_recovery(
+            signed.raw,
+            vec![Log {
+                address: request.to.to_vec(),
+                topics: run
+                    .event
+                    .topics
+                    .iter()
+                    .map(|topic| topic.to_vec())
+                    .collect(),
+                data: run.event.data.clone(),
+            }],
+        );
+        receipts
+            .push(recovery_rpc_source(&bridge.evm, signed.hash)(&request.to, &run.event).unwrap());
+        request.nonce += 1;
+        from += count;
+    }
+    receipts
+}
+
+#[test]
+fn unpaced_vault_accepts_single_checkpoint_advance_renewal() {
+    let (world, deployment) = world(false);
+    let owner = CountOwner(local_owner(&key("unpaced owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("unpaced payer");
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    world
+        .chain
+        .with(|state| state.nonces.insert(payer.address(), 1));
+    world.chain.mine_empty();
+    world.chain.mine_empty();
+    world.chain.set_balance(&payer.address(), u64::MAX.into());
+    let bridge = open(
+        &world,
+        World::store(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    assert!(bridge.certified_settlement_endpoint().unwrap().is_none());
+    let token = mint(&world, &bridge, &owner);
+    let admitted = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&admitted.return_id, &owner).unwrap();
+    let record = bridge
+        .journal
+        .ret(&hex(&admitted.return_id))
+        .unwrap()
+        .unwrap();
+    let burned = unhex(record.burned.as_deref().unwrap()).unwrap();
+    let trust = &world.root.trust;
+    let session = RecoverySession::create(
+        &world.chain.gamma,
+        &evidence_of(&burned),
+        RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+        &production_params(),
+        deployment.clone(),
+    )
+    .unwrap();
+    let reader = EvmReader::new(world.chain.clone());
+    let mut request = TxRequest {
+        chain_id: world.cfg.chain_id,
+        nonce: reader.nonce(&payer.address(), "latest").unwrap(),
+        gas: 1_000_000,
+        to: deployment.recovery,
+        value: BigUint::default(),
+        data: Vec::new(),
+        max_fee_per_gas: 2_100_000u64.into(),
+        max_priority_fee_per_gas: 100_000u64.into(),
+    };
+    let receipts = mine_holder_runs(&world, &bridge, &record, &payer, &session, &mut request);
+    let checkpoints: Vec<_> = receipts
+        .iter()
+        .map(|receipt| Erc20RecoveryCheckpoint { receipt, gaps: &[] })
+        .collect();
+    bridge
+        .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
+        .unwrap();
+
+    let start = world.chain.with(|state| state.vault.state());
+    let mut head = start.head;
+    let mut gaps = Vec::new();
+    let batch = record.extra["recovery"]["advanceGaps"].as_u64().unwrap();
+    for segment in start.segment..start.segment + batch {
+        let ids: Vec<_> = (0..world.cfg.k).map(|id| u256_64(id + 1)).collect();
+        let tree = GapTree::build(&ids).unwrap();
+        let after = next_head(&bridge.domain, segment, &head, &tree.root());
+        gaps.push(tree.prove(&session.redemption_id()).unwrap());
+        world.chain.with(|state| {
+            state
+                .vault
+                .set_state(
+                    start.deposits,
+                    segment + 1,
+                    0,
+                    start.outstanding.clone(),
+                    after,
+                    head,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+        });
+        world.chain.mine_external_logs(
+            payer.address(),
+            he(&[b"unpaced seal", &u256_64(segment)]),
+            vec![Log {
+                address: world.cfg.vault.to_vec(),
+                topics: vec![topic::segment_sealed().to_vec(), u256_64(segment).to_vec()],
+                data: segment_sealed_data(&head, &after, &ids),
+            }],
+        );
+        head = after;
+    }
+    let prior = GapPredecessor {
+        seq: receipts.len() as u64,
+        receipt: receipts.last().unwrap(),
+        cursor: None,
+    };
+    let advance = session
+        .gaps(GapEntry::Advance, trust, &prior, &gaps, Some(start.head))
+        .unwrap();
+    request.data = advance.calldata;
+    // Let the original fee window expire while keeping the certified head fresh.
+    for _ in 0..16 {
+        world.chain.mine_empty();
+    }
+    let now = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000);
+    let ceiling = 1u64 << 62;
+    let fee = BigUint::from(ceiling) + 100_000u64;
+    let terms = B1PayerRenewal {
+        return_id: admitted.return_id,
+        expires_ms: now + 30_000,
+        through_block: reader.block_number().unwrap() + 90,
+        first_tip: 100_000u64.into(),
+        base_fee_ceiling_wei: Some(ceiling),
+        fresh_terms: true,
+        settlement: None,
+        checkpoint_nonce: Some(request.nonce),
+        drain: None,
+        max_fee_per_gas: fee.clone(),
+        max_priority_fee_per_gas: 100_000u64.into(),
+        max_nonce: request.nonce,
+        fee_budget: (&fee + &request.max_fee_per_gas * receipts.len()) * request.gas,
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 0,
+    };
+    world
+        .chain
+        .set_balance(&payer.address(), terms.fee_budget.clone());
+    let read_archive = Arc::new(AtomicBool::new(false));
+    let observed = read_archive.clone();
+    world
+        .chain
+        .set_post(Some(Box::new(move |method, params, answer| {
+            if method == "eth_getProof" && params[1] != json!([hex0x(&u256_64(0))]) {
+                assert_eq!(
+                    params[1],
+                    json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))))
+                );
+                observed.store(true, Ordering::SeqCst);
+            }
+            answer
+        })));
+    assert_eq!(
+        bridge
+            .holder_recovery_bid(&admitted.return_id, &request, &[], true, Some(&terms), None)
+            .unwrap(),
+        (fee, terms.first_tip)
+    );
+    assert!(read_archive.load(Ordering::SeqCst));
+}
+
 struct TipRpc {
     chain: Arc<FakeChain>,
     signing_key: [u8; 32],
@@ -1726,46 +1934,8 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 max_priority_fee_per_gas: 100_000u64.into(),
             };
             let reader = EvmReader::new(world.chain.clone());
-            let mut receipts: Vec<Vec<u8>> = Vec::new();
-            let mut from = 0;
-            for cut in record.extra["recovery"]["runCuts"].as_array().unwrap() {
-                let count = cut.as_u64().unwrap() as usize;
-                let run = session
-                    .run(
-                        from,
-                        count,
-                        trust,
-                        receipts
-                            .last()
-                            .map(|proof| (receipts.len() as u64, proof.as_slice())),
-                    )
-                    .unwrap();
-                request.data = run.calldata;
-                let signed = sign_tx(&payer, &request).unwrap();
-                bridge
-                    .journal
-                    .retain_payer_send(&record, &signed.raw)
-                    .unwrap();
-                world.chain.mine_holder_recovery(
-                    signed.raw,
-                    vec![Log {
-                        address: deployment.recovery.to_vec(),
-                        topics: run
-                            .event
-                            .topics
-                            .iter()
-                            .map(|topic| topic.to_vec())
-                            .collect(),
-                        data: run.event.data.clone(),
-                    }],
-                );
-                receipts.push(
-                    recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &run.event)
-                        .unwrap(),
-                );
-                request.nonce += 1;
-                from += count;
-            }
+            let mut receipts =
+                mine_holder_runs(&world, &bridge, &record, &payer, &session, &mut request);
             let checkpoints: Vec<_> = receipts
                 .iter()
                 .map(|receipt| Erc20RecoveryCheckpoint { receipt, gaps: &[] })
