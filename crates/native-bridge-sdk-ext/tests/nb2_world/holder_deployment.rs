@@ -22,7 +22,7 @@ use native_bridge_sdk_ext::nb2::header::bind_header;
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore};
 use native_bridge_sdk_ext::nb2::mpt::mpt_verify;
 use native_bridge_sdk_ext::nb2::recovery::{
-    recovery_generation, recovery_rpc_source, GapEntry, GapPacket, GapPredecessor,
+    recovery_generation, recovery_rpc_source, GapCursor, GapEntry, GapPacket, GapPredecessor,
     RecoveryAuthority, RecoveryDeployment, RecoverySession,
 };
 use native_bridge_sdk_ext::nb2::recovery_cost::{
@@ -1863,17 +1863,20 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .to_string()
                 .contains("reconcile outstanding payer nonces"));
             world.chain.with(|state| state.pool.clear());
-            let mut reopened = holder_options(
-                &world,
-                store.clone(),
-                HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
-                &deployment,
-                0,
-                &clock_offset,
-            );
-            reopened.certified_tip_rpc = tip_rpc;
-            reopened.certified_tip_public_key = Some(tip_public_key);
-            let reopened = NativeBridgeV2::open(reopened).unwrap();
+            let restart = || {
+                let mut options = holder_options(
+                    &world,
+                    store.clone(),
+                    HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
+                    &deployment,
+                    0,
+                    &clock_offset,
+                );
+                options.certified_tip_rpc = tip_rpc.clone();
+                options.certified_tip_public_key = Some(tip_public_key);
+                NativeBridgeV2::open(options).unwrap()
+            };
+            let reopened = restart();
             let bid = |hash| {
                 reopened.holder_recovery_bid(
                     &admitted.return_id,
@@ -1948,9 +1951,10 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             let answer = VerifierAnswer::Ret(verdict_abi(&verdict));
             let start_head = endpoint.head();
             let mut gaps = Vec::new();
-            for index in 0..2 {
+            let uncovered = if wuct { 16 } else { 2 };
+            for index in 0..uncovered {
                 let (block, log) = world.chain.with(|state| {
-                    if index == 1 {
+                    if index > 0 {
                         for _ in 0..9 {
                             world.chain.mine(state, vec![]);
                         }
@@ -2009,13 +2013,23 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     block
                 );
             }
+            // Restart after the seal spacing has already elapsed, with the old call absent from the pool.
+            for _ in 0..11 {
+                world.chain.mine_empty();
+            }
+            let reopened = restart();
+            assert!(reader.receipt(&original.hash).unwrap().is_none());
+            assert_eq!(
+                reader.nonce(&payer.address(), "pending").unwrap(),
+                settlement.nonce
+            );
             assert_eq!(
                 reopened
                     .certified_settlement_endpoint()
                     .unwrap()
                     .unwrap()
                     .segment(),
-                verdict.min_segment + 2
+                verdict.min_segment + uncovered
             );
             world.chain.with(|state| {
                 assert!(matches!(
@@ -2023,16 +2037,16 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     Err(Error::Rule(error)) if error.rule == Rule::StaleEndpoint
                 ));
             });
-            let (last_seal, wall) = world.chain.with(|state| {
+            let (height, wall) = world.chain.with(|state| {
                 let header = &state.blocks[state.blocks.len() - 2].header;
                 (header.number_u64(), header.timestamp * 1000 + 120_000)
             });
-            renewal.through_block = last_seal + 200;
-            renewal.expires_ms = wall + 100_000;
+            renewal.through_block = height + 200;
+            renewal.expires_ms = wall + 125_000;
             renewal.settlement = Some(B1SettlementLimits {
-                inclusion_block: last_seal + 12,
-                paid_block: last_seal + 13,
-                expires_ms: wall + 65_000,
+                inclusion_block: height + 40,
+                paid_block: height + 41,
+                expires_ms: wall + 120_000,
             });
             let replay = |terms: &B1PayerRenewal| {
                 reopened.holder_recovery_bid(
@@ -2058,13 +2072,13 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             let limits = renewal.settlement.unwrap();
             for settlement in [
                 B1SettlementLimits {
-                    inclusion_block: last_seal + 1,
-                    paid_block: last_seal + 2,
+                    inclusion_block: height + 1,
+                    paid_block: height + 2,
                     ..limits
                 },
                 B1SettlementLimits {
-                    inclusion_block: last_seal + 5,
-                    paid_block: last_seal + 6,
+                    inclusion_block: height + 5,
+                    paid_block: height + 6,
                     ..limits
                 },
                 B1SettlementLimits {
@@ -2133,24 +2147,112 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 ReconcileResult::NotPaid { .. }
             ));
 
+            let run_count = receipts.len();
+            let mut cursor = None;
+            let mut nonce = settlement.nonce + 1;
+            let mut chunks = gaps.chunks_exact(3);
+            for witnesses in &mut chunks {
+                let prior = GapPredecessor {
+                    seq: receipts.len() as u64,
+                    receipt: receipts.last().unwrap(),
+                    cursor: cursor.take(),
+                };
+                let advance = session
+                    .gaps(
+                        GapEntry::Advance,
+                        trust,
+                        &prior,
+                        witnesses,
+                        prior.cursor.is_none().then_some(start_head),
+                    )
+                    .unwrap();
+                let mut request = TxRequest {
+                    nonce,
+                    to: deployment.recovery,
+                    data: advance.calldata,
+                    ..settlement.clone()
+                };
+                (request.max_fee_per_gas, request.max_priority_fee_per_gas) = reopened
+                    .holder_recovery_bid(
+                        &admitted.return_id,
+                        &request,
+                        &[],
+                        true,
+                        Some(&renewal),
+                        None,
+                    )
+                    .unwrap();
+                let signed = sign_tx(&count_payer, &request).unwrap();
+                reopened
+                    .journal
+                    .retain_payer_send(&record, &signed.raw)
+                    .unwrap();
+                let event = advance.event.unwrap();
+                world.chain.mine_holder_recovery(
+                    signed.raw,
+                    vec![Log {
+                        address: deployment.recovery.to_vec(),
+                        topics: event.topics.iter().map(|topic| topic.to_vec()).collect(),
+                        data: event.data.clone(),
+                    }],
+                );
+                receipts.push(
+                    recovery_rpc_source(&reader, signed.hash)(&deployment.recovery, &event)
+                        .unwrap(),
+                );
+                let checkpoints: Vec<_> = receipts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, receipt)| {
+                        let covered = index
+                            .checked_sub(run_count)
+                            .map(|i| &gaps[3 * i..3 * (i + 1)])
+                            .unwrap_or(&[]);
+                        Erc20RecoveryCheckpoint {
+                            receipt,
+                            gaps: covered,
+                        }
+                    })
+                    .collect();
+                reopened
+                    .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
+                    .unwrap();
+                cursor = Some(GapCursor {
+                    next: advance.next,
+                    head: advance.head.unwrap(),
+                });
+                nonce += 1;
+            }
             let refreshed = reopened.certified_settlement_endpoint().unwrap().unwrap();
+            let prior = GapPredecessor {
+                seq: receipts.len() as u64,
+                receipt: receipts.last().unwrap(),
+                cursor,
+            };
             let updated = session
                 .gaps(
                     GapEntry::Redeem,
                     trust,
-                    &predecessor,
-                    &gaps,
-                    Some(start_head),
+                    &prior,
+                    chunks.remainder(),
+                    prior.cursor.is_none().then_some(start_head),
                 )
                 .unwrap();
             reopened
                 .bind_final_settlement(&admitted.return_id, &updated, &refreshed, Some(&renewal))
                 .unwrap();
             let mut next = TxRequest {
-                nonce: settlement.nonce + 1,
+                nonce,
                 data: updated.calldata,
                 ..settlement
             };
+            let prepared_at = reader.block_number().unwrap() - 1;
+            assert_eq!(
+                reopened
+                    .check_final_settlement(&admitted.return_id, &next.data, Some(&renewal), false)
+                    .unwrap(),
+                Some((prepared_at + 2, prepared_at + 3, 15_000))
+            );
             (next.max_fee_per_gas, next.max_priority_fee_per_gas) = reopened
                 .holder_recovery_bid(&admitted.return_id, &next, &[], true, Some(&renewal), None)
                 .unwrap();
@@ -2196,6 +2298,10 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             );
             assert!(
                 matches!(reopened.reconcile(&admitted.return_id).unwrap(), ReconcileResult::Paid { tx_hash, .. } if tx_hash == paid.hash)
+            );
+            assert_eq!(
+                world.chain.with(|state| state.vault.state().segment),
+                verdict.min_segment + uncovered
             );
             continue;
         }

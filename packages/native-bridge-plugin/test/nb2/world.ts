@@ -25,7 +25,7 @@ import { CborSerializer as C } from '@unicitylabs/state-transition-sdk/lib/seria
 import { SparseMerkleTree } from '@unicitylabs/state-transition-sdk/lib/smt/radix/SparseMerkleTree.js';
 
 import { concat, eq, fromHex, toHex } from '../../src/bytes.js';
-import { SELECTOR, revertData } from '../../src/nb2/abi.js';
+import { addressWord, SELECTOR, revertData } from '../../src/nb2/abi.js';
 import { ascii, beInt, cArr, cBytes, cNullOr, cTag, cUint, u256 } from '../../src/nb2/cbor.js';
 import { ASSET_UCT, TEST_PARAMS, deriveCoin, deriveType, domainOf, encodeConfig, type Config } from '../../src/nb2/config.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
@@ -158,8 +158,8 @@ function vaultStorage(slots: bigint[]): [Uint8Array, Uint8Array][] {
   return slots.flatMap((value, i) => value === 0n ? [] : [[HE(u256(i)), rlpUintEnc(value)]]);
 }
 
-function vaultAccount(storageRoot: Uint8Array, code: Uint8Array): [Uint8Array, Uint8Array][] {
-  return [[HE(VAULT), rlpList([rlpUintEnc(0), rlpUintEnc(0), rlpBytes(storageRoot), rlpBytes(HE(code))])]];
+function vaultAccount(address: Uint8Array, storageRoot: Uint8Array, code: Uint8Array): [Uint8Array, Uint8Array][] {
+  return [[HE(address), rlpList([rlpUintEnc(0), rlpUintEnc(0), rlpBytes(storageRoot), rlpBytes(HE(code))])]];
 }
 
 export interface Faults {
@@ -200,8 +200,8 @@ export class FakeChain implements JsonRpc {
   private pool: Uint8Array[] = [];
 
   private constructor(public readonly root: Root, public readonly gamma: Uint8Array, private readonly cfg: Config, vault?: VaultModel, params = TEST_PARAMS) {
-    this.vault = vault ?? new VaultModel(gamma, { address: VAULT, chainId: CHAIN_ID, verifierCodeHash: cfg.verifierCodeHash }, params);
-    this.code.set(toHex(VAULT), this.vaultCode);
+    this.vault = vault ?? new VaultModel(gamma, { address: cfg.vault, chainId: CHAIN_ID, verifierCodeHash: cfg.verifierCodeHash }, params);
+    this.code.set(toHex(cfg.vault), this.vaultCode);
   }
 
   public static async create(root: Root, cfg: Config, params = TEST_PARAMS): Promise<FakeChain> {
@@ -252,7 +252,7 @@ export class FakeChain implements JsonRpc {
     slots[1 + Number(s.segment % 2n)] = beInt(s.head);
     slots[2 - Number(s.segment % 2n)] = beInt(s.previousHead);
     const storage = buildTrie(vaultStorage(slots), null);
-    const state = buildTrie(vaultAccount(storage.root, this.vaultCode), null);
+    const state = buildTrie(vaultAccount(this.cfg.vault, storage.root, this.vaultCode), null);
     const header: Header = {
       parentHash: n === 0n ? new Uint8Array(32) : this.blocks[Number(n) - 1].hash, ommersHash: EMPTY_UNCLE_HASH, beneficiary: new Uint8Array(20),
       // The production-shaped world deploys its vault after genesis, so Γ can bind block zero.
@@ -264,7 +264,7 @@ export class FakeChain implements JsonRpc {
     const parent = this.blocks[Number(n) - 1];
     if (parent) parent.uc = parentCertificate ?? await makeUc(this.certificateAuthority?.root ?? this.root, EVM_PARTITION, parent.header.stateRoot,
       parent.hash, header.timestamp, this.certificateAuthority?.epoch);
-    const rootInput = parent && toHex(this.cfg.semanticProfileHash) === IMPORTED_TIP_PROFILE_HASH
+    const rootInput = parent && (this.cfg.erc20 || toHex(this.cfg.semanticProfileHash) === IMPORTED_TIP_PROFILE_HASH)
       ? fixtureRootInput(parent.uc!, parent.hash) : undefined;
     if (rootInput) header.extraData = HU(rootInput);
     const hash = HE(encodeHeader(header));
@@ -287,7 +287,7 @@ export class FakeChain implements JsonRpc {
     try {
       const extra = await this.coldCall?.(v, to, data);
       if (extra !== undefined) return { ok: true, events: v.events.slice(before), extra };
-      if (!eq(to, VAULT)) return { ok: true, events: [] };
+      if (!eq(to, this.cfg.vault)) return { ok: true, events: [] };
       const sel = data.subarray(0, 4);
       const word = (i: number): Uint8Array => data.subarray(4 + 32 * i, 36 + 32 * i);
       const dyn = (i: number): Uint8Array => {
@@ -296,6 +296,7 @@ export class FakeChain implements JsonRpc {
         return data.subarray(36 + off, 36 + off + len);
       };
       if (eq(sel, SELECTOR.deposit)) v.deposit(value, dyn(0), word(1));
+      else if (this.cfg.erc20 && eq(sel, SELECTOR.depositERC20)) v.deposit(beInt(word(0)), dyn(2), word(3));
       else if (eq(sel, SELECTOR.redeem)) {
         const evidence = dyn(0);
         const ver = await this.verifierAnswer(evidence);
@@ -326,11 +327,16 @@ export class FakeChain implements JsonRpc {
     this.balances.set(toHex(from), this.balanceOf(from) - t.value);
     const logs: Log[] = r.extra ?? [];
     for (const e of r.events) {
-      if (e.name === 'Deposited') logs.push({ address: VAULT, topics: [TOPIC.Deposited, u256(e.n)], data: depositedData(this.domain, e.amount, e.rho, e.firstOwner) });
+      const address = this.cfg.vault;
+      if (e.name === 'Deposited') {
+        const token = this.cfg.erc20?.token;
+        const topics = token ? [TOPIC.ERC20Deposited, u256(e.n), addressWord(token)] : [TOPIC.Deposited, u256(e.n)];
+        logs.push({ address, topics, data: depositedData(this.domain, e.amount, e.rho, e.firstOwner) });
+      }
       else if (e.name === 'Paid') {
-        logs.push({ address: VAULT, topics: [TOPIC.Paid, e.eta, concat(new Uint8Array(12), e.recipient)], data: u256(e.amount) });
+        logs.push({ address, topics: [TOPIC.Paid, e.eta, concat(new Uint8Array(12), e.recipient)], data: u256(e.amount) });
         this.fund(e.recipient, e.amount);
-      } else logs.push({ address: VAULT, topics: [TOPIC.SegmentSealed, u256(e.segment)], data: segmentSealedData(e.before, e.after, e.ids) });
+      } else logs.push({ address, topics: [TOPIC.SegmentSealed, u256(e.segment)], data: segmentSealedData(e.before, e.after, e.ids) });
     }
     return { status: 1n, logs, tx: hash, from, revert: null, gas: 150_000n, type: 2 };
   }
@@ -399,11 +405,11 @@ export class FakeChain implements JsonRpc {
       }
       case 'eth_getProof': {
         const b = this.blocks.find((x) => h(x.hash) === p[2]?.blockHash);
-        if (!b || p[0] !== h(VAULT) || p[2]?.requireCanonical !== true) return null;
+        if (!b || p[0] !== h(this.cfg.vault) || p[2]?.requireCanonical !== true) return null;
         const storage = vaultStorage(b.slots);
         const { root } = buildTrie(storage, null);
         return {
-          accountProof: buildTrie(vaultAccount(root, this.vaultCode), HE(VAULT)).path.map(h),
+          accountProof: buildTrie(vaultAccount(this.cfg.vault, root, this.vaultCode), HE(this.cfg.vault)).path.map(h),
           storageProof: (p[1] as string[]).map((key) => ({ key, proof: buildTrie(storage, HE(u256(BigInt(key)))).path.map(h) })),
         };
       }
@@ -455,7 +461,7 @@ export class FakeChain implements JsonRpc {
         if (method === 'eth_call' && t.type === '0x2' && typeof p[1] === 'string' && !this.simulateExact) return '0x';
         const to = fromHex(t.to.slice(2))!;
         const data = fromHex(t.data.slice(2))!;
-        if (method === 'eth_call' && eq(to, VAULT)) {
+        if (method === 'eth_call' && eq(to, this.cfg.vault)) {
           if (eq(data, SELECTOR.config)) return h(concat(u256(32), u256(this.gamma.length), this.gamma, new Uint8Array((32 - (this.gamma.length % 32)) % 32)));
           if (eq(data, SELECTOR.state)) {
             const s = this.vault.state();

@@ -1841,7 +1841,7 @@ export class NativeBridgeV2 {
       paidBlock -= 2n;
     }
     const expiresMs = endpoint.observedAtMs + (paidBlock - height) * BigInt(terms.maxCertifiedBlockIntervalMs);
-    const deadline = b1SettlementFields({ inclusionBlock, paidBlock, expiresMs });
+    const deadline = b1SettlementFields(drain === undefined ? { inclusionBlock, paidBlock, expiresMs } : rescue!);
     const key = this.settlementKey(record.returnId);
     const authorized = rescue && b1SettlementFields(rescue);
     const rescueKey = key + '/rescue';
@@ -1853,7 +1853,7 @@ export class NativeBridgeV2 {
         fail('CapacityPreflight', 'the last qualified settlement inclusion block has closed');
       }
       // A packet prepared during an active rescue can have an earlier deadline than its authorization.
-      if ((rescue.inclusionBlock > inclusionBlock || rescue.expiresMs > expiresMs) &&
+      if (drain === undefined && (rescue.inclusionBlock > inclusionBlock || rescue.expiresMs > expiresMs) &&
           await this.journal.store.get(packetKey) === null && await this.journal.store.get(rescueKey) !== JSON.stringify(authorized)) {
         fail('CapacityPreflight', 'rescue settlement limits exceed the certified packet window');
       }
@@ -1928,9 +1928,12 @@ export class NativeBridgeV2 {
       fail('CapacityPreflight', 'settlement packet no longer matches the certified endpoint');
     }
     const min = (a: bigint, b: bigint) => a < b ? a : b;
-    const inclusionBlock = min(undec(window.inclusionBlock), undec(packet.inclusionBlock));
-    const paidBlock = min(undec(window.paidBlock), undec(packet.paidBlock));
-    const timeLeft = min(undec(window.expiresMs), undec(packet.expiresMs)) - now;
+    // A known failure has no paying endpoint deadline, including in older journal rows.
+    const limit = (field: keyof SettlementWindow) => drain === null
+      ? min(undec(window[field]), undec(packet[field])) : undec(window[field]);
+    const inclusionBlock = limit('inclusionBlock');
+    const paidBlock = limit('paidBlock');
+    const timeLeft = limit('expiresMs') - now;
     const interval = BigInt(terms.maxCertifiedBlockIntervalMs);
     if (liveHead !== undefined) {
       if (route?.drainBeforeFinalMs === undefined || route.calls < 2n) {

@@ -3589,7 +3589,11 @@ impl NativeBridgeV2 {
         }
         let expiry = u128::from(endpoint.observed_at)
             + u128::from(paid - height) * u128::from(terms.max_interval_ms);
-        let deadline = json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)});
+        let deadline = if let Some(limits) = rescue.filter(|_| drain.is_some()) {
+            limits.fields()
+        } else {
+            json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)})
+        };
         let key = self.settlement_key(&return_id);
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
         let rescue_key = format!("{key}/rescue");
@@ -3608,7 +3612,8 @@ impl NativeBridgeV2 {
                 );
             }
             // A packet prepared during an active rescue can have an earlier deadline than its authorization.
-            if (rescue.inclusion_block > inclusion || u128::from(rescue.expires_ms) > expiry)
+            if drain.is_none()
+                && (rescue.inclusion_block > inclusion || u128::from(rescue.expires_ms) > expiry)
                 && self.journal.store.get(&packet_key)?.is_none()
                 && self.journal.store.get(&rescue_key)?.as_deref()
                     != Some(rescue.fields().to_string().as_str())
@@ -3811,7 +3816,15 @@ impl NativeBridgeV2 {
                 );
             }
         }
-        let bound = |name| Ok::<_, Error>(field(&window, name)?.min(field(&packet, name)?));
+        // A known failure has no paying endpoint deadline, including in older journal rows.
+        let bound = |name| {
+            let authorized = field(&window, name)?;
+            Ok::<_, Error>(if drain.is_some() {
+                authorized
+            } else {
+                authorized.min(field(&packet, name)?)
+            })
+        };
         let inclusion = bound("inclusionBlock")?;
         let paid = bound("paidBlock")?;
         let expires = bound("expiresMs")?;

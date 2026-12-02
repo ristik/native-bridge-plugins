@@ -1,5 +1,7 @@
 import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE } from '../packages/native-bridge-plugin/src/nb2/admission.js';
-import { configIdentities, PRODUCTION_PARAMS } from '../packages/native-bridge-plugin/src/nb2/config.js';
+import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
+import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import assert from 'node:assert/strict';
@@ -21,7 +23,7 @@ import { ascii, u64, u256 } from '../packages/native-bridge-plugin/src/nb2/cbor.
 import { LIMITS, encodeReceiptBacking } from '../packages/native-bridge-plugin/src/nb2/deposit.js';
 import { segmentSealedData } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/token.js';
-import { FakeChain, FakeAggregator, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
+import { FakeChain, FakeAggregator, evmAccount, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
 import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
@@ -31,21 +33,32 @@ const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 2
 const gas: GasModel = { name: 'fixture without ordinary admission', depositGasLimit: () => 1_000_000n, redeemGasLimit: () => null };
 const selector = (name: string) => hx(HE(ascii(name)).subarray(0, 4));
 
-async function setup(t: TestContext, includeOrdinaryRange = false, production = false) {
+async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false) {
   const dir = mkdtempSync(join(tmpdir(), 'nb2-recovery-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = await makeRoot(1);
   const code = ascii('simulated ordinary');
-  const cfg = { ...makeConfig(root, production ? 64n : 4n, production ? 16n : 2n), verifierCodeHash: HE(code) };
+  const cfg: Config = { ...makeConfig(root, production ? 64n : 4n, production ? 16n : 2n), verifierCodeHash: HE(code) };
+  const factory = key('WUCT factory').slice(0, 20);
+  const token = key('WUCT token').slice(0, 20);
+  const vaultInitcodeHash = key('WUCT vault template');
+  const recoveryInitcodeHash = key('WUCT recovery template');
+  const salt = key('salt');
+  const pins = key('pins');
+  if (wuct) {
+    cfg.erc20 = { token, generation: salt, pins };
+    cfg.vault = erc20Create2(factory, addressWord(token), vaultInitcodeHash);
+    Object.assign(cfg, configIdentities(cfg));
+  }
   if (production) {
     cfg.executionGenesis = (await FakeChain.create(root, cfg, PRODUCTION_PARAMS)).blocks[0].hash;
     Object.assign(cfg, configIdentities(cfg));
   }
   const chain = await FakeChain.create(root, cfg, production ? PRODUCTION_PARAMS : TEST_PARAMS);
   const aggregator = new FakeAggregator(root);
-  const recovery = Uint8Array.from(new Uint8Array(20).fill(7));
+  const recovery = wuct ? erc20Create2(factory, HE(addressWord(token)), recoveryInitcodeHash) : new Uint8Array(20).fill(7);
   const recoveryCode = ascii('simulated recovery');
-  const deployment = { recovery, salt: key('salt'), pins: key('pins'), runtimeHash: HE(recoveryCode), vaultRuntimeHash: HE(chain.vaultCode) };
+  const deployment = { recovery, salt, pins, runtimeHash: HE(recoveryCode), vaultRuntimeHash: HE(chain.vaultCode) };
   const generation = recoveryGeneration(deployment.salt, chain.domain);
   const receiptHelper = new Uint8Array(20).fill(8);
   const lineageHelper = new Uint8Array(20).fill(9);
@@ -70,11 +83,39 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   });
   chain.code.set(hx(cfg.verifier).slice(2), code);
   chain.code.set(hx(recovery).slice(2), recoveryCode);
+  let activation: { block: number; tx: string } | undefined;
+  const factoryViews = new Map([
+    [selector('config(address)') + hx(addressWord(token)).slice(2),
+      hx(concat(u256(32), u256(chain.gamma.length), chain.gamma, new Uint8Array((32 - chain.gamma.length % 32) % 32)))],
+    [selector('VAULT_INITCODE_HASH()'), hx(vaultInitcodeHash)],
+    [selector('RECOVERY_INITCODE_HASH()'), hx(recoveryInitcodeHash)],
+    [selector('GENERATION()'), hx(salt)],
+    [selector('PINS()'), hx(pins)],
+  ]);
+  if (wuct) {
+    chain.code.set(hx(factory).slice(2), code);
+    chain.code.set(hx(token).slice(2), code);
+    const activator = evmAccount(chain, 'WUCT factory deployer');
+    chain.coldCall = async () => [{ address: factory, topics: [TOPIC.ERC20Activated, addressWord(token), addressWord(cfg.vault), addressWord(recovery)],
+      data: concat(chain.domain, deployment.vaultRuntimeHash, deployment.runtimeHash) }];
+    const tx = await signTx(activator, { chainId: cfg.chainId, nonce: 0n, to: factory, data: new Uint8Array(), value: 0n,
+      gas: 150_000n, maxFeePerGas: 20n, maxPriorityFeePerGas: 1n });
+    activation = { block: chain.blocks.length, tx: hx(tx.hash) };
+    await chain.call('eth_sendRawTransaction', [hx(tx.raw)]);
+    chain.coldCall = undefined;
+  }
   const rpcOn = (view: FakeChain): JsonRpc => ({ call: async <T>(method: string, params: unknown[]): Promise<T> => {
     if (method === 'eth_call') {
       const { to, data } = params[0] as { to: string; data: string };
       const result = to === hx(cfg.vault) ? views.get(data) : to === hx(recovery) ? recoveryViews.get(data) : undefined;
       if (result) return result as T;
+      if (wuct) {
+        if (to === hx(factory) && factoryViews.has(data)) return factoryViews.get(data) as T;
+        if (to === hx(token) && data.startsWith(hx(SELECTOR.allowance))) return hx(u256(19n)) as T;
+        if (to === hx(cfg.vault) && data.startsWith(selector('previewPayout(address,uint256)'))) {
+          throw new RpcError(200, 3, 'execution reverted', selector('PayoutPreviewPassed()'));
+        }
+      }
       // The coldCall hook scripts mined events and late reverts. Keep finalized
       // simulation from changing that script or consuming an injected failure.
       if (view.coldCall && typeof params[1] === 'object' &&
@@ -89,8 +130,10 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   const manifest = join(dir, 'release.json');
   writeFileSync(manifest, JSON.stringify({
     pins: { gamma: hx(chain.gamma), build: production ? 'production' : 'test', vaultRuntimeCodeHash: hx(deployment.vaultRuntimeHash),
-      maxEncodedTxBytes: 524288, userGasLimit: '24000000', gasReserve: '500000', returnReserveSegments: 64, deploymentBlock: 1,
-      stateReadOnly: false },
+      maxEncodedTxBytes: 524288, userGasLimit: '24000000', gasReserve: '500000', returnReserveSegments: 64,
+      deploymentBlock: activation?.block ?? 1, stateReadOnly: false,
+      ...(activation && { erc20: { factory: hx(factory), factoryRuntimeHash: hx(HE(code)), vaultInitcodeHash: hx(vaultInitcodeHash),
+        recoveryInitcodeHash: hx(recoveryInitcodeHash), activationTx: activation.tx, payoutLogs: [{ topics: 3, dataLength: 32 }] } }) },
     trust: {},
     recovery: { salt: hx(deployment.salt), address: hx(recovery), runtimeHash: hx(deployment.runtimeHash), pins: hx(deployment.pins),
       ...(includeOrdinaryRange ? { ordinaryRanges: [{ maxEvidenceBytes: 100_000, maxOperations: 10, maxGaps: '64', execution: '1000000' }] } : {}),
@@ -119,7 +162,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   };
   const w = await open('holder');
   chain.fund(w.signer.address, 10n ** 18n);
-  await planDeposit(w, 'coin', 19n);
+  await planDeposit(w, 'coin', 19n, wuct ? 19n : undefined);
   await sendDeposit(w, 'coin');
   await mint(w, 'coin');
   return { w, open, root, cfg, chain, deployment, aggregator, dir, rpc, rpcOn, views, manifest };
@@ -138,7 +181,7 @@ async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, 
       const id = HE(u256(index * cfg.K + i + 1n));
       vault.deposit(1n, owner, id);
       vault.redeem(id, index, new Uint8Array(), { ret: verdictAbi({
-        domain: chain.domain, eta: id, minSegment: index, asset: cfg.asset, recipient: payer.signer.address, amount: 1n,
+        domain: chain.domain, eta: id, minSegment: index, asset: ASSET_UCT, recipient: payer.signer.address, amount: 1n,
       }) });
     }
     return oversizedIndices.includes(index) ? [{ address: marker, topics: [], data: new Uint8Array(LIMITS.receiptLeafNodeBytes) }] : [];
@@ -720,13 +763,17 @@ test({
 });
 }
 
-for (const scenario of ['portable', 'rebid', 'stale'] as const) {
+for (const scenario of ['portable', 'rebid', 'stale', 'stale-wuct'] as const) {
 test({
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
-  stale: 'paced recovery replays an exact stale settlement after two seals, then certifies one payment at the next nonce',
+  stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
+  'stale-wuct': 'paced WUCT recovery pays after a delayed restart with a stale settlement and 16 uncovered segments',
 }[scenario], async (t) => {
-  const { open, chain, cfg, deployment, manifest, dir, rpc } = await setup(t, false, true);
+  const wuct = scenario === 'stale-wuct';
+  const stale = scenario === 'stale' || wuct;
+  const uncovered = wuct ? 16 : 2;
+  const { open, chain, cfg, deployment, manifest, dir, rpc } = await setup(t, false, true, wuct);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const tipKey = key('paced wallet tip');
   const publicKey = secp256k1.getPublicKey(tipKey);
@@ -756,18 +803,20 @@ test({
     finalSettlement: { inclusionBlocksAfterEligibility: 1, paidBlocksAfterEligibility: 2, maxCertifiedBlockIntervalMs: 5000 },
     sealArrivals: { burst: 0, periodMs: 10_000, perPeriod: 1 } };
   const reference = chain.blocks.at(-2)!;
-  const throughBlock = Number(reference.header.number) + 200;
+  const throughBlock = Number(reference.header.number) + (wuct ? 1579 : 200);
   const binding: Record<string, unknown> = {
     genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash),
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION, blockRateSha256: b1CalibrationDigest(doc.blockRate),
-    calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: [] }), token: null, tokenRuntime: null,
+    calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: [] }),
+    token: cfg.erc20 ? hx(cfg.erc20.token) : null,
+    tokenRuntime: cfg.erc20 ? hx(HE(chain.code.get(hx(cfg.erc20.token).slice(2))!)) : null,
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
   doc.feeEnvelope = { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: {
-    evidenceSha256: word, assetClass: 'native-eoa', baseFeeRule: 'd2-deployment-bound',
+    evidenceSha256: word, assetClass: wuct ? 'erc20-exact' : 'native-eoa', baseFeeRule: 'd2-deployment-bound',
     baseFeeCeilingWei: '2000000', inclusionTipWei: '1', replacementFeeCapWei: '0',
     maxReplacementsPerNonce: 0, maxCalls: 200, maxBlocks: 200, maxTimeMs: 120_000,
     maxBlocksInWindow: { burst: 1, periodMs: 1000, perPeriod: 1 }, ordinaryAttempts: 0,
@@ -792,25 +841,36 @@ test({
   const [rec] = await holder.bridge.journal.returns();
   const evidence = evidenceOf(unhex(rec.burned!));
   const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(holder.trust, async () => {}), PRODUCTION_PARAMS, deployment);
-  const complete = await session.run(0, session.operationCount, holder.trust);
   const verdict = await verifyReturn(chain.gamma, evidence, holder.trust, PRODUCTION_PARAMS);
-  chain.coldCall = async (vault, to, data) => {
-    if (eq(to, deployment.recovery)) {
-      assert.deepEqual(data, complete.calldata);
-      return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
-    }
+  const answer = { ret: verdictAbi({ ...verdict, asset: ASSET_UCT }) };
+  const payWithoutGaps: typeof chain.coldCall = async (vault, to) => {
     if (!eq(to, cfg.vault)) return;
-    vault.redeem(verdict.eta, verdict.minSegment, new Uint8Array(), { ret: verdictAbi(verdict) });
+    vault.redeem(verdict.eta, verdict.minSegment, new Uint8Array(), answer);
     return [];
   };
-  assert.equal((await recoverStep(holder, rec, policy)).state, 'checkpoint');
+  let prior: { seq: bigint; receipt: Uint8Array } | undefined;
+  let from = 0;
+  for (const count of rec.recovery!.runCuts) {
+    const run = await session.run(from, count, holder.trust, prior);
+    chain.coldCall = async (vault, to, data) => {
+      if (!eq(to, deployment.recovery)) return payWithoutGaps(vault, to, data);
+      assert.deepEqual(data, run.calldata);
+      return [{ address: to, topics: run.event.topics, data: run.event.data }];
+    };
+    const result = await recoverStep(holder, rec, policy);
+    assert.equal(result.state, 'checkpoint');
+    const receipt = await recoveryRpcSource(holder.bridge.evm, result.txHash!)(deployment.recovery, run.event);
+    prior = { seq: (prior?.seq ?? 0n) + 1n, receipt };
+    from = run.end;
+  }
+  assert.ok(prior);
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
-    const blocks = scenario === 'stale' ? 12n : 2n;
+    const blocks = stale ? 40n : 2n;
     return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
-      returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 100_000n,
+      returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 125_000n,
       throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
-      settlement: { inclusionBlock: height + blocks, paidBlock: height + blocks + 1n, expiresMs: BigInt(now()) + blocks * 5000n + 5000n },
+      settlement: { inclusionBlock: height + blocks, paidBlock: height + blocks + 1n, expiresMs: BigInt(now()) + (stale ? 120_000n : 15_000n) },
     } };
   };
   if (scenario !== 'portable') {
@@ -821,21 +881,24 @@ test({
     const journal = JSON.parse(readFileSync(join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
     assert.equal(journal.pending.raw, hx(interrupted.mock.calls[0].arguments[0]));
     assert.equal(await holder.bridge.evm.receipt(saved.hash), null);
-    if (scenario === 'stale') {
+    let gaps: Uint8Array[] = [];
+    if (stale) {
       const rollover = await open('paced rollover', rpc, tip);
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < uncovered; i++) {
         chain.lastSealHeight = BigInt(chain.blocks.length);
         await sealTestSegments(chain, rollover, 1);
-        if (i === 0) for (let block = 0; block < 9; block++) await chain.mine([]);
+        if (i + 1 < uncovered) for (let block = 0; block < 9; block++) await chain.mine([]);
       }
-      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.segment, verdict.minSegment + 2n);
+      // Move past the seal spacing with empty blocks while the old packet remains offline.
+      for (let block = 0; block < 11; block++) await chain.mine([]);
+      const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
+        [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+      gaps = segments.map((segment) => GapTree.build(segment.z)!.prove(verdict.eta)!);
       chain.coldCall = async (vault, to, data) => {
         if (!eq(to, cfg.vault)) return;
-        const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
-          [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
         const history = eq(data, saved.request.data) ? new Uint8Array() :
           buildHistory(segments, verdict.eta, verdict.minSegment, vault.c, segments[0].before).history;
-        vault.redeem(verdict.eta, verdict.minSegment, history, { ret: verdictAbi(verdict) });
+        vault.redeem(verdict.eta, verdict.minSegment, history, answer);
         return [];
       };
     }
@@ -843,8 +906,12 @@ test({
     const reopened = await open('holder', rpc, tip);
     if (scenario === 'rebid') t.mock.method(reopened.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
     const signed = t.mock.method(reopened.signer, 'signTransaction');
+    const send = reopened.bridge.evm.sendRaw.bind(reopened.bridge.evm);
     const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
-    if (scenario === 'stale') {
+    if (stale) {
+      assert.equal((await reopened.bridge.certifiedSettlementEndpoint())!.segment, verdict.minSegment + BigInt(uncovered));
+      assert.equal(await reopened.bridge.evm.receipt(saved.hash), null);
+      assert.equal(await reopened.bridge.evm.nonce(reopened.signer.address, 'pending'), saved.request.nonce);
       const terms = rescue();
       const { renewal } = terms;
       const limits = renewal!.settlement!;
@@ -872,14 +939,41 @@ test({
       await reopened.bridge.verifyWithTrust((trust) => reopened.bridge.evm.verifyFailedReceipt(
         saved.hash, cfg, trust, failure, [reopened.bridge.evm]));
       assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
+      const settle = chain.coldCall!;
+      let predecessor: { seq: bigint; cursor?: { next: bigint; head: Uint8Array } } = { seq: prior.seq };
+      let receipt = prior.receipt;
+      const batch = rec.recovery!.advanceGaps;
+      const advances = Math.floor(uncovered / batch);
+      for (let index = 0; index < advances; index++) {
+        const start = index * batch;
+        const advance = await session.gaps('advanceGaps', reopened.trust, receipt, predecessor, gaps.slice(start, start + batch),
+          start === 0 ? unhex(rec.startHead) : undefined);
+        chain.coldCall = async (vault, to, data) => {
+          if (!eq(to, deployment.recovery)) return settle(vault, to, data);
+          assert.deepEqual(data, advance.calldata);
+          return [{ address: to, topics: advance.event!.topics, data: advance.event!.data }];
+        };
+        const step = await recoverStep(reopened, rec, terms);
+        assert.equal(step.state, 'checkpoint');
+        receipt = await recoveryRpcSource(reopened.bridge.evm, step.txHash!)(deployment.recovery, advance.event!);
+        predecessor = { seq: predecessor.seq + 1n, cursor: { next: advance.next, head: advance.head! } };
+      }
+      sent.mock.mockImplementationOnce(async (raw: Uint8Array) => {
+        const { request } = decodeSignedTx(raw);
+        const preparedAt = chain.blocks.at(-2)!.header.number;
+        assert.deepEqual(await reopened.bridge.checkFinalSettlement(rec.returnId, request.data, renewal),
+          { inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, durationMs: 15_000n });
+        return send(raw);
+      });
       const paid = await recoverStep(reopened, rec, terms);
       assert.equal(paid.state, 'paid');
-      assert.equal(sent.mock.callCount(), 2);
-      assert.equal(signed.mock.callCount(), 1);
-      const updated = decodeSignedTx(sent.mock.calls[1].arguments[0]);
-      assert.equal(updated.request.nonce, saved.request.nonce + 1n);
+      assert.equal(sent.mock.callCount(), advances + 2);
+      assert.equal(signed.mock.callCount(), advances + 1);
+      const updated = decodeSignedTx(sent.mock.calls.at(-1)!.arguments[0]);
+      assert.equal(updated.request.nonce, saved.request.nonce + BigInt(advances) + 1n);
       assert.ok(!eq(updated.request.data, saved.request.data));
       assert.deepEqual(paid.txHash, updated.hash);
+      assert.equal(chain.vault.c, verdict.minSegment + BigInt(uncovered));
       assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 1);
       return;
     }
