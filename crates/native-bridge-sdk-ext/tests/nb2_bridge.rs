@@ -902,7 +902,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             window(expires, through, now - 1_000, 1);
             assert_expired(bridge.submit_redeem(&id, &signer).unwrap_err());
         }
-        for (admitted, observed) in [(now - 1_001, 1), (now - 1_000, 0)] {
+        for (admitted, observed) in [(now - 1_001, 1), (now - 1_000, 1), (now - 999, 0)] {
             window(u64::MAX, head + 8, admitted, observed);
             let error = bridge.submit_redeem(&id, &signer).unwrap_err();
             assert!(
@@ -935,7 +935,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 "pending"
             );
         } else {
-            window(u64::MAX, head + 8, now - 1_000, 1);
+            window(u64::MAX, head + 8, now - 999, 1);
             assert_eq!(
                 bridge.submit_redeem(&id, &signer).unwrap().state(),
                 "pending"
