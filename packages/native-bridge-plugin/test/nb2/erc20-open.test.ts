@@ -794,7 +794,7 @@ test('ERC20 startup, signing and rebroadcast refuse pre-release records without 
   const { record } = await bridge.planReturn(held, recipient, payer, { admission });
   await NativeBridgeV2.open({ ...x.options(), journal: store });
   const old = { ...record, erc20PayerState: undefined, recovery: undefined };
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   const reopen = () => NativeBridgeV2.open({ ...x.options(), journal: store });
   await bridge.journal.putReturn(old);
   await assert.rejects(reopen(), refused);
@@ -840,7 +840,7 @@ test('ERC20 open rejects an unregistered foreign pending send on any chain', asy
   const foreign = new Journal(store, domainOf(bytes('0x' + Assets[0].Gamma.replace(/^0x/, ''))));
   assert.notDeepEqual(foreign.domain, bridge.domain);
   const returnId = hex(key('foreign pre-release pending'));
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   for (const chainId of [chain, chain + 1n]) {
     const tx = await signTx(x.payer, { chainId, nonce: 7n, gas: 100_000n, maxFeePerGas: 10n,
       maxPriorityFeePerGas: 1n, to: bytes(deployment.assets[0].vault), value: 0n, data: new Uint8Array() });
@@ -931,7 +931,7 @@ async function assertOpenDuringPayerHandoff(withSignedSend: boolean) {
   if (withSignedSend) {
     const paid = (await writer.retForUpdate(hex(first.returnId)))!;
     await writer.putReturn({ ...paid, status: 'submitted', paid: undefined });
-    await assert.rejects(reopen(), /unsupported pre-release ERC20 record: start a fresh wallet/);
+    await assert.rejects(reopen(), /journal is from an unsupported pre-release wallet version/);
   }
 }
 
@@ -962,7 +962,7 @@ test('ERC20 slot validation bounds retries when the return keeps changing', asyn
   await assert.rejects(bridge.journal.openErc20PayerJournal(chainId), { reason: 'JournalConflict' });
   assert.equal(store.reads, 5, 'one initial read, three retries and one final mismatch check');
   store.changingKey = undefined;
-  await assert.rejects(bridge.journal.openErc20PayerJournal(chainId), /unsupported pre-release ERC20 record: start a fresh wallet/);
+  await assert.rejects(bridge.journal.openErc20PayerJournal(chainId), /journal is from an unsupported pre-release wallet version/);
 });
 
 test('an EVM nonce fence requires its existing scoped fee index', async () => {
@@ -979,7 +979,7 @@ test('an EVM nonce fence requires its existing scoped fee index', async () => {
   const fence = owner + '#nonce:7';
   await store.putIf(slot, null, fence);
   const reopen = () => NativeBridgeV2.open({ ...x.options(), journal: store });
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   const claim = () => bridge.journal.checkReturnPayer(chainId, payer, record.returnId, true, { signingNonce: 7n });
   await assert.rejects(reopen(), refused);
   await assert.rejects(bridge.journal.preparePayerSigning(burned, chainId, payer), refused);

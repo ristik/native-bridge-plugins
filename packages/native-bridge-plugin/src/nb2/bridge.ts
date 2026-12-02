@@ -26,7 +26,7 @@ import {
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
 import { Nb2Error, WalletError, fail, refuse } from './errors.js';
-import { decodeSignedTx, replacementBid, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
+import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { bindHeader } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -1643,7 +1643,10 @@ export class NativeBridgeV2 {
   private async checkErc20Replacement(record: ReturnRecord, payer: Uint8Array, request: TxRequest, renewal?: B1PayerRenewal, renewedCaps?: B1Bid): Promise<void> {
     const admission = record.recovery?.admission;
     if (!admission?.feeWindow || !this.cfg.erc20) return;
-    const [competing, live] = await Promise.all([this.journal.qualifiedPayerBids(record, this.cfg.chainId, payer, request.nonce), this.evm.fees()]);
+    const signed = record.sends.filter((send) => undec(send.nonce) === request.nonce).map(({ raw }) => decodeSignedTx(unhex(raw)));
+    for (const previous of signed) requireFeeOnlyReplacement(request, previous.request);
+    const competing = await this.journal.qualifiedPayerBids(record, this.cfg.chainId, payer, request.nonce, signed.map(({ hash }) => hex(hash)));
+    const live = await this.evm.fees();
     const { first, caps, replacementLimit } = b1PayoutBid(record.recovery!, renewal, renewedCaps);
     const required = b1RecoveryBid(first, caps, replacementLimit, live, competing);
     if (request.maxFeePerGas !== required.maxFeePerGas || request.maxPriorityFeePerGas !== required.maxPriorityFeePerGas) {
@@ -2326,7 +2329,6 @@ export class NativeBridgeV2 {
       const known = superseded.map((hash) => ({ hash, to: this.cfg.vault }));
       const competing = await this.settlementGate(fresh, archives, options.recovery, undefined, superseded);
       if (competing) return competing;
-      await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
       if (renewal) await this.checkB1RenewalNonces(signer.address, expired?.nonce, known);
       let rtx: RedeemTx;
       try {
@@ -2338,11 +2340,23 @@ export class NativeBridgeV2 {
       }
       const gas = rtx.gasLimit * gasBump > this.opts.pins.userGasLimit ? this.opts.pins.userGasLimit : rtx.gasLimit * gasBump;
       const qualified = fresh.recovery?.admission;
-      if (qualified && expired && gas !== expired.gas) fail('CapacityPreflight', 'ordinary replacement changes the signed gas limit');
+      const nonce = expired?.nonce ?? (qualified ? await this.evm.nonce(signer.address) : undefined);
+      const signed = fresh.sends.filter((send) => undec(send.nonce) === nonce)
+        .map((send) => decodeSignedTx(unhex(send.raw)));
+      if (nonce !== undefined) {
+        const request = { chainId: this.cfg.chainId, nonce, gas, to: this.cfg.vault, value: 0n, data: rtx.calldata };
+        if (expired) requireFeeOnlyReplacement(request, expired);
+        for (const previous of signed) {
+          if (!eq(previous.from, signer.address)) fail('CapacityPreflight', 'ordinary replacement has a different payer');
+          requireFeeOnlyReplacement(request, previous.request);
+        }
+      }
+      const candidates = nonce !== undefined && qualified && (this.cfg.erc20 || qualified.baseFeeRule)
+        ? await this.journal.qualifiedPayerBids(fresh, this.cfg.chainId, signer.address, nonce, signed.map(({ hash }) => hex(hash)), !!this.cfg.erc20)
+        : signed.map(({ request }) => request);
+      await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
       const firstSendBlock = qualified && (fresh.firstSendBlock ?? dec(await this.evm.saneHead()));
-      const replace = expired && { nonce: expired.nonce, pooled, candidates: this.cfg.erc20 && qualified
-        ? await this.journal.qualifiedPayerBids(fresh, this.cfg.chainId, signer.address, expired.nonce)
-        : fresh.sends.filter((send) => undec(send.nonce) === expired!.nonce).map((send) => decodeSignedTx(unhex(send.raw)).request) };
+      const replace = expired && { nonce: expired.nonce, pooled, candidates };
       let schedule: B1PayoutSchedule | undefined;
       const tx = await this.signed(signer, this.cfg.vault, rtx.calldata, 0n, gas,
         async (request) => {
@@ -2388,7 +2402,7 @@ export class NativeBridgeV2 {
             await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length),
               renewal, schedule, { request, caps: renewedLimits });
           }
-        }, replace, qualified && b1PayoutBid(fresh.recovery!, renewal, renewedLimits));
+        }, replace, qualified && { ...b1PayoutBid(fresh.recovery!, renewal, renewedLimits), nonce });
       if (qualified) {
         const send = this.sendRecord(tx);
         if (renewal && renewedLimits) {
@@ -2861,6 +2875,10 @@ export class NativeBridgeV2 {
       if (resubmit) {
         const renewal = authorization?.b1Renewal;
         if (!renewal && send.renewals?.length) fail('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
+        for (const candidate of sameNonce) requireFeeOnlyReplacement(request, decodeSignedTx(unhex(candidate.raw)).request);
+        if (rec.recovery?.admission && (this.cfg.erc20 || rec.recovery.admission.baseFeeRule)) {
+          await this.journal.qualifiedPayerBids(rec, this.cfg.chainId, from, request.nonce, sameNonce.map(({ hash }) => hash), !!this.cfg.erc20);
+        }
         await this.checkB1PayoutWindow(rec, true, renewal);
         const caps = authorization?.b1PayerLimits;
         const schedule = await this.b1PayoutSchedule(rec, from, request.nonce, renewal, caps);
@@ -3097,8 +3115,10 @@ export class NativeBridgeV2 {
   // ==== EVM plumbing ====================================================================================================
 
   private async signed(signer: EvmSigner, to: Uint8Array, data: Uint8Array, value: bigint, gas: bigint, admit?: (request: TxRequest) => Promise<void>, replace?: { nonce: bigint; pooled: boolean; candidates: readonly B1Bid[] },
-    bid?: { first: B1Bid; caps: B1Bid; replacementLimit: number }): Promise<SignedTx> {
-    const [nonce, fees] = await Promise.all([this.evm.nonce(signer.address), this.evm.fees()]);
+    bid?: { first: B1Bid; caps: B1Bid; replacementLimit: number; nonce?: bigint }): Promise<SignedTx> {
+    const nonce = await this.evm.nonce(signer.address);
+    if (!replace && bid?.nonce !== undefined && nonce !== bid.nonce) refuse('NotPending', 'payout nonce changed before pricing');
+    const fees = await this.evm.fees();
     const fee = bid
       ? b1RecoveryBid(bid.first, bid.caps, bid.replacementLimit, fees, replace?.candidates)
       : { maxPriorityFeePerGas: fees.priority, maxFeePerGas: 2n * fees.baseFee + fees.priority };

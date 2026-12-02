@@ -272,12 +272,19 @@ export function continuationReserve(continuation: bigint, ordinary: bigint, atte
   return (attempts > 0n && ordinary > continuation ? ordinary : continuation) + attempts * ordinary;
 }
 
-interface RecoveryProgress { completed: bigint; continuationGas?: bigint }
-interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec }
+interface RecoveryProgress { completed: bigint; continuationGas?: bigint; covered?: bigint }
+interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec; covered?: Dec }
 
 function recoveryProgressOf(value: string): RecoveryProgress {
-  const { completed, continuationGas } = JSON.parse(value) as StoredRecoveryProgress;
-  return { completed: undec(completed), continuationGas: continuationGas === undefined ? undefined : undec(continuationGas) };
+  const { completed, continuationGas, covered } = JSON.parse(value) as StoredRecoveryProgress;
+  return { completed: undec(completed), continuationGas: continuationGas === undefined ? undefined : undec(continuationGas),
+    covered: covered === undefined ? undefined : undec(covered) };
+}
+
+function isLaterRecoveryProgress(next: RecoveryProgress, previous: RecoveryProgress): boolean {
+  if (next.completed !== previous.completed) return next.completed > previous.completed;
+  if (next.covered !== previous.covered) return (next.covered ?? -1n) > (previous.covered ?? -1n);
+  return (next.continuationGas ?? -1n) > (previous.continuationGas ?? -1n);
 }
 
 /** Price other returns at their admitted ceiling. A verified checkpoint can supply the remaining gas. */
@@ -338,7 +345,7 @@ function isNativeReturn(record: ReturnRecord): boolean {
 }
 
 export function unsupportedErc20Return(): never {
-  return refuse('BadInput', 'unsupported pre-release ERC20 record: start a fresh wallet');
+  return refuse('BadInput', 'this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version');
 }
 
 /** The typed journal over a store, keyed by deployment. */
@@ -713,7 +720,10 @@ export class Journal {
     if (record.domain !== hex(this.domain)) refuse('BadInput', 'return belongs to another payer journal domain');
     const history = await this.ret(record.returnId) ?? record;
     requireExecutionPayer(history, payer);
-    const fees = await this.readPayerFeeMaxima(this.payerSendPath(chainId, payer, history));
+    const path = this.payerSendPath(chainId, payer, history);
+    const fees = await this.readPayerFeeMaxima(path);
+    if ((fees.size > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
+        !await this.payerHistoryComplete(path)) unsupportedErc20Return();
     const staged = await this.stagedB1Payout(history.returnId);
     const packets = [...history.sends.map(({ raw }) => raw), ...record.sends.map(({ raw }) => raw)];
     if (staged) packets.push(staged.route === 'ordinary' ? staged.send.raw : staged.raw);
@@ -763,12 +773,14 @@ export class Journal {
   }
 
   /** Exact fee caps for every qualified packet that can still compete at this nonce. */
-  public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
-    const fees = await this.payerFeeMaxima(record, chainId, payer);
+  public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint,
+    known?: readonly Hex[], erc20 = true): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
+    const fees = await this.holderFeeMaxima(record, chainId, payer, erc20);
     const prefix = `nb2/payer-bids/v1/${this.payerSendPath(chainId, payer, record)}/${nonce}/`;
     let highest = 0n;
     const bids = [];
     for (const key of await this.store.list(prefix)) {
+      if (known && !known.includes('0x' + key.slice(prefix.length))) fail('CapacityPreflight', 'qualified replacement lacks the signed bid history');
       const stored = await this.store.get(key);
       if (!stored) refuse('JournalNotPersisted', 'signed bid disappeared during payer reconciliation');
       const { fee, tip, exposure } = JSON.parse(stored) as { fee: Dec; tip: Dec; exposure: Dec };
@@ -782,19 +794,16 @@ export class Journal {
 
   /** Publish a replayed checkpoint. Readers independently check execution finality before giving credit. */
   public async indexRecoveryProgress(chainId: bigint, record: ReturnRecord, completed: bigint,
-    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint): Promise<void> {
+    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint, covered?: bigint): Promise<void> {
     const plan = record.recovery;
     if (!plan || completed < 1n) return;
     const path = this.recoveryProgressPath(chainId, record);
     const key = `${path}${dec(block.blockNumber)}/${toHex(block.blockHash)}`;
-    const value = JSON.stringify({ completed: dec(completed), continuationGas: continuationGas === undefined ? undefined : dec(continuationGas) });
+    const value = JSON.stringify({ completed: dec(completed), continuationGas: continuationGas === undefined ? undefined : dec(continuationGas),
+      covered: covered === undefined ? undefined : dec(covered) });
     for (;;) {
       const previous = await this.store.get(key);
-      if (previous !== null) {
-        const saved = recoveryProgressOf(previous);
-        if (saved.completed > completed || (saved.completed === completed && saved.continuationGas !== undefined &&
-          (continuationGas === undefined || saved.continuationGas >= continuationGas))) return;
-      }
+      if (previous !== null && !isLaterRecoveryProgress({ completed, continuationGas, covered }, recoveryProgressOf(previous))) return;
       if (await this.store.putIf(key, previous, value)) return;
     }
   }
@@ -813,8 +822,7 @@ export class Journal {
       const value = await this.store.get(key);
       if (value === null) refuse('JournalNotPersisted', 'recovery checkpoint disappeared during payer reconciliation');
       const candidate = recoveryProgressOf(value);
-      if (progress && (candidate.completed < progress.completed || (candidate.completed === progress.completed &&
-        (candidate.continuationGas ?? 0n) <= (progress.continuationGas ?? 0n)))) continue;
+      if (progress && !isLaterRecoveryProgress(candidate, progress)) continue;
       const [number, hash] = key.slice(path.length).split('/');
       if (await finalizedBlock(undec(number), unhex('0x' + hash))) progress = candidate;
     }

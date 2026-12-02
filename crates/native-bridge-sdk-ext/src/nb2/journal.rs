@@ -518,11 +518,14 @@ pub(crate) fn remaining_recovery_calls(
 struct StoredRecoveryProgress {
     completed: Dec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered: Option<Dec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation_gas: Option<Dec>,
 }
 
 pub(crate) struct RecoveryProgress {
     pub completed: u64,
+    pub covered: Option<u64>,
     pub continuation_gas: Option<BigUint>,
 }
 
@@ -532,14 +535,18 @@ impl RecoveryProgress {
             serde_json::from_str(value).map_err(|e| Error::Other(e.to_string()))?;
         Ok(Self {
             completed: undec64(&saved.completed)?,
+            covered: saved.covered.as_deref().map(undec64).transpose()?,
             continuation_gas: saved.continuation_gas.as_deref().map(undec).transpose()?,
         })
     }
 
     fn preferred_to(&self, previous: &Self) -> bool {
-        self.completed > previous.completed
-            || (self.completed == previous.completed
-                && self.continuation_gas > previous.continuation_gas)
+        (self.completed, self.covered, &self.continuation_gas)
+            > (
+                previous.completed,
+                previous.covered,
+                &previous.continuation_gas,
+            )
     }
 }
 
@@ -640,7 +647,7 @@ fn is_native_return(record: &ReturnRecord) -> Result<bool> {
 pub(crate) fn unsupported_erc20_return<T>() -> Result<T> {
     refuse(
         WalletReason::BadInput,
-        "unsupported pre-release ERC20 record: start a fresh wallet",
+        "this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version",
     )
 }
 
@@ -1352,6 +1359,7 @@ impl Journal {
         completed: u64,
         receipt: &super::recovery::RecoveryReceipt,
         continuation_gas: Option<BigUint>,
+        covered: Option<u64>,
     ) -> Result<()> {
         let path = self.recovery_progress_path(chain_id, record)?;
         let key = format!(
@@ -1362,9 +1370,11 @@ impl Journal {
         let progress = RecoveryProgress {
             completed,
             continuation_gas,
+            covered,
         };
         let value = serde_json::to_string(&StoredRecoveryProgress {
             completed: dec(completed),
+            covered: covered.map(dec),
             continuation_gas: progress.continuation_gas.as_ref().map(dec),
         })
         .expect("recovery progress encodes");

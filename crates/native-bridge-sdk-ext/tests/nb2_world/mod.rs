@@ -28,7 +28,9 @@ use native_bridge_sdk_ext::nb2::header::{
 };
 use native_bridge_sdk_ext::nb2::journal::{JournalStore, MemoryJournalStore};
 use native_bridge_sdk_ext::nb2::mpt::build_trie;
-use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc};
+use native_bridge_sdk_ext::nb2::rlp::{
+    rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc, rlp_uint_enc,
+};
 use native_bridge_sdk_ext::nb2::rpc::{JsonRpc, RpcError};
 use native_bridge_sdk_ext::nb2::segment::segment_sealed_data;
 use native_bridge_sdk_ext::nb2::token::leaf_value;
@@ -395,6 +397,7 @@ pub struct FakeChain {
     /// Rewrite an answer of the chain.
     pub post: Mutex<Option<PostHook>>,
     pub holder_proofs: AtomicBool,
+    holder_segments: Mutex<HashMap<[u8; 32], u64>>,
     pub holder_base_fee: AtomicU64,
 }
 
@@ -433,6 +436,7 @@ impl FakeChain {
             pre: Mutex::new(None),
             post: Mutex::new(None),
             holder_proofs: AtomicBool::new(false),
+            holder_segments: Mutex::new(HashMap::new()),
             holder_base_fee: AtomicU64::new(7),
         };
         {
@@ -550,9 +554,11 @@ impl FakeChain {
         c_arr_v(&input)
     }
 
-    fn holder_state(&self) -> ([u8; 32], Value) {
+    fn holder_state(&self, segment: u64) -> ([u8; 32], Value) {
         let slot = he(&[&[0; 32]]);
-        let (storage_root, storage) = build_trie(&[(slot.to_vec(), rlp_u64_enc(1))], Some(&slot));
+        let packed = (BigUint::from(segment) << 152usize) + 1u8;
+        let (storage_root, storage) =
+            build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
         let account = he(&[&self.cfg.vault]);
         let account_rlp = rlp_list(&[
             rlp_bytes(&[]),
@@ -622,7 +628,7 @@ impl FakeChain {
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
             state_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                self.holder_state().0
+                self.holder_state(st.vault.state().segment).0
             } else {
                 sha(&state_pre)
             }
@@ -667,6 +673,12 @@ impl FakeChain {
             }
         }
         let hash = he(&[&encode_header(&header)]);
+        if self.holder_proofs.load(Ordering::SeqCst) {
+            self.holder_segments
+                .lock()
+                .unwrap()
+                .insert(hash, st.vault.state().segment);
+        }
         st.blocks.push(Block {
             header,
             hash,
@@ -941,7 +953,15 @@ impl FakeChain {
                 }
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
-                Ok(self.holder_state().1)
+                let hash = arr(&unh(&p[2]["blockHash"]));
+                let segment = self
+                    .holder_segments
+                    .lock()
+                    .unwrap()
+                    .get(&hash)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(self.holder_state(segment).1)
             }
             "eth_getLogs" => {
                 let f = &p[0];

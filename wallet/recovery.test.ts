@@ -159,7 +159,7 @@ test({
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
-  'stale-bid': 'B1 rebuilds a pending settlement whose endpoint and tip became stale',
+  'stale-bid': 'B1 raises only fees and refuses a stale settlement replacement before pricing',
   ordinary: 'B1 ordinary payout replays the indexed attempt after restart with zero replacements',
   'deployment-bound': 'deployment-bound native payout restarts with a pending packet and pays once when fees return',
   'deployment-recovery': 'deployment-bound recovery enforces the final holder deadline and cumulative budget across renewals',
@@ -436,6 +436,13 @@ test({
     offer.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave first bid pending'); });
     assert.equal((await recoverStep(relay, restored, first)).state, 'pending');
     const lower = decodeSignedTx(offer.mock.calls[0].arguments[0]);
+    const { store } = relay.bridge.journal;
+    const scope = `${cfg.chainId}/${hx(lower.from).slice(2)}/${restored.domain.slice(2)}/${restored.returnId.slice(2)}`;
+    const marker = `nb2/payer-fee-index/v2/${scope}`;
+    assert.ok(await store.putIf(marker, '1', ''));
+    await assert.rejects(open('late-device', rpc, { seed: key('holder'), now: clock }),
+      /journal is from an unsupported pre-release wallet version\. Start a fresh wallet with the current version/);
+    assert.ok(await store.putIf(marker, '', '1'));
     const raisedBid = t.mock.method(relay.bridge.evm, 'fees', async () => ({ ...await market(), priority: tip + 1n }));
     const executeRun = chain.coldCall;
     chain.coldCall = async (...args) => {
@@ -623,22 +630,26 @@ test({
     return [];
   };
   if (scenario === 'stale-bid') {
+    terms = { ...policy, renewal: { returnId: restored.returnId, firstTip: tip, maxReplacementsPerNonce: 1,
+      throughBlock: (await relay.bridge.evm.saneHead()) + 50n, expiresMs: BigInt(clock()) + 50_000n } };
+    chain.fund(relay.signer.address, policy.feeBudget);
     const sent = t.mock.method(relay.bridge.evm, 'sendRaw');
     sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave settlement pending'); });
     assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
     const original = decodeSignedTx(sent.mock.calls[0].arguments[0]);
-    await sealTestSegments(chain, await open('rollover'), 2);
-    t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
-    chain.coldCall = async (vault, to) => {
-      if (!eq(to, cfg.vault)) return;
-      vault.redeem(main.eta, vault.c, new Uint8Array(), { ret: verdictAbi({ ...main, minSegment: vault.c }) });
-      return [];
-    };
-    assert.equal((await recoverStep(relay, restored, terms)).state, 'paid');
+    const market = t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
+    sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave fee-only replacement pending'); });
+    assert.equal((await recoverStep(relay, restored, terms)).state, 'pending');
     const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
-    assert.equal(replacement.request.nonce, original.request.nonce);
-    assert.equal(replacement.request.maxPriorityFeePerGas, 2n);
-    assert.notDeepEqual(replacement.request.data, original.request.data);
+    assert.deepEqual(replacement.request, { ...original.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: 2n });
+    await sealTestSegments(chain, await open('rollover'), 2);
+    const sign = t.mock.method(relay.signer, 'signTransaction');
+    const marketCalls = market.mock.callCount();
+    await assert.rejects(recoverStep(relay, restored, terms), /replacement may change only fees/);
+    assert.equal(market.mock.callCount(), marketCalls);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(sent.mock.callCount(), 2);
+    return;
   }
   output = await recoverStep(relay, restored, terms);
   assert.equal(output.state, 'paid');
@@ -1056,7 +1067,7 @@ test('Run replay consumes signed arrivals and preserves the other return’s pay
   const feePrefix = `nb2/payer-fees/v1/${scope}/`;
   const journalPath = join(w.dir, 'journal.json');
   const complete = readFileSync(journalPath, 'utf8');
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   const signer = t.mock.method(w.signer, 'signTransaction', async () => { throw new Error('signer reached'); });
   const ordinary = { ...latest, nonce: latest.nonce + 1n };
   for (const earlierFee of [undefined, String(earlier.gas * earlier.maxFeePerGas - 1n)]) {
@@ -1120,57 +1131,32 @@ test('a Run with only its first fee authorized leaves the payer free for another
   await assert.rejects(recoverStep(w, first, caps), /outstanding ERC20 return/);
 });
 
-test('a contested ordinary handoff reserves the old fee and the entire fallback if the old call wins', async (t) => {
+test('a stale ordinary send cannot become a recovery call at the same nonce even with headroom', async (t) => {
   const { w, cfg, chain, deployment } = await setup(t);
   await burn(w, 'coin', undefined, undefined, caps);
   const rec = await w.returnRecord('coin');
-  const plan = rec.recovery!;
   const payer = w.signer.address;
   const nonce = await w.bridge.evm.nonce(payer);
   const old = await signTx(w.signer, { chainId: cfg.chainId, nonce, gas: 100_000n, maxFeePerGas: caps.maxFeePerGas,
     maxPriorityFeePerGas: 1n, to: cfg.vault, value: 0n, data: (await w.bridge.buildRedeem(unhex(rec.returnId))).calldata });
-  const oldFee = old.request.gas * old.request.maxFeePerGas;
   rec.erc20PayerState = 1;
   delete rec.payer;
-  plan.ordinary = { gas: '40000', calldataBytes: 393216, maxFeePerGas: String(caps.maxFeePerGas), attemptsBeforeFallback: '1' };
-  const coldCalls = BigInt(plan.calls);
-  plan.calls = String(coldCalls + 1n);
-  const other = { ...rec, returnId: hx(key('other return at handoff')), sends: [],
-    recovery: { ...plan, ordinary: undefined, calls: String(coldCalls) } };
   const journal = w.bridge.journal;
   await journal.putReturn(rec);
-  await journal.putReturn(other);
   await journal.registerPayerChain(cfg.chainId);
   await journal.preparePayerSigning(rec, cfg.chainId, payer);
   await journal.retainPayerSend(rec, old.raw);
   rec.sends.push({ raw: hx(old.raw), hash: hx(old.hash), nonce: String(nonce), gas: String(old.request.gas), at: '0' });
   await journal.putReturn(rec);
   w.bridge.cfg.erc20 = { token: new Uint8Array(20).fill(1), generation: deployment.salt, pins: deployment.pins };
+  chain.fund(payer, 10n ** 25n);
   t.mock.method(w.bridge, 'expiredOrdinaryNonce', async () => nonce);
-  const eipLimits = { ...caps, chainId: cfg.chainId, balance: 0n };
-  const ranges = (w.release.recovery as { ranges: (Omit<RecoveryCalibration['ranges'][number], 'execution'> & { execution: string })[] }).ranges;
-  const calibration = { ...deployment, ranges: ranges.map((range) => ({ ...range, execution: BigInt(range.execution) })) };
-  const fallback = quoteScheduledRecoveryFee(unhex(rec.source), cfg.K, {
-    cuts: plan.runCuts, completedRuns: 0, batch: plan.advanceGaps, advances: coldCalls - BigInt(plan.runCuts.length) - 1n,
-  }, calibration, eipLimits);
-  const session = await RecoverySession.create(chain.gamma, unhex(rec.burned!),
-    new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
-  const run = await session.run(0, plan.runCuts[0], w.trust);
-  const firstRunFee = quoteRecovery(run.shape, calibration, eipLimits, true)!.fee;
-  const allowance = BigInt(plan.ordinary.gas) * caps.maxFeePerGas;
-  assert.ok(allowance < oldFee && oldFee < firstRunFee && firstRunFee < fallback);
-  const larger = await signTx(w.signer, { ...old.request, gas: 150_000n });
-  const largestFee = larger.request.gas * larger.request.maxFeePerGas;
-  assert.ok(oldFee < largestFee && largestFee < firstRunFee);
-  await journal.retainPayerSend(rec, larger.raw);
-  const sign = t.mock.method(w.signer, 'signTransaction', async () => { throw new Error('payer signer reached'); });
-  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: fallback + allowance }), /recovery payer balance or nonce changed/);
-  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: fallback + oldFee }), /recovery payer balance or nonce changed/);
-  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: fallback + largestFee - 1n }), /recovery payer balance or nonce changed/);
+  const sign = t.mock.method(w.signer, 'signTransaction');
+  const fees = t.mock.method(w.bridge.evm, 'fees');
+  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: 10n ** 25n }), /replacement may change only fees/);
   assert.equal(sign.mock.callCount(), 0);
+  assert.equal(fees.mock.callCount(), 0);
   assert.deepEqual(await journal.store.list('nb2/payer/v1/'), []);
-  await assert.rejects(recoverStep(w, rec, { ...caps, feeBudget: fallback + largestFee }), /payer signer reached/);
-  assert.equal(sign.mock.callCount(), 1);
 });
 
 test('wallet startup refuses pre-release ERC20 pending and Paid records while UCT still resends', async (t) => {
@@ -1206,7 +1192,7 @@ test('wallet startup refuses pre-release ERC20 pending and Paid records while UC
     if (method === 'eth_sendRawTransaction') offered.push(args[0] as string);
     return rpc.call<T>(method, args);
   } };
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   for (let i = 0; i < 2; i++) {
     await assert.rejects(open('holder', recordingRpc), refused);
     assert.deepEqual(offered, []);
@@ -1254,7 +1240,7 @@ test('wallet startup refuses ERC20 mode for an unregistered foreign pending retu
     sends: [{ raw: hx(tx.raw), hash: hx(tx.hash), nonce: '7', gas: '100000', at: '0' }] });
   const file = join(w.dir, 'journal.json');
   const before = readFileSync(file, 'utf8');
-  await assert.rejects(open('holder'), /unsupported pre-release ERC20 record: start a fresh wallet/);
+  await assert.rejects(open('holder'), /journal is from an unsupported pre-release wallet version/);
   assert.equal(readFileSync(file, 'utf8'), before);
 });
 
@@ -1294,7 +1280,7 @@ test('a peer payout keeps the wallet packet reserved after it drops out of the m
   const incomplete = JSON.parse(complete);
   delete incomplete[index];
   writeFileSync(journalFile, JSON.stringify(incomplete));
-  const refused = /unsupported pre-release ERC20 record: start a fresh wallet/;
+  const refused = /journal is from an unsupported pre-release wallet version/;
   const broadcast = t.mock.method(w.bridge.evm, 'sendRaw', async () => { throw new Error('unexpected RPC send'); });
   await assert.rejects(checkLocalRecoverySends(w), refused);
   await assert.rejects(recoverStep(w, rec, caps), refused);
@@ -1894,7 +1880,7 @@ test('portable replay refreshes for later certified cuts and reopening preserves
   assert.equal((await open('epoch-relay', rpc, { aggregator: offline })).trust.history.tip?.epoch, 2n);
 });
 
-test('an ordinary send lost at the gap limit hands its nonce to continuation and pays once', async (t) => {
+test('recovery waits for a stale ordinary nonce to finalize and then pays once', async (t) => {
   const { w, open, chain, deployment, cfg, rpc, manifest, dir } = await setup(t, true);
   const release = JSON.parse(readFileSync(manifest, 'utf8'));
   for (const entry of ['advanceGaps', 'redeemRecovered']) {
@@ -1955,6 +1941,9 @@ test('an ordinary send lost at the gap limit hands its nonce to continuation and
   pooled = true;
   await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
   pooled = false;
+  await assert.rejects(resumePayout(payer, rec, caps, false, true), /replacement may change only fees/);
+  await chain.mine([unhex(original.raw)]);
+  await chain.mine([]);
   const journal = () => JSON.parse(readFileSync(join(payer.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
   const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(payer.trust, async () => undefined), TEST_PARAMS, deployment);
   const complete = await session.run(0, session.operationCount, payer.trust);
@@ -1965,7 +1954,7 @@ test('an ordinary send lost at the gap limit hands its nonce to continuation and
     if (eq(to, deployment.recovery)) {
       assert.deepEqual(data, complete.calldata);
       const pending = journal().pending;
-      assert.equal(pending.nonce, original.nonce);
+      assert.equal(BigInt(pending.nonce), BigInt(original.nonce) + 1n);
       completion = unhex(pending.txHash);
       return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
     }
@@ -1982,14 +1971,13 @@ test('an ordinary send lost at the gap limit hands its nonce to continuation and
     return undefined;
   };
   assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'checkpoint');
-  assert.equal(journal().ordinaryHandoff, original.hash);
   payer = await open('holder', interrupted);
   const holder = payer;
   const saved = (await holder.bridge.journal.ret(rec.returnId))!;
   const backup = join(dir, 'resolved-complete.json');
   await publishReturnBackup(holder, saved, backup);
   assert.equal(JSON.parse(readFileSync(backup, 'utf8')).handoff, undefined);
-  assert.deepEqual((await holder.bridge.journal.ret(rec.returnId))?.sends, [original]);
+  assert.equal((await holder.bridge.journal.ret(rec.returnId))?.sends[0].raw, original.raw);
 
   payer = await open('fresh relayer', interrupted);
   chain.fund(payer.signer.address, 10n ** 18n);
@@ -1998,11 +1986,11 @@ test('an ordinary send lost at the gap limit hands its nonce to continuation and
   const paid = (await payer.bridge.journal.ret(rec.returnId))!;
   assert.ok(paid.paid?.receipt);
   assert.equal(paid.burned, rec.burned);
-  assert.equal(await rpc.call('eth_getTransactionReceipt', [original.hash]), null);
+  assert.equal((await new EvmReader(rpc).receipt(unhex(original.hash)))?.status, '0x0');
   assert.equal(chain.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, eta)).length, 1);
 });
 
-test('a deliberate retry hands a receipt-refused ordinary send lost at the gap limit to continuation, which pays once', async (t) => {
+test('a deliberate retry cannot replace a receipt-refused ordinary payout with different calldata', async (t) => {
   const { w, open, chain, deployment, cfg, rpc, manifest, dir } = await setup(t, true);
   const release = JSON.parse(readFileSync(manifest, 'utf8'));
   for (const entry of ['advanceGaps', 'redeemRecovered']) {
@@ -2010,7 +1998,7 @@ test('a deliberate retry hands a receipt-refused ordinary send lost at the gap l
     for (const gaps of [65, 66]) release.recovery.ranges.push({ ...last, max: { ...last.max, gaps } });
   }
   writeFileSync(manifest, JSON.stringify(release));
-  const { eta } = await burn(w, 'coin', undefined, undefined, caps);
+  await burn(w, 'coin', undefined, undefined, caps);
   const [rec] = await w.bridge.journal.returns();
   const evidence = evidenceOf(unhex(rec.burned!));
   const verdict = await verifyReturn(chain.gamma, evidence, w.trust, TEST_PARAMS);
@@ -2083,51 +2071,10 @@ test('a deliberate retry hands a receipt-refused ordinary send lost at the gap l
   pooled = true;
   await assert.rejects(resumePayout(payer, rec, caps, false, true), { reason: 'NotPending' });
   pooled = false;
-  const journal = () => JSON.parse(readFileSync(join(payer.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
-  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(payer.trust, async () => undefined), TEST_PARAMS, deployment);
-  const complete = await session.run(0, session.operationCount, payer.trust);
-  const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
-    [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
-  let completion: Uint8Array | undefined;
-  chain.coldCall = async (vault, to, data) => {
-    if (eq(to, deployment.recovery)) {
-      assert.deepEqual(data, complete.calldata);
-      const pending = journal().pending;
-      assert.equal(pending.nonce, original.nonce);
-      completion = unhex(pending.txHash);
-      return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
-    }
-    if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
-      assert.ok(completion);
-      const proof = await recoveryRpcSource(new EvmReader(rpc), completion)(deployment.recovery, complete.event);
-      const gaps = journal().pending.cut.gaps.map((gap: string) => unhex(gap));
-      const settlement = await session.gaps('redeemRecovered', payer.trust, proof, { seq: 1n }, gaps, unhex(rec.startHead));
-      assert.deepEqual(data, settlement.calldata);
-      const history = buildHistory(segments, eta, verdict.minSegment, vault.c, unhex(rec.startHead));
-      vault.redeem(eta, verdict.minSegment, history.history, { ret: verdictAbi(verdict) });
-      return [];
-    }
-    return undefined;
-  };
-  assert.equal((await resumePayout(payer, rec, caps, false, true)).state, 'checkpoint');
-  assert.equal(journal().ordinaryHandoff, original.hash);
-  payer = await open('holder', interrupted);
-  const holder = payer;
-  const saved = (await holder.bridge.journal.ret(rec.returnId))!;
-  const backup = join(dir, 'resolved-complete.json');
-  await publishReturnBackup(holder, saved, backup);
-  assert.equal(JSON.parse(readFileSync(backup, 'utf8')).handoff, undefined);
-  assert.deepEqual((await holder.bridge.journal.ret(rec.returnId))?.sends, [original]);
-
-  payer = await open('fresh relayer', interrupted);
-  chain.fund(payer.signer.address, 10n ** 18n);
-  const restored = await restoreReturn(payer, backup, caps);
-  assert.equal((await resumePayout(payer, restored, caps)).state, 'paid');
-  const paid = (await payer.bridge.journal.ret(rec.returnId))!;
-  assert.ok(paid.paid?.receipt);
-  assert.equal(paid.burned, rec.burned);
-  assert.equal(await rpc.call('eth_getTransactionReceipt', [original.hash]), null);
-  assert.equal(chain.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, eta)).length, 1);
+  const sign = t.mock.method(payer.signer, 'signTransaction');
+  await assert.rejects(resumePayout(payer, rec, caps, false, true), /replacement may change only fees/);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal((await payer.bridge.journal.ret(rec.returnId))!.sends[0].raw, original.raw);
 });
 
 test('route switching refuses unresolved signed sends in either direction after pool eviction', async (t) => {

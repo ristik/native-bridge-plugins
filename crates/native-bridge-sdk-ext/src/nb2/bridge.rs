@@ -219,6 +219,8 @@ impl B1PayerRenewal {
 }
 
 const MAX_BASE_FEE: u64 = 1 << 62;
+const FEE_ONLY_REPLACEMENT: &str =
+    "payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding";
 
 /// Fee terms from the independently pinned release's `d2-deployment-bound` envelope.
 pub struct D2DeploymentBound {
@@ -626,17 +628,18 @@ pub struct RestoredHolderPrice {
     pub total_fee: BigUint,
 }
 
-#[derive(Default)]
-struct CompetingHolderPackets {
-    same_call: BigUint,
-    ordinary: Option<BigUint>,
-    recovery: Option<BigUint>,
-}
-
 #[derive(Clone, Copy)]
 struct HolderPayoutWindow {
     calls: u64,
     duration_ms: u128,
+    certified_backlog_block: Option<u64>,
+}
+
+struct RestoredHolderBacklog {
+    backlog: RecoveryBacklog,
+    observed: u64,
+    progress_end: u64,
+    block: u64,
 }
 
 pub const HOLDER_COMMITMENT_SPECIFICATION: [(&str, &str); 2] = [
@@ -696,6 +699,38 @@ fn recovery_advance_calls(plan: &serde_json::Value, runs: usize, ordinary: u64) 
         .ok_or_else(|| {
             Error::Other("admitted call count does not cover the recovery schedule".into())
         })
+}
+
+fn remaining_recovery_advances(
+    batch: usize,
+    runs: usize,
+    original_advances: u64,
+    completed: usize,
+    covered: Option<u64>,
+    holder: Option<&RestoredHolderBacklog>,
+) -> Result<u64> {
+    let Some(RestoredHolderBacklog {
+        backlog,
+        observed,
+        progress_end,
+        ..
+    }) = holder
+    else {
+        return Ok(original_advances.saturating_sub(completed.saturating_sub(runs) as u64));
+    };
+    if completed > runs && covered.is_none() {
+        return unsupported_erc20_return();
+    }
+    let target = if completed < runs {
+        *progress_end
+    } else {
+        *observed
+    };
+    recovery_catch_up_calls(
+        batch,
+        backlog,
+        Some((covered.unwrap_or(backlog.signed_start), *observed, target)),
+    )
 }
 
 /// The bridge's inputs.
@@ -3181,7 +3216,7 @@ impl NativeBridgeV2 {
         &self,
         record: &ReturnRecord,
         policy: &Erc20ReturnRecovery,
-    ) -> Result<Option<(RecoveryBacklog, u64, u64)>> {
+    ) -> Result<Option<RestoredHolderBacklog>> {
         let Some(plan) = record.extra.get("recovery") else {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -3222,7 +3257,7 @@ impl NativeBridgeV2 {
                 "original admission differs from certified state",
             );
         }
-        let (_, _, observed) = self.retrying_trust(|trust| {
+        let (current, _, observed) = self.retrying_trust(|trust| {
             self.evm.certified_vault_segment(
                 &self.cfg,
                 trust,
@@ -3240,11 +3275,12 @@ impl NativeBridgeV2 {
             qualified_for_ms: undec64(plan["qualifiedForMs"].as_str().unwrap_or(""))?,
             ..policy.backlog.clone()
         };
-        Ok(Some((
+        Ok(Some(RestoredHolderBacklog {
             backlog,
             observed,
-            undec64(plan["progressEnd"].as_str().unwrap_or(""))?,
-        )))
+            progress_end: undec64(plan["progressEnd"].as_str().unwrap_or(""))?,
+            block: current.number_u64(),
+        }))
     }
 
     fn verify_erc20_recovery_deployment(&self, deployment: &RecoveryDeployment) -> Result<()> {
@@ -4294,6 +4330,15 @@ impl NativeBridgeV2 {
                     }
                 }
                 if fits(handoff_head, now) {
+                    if remaining
+                        .and_then(|route| route.certified_backlog_block)
+                        .is_some_and(|priced| handoff_head.checked_sub(1) != Some(priced))
+                    {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "certified recovery head changed. Reprice the remaining route",
+                        );
+                    }
                     return Ok(());
                 }
             }
@@ -4411,7 +4456,6 @@ impl NativeBridgeV2 {
         let mut gas_bump = 1u64;
         for _ in 0..4 {
             let mut fresh = self.return_record(return_id)?;
-            self.check_b1_payout_window(&fresh, renewal)?;
             let rtx = match self.build_redeem_inner(return_id) {
                 Err(e) if e.rule().is_some_and(|r| r.rule == Rule::VerifierRefused) => {
                     self.check_ordinary_import(&fresh, None)?;
@@ -4420,31 +4464,44 @@ impl NativeBridgeV2 {
                 other => other?,
             };
             let gas = (rtx.gas_limit.saturating_mul(gas_bump)).min(self.pins.user_gas_limit);
-            if self.holder_commitment
-                && expired
-                    .as_ref()
-                    .is_some_and(|(old, _)| old.request.gas != gas)
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "ordinary replacement changes the signed gas limit",
-                );
-            }
             let replacement = if let Some((old, underpriced)) = &expired {
+                let expected = TxRequest {
+                    chain_id: self.cfg.chain_id,
+                    to: self.cfg.vault,
+                    value: BigUint::default(),
+                    data: rtx.calldata.clone(),
+                    gas,
+                    ..old.request.clone()
+                };
+                if !expected.same_call(&old.request) {
+                    return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
+                }
                 let mut bid = old.request.clone();
-                let nonce = dec(bid.nonce);
-                for send in fresh.sends.iter().filter(|send| send.nonce == nonce) {
-                    let candidate = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
-                    bid.max_fee_per_gas =
-                        bid.max_fee_per_gas.max(candidate.request.max_fee_per_gas);
-                    bid.max_priority_fee_per_gas = bid
-                        .max_priority_fee_per_gas
-                        .max(candidate.request.max_priority_fee_per_gas);
+                for (fee, tip) in self
+                    .ordinary_bid_history(&fresh, &signer.address(), &expected)?
+                    .into_values()
+                {
+                    bid.max_fee_per_gas = bid.max_fee_per_gas.max(fee);
+                    bid.max_priority_fee_per_gas = bid.max_priority_fee_per_gas.max(tip);
                 }
                 Some((bid, *underpriced))
             } else {
                 None
             };
+            if replacement.is_none() && fresh.has_deployment_fee_bound() {
+                let proposed = TxRequest {
+                    chain_id: self.cfg.chain_id,
+                    nonce: self.evm.nonce(&signer.address(), "pending")?,
+                    to: self.cfg.vault,
+                    value: BigUint::default(),
+                    data: rtx.calldata.clone(),
+                    gas,
+                    max_fee_per_gas: BigUint::default(),
+                    max_priority_fee_per_gas: BigUint::default(),
+                };
+                self.ordinary_bid_history(&fresh, &signer.address(), &proposed)?;
+            }
+            self.check_b1_payout_window(&fresh, renewal)?;
             let mut request = self.transaction_request(
                 &signer.address(),
                 &self.cfg.vault,
@@ -4810,13 +4867,6 @@ impl NativeBridgeV2 {
                 "recovery packet does not use the payer's next nonce",
             );
         }
-        self.check_b1_payout_window_with_progress(
-            &record,
-            renewal,
-            recovery_started || !earlier_packets.is_empty(),
-            None,
-            None,
-        )?;
         let policy = self.erc20_return_recovery.as_ref().ok_or_else(|| {
             Nb2Error::with_detail(
                 Rule::CapacityPreflight,
@@ -4876,14 +4926,17 @@ impl NativeBridgeV2 {
                 packets.insert(tx.hash, tx.request);
             }
         }
-        let same_call = |old: &TxRequest| {
-            old.to == request.to
-                && old.data == request.data
-                && old.gas == request.gas
-                && old.value == request.value
-        };
+        if bids.keys().any(|hash| !packets.contains_key(hash)) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "recovery replacement requires the signed packet at the reserved nonce",
+            );
+        }
+        if packets.values().any(|old| !request.same_call(old)) {
+            return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
+        }
         let replay = if let Some(hash) = rebroadcast_hash {
-            let Some(saved) = packets.get(&hash).filter(|packet| same_call(packet)) else {
+            let Some(saved) = packets.get(&hash) else {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "recovery replay requires the exact saved packet",
@@ -4900,34 +4953,13 @@ impl NativeBridgeV2 {
             }
             None
         };
-        let mut competing = CompetingHolderPackets::default();
-        let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
-        let ordinary_plan = &plan["ordinary"];
-        let ordinary_gas = undec64(ordinary_plan["gas"].as_str().unwrap_or("0"))?;
-        let ordinary_bytes = ordinary_plan["calldataBytes"].as_u64().unwrap_or(0);
-        for (hash, (fee, _)) in &bids {
-            let Some(incumbent) = packets.get(hash) else {
-                competing.recovery = exposure.get(&request.nonce).cloned();
-                continue;
-            };
-            let cost = BigUint::from(incumbent.gas) * fee;
-            if same_call(incumbent) {
-                competing.same_call = competing.same_call.max(cost);
-            } else {
-                let alternative = if incumbent.to == self.cfg.vault
-                    && incumbent.value == BigUint::default()
-                    && incumbent.gas <= ordinary_gas
-                    && incumbent.data.len() as u64 <= ordinary_bytes
-                    && incumbent.data.starts_with(&super::abi::selector::redeem())
-                    && incumbent.data.get(36..68) == Some(&eta)
-                {
-                    &mut competing.ordinary
-                } else {
-                    &mut competing.recovery
-                };
-                *alternative = Some(alternative.take().unwrap_or_default().max(cost));
-            }
-        }
+        self.check_b1_payout_window_with_progress(
+            &record,
+            renewal,
+            recovery_started || !earlier_packets.is_empty(),
+            None,
+            None,
+        )?;
         let mut packet = request.clone();
         let envelope = &plan["envelope"];
         self.apply_holder_bid(plan, envelope, &mut packet, renewal, &bids)?;
@@ -4954,14 +4986,8 @@ impl NativeBridgeV2 {
                 "recovery payout exceeds the funded holder terms",
             );
         }
-        let remaining = self.check_holder_fee_budget(
-            &record,
-            &payer,
-            &packet,
-            renewal,
-            exposure,
-            Some(competing),
-        )?;
+        let remaining =
+            self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure)?;
         self.check_b1_payout_window_with_progress(
             &record,
             renewal,
@@ -4982,7 +5008,6 @@ impl NativeBridgeV2 {
         packet: &TxRequest,
         renewal: Option<&B1PayerRenewal>,
         mut exposure: BTreeMap<u64, BigUint>,
-        competing: Option<CompetingHolderPackets>,
     ) -> Result<HolderPayoutWindow> {
         let plan = &record.extra["recovery"];
         let envelope = &plan["envelope"];
@@ -5035,21 +5060,35 @@ impl NativeBridgeV2 {
                 .unwrap_or("0"),
         )?;
         let ordinary_left = attempts.saturating_sub(used);
-        let required_calls = remaining_recovery_calls(plan, completed, used)?;
-        let reserved = remaining_recovery_fee(plan, progress.as_ref(), used)? / &original_cap;
         let ordinary = packet.to == self.cfg.vault
             && packet.data.get(..4) != Some(&sel("redeemRecovered(bytes)"));
-        let slot_gas = if ordinary {
-            undec64(plan["ordinary"]["gas"].as_str().unwrap_or("0"))?
+        let policy = self
+            .erc20_return_recovery
+            .as_ref()
+            .expect("holder recovery policy");
+        let ordinary_gas = undec64(plan["ordinary"]["gas"].as_str().unwrap_or("0"))?;
+        let (required_calls, reserved, slot_gas, certified_backlog_block) = if ordinary {
+            (
+                remaining_recovery_calls(plan, completed, used)?,
+                remaining_recovery_fee(plan, progress.as_ref(), used)? / &original_cap,
+                ordinary_gas,
+                None,
+            )
         } else {
-            let policy = self
-                .erc20_return_recovery
-                .as_ref()
-                .expect("holder recovery policy");
             let cuts = recovery_run_cuts(plan)?;
-            let runs = usize::try_from(completed)
-                .unwrap_or(usize::MAX)
-                .min(cuts.len());
+            let completed = usize::try_from(completed)
+                .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?;
+            let runs = completed.min(cuts.len());
+            let batch = plan["advanceGaps"].as_u64().unwrap_or(0) as usize;
+            let holder = self.restored_holder_backlog(record, policy)?;
+            let advances = remaining_recovery_advances(
+                batch,
+                cuts.len(),
+                recovery_advance_calls(plan, cuts.len(), attempts)?,
+                completed,
+                progress.as_ref().and_then(|progress| progress.covered),
+                holder.as_ref(),
+            )?;
             let mut limits = policy.limits.clone();
             limits.gas = undec64(envelope["gas"].as_str().unwrap_or(""))?;
             limits.calldata_bytes = envelope["calldataBytes"].as_u64().unwrap_or(0) as usize;
@@ -5072,8 +5111,8 @@ impl NativeBridgeV2 {
                 RecoverySuffix {
                     cuts: &cuts,
                     completed_runs: runs,
-                    batch: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
-                    advances: 1,
+                    batch,
+                    advances,
                     b1: self.holder_commitment,
                     erc20: self.cfg.erc20.is_some(),
                 },
@@ -5081,7 +5120,7 @@ impl NativeBridgeV2 {
                 &*policy.calibration,
                 &limits,
             )?;
-            match packet.data.get(..4) {
+            let slot = match packet.data.get(..4) {
                 Some(method) if method == sel("run(bytes)") => {
                     gas.run.first().copied().unwrap_or(0)
                 }
@@ -5092,7 +5131,22 @@ impl NativeBridgeV2 {
                     gas.settle
                 }
                 _ => 0,
-            }
+            };
+            let continuation = gas.run.iter().fold(
+                BigUint::from(advances) * gas.advance + gas.settle,
+                |sum, call| sum + call,
+            );
+            let route = if self.cfg.erc20.is_some() && ordinary_left > 0 {
+                continuation.max(BigUint::from(ordinary_gas))
+            } else {
+                continuation
+            };
+            (
+                gas.run.len() as u64 + advances + 1 + ordinary_left,
+                route + BigUint::from(ordinary_left) * ordinary_gas,
+                slot,
+                holder.map(|backlog| backlog.block),
+            )
         };
         if slot_gas == 0 || packet.gas > slot_gas || BigUint::from(slot_gas) > reserved {
             return fail_d(
@@ -5106,11 +5160,8 @@ impl NativeBridgeV2 {
         let mut route = HolderPayoutWindow {
             calls: required_calls,
             duration_ms: 0,
+            certified_backlog_block,
         };
-        let policy = self
-            .erc20_return_recovery
-            .as_ref()
-            .expect("holder recovery policy");
         let release = policy
             .holder_release
             .as_ref()
@@ -5140,31 +5191,7 @@ impl NativeBridgeV2 {
                     .unwrap_or("0"),
             )?)
         };
-        let same_call = competing
-            .as_ref()
-            .map_or(at_nonce, |other| other.same_call.clone());
-        let mut fallback = (&reserved - slot_gas) * &cap + same_call.max(packet_cost).max(slot_fee);
-        let mut extra_ms = 0;
-        if let Some(other) = competing {
-            // An admitted ordinary failure uses one of the slots already priced in the route.
-            if let Some(cost) = other.ordinary {
-                if ordinary_left > 0 {
-                    let after_failure =
-                        remaining_recovery_fee(plan, progress.as_ref(), used + 1)? / &original_cap;
-                    fallback = fallback.max(cost + after_failure * &cap);
-                } else {
-                    fallback = fallback.max(cost + &reserved * &cap);
-                    route.calls = required_calls.saturating_add(1);
-                    extra_ms = ordinary_ms;
-                }
-            }
-            if let Some(cost) = other.recovery {
-                fallback = fallback.max(cost + &reserved * &cap);
-                route.calls = required_calls.saturating_add(1);
-                extra_ms = run_ms.max(advance_ms).max(final_ms).max(ordinary_ms);
-            }
-        }
-        route.duration_ms += u128::from(extra_ms);
+        let fallback = (&reserved - slot_gas) * &cap + at_nonce.max(packet_cost).max(slot_fee);
         if u128::from(packet.nonce) + u128::from(route.calls) > u128::from(maximum_nonce) + 1 {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -5345,7 +5372,7 @@ impl NativeBridgeV2 {
                         cuts: &cuts,
                         completed_runs: 0,
                         batch: usize::try_from(batch).unwrap_or(0),
-                        advances,
+                        advances: if holder.is_some() { 1 } else { advances },
                         b1: self.holder_commitment,
                         erc20: self.cfg.erc20.is_some(),
                     },
@@ -5359,21 +5386,14 @@ impl NativeBridgeV2 {
             };
         let price = |completed: usize, covered: Option<u64>| -> Result<Option<(u64, BigUint)>> {
             if let Some((quotes, advances)) = &prices {
-                let completed_advances = completed.saturating_sub(quotes.run.len()) as u64;
-                let remaining = if let Some((backlog, observed, progress_end)) = &holder {
-                    let target = if completed < quotes.run.len() {
-                        *progress_end
-                    } else {
-                        *observed
-                    };
-                    recovery_catch_up_calls(
-                        batch as usize,
-                        backlog,
-                        Some((covered.unwrap_or(backlog.signed_start), *observed, target)),
-                    )?
-                } else {
-                    advances.saturating_sub(completed_advances)
-                };
+                let remaining = remaining_recovery_advances(
+                    batch as usize,
+                    quotes.run.len(),
+                    *advances,
+                    completed,
+                    covered,
+                    holder.as_ref(),
+                )?;
                 let gas = quotes.run.iter().skip(completed).fold(
                     BigUint::from(remaining) * quotes.advance + quotes.settle,
                     |gas, amount| gas + *amount,
@@ -5396,6 +5416,7 @@ impl NativeBridgeV2 {
                     completed as u64,
                     receipt,
                     gas,
+                    *covered,
                 )?;
             }
         }
@@ -5429,7 +5450,7 @@ impl NativeBridgeV2 {
                 payer,
                 self.cfg.erc20.is_some(),
             )?;
-            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees, None)?)
+            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees)?)
         } else {
             None
         };
@@ -5788,8 +5809,33 @@ impl NativeBridgeV2 {
                 "ordinary return lacks a funded holder quote",
             );
         };
-        let prior = self.holder_payer_bids(record, payer, request.nonce)?;
+        let prior = self.ordinary_bid_history(record, payer, request)?;
         self.apply_holder_bid(plan, &plan["ordinary"], request, renewal, &prior)
+    }
+
+    fn ordinary_bid_history(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        request: &TxRequest,
+    ) -> Result<PayerBids> {
+        let bids = self.holder_payer_bids(record, payer, request.nonce)?;
+        let mut known = std::collections::BTreeSet::new();
+        let nonce = dec(request.nonce);
+        for send in record.sends.iter().filter(|send| send.nonce == nonce) {
+            let old = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
+            if old.from != *payer || !request.same_call(&old.request) {
+                return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
+            }
+            known.insert(old.hash);
+        }
+        if bids.keys().any(|hash| !known.contains(hash)) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "ordinary replacement requires the signed packet at the reserved nonce",
+            );
+        }
+        Ok(bids)
     }
 
     fn holder_payer_bids(
@@ -5979,10 +6025,6 @@ impl NativeBridgeV2 {
                         "saved payout requires renewed B1 payer authorization",
                     );
                 }
-                self.check_b1_payout_window(rec, renewal)?;
-                if let Some(terms) = renewal {
-                    self.check_b1_renewed_request(rec, &tx.from, &tx.request, terms)?;
-                }
                 if let Err(error) = self.check_ordinary_import(rec, Some(&raw)) {
                     if error
                         .rule()
@@ -6001,6 +6043,11 @@ impl NativeBridgeV2 {
                         );
                     }
                     return Err(error);
+                }
+                self.ordinary_bid_history(rec, &tx.from, &tx.request)?;
+                self.check_b1_payout_window(rec, renewal)?;
+                if let Some(terms) = renewal {
+                    self.check_b1_renewed_request(rec, &tx.from, &tx.request, terms)?;
                 }
                 if let Some(terms) = renewal {
                     let id = json!(terms.journal_id());

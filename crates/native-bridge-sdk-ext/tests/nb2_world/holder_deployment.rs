@@ -653,10 +653,10 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
                 data: bridge.build_redeem(&plan.return_id).unwrap().calldata,
                 ..request.clone()
             };
-            assert_eq!(
-                competing(&bridge, &ordinary, &capped).unwrap().0,
-                2_310_001u64.into()
-            );
+            assert!(competing(&bridge, &ordinary, &terms)
+                .unwrap_err()
+                .to_string()
+                .contains("replacement may change only fees"));
             let reopened = open(
                 &world,
                 store.clone(),
@@ -666,12 +666,12 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
                 &clock_offset,
             );
             capped.expires_ms = now() + calls - 1;
-            assert!(competing(&reopened, &ordinary, &capped)
+            assert!(competing(&reopened, &request, &capped)
                 .unwrap_err()
                 .to_string()
                 .contains("remaining time or blocks"));
             capped.expires_ms += 1;
-            assert!(competing(&reopened, &ordinary, &capped).is_ok());
+            assert!(competing(&reopened, &request, &capped).is_ok());
             capped.expires_ms = terms.expires_ms;
         }
         let different_run = TxRequest {
@@ -686,15 +686,27 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             gas: request.gas - 1,
             ..request.clone()
         };
+        capped.max_nonce = 255;
+        let market = Arc::new(AtomicUsize::new(0));
+        let market_reads = market.clone();
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                if method == "eth_maxPriorityFeePerGas" {
+                    market_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                answer
+            })));
         for incumbent in [&different_run, &lower_gas] {
             assert!(competing(&bridge, incumbent, &capped)
                 .unwrap_err()
                 .to_string()
-                .contains("fallback nonce slots"));
+                .contains("replacement may change only fees"));
         }
-        capped.max_nonce += 1;
+        assert_eq!(market.load(Ordering::SeqCst), 0);
+        world.chain.set_post(None);
         assert_eq!(
-            competing(&bridge, &different_run, &capped).unwrap().0,
+            competing(&bridge, &request, &capped).unwrap().0,
             2_310_001u64.into()
         );
         let reads = Arc::new(AtomicUsize::new(0));
@@ -988,4 +1000,110 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         assert_eq!(payouts, 1);
         assert_eq!(owner.1.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn fresh_recovery_prices_the_current_certified_backlog() {
+    let (world, deployment) = world(true);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("backlog owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("backlog payer");
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &bridge, &owner);
+    let rules = release(&world, 90, None);
+    let bridge = open(&world, store, rules, &deployment, 0, &clock_offset);
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let original = bridge
+        .quote_restored_holder_work(&plan.return_id, &[])
+        .unwrap();
+    let (head, now) = world.chain.with(|state| {
+        let vault = state.vault.state();
+        state
+            .vault
+            .set_state(
+                vault.deposits,
+                67,
+                0,
+                vault.outstanding,
+                vault.head,
+                vault.previous_head,
+                &[],
+                &[],
+            )
+            .unwrap();
+        for _ in 0..16 {
+            world.chain.mine(state, vec![]);
+        }
+        let head = state.blocks.last().unwrap().header.number_u64();
+        (
+            head,
+            state.blocks[state.blocks.len() - 2].header.timestamp * 1000,
+        )
+    });
+    let current = bridge
+        .quote_restored_holder_work(&plan.return_id, &[])
+        .unwrap();
+    assert_eq!(current.calls, original.calls + 1);
+    assert!(current.total_fee > original.total_fee);
+    let maximum = 1u64 << 62;
+    let cap = BigUint::from(maximum) + 100_000u64;
+    let current_fee = &current.total_fee / 2_310_001u64 * &cap;
+    world
+        .chain
+        .set_balance(&payer.address(), current_fee.clone());
+    let mut terms = B1PayerRenewal {
+        return_id: plan.return_id,
+        expires_ms: now + 30_000,
+        through_block: head + 80,
+        first_tip: 100_000u64.into(),
+        base_fee_ceiling_wei: Some(maximum),
+        fresh_terms: true,
+        max_fee_per_gas: cap.clone(),
+        max_priority_fee_per_gas: 100_000u64.into(),
+        max_nonce: original.calls,
+        fee_budget: current_fee.clone(),
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 0,
+    };
+    let request = TxRequest {
+        chain_id: world.cfg.chain_id,
+        nonce: 1,
+        gas: 100_000,
+        to: deployment.recovery,
+        value: 0u8.into(),
+        data: sel("run(bytes)").to_vec(),
+        max_fee_per_gas: 0u8.into(),
+        max_priority_fee_per_gas: 0u8.into(),
+    };
+    let bid = |terms: &B1PayerRenewal| {
+        bridge.holder_recovery_bid(&plan.return_id, &request, &[], false, Some(terms), None)
+    };
+    assert!(bid(&terms)
+        .unwrap_err()
+        .to_string()
+        .contains("fallback nonce slots"));
+    terms.max_nonce += 1;
+    terms.fee_budget = &current_fee - 1u8;
+    assert!(bid(&terms)
+        .unwrap_err()
+        .to_string()
+        .contains("funded holder budget"));
+    terms.fee_budget = current_fee;
+    assert_eq!(bid(&terms).unwrap().0, cap);
 }

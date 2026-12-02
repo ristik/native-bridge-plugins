@@ -682,7 +682,7 @@ impl WitnessWorld {
 }
 
 #[test]
-fn expired_payout_after_transport_loss_reuses_nonce_after_restart() {
+fn stale_payout_reopens_at_the_next_nonce_after_a_certified_failure() {
     let x = WitnessWorld::new();
     let id = x.burned();
     x.w.chain.set_pre(Some(Box::new(|method, _| {
@@ -701,6 +701,24 @@ fn expired_payout_after_transport_loss_reuses_nonce_after_restart() {
     x.w.chain.set_pre(None);
     x.pay_as(8, &x.w.evm_account("independent payer"));
     let reopened = open(&x.w, "w", x.store.clone());
+    assert!(reopened
+        .submit_redeem(&id, &x.payer)
+        .unwrap_err()
+        .to_string()
+        .contains("replacement may change only fees"));
+    assert_eq!(
+        reopened.journal.ret(&hex(&id)).unwrap().unwrap().sends,
+        pending.sends
+    );
+    x.w.chain.with(|state| {
+        x.w.chain
+            .mine(state, vec![unhex(&pending.sends[0].raw).unwrap()]);
+        x.w.chain.mine(state, vec![]);
+    });
+    assert_eq!(reopened.reconcile(&id).unwrap().state(), "pending");
+    for _ in 0..6 {
+        x.w.chain.mine_empty();
+    }
     assert_eq!(
         reopened.submit_redeem(&id, &x.payer).unwrap().state(),
         "paid"
@@ -709,18 +727,9 @@ fn expired_payout_after_transport_loss_reuses_nonce_after_restart() {
     assert!(paid.paid.is_some());
     assert_eq!(paid.burned, pending.burned);
     assert_eq!(paid.sends.len(), 2);
-    assert_eq!(paid.sends[0], pending.sends[0]);
-    assert_eq!(paid.sends[1].nonce, pending.sends[0].nonce);
-    assert_ne!(paid.sends[1].raw, pending.sends[0].raw);
-    let old = decode_signed_tx(&unhex(&paid.sends[0].raw).unwrap()).unwrap();
-    let replacement = decode_signed_tx(&unhex(&paid.sends[1].raw).unwrap()).unwrap();
     assert_eq!(
-        old.request.max_fee_per_gas,
-        replacement.request.max_fee_per_gas
-    );
-    assert_eq!(
-        old.request.max_priority_fee_per_gas,
-        replacement.request.max_priority_fee_per_gas
+        paid.sends[1].nonce,
+        (pending.sends[0].nonce.parse::<u64>().unwrap() + 1).to_string()
     );
 }
 

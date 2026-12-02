@@ -1197,7 +1197,7 @@ fn erc20_startup_signing_and_rebroadcast_refuse_pre_release_records_without_inde
         assert!(
             error
                 .to_string()
-                .contains("unsupported pre-release ERC20 record: start a fresh wallet"),
+                .contains("this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version"),
             "{error}"
         );
     };
@@ -1342,7 +1342,7 @@ fn erc20_open_refuses_an_unregistered_foreign_pending_send_on_any_chain() {
             assert!(
                 error
                     .to_string()
-                    .contains("unsupported pre-release ERC20 record: start a fresh wallet"),
+                    .contains("this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version"),
                 "{error}"
             );
         }
@@ -1359,7 +1359,7 @@ fn erc20_open_refuses_an_unregistered_foreign_pending_send_on_any_chain() {
     assert!(
         error
             .to_string()
-            .contains("unsupported pre-release ERC20 record: start a fresh wallet"),
+            .contains("this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version"),
         "{error}"
     );
 }
@@ -1540,7 +1540,7 @@ fn assert_open_during_payer_handoff(with_signed_send: bool) {
         assert!(
             error
                 .to_string()
-                .contains("unsupported pre-release ERC20 record: start a fresh wallet"),
+                .contains("this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version"),
             "{error}"
         );
     }
@@ -1610,7 +1610,7 @@ fn an_evm_nonce_fence_requires_its_existing_scoped_fee_index() {
         assert!(
             error
                 .to_string()
-                .contains("unsupported pre-release ERC20 record: start a fresh wallet"),
+                .contains("this bridge journal is from an unsupported pre-release wallet version. Start a fresh wallet with the current version"),
             "{error}"
         );
     }
@@ -1760,6 +1760,7 @@ fn finalized_runs_free_exact_nonce_and_balance_windows_for_both_funded_returns()
                     log_index: 0,
                 },
                 Some(80u64.into()),
+                None,
             )
             .unwrap();
         record
@@ -2183,6 +2184,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
                 log_index: 0,
             },
             None,
+            None,
         )
         .unwrap();
     let plan = &first.extra["recovery"];
@@ -2331,6 +2333,7 @@ fn finalized_runs_keep_ordinary_retries_reserved_until_their_nonces_are_used() {
                 log_index: 0,
             },
             Some(80u64.into()),
+            None,
         )
         .unwrap();
     let commitments = || {

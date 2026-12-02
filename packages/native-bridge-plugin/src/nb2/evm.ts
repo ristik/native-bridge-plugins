@@ -7,6 +7,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 
 import { concat, eq } from '../bytes.js';
 import { HE } from './crypto.js';
+import { fail } from './errors.js';
 import { rlpBytes, rlpDecode, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 
 /** An unsigned EIP-1559 transaction. */
@@ -19,6 +20,19 @@ export interface TxRequest {
   to: Uint8Array;
   value: bigint;
   data: Uint8Array;
+}
+
+type TxCall = Omit<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>;
+
+export function refusePayoutReplacement(): never {
+  fail('CapacityPreflight', 'payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding');
+}
+
+export function requireFeeOnlyReplacement(request: TxCall, signed: TxCall): void {
+  if (request.chainId !== signed.chainId || request.nonce !== signed.nonce || request.gas !== signed.gas ||
+      request.value !== signed.value || !eq(request.to, signed.to) || !eq(request.data, signed.data)) {
+    refusePayoutReplacement();
+  }
 }
 
 /** Minimum bid for replacing a possibly pooled transaction, rounded up past ten percent. */
