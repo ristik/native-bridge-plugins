@@ -57,7 +57,10 @@ use super::recovery_cost::{
     quote_erc20_call, recovery_catch_up_calls, AdmissionContext, Erc20OrdinaryBound,
     Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix,
 };
-use super::rpc::{CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError};
+use super::rpc::{
+    CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
+    VaultProofSlots,
+};
 use super::rules::{
     burn_index, capacity_exceeded, capacity_preflight, check_state_read, topic_index,
     verify_seal_receipt, Preflight, PreflightResult, SealReceipt,
@@ -3101,7 +3104,11 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    terms.is_some(),
+                    if terms.is_some() {
+                        VaultProofSlots::Paced
+                    } else {
+                        VaultProofSlots::Segment
+                    },
                 )
             })?;
             let now = self.now_ms();
@@ -3442,7 +3449,7 @@ impl NativeBridgeV2 {
                 trust,
                 &self.pins.vault_runtime_code_hash,
                 None,
-                true,
+                VaultProofSlots::Paced,
             )
         })?;
         let (tip, latest, valid_until) = self
@@ -5921,7 +5928,7 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    true,
+                    VaultProofSlots::Archive,
                 )?;
                 let Some(head) = observation.head.filter(|_| observation.segment > start) else {
                     return refuse(
@@ -5929,6 +5936,29 @@ impl NativeBridgeV2 {
                         "the certified vault has no sealed segment beyond the checkpoint",
                     );
                 };
+                // The pinned vault writes slot 5 at every paced seal. A single seal could
+                // leave it unset only at block zero, where its height is also zero.
+                match (observation.last_seal, self.final_settlement_terms()) {
+                    (Some(_), None) => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "the certified vault requires paced settlement terms",
+                        );
+                    }
+                    (None, Some(_)) => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "the certified vault has no paced last-seal height",
+                        );
+                    }
+                    (None, None) if observation.segment == 1 && self.pins.deployment_block == 0 => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "cannot establish vault pacing after a possible block-zero seal",
+                        );
+                    }
+                    _ => {}
+                }
                 let logs = self.evm.segment_logs(
                     &self.cfg.vault,
                     from_block,

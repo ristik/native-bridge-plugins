@@ -22,11 +22,17 @@ use super::crypto::{he, hu, verify_unlock_digest};
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
 use super::header::{bind_header, encode_header, Header};
-use super::mpt::{build_trie, mpt_verify};
-use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_uint, rlp_uint_enc};
+use super::mpt::{build_trie, mpt_lookup, mpt_verify};
+use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_u64, rlp_uint, rlp_uint_enc};
 use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
+
+pub(super) enum VaultProofSlots {
+    Segment,
+    Archive,
+    Paced,
+}
 
 pub(super) struct CertifiedVaultObservation {
     pub header: Header,
@@ -615,7 +621,13 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
     ) -> Result<(Header, [u8; 32], u64)> {
-        let observation = self.certified_vault_observation(cfg, trust, runtime, height, false)?;
+        let observation = self.certified_vault_observation(
+            cfg,
+            trust,
+            runtime,
+            height,
+            VaultProofSlots::Segment,
+        )?;
         Ok((observation.header, observation.hash, observation.segment))
     }
 
@@ -625,7 +637,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         trust: &TrustInput,
         runtime: &[u8; 32],
         height: Option<u64>,
-        paced: bool,
+        proof_slots: VaultProofSlots,
     ) -> Result<CertifiedVaultObservation> {
         let height = match height {
             Some(height) => height,
@@ -643,7 +655,13 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        let slots: &[_] = if paced { &[0, 1, 2, 5] } else { &[0] };
+        // The gateway admits these two key lists, including for a segment-only read.
+        let slots: &[_] = match proof_slots {
+            VaultProofSlots::Segment => &[0, 1, 2],
+            VaultProofSlots::Archive | VaultProofSlots::Paced => &[0, 1, 2, 5],
+        };
+        let paced = matches!(proof_slots, VaultProofSlots::Paced);
+        let read_head = !matches!(proof_slots, VaultProofSlots::Segment);
         let keys: Vec<_> = slots
             .iter()
             .map(|slot| hex0x(&super::util::u256_64(*slot)))
@@ -699,22 +717,24 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             };
             rows.iter().find(matching).ok_or_else(invalid)
         };
-        let read_slot = |slot, row: &Value| {
-            let value = mpt_verify(
+        let lookup_slot = |slot, row: &Value| {
+            mpt_lookup(
                 account.kids[2].str,
                 &he(&[&super::util::u256_64(slot)]),
                 &nodes(&row["proof"])?,
             )
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid())
+        };
+        let read_slot = |slot, row: &Value| {
+            let value = lookup_slot(slot, row)?.ok_or_else(invalid)?;
             rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
         };
-        let packed = read_slot(0, if paced { row(0)? } else { &rows[0] })?;
+        row(1)?;
+        row(2)?;
+        let packed = read_slot(0, row(0)?)?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
         let segment = to_u64(&segment).ok_or_else(invalid)?;
-        let head = if paced {
-            row(1)?;
-            row(2)?;
-            row(5)?;
+        let head = if read_head {
             let index = 1 + segment % 2;
             let head = read_slot(index, row(index)?)?;
             if head == BigUint::default() {
@@ -724,12 +744,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         } else {
             None
         };
-        let last_seal = if paced && segment != 0 {
-            Some(
-                to_u64(&read_slot(5, row(5)?)?)
-                    .filter(|n| *n > 0 && *n <= height)
-                    .ok_or_else(invalid)?,
-            )
+        let last_seal = if read_head {
+            let seal = lookup_slot(5, row(5)?)?
+                .map(|value| {
+                    rlp_u64(&rlp_decode(&value).map_err(|_| invalid())?)
+                        .filter(|n| segment != 0 && *n > 0 && *n <= height)
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
+            if paced && segment != 0 && seal.is_none() {
+                return Err(invalid());
+            }
+            seal
         } else {
             None
         };

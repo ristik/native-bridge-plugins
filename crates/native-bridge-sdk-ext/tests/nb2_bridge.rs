@@ -28,7 +28,7 @@ use native_bridge_sdk_ext::nb2::rpc::{
 use native_bridge_sdk_ext::nb2::rules::topic_index;
 use native_bridge_sdk_ext::nb2::segment::{build_history, check_segment_log};
 use native_bridge_sdk_ext::nb2::tokenops::{local_owner, LocalOwner, OwnerSigner};
-use native_bridge_sdk_ext::nb2::util::{arr, from_hex, hex0x};
+use native_bridge_sdk_ext::nb2::util::{arr, from_hex, hex0x, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::RecipientBehaviour;
 use nb2_world::*;
 use num_bigint::BigUint;
@@ -68,8 +68,6 @@ fn sim_rule(w: &World, from: &[u8], data: &[u8]) -> Option<Rule> {
 fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
     use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
     use native_bridge_sdk_ext::nb2::header::encode_header;
-    use native_bridge_sdk_ext::nb2::mpt::build_trie;
-    use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_list, rlp_uint_enc};
 
     struct Reader {
         parent: Value,
@@ -89,6 +87,10 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
                 }
                 "eth_getProof" => {
                     assert_eq!(
+                        params[1],
+                        json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))))
+                    );
+                    assert_eq!(
                         params[2],
                         json!({"blockHash": self.parent["hash"], "requireCanonical": true})
                     );
@@ -101,19 +103,9 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
 
     let w = setup();
     let segment = 64;
-    let packed = (big(segment) << 152usize) + big(1);
-    let slot = he(&[&[0; 32]]);
-    let account = he(&[&w.chain.cfg.vault]);
-    let runtime = [7; 32];
-    let (storage_root, storage_proof) =
-        build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
-    let encoded = rlp_list(&[
-        rlp_bytes(&[]),
-        rlp_bytes(&[]),
-        rlp_bytes(&storage_root),
-        rlp_bytes(&runtime),
-    ]);
-    let (state_root, account_proof) = build_trie(&[(account.to_vec(), encoded)], Some(&account));
+    let runtime = he(&[&w.chain.vault_code]);
+    let (state_root, mut proof) = w.chain.holder_state(segment, 0, [1; 32], &[0, 1, 2]);
+    proof["storageProof"].as_array_mut().unwrap().rotate_left(1);
     let mut parent = w.chain.with(|state| state.blocks[0].clone());
     parent.header.number = big(1);
     parent.header.state_root = state_root.to_vec();
@@ -141,8 +133,7 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
         parent: FakeChain::header_json(&parent),
         child: FakeChain::header_json(&child),
         companion: json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}}),
-        proof: json!({"accountProof": account_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>(),
-            "storageProof": [{"key": "0x0", "proof": storage_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>()}]}),
+        proof,
     }));
     for height in [None, Some(1)] {
         let (_, hash, observed) = reader
@@ -824,21 +815,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         });
         use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
         use native_bridge_sdk_ext::nb2::header::encode_header;
-        use native_bridge_sdk_ext::nb2::mpt::build_trie;
-        use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_list, rlp_uint_enc};
-        let slot = he(&[&[0; 32]]);
-        let account = he(&[&x.w.chain.cfg.vault]);
-        let packed = (big(65) << 152usize) + big(1);
-        let (storage_root, storage_proof) =
-            build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
-        let encoded = rlp_list(&[
-            rlp_bytes(&[]),
-            rlp_bytes(&[]),
-            rlp_bytes(&storage_root),
-            rlp_bytes(&he(&[&x.w.chain.vault_code])),
-        ]);
-        let (state_root, account_proof) =
-            build_trie(&[(account.to_vec(), encoded)], Some(&account));
+        let (state_root, proof) = x.w.chain.holder_state(65, 0, [1; 32], &[0, 1, 2]);
         parent.header.state_root = state_root.to_vec();
         parent.hash = he(&[&encode_header(&parent.header)]);
         child.header.parent_hash = parent.hash.to_vec();
@@ -846,8 +823,6 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         let child_hash = hex0x(&child.hash);
         let parent_tag = format!("0x{:x}", head - 1);
         let child_tag = format!("0x{head:x}");
-        let proof = json!({"accountProof": account_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>(),
-            "storageProof": [{"key": "0x0", "proof": storage_proof.iter().map(|n| hex0x(n)).collect::<Vec<_>>()}]});
         let parent_json = FakeChain::header_json(&parent);
         let child_json = FakeChain::header_json(&child);
         let technical = c_arr(&[
@@ -890,6 +865,10 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             "eth_getBlockByNumber" if params[0] == child_tag => Some(Ok(child_json.clone())),
             "unicity_getSealCompanionV1" if params[0] == child_hash => Some(Ok(companion.clone())),
             "eth_getProof" if params[2]["blockHash"] == hex0x(&parent.hash) => {
+                assert_eq!(
+                    params[1],
+                    json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))))
+                );
                 Some(Ok(proof.clone()))
             }
             _ => None,

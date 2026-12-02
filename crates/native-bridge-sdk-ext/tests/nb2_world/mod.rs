@@ -558,12 +558,12 @@ impl FakeChain {
         c_arr_v(&input)
     }
 
-    fn holder_state(
+    pub fn holder_state(
         &self,
         segment: u64,
         last_seal: u64,
         head: [u8; 32],
-        paced: bool,
+        slots: &[u64],
     ) -> ([u8; 32], Value) {
         let slot = he(&[&[0; 32]]);
         let seal_slot = he(&[&u256_64(5)]);
@@ -579,16 +579,15 @@ impl FakeChain {
         if last_seal != 0 {
             entries.push((seal_slot.to_vec(), rlp_u64_enc(last_seal)));
         }
-        let (storage_root, storage) = build_trie(&entries, Some(&slot));
-        let mut slots =
-            vec![json!({"key": "0x0", "proof": storage.iter().map(|p| h(p)).collect::<Vec<_>>()})];
-        if paced {
-            for index in [1, 2, 5] {
+        let (storage_root, _) = build_trie(&entries, None);
+        let slots: Vec<_> = slots
+            .iter()
+            .map(|&index| {
                 let key = he(&[&u256_64(index)]);
                 let (_, proof) = build_trie(&entries, Some(&key));
-                slots.push(json!({"key": q(index), "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() }));
-            }
-        }
+                json!({"key": q(index), "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() })
+            })
+            .collect();
         let account = he(&[&self.cfg.vault]);
         let account_rlp = rlp_list(&[
             rlp_bytes(&[]),
@@ -660,7 +659,7 @@ impl FakeChain {
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
             state_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                self.holder_state(vault.segment, last_seal, vault.head, false)
+                self.holder_state(vault.segment, last_seal, vault.head, &[])
                     .0
             } else {
                 sha(&state_pre)
@@ -986,6 +985,10 @@ impl FakeChain {
                 }
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
+                let slots: Vec<_> = p[1].as_array().unwrap().iter().map(qn).collect();
+                if !matches!(slots.as_slice(), [0, 1, 2] | [0, 1, 2, 5]) {
+                    return Err(err(400, 0, "unsupported vault proof slots"));
+                }
                 let hash = arr(&unh(&p[2]["blockHash"]));
                 let (segment, last_seal, head) = self
                     .holder_segments
@@ -994,14 +997,7 @@ impl FakeChain {
                     .get(&hash)
                     .copied()
                     .unwrap_or_default();
-                Ok(self
-                    .holder_state(
-                        segment,
-                        last_seal,
-                        head,
-                        p[1].as_array().unwrap().len() == 4,
-                    )
-                    .1)
+                Ok(self.holder_state(segment, last_seal, head, &slots).1)
             }
             "eth_getLogs" => {
                 let f = &p[0];

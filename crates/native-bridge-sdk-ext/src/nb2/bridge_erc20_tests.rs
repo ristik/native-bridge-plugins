@@ -2658,20 +2658,9 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|row| {
-                    row["method"] == method
-                        && (row["args"] == params
-                            || method == "eth_getProof"
-                                && row["args"][0] == params[0]
-                                && row["args"][2] == params[2])
-                })
+                .find(|row| row["method"] == method && row["args"] == params)
                 .unwrap();
-            let mut answer = entry["answer"].clone();
-            if method == "eth_getProof" {
-                assert_eq!(params[1].as_array().unwrap().len(), 1);
-                answer["storageProof"].as_array_mut().unwrap().truncate(1);
-            }
-            Ok(answer)
+            Ok(entry["answer"].clone())
         }
     }
     let runtime = arr(&bytes(&fixture["vaultRuntime"]));
