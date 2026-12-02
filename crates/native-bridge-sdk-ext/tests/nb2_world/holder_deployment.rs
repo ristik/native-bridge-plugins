@@ -7,7 +7,7 @@ use native_bridge_sdk_ext::nb2::bridge::{
     HolderReleaseAdmission, NativeBridgeV2, ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
-    asset_uct, config_identities, production_params, Build, Erc20Config,
+    asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
 };
 use native_bridge_sdk_ext::nb2::crypto::he;
 use native_bridge_sdk_ext::nb2::deposit::{
@@ -150,6 +150,9 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
     chain.with(|state| {
         for address in [factory, recovery, helper, registry] {
             state.code.insert(address, code.to_vec());
+        }
+        if wuct {
+            state.code.insert(token, code.to_vec());
         }
         state.code.insert(cfg.verifier, verifier_code);
         state.code.insert(cfg.vault, chain.vault_code.clone());
@@ -300,17 +303,39 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
     token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
 }
 
-fn release(world: &World, max_blocks: u64, reference: Option<u64>) -> HolderReleaseAdmission {
-    release_with_arrivals(world, max_blocks, reference, 0)
+fn release(
+    world: &World,
+    deployment: &RecoveryDeployment,
+    max_blocks: u64,
+    reference: Option<u64>,
+) -> HolderReleaseAdmission {
+    release_with_arrivals(world, deployment, max_blocks, reference, 0)
 }
 
 fn release_with_arrivals(
     world: &World,
+    deployment: &RecoveryDeployment,
     max_blocks: u64,
     reference: Option<u64>,
     per_period: u64,
 ) -> HolderReleaseAdmission {
-    let (parent, hash, _) = native_bridge_sdk_ext::nb2::rpc::EvmReader::new(world.chain.clone())
+    let (fee, peak) = deployment_envelopes(world, deployment, max_blocks, reference, per_period);
+    HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"])).unwrap()
+}
+
+fn digest(value: &Value) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(value).unwrap()).into()
+}
+
+fn deployment_envelopes(
+    world: &World,
+    deployment: &RecoveryDeployment,
+    max_blocks: u64,
+    reference: Option<u64>,
+    per_period: u64,
+) -> (Value, Value) {
+    let evm = EvmReader::new(world.chain.clone());
+    let (parent, hash, _) = evm
         .certified_vault_segment(
             &world.cfg,
             &world.root.trust,
@@ -336,14 +361,23 @@ fn release_with_arrivals(
         "refreshMs": 0, "finalMs": 1, "runMs": 1, "maxRunCalls": 16, "advanceBatch": 3,
         "arrivals": {"burst": 0, "periodMs": 1000, "perPeriod": per_period},
     });
-    let digest = |v: &Value| -> [u8; 32] { Sha256::digest(serde_json::to_vec(v).unwrap()).into() };
-    let binding =
-        json!({"admissionBoundsSha256": hex(&digest(&json!({"fee": fee, "peak": peak})))});
-    HolderReleaseAdmission::from_deployment_envelopes(
-        &json!({"schema": "unicity-nb2-fee-v1", "qualification": "qualified", "binding": binding, "bounds": fee}),
-        &json!({"schema": "unicity-nb2-peak-v1", "qualification": "qualified", "binding": binding, "bounds": peak}),
-        digest(&binding),
-    ).unwrap()
+    let token = world.cfg.erc20.as_ref().map(|erc20| erc20.token);
+    let binding = json!({
+        "admissionBoundsSha256": hex(&digest(&json!({"fee": fee, "peak": peak}))),
+        "genesis": hex(&world.cfg.execution_genesis),
+        "gammaSha256": hex(&Sha256::digest(&world.pins.gamma)),
+        "vaultRuntime": hex(&world.pins.vault_runtime_code_hash),
+        "verifierRuntime": hex(&world.cfg.verifier_code_hash),
+        "profileSha256": hex(&world.cfg.semantic_profile_hash),
+        "recoveryRuntime": hex(&deployment.runtime_hash),
+        "recoveryPins": hex(&deployment.pins),
+        "token": token.map(|token| hex(&token)),
+        "tokenRuntime": token.map(|token| hex(&he(&[&evm.code(&token).unwrap()]))),
+    });
+    (
+        json!({"schema": "unicity-nb2-fee-v1", "qualification": "qualified", "binding": binding, "bounds": fee}),
+        json!({"schema": "unicity-nb2-peak-v1", "qualification": "qualified", "binding": binding, "bounds": peak}),
+    )
 }
 
 fn open(
@@ -434,6 +468,78 @@ fn open(
 }
 
 #[test]
+fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
+    for wuct in [false, true] {
+        let (world, deployment) = world(wuct);
+        let store = World::store();
+        let clock_offset = Arc::new(AtomicU64::new(0));
+        let owner = CountOwner(local_owner(&key("holder owner")), AtomicUsize::new(0));
+        let payer = world.evm_account("holder payer").address();
+        world.chain.with(|state| {
+            state.nonces.insert(payer, 1);
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let open_with = |release| {
+            open(
+                &world,
+                store.clone(),
+                release,
+                &deployment,
+                9,
+                &clock_offset,
+            )
+        };
+        let bridge = open_with(release(&world, &deployment, 90, None));
+        let token = mint(&world, &bridge, &owner);
+        let (fee, peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
+        let approved =
+            HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+                .unwrap();
+        let bridge = open_with(approved);
+        let plan = bridge.plan_return(&token, &payer, &payer, None).unwrap();
+
+        let mut foreign_config = world.cfg.clone();
+        foreign_config.vault[0] ^= 1;
+        let mut foreign_runtime = world.pins.vault_runtime_code_hash;
+        foreign_runtime[0] ^= 1;
+        for (field, value) in [
+            (
+                "gammaSha256",
+                hex(&Sha256::digest(encode_config(&foreign_config))),
+            ),
+            ("vaultRuntime", hex(&foreign_runtime)),
+        ] {
+            let (mut fee, mut peak) = (fee.clone(), peak.clone());
+            fee["binding"][field] = json!(value);
+            peak["binding"] = fee["binding"].clone();
+            let foreign = HolderReleaseAdmission::from_deployment_envelopes(
+                &fee,
+                &peak,
+                digest(&fee["binding"]),
+            )
+            .unwrap();
+            let bridge = open_with(foreign);
+            let plan_error = bridge
+                .plan_return(&token, &payer, &payer, None)
+                .unwrap_err();
+            let burn_error = bridge.burn(&plan.return_id, &owner).unwrap_err();
+            for error in [plan_error, burn_error] {
+                assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("binding differs from the deployment"),
+                    "{error}"
+                );
+            }
+            assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+            assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewal() {
     for wuct in [false, true] {
         let (world, deployment) = world(wuct);
@@ -457,7 +563,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         let bridge = open(
             &world,
             store.clone(),
-            release(&world, 90, None),
+            release(&world, &deployment, 90, None),
             &deployment,
             9,
             &clock_offset,
@@ -466,7 +572,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         let reference = world
             .chain
             .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
-        let approved = || release(&world, 90, Some(reference));
+        let approved = || release(&world, &deployment, 90, Some(reference));
         let bridge = open(
             &world,
             store.clone(),
@@ -532,7 +638,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
         let short = open(
             &world,
             store.clone(),
-            release(&world, 80, Some(reference)),
+            release(&world, &deployment, 80, Some(reference)),
             &deployment,
             9,
             &clock_offset,
@@ -1046,13 +1152,13 @@ fn check_fresh_recovery_backlog(per_period: u64) {
     let bridge = open(
         &world,
         store.clone(),
-        release_with_arrivals(&world, 90, None, per_period),
+        release_with_arrivals(&world, &deployment, 90, None, per_period),
         &deployment,
         0,
         &clock_offset,
     );
     let token = mint(&world, &bridge, &owner);
-    let rules = release_with_arrivals(&world, 90, None, per_period);
+    let rules = release_with_arrivals(&world, &deployment, 90, None, per_period);
     let bridge = open(&world, store, rules, &deployment, 0, &clock_offset);
     let plan = bridge
         .plan_return(&token, &payer.address(), &payer.address(), None)

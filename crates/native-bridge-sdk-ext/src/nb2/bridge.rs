@@ -224,6 +224,7 @@ const FEE_ONLY_REPLACEMENT: &str =
 
 /// Fee terms from the independently pinned release's `d2-deployment-bound` envelope.
 pub struct D2DeploymentBound {
+    admission_binding: serde_json::Value,
     authenticated_quote: [u8; 32],
     base_fee_ceiling_wei: u64,
     reference_block: u64,
@@ -460,6 +461,7 @@ impl HolderReleaseAdmission {
             return Err(bad().into());
         }
         let deployment_bound = D2DeploymentBound {
+            admission_binding: binding.clone(),
             authenticated_quote: [0; 32],
             base_fee_ceiling_wei,
             reference_block,
@@ -2806,11 +2808,17 @@ impl NativeBridgeV2 {
                 "a qualified holder window is required",
             );
         }
+        let release = self
+            .holder_commitment
+            .then(|| self.holder_release())
+            .transpose()?;
+        if let Some(terms) = release.and_then(|release| release.deployment_bound.as_ref()) {
+            self.check_holder_release_deployment(&terms.admission_binding, &quote.deployment)?;
+        }
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
         let other = self.check_admission_payer(record, payer)?;
-        let observation = if self.holder_commitment {
-            let release = self.holder_release()?;
+        let observation = if let Some(release) = release {
             // Even before opening the certified head, the signed holder window owes at least 64 new seals.
             if let Some(net) = quote
                 .backlog
@@ -3409,6 +3417,48 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "current fees exceed the continuation bid limits",
+            );
+        }
+        Ok(())
+    }
+
+    fn check_holder_release_deployment(
+        &self,
+        binding: &serde_json::Value,
+        deployment: &RecoveryDeployment,
+    ) -> Result<()> {
+        let token = self.cfg.erc20.as_ref().map(|erc20| erc20.token);
+        // Γ includes the vault address. The runtime hash is pinned separately.
+        if binding["gammaSha256"] != hex(&Sha256::digest(&self.pins.gamma))
+            || binding["vaultRuntime"] != hex(&self.pins.vault_runtime_code_hash)
+            || binding["genesis"] != hex(&self.cfg.execution_genesis)
+            || binding["verifierRuntime"] != hex(&self.cfg.verifier_code_hash)
+            || binding["profileSha256"] != hex(&self.cfg.semantic_profile_hash)
+            || binding["recoveryRuntime"] != hex(&deployment.runtime_hash)
+            || binding["recoveryPins"] != hex(&deployment.pins)
+            || binding.get("token") != Some(&json!(token.map(|token| hex(&token))))
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release binding differs from the deployment",
+            );
+        }
+        let token_runtime = if let Some(token) = token {
+            let code = self.evm.code(&token)?;
+            if code.is_empty() {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "qualified token runtime is missing",
+                );
+            }
+            json!(hex(&he(&[&code])))
+        } else {
+            serde_json::Value::Null
+        };
+        if binding.get("tokenRuntime") != Some(&token_runtime) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release token runtime differs from the deployment",
             );
         }
         Ok(())
