@@ -47,6 +47,7 @@ fn blob(data: &[u8]) -> Vec<u8> {
 }
 
 /// The ABI `bytes` argument of a cold call, without checking its padding.
+#[cfg(feature = "host")]
 fn cold_body(calldata: &[u8]) -> Option<&[u8]> {
     let word = |at: usize| -> Option<usize> {
         let word = calldata.get(at..at + 32)?;
@@ -61,6 +62,7 @@ fn cold_body(calldata: &[u8]) -> Option<&[u8]> {
     calldata.get(68..68usize.checked_add(word(36)?)?)
 }
 
+#[cfg(feature = "host")]
 fn take_blob(data: &[u8]) -> Option<&[u8]> {
     let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
     data.get(4..4usize.checked_add(len)?)
@@ -595,15 +597,24 @@ impl RecoverySession {
 
     /// Bind a candidate Run or Advance to this session at its finalized progress. Rebuild the
     /// packet from the candidate's predecessor receipt and gap witnesses, which packet
-    /// construction authenticates, and require byte equality.
+    /// construction authenticates, and require byte equality. An Advance must carry the
+    /// admitted batch, and its witnesses must equal the exclusion proofs of the archived seals
+    /// that fold to the certified terminal seal.
+    #[cfg(feature = "host")]
     pub(crate) fn check_checkpoint(
         &self,
         trust: &TrustInput,
         calldata: &[u8],
-        run_cuts: &[usize],
-        (completed, covered): (usize, Option<u64>),
-        start_head: Hash,
+        plan: &CheckpointPlan<'_>,
+        archive: &dyn Fn(u64) -> Result<ArchivedSeals>,
     ) -> Result<()> {
+        let CheckpointPlan {
+            run_cuts,
+            advance_gaps,
+            completed,
+            covered,
+            start_head,
+        } = *plan;
         let mismatch = || {
             fail_d(
                 Rule::CapacityPreflight,
@@ -676,6 +687,28 @@ impl RecoverySession {
                     Some(GapCursor { next, head })
                 }
             };
+            if gaps.len() != advance_gaps {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "Advance must cover the admitted gap batch",
+                );
+            }
+            let (from, head) = cursor
+                .as_ref()
+                .map_or((self.verdict.min_segment, start_head), |c| (c.next, c.head));
+            let (logs, terminal) = archive(from)?;
+            let logs = logs
+                .iter()
+                .map(|(index, data)| (*index, data.as_slice()))
+                .collect::<Vec<_>>();
+            let certified =
+                self.archived_gaps(trust, from, head, &logs, &terminal, advance_gaps)?;
+            if certified != gaps {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "Advance witnesses differ from the certified vault history",
+                );
+            }
             let prior = GapPredecessor {
                 seq: completed as u64,
                 receipt,
@@ -1004,6 +1037,19 @@ pub fn recovery_rpc_source<'a, R: super::rpc::JsonRpc + ?Sized>(
 pub struct GapCursor {
     pub next: u64,
     pub head: Hash,
+}
+/// SegmentSealed logs (index, data) from a start segment, and the receipt of the last one's seal.
+#[cfg(feature = "host")]
+pub(crate) type ArchivedSeals = (Vec<(u64, Vec<u8>)>, Vec<u8>);
+/// The journaled schedule and finalized progress that a checkpoint renewal continues.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointPlan<'a> {
+    pub run_cuts: &'a [usize],
+    pub advance_gaps: usize,
+    pub completed: usize,
+    pub covered: Option<u64>,
+    pub start_head: Hash,
 }
 pub struct GapPredecessor<'a> {
     pub seq: u64,

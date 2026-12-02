@@ -2370,7 +2370,49 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     let mut moved = request.data.clone();
                     moved[68..110].copy_from_slice(&run.calldata[68..110]);
                     assert_ne!(moved, request.data);
-                    for data in [moved, run.calldata] {
+                    // A well-formed Advance in this session with a short batch, or with a
+                    // witness for a segment the vault never sealed, is refused as well.
+                    let rebuilt = |witnesses: &[Vec<u8>]| {
+                        let prior = GapPredecessor {
+                            seq: prior.seq,
+                            receipt: prior.receipt,
+                            cursor: prior.cursor.as_ref().map(|c| GapCursor {
+                                next: c.next,
+                                head: c.head,
+                            }),
+                        };
+                        session
+                            .gaps(
+                                GapEntry::Advance,
+                                trust,
+                                &prior,
+                                witnesses,
+                                prior.cursor.is_none().then_some(start_head),
+                            )
+                            .unwrap()
+                            .calldata
+                    };
+                    let mut ids: Vec<[u8; 32]> = (0..world.cfg.k)
+                        .map(|i| he(&[b"unsealed", &u256_64(i)]))
+                        .collect();
+                    ids.sort();
+                    let mut forged = witnesses.to_vec();
+                    forged[0] = GapTree::build(&ids).unwrap().prove(&eta).unwrap();
+                    for (data, refusal) in [
+                        (moved, "does not continue the authorized recovery session"),
+                        (
+                            run.calldata,
+                            "does not continue the authorized recovery session",
+                        ),
+                        (
+                            rebuilt(&witnesses[..2]),
+                            "Advance must cover the admitted gap batch",
+                        ),
+                        (
+                            rebuilt(&forged),
+                            "Advance witnesses differ from the certified vault history",
+                        ),
+                    ] {
                         let error = reopened
                             .holder_recovery_bid(
                                 &admitted.return_id,
@@ -2384,12 +2426,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                                 None,
                             )
                             .unwrap_err();
-                        assert!(
-                            error
-                                .to_string()
-                                .contains("does not continue the authorized recovery session"),
-                            "{error}"
-                        );
+                        assert!(error.to_string().contains(refusal), "{error}");
                     }
                     assert_eq!(count_payer.1.load(Ordering::SeqCst), signed);
                 }

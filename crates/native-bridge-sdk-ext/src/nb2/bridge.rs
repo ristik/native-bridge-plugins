@@ -49,8 +49,8 @@ use super::gas::{
 use super::header::Header;
 use super::journal::*;
 use super::recovery::{
-    GapCursor, GapEntry, GapPacket, GapPredecessor, RecoveryAuthority, RecoveryDeployment,
-    RecoverySession,
+    ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPacket, GapPredecessor,
+    RecoveryAuthority, RecoveryDeployment, RecoverySession,
 };
 use super::recovery_cost::{
     admitted_recovery_gas, check_recovery_calibration, preflight_recovery_with_signing_bounds,
@@ -5905,6 +5905,45 @@ impl NativeBridgeV2 {
             let burned = unhex(record.burned.as_deref().unwrap_or(""))?;
             let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
             let start_head = unhex_n(&record.start_head)?;
+            let checkpoint = CheckpointPlan {
+                run_cuts: &cuts,
+                advance_gaps: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
+                completed,
+                covered,
+                start_head,
+            };
+            let from_block = undec64(&record.from_block)?;
+            // The archived seals from the Advance's start through the newest seal, whose receipt
+            // certifies the folded head.
+            let archive = |start: u64| -> Result<ArchivedSeals> {
+                let Some(newest) = self
+                    .evm
+                    .newest_seal(&self.cfg.vault, self.pins.deployment_block)?
+                else {
+                    return refuse(
+                        WalletReason::EvidenceMissing,
+                        "the vault has no certified seal",
+                    );
+                };
+                let Some(index) = newest.topics.get(1) else {
+                    return refuse(WalletReason::ProviderFault, "malformed SegmentSealed log");
+                };
+                let end = topic_index(index) + 1;
+                let logs = self
+                    .evm
+                    .segment_logs(&self.cfg.vault, from_block, start, end)?;
+                let terminal = self.evm.receipt_proof(
+                    &newest.transaction_hash,
+                    &self.cfg.vault,
+                    &topic::segment_sealed(),
+                )?;
+                Ok((
+                    logs.into_iter()
+                        .map(|log| (topic_index(&log.topics[1]), log.data))
+                        .collect(),
+                    terminal.encoded,
+                ))
+            };
             self.retrying_trust(|trust| {
                 let session = RecoverySession::create(
                     &self.pins.gamma,
@@ -5919,13 +5958,7 @@ impl NativeBridgeV2 {
                         "checkpoint session has the wrong redemption ID",
                     );
                 }
-                session.check_checkpoint(
-                    trust,
-                    &request.data,
-                    &cuts,
-                    (completed, covered),
-                    start_head,
-                )
+                session.check_checkpoint(trust, &request.data, &checkpoint, &archive)
             })?;
         }
         let durable = self.holder_payer_bids(&record, &payer, request.nonce)?;
