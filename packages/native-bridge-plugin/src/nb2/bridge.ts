@@ -1810,7 +1810,6 @@ export class NativeBridgeV2 {
     }
     await this.journal.qualifiedPayerBids(record, this.cfg.chainId, from, request.nonce,
       candidates.map(({ hash }) => hex(hash)), !!this.cfg.erc20);
-    if (await this.journal.store.get(settlementPacketKey(key, request.data, rescue)) !== null) return;
     for (const { hash } of candidates) {
       if (await this.evm.receipt(hash)) fail('CapacityPreflight', 'reconcile outstanding settlement receipts before using fresh terms');
     }
@@ -1820,6 +1819,8 @@ export class NativeBridgeV2 {
     if (!previous) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
     const segment = undec((JSON.parse(previous) as { segment: string }).segment);
     const endpoint = (await this.certifiedSettlementEndpoint())!;
+    if (segment + 1n >= endpoint.segment &&
+        await this.journal.store.get(settlementPacketKey(key, request.data, rescue)) !== null) return;
     await this.retainFinalSettlement(record, request.data, endpoint, segment, from, renewal, {
       nonce: request.nonce, hashes: candidates.map(({ hash }) => hash),
     });
@@ -1829,8 +1830,11 @@ export class NativeBridgeV2 {
     payer: Uint8Array, renewal?: B1PayerRenewal, replacing?: { nonce: bigint; hashes: Uint8Array[] }) {
     const terms = this.b1Envelopes().peak.finalSettlement!;
     const height = endpoint.block.header.number;
+    const rescue = this.rescueSettlement(renewal);
+    // Only the exact durable call at the reserved nonce can be authorized as a known failure.
+    const drain = rescue && replacing && segment + 1n < endpoint.segment ? replacing.nonce : undefined;
     let { inclusionBlock, paidBlock } = settlementHeights(height, endpoint.lastSeal, terms);
-    if (segment !== endpoint.segment) {
+    if (drain === undefined && segment !== endpoint.segment) {
       if (segment + 1n !== endpoint.segment) fail('CapacityPreflight', 'settlement packet no longer matches the certified endpoint');
       // A packet for the previous segment must land before the next possible seal.
       inclusionBlock -= 2n;
@@ -1839,15 +1843,18 @@ export class NativeBridgeV2 {
     const expiresMs = endpoint.observedAtMs + (paidBlock - height) * BigInt(terms.maxCertifiedBlockIntervalMs);
     const deadline = b1SettlementFields({ inclusionBlock, paidBlock, expiresMs });
     const key = this.settlementKey(record.returnId);
-    const rescue = this.rescueSettlement(renewal);
     const authorized = rescue && b1SettlementFields(rescue);
-    const packetKey = settlementPacketKey(key, calldata, authorized);
+    const rescueKey = key + '/rescue';
+    const payingKey = settlementPacketKey(key, calldata, authorized);
+    const packetKey = drain === undefined ? payingKey : `${payingKey}/drain/${drain}`;
     if (rescue) {
       await this.checkB1PayoutWindow(record, true, renewal);
       if (endpoint.tip.latestPossibleHeight >= rescue.inclusionBlock || BigInt(this.now()) >= rescue.expiresMs - BigInt(terms.maxCertifiedBlockIntervalMs)) {
         fail('CapacityPreflight', 'the last qualified settlement inclusion block has closed');
       }
-      if ((rescue.inclusionBlock > inclusionBlock || rescue.expiresMs > expiresMs) && await this.journal.store.get(packetKey) === null) {
+      // A packet prepared during an active rescue can have an earlier deadline than its authorization.
+      if ((rescue.inclusionBlock > inclusionBlock || rescue.expiresMs > expiresMs) &&
+          await this.journal.store.get(packetKey) === null && await this.journal.store.get(rescueKey) !== JSON.stringify(authorized)) {
         fail('CapacityPreflight', 'rescue settlement limits exceed the certified packet window');
       }
       if ((await this.checkSettlement(unhex(record.returnId), [this.evm], undefined, undefined, replacing?.hashes)).state !== 'not-paid') {
@@ -1872,9 +1879,8 @@ export class NativeBridgeV2 {
       }
     }
     if (authorized) {
-      const keyOfRescue = key + '/rescue';
-      const saved = await this.journal.store.get(keyOfRescue);
-      await this.journal.store.putIf(keyOfRescue, saved, JSON.stringify(authorized));
+      const saved = await this.journal.store.get(rescueKey);
+      await this.journal.store.putIf(rescueKey, saved, JSON.stringify(authorized));
     }
   }
 
@@ -1885,13 +1891,16 @@ export class NativeBridgeV2 {
   }
 
   /** Check the original window and the endpoint bound to this packet. Fee-only replacements share its calldata. */
-  public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false) {
+  public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false,
+    drainNonce?: bigint) {
     if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
     const terms = this.b1Envelopes().peak.finalSettlement!;
     const key = this.settlementKey(returnId);
     const rescue = this.rescueSettlement(renewal);
     let authorized = rescue && b1SettlementFields(rescue);
-    let bound = await this.journal.store.get(settlementPacketKey(key, calldata, authorized));
+    const packetKey = settlementPacketKey(key, calldata, authorized);
+    const drain = authorized && drainNonce !== undefined ? await this.journal.store.get(`${packetKey}/drain/${drainNonce}`) : null;
+    let bound = drain ?? await this.journal.store.get(packetKey);
     if (awaitingPaid && (!authorized || bound === null)) {
       authorized = await this.retainedSettlementRescue(returnId);
       bound = authorized && await this.journal.store.get(settlementPacketKey(key, calldata, authorized)) || null;
@@ -1907,7 +1916,9 @@ export class NativeBridgeV2 {
     const endpoint = (await this.certifiedSettlementEndpoint())!;
     const now = BigInt(this.now());
     if (now >= endpoint.tip.validUntilMs) fail('CapacityPreflight', 'certified tip expired during settlement refresh');
-    if (!awaitingPaid && (endpoint.segment > undec(packet.segment) + 1n || endpoint.segment < undec(packet.segment) ||
+    const segment = undec(packet.segment);
+    const matches = drain !== null ? endpoint.segment > segment + 1n : endpoint.segment >= segment && endpoint.segment <= segment + 1n;
+    if (!awaitingPaid && (!matches ||
       endpoint.block.header.number < undec(packet.height) ||
       (endpoint.block.header.number === undec(packet.height) && hex(endpoint.block.hash) !== packet.blockHash))) {
       fail('CapacityPreflight', 'settlement packet no longer matches the certified endpoint');

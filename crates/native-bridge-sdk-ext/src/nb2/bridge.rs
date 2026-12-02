@@ -3494,7 +3494,7 @@ impl NativeBridgeV2 {
         renewal: &B1PayerRenewal,
         durable: &PayerBids,
         packets: &BTreeMap<[u8; 32], TxRequest>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = self.settlement_key(&renewal.return_id);
         let rescue = Self::rescue_settlement(Some(renewal))?;
         if packets.is_empty() || packets.keys().any(|hash| !durable.contains_key(hash)) {
@@ -3502,14 +3502,6 @@ impl NativeBridgeV2 {
                 Rule::CapacityPreflight,
                 "same-nonce rescue requires a durable settlement for this return",
             );
-        }
-        if self
-            .journal
-            .store
-            .get(&settlement_packet_key(&key, &request.data, rescue))?
-            .is_some()
-        {
-            return Ok(());
         }
         let hashes: Vec<_> = packets.keys().copied().collect();
         for hash in &hashes {
@@ -3524,7 +3516,7 @@ impl NativeBridgeV2 {
         let old = self
             .journal
             .store
-            .list(&(key + "/"))?
+            .list(&(key.clone() + "/"))?
             .into_iter()
             .find(|row| row.ends_with(&suffix));
         let old = old
@@ -3543,6 +3535,16 @@ impl NativeBridgeV2 {
         let endpoint = self
             .certified_settlement_endpoint()?
             .expect("paced settlement");
+        let draining = segment.saturating_add(1) < endpoint.segment();
+        if !draining
+            && self
+                .journal
+                .store
+                .get(&settlement_packet_key(&key, &request.data, rescue))?
+                .is_some()
+        {
+            return Ok(false);
+        }
         self.retain_final_settlement(
             record,
             &request.data,
@@ -3550,7 +3552,8 @@ impl NativeBridgeV2 {
             segment,
             Some(renewal),
             Some((request.nonce, &hashes)),
-        )
+        )?;
+        Ok(draining)
     }
 
     fn retain_final_settlement(
@@ -3565,8 +3568,12 @@ impl NativeBridgeV2 {
         let terms = self.final_settlement_terms().expect("paced settlement");
         let return_id = unhex_n::<32>(&record.return_id)?;
         let height = endpoint.observation.header.number_u64();
+        let rescue = Self::rescue_settlement(renewal)?;
+        // A known failure has its own nonce and uses the payer's absolute rescue limits.
+        let drain = replacing
+            .filter(|_| rescue.is_some() && segment.saturating_add(1) < endpoint.segment());
         let (mut inclusion, mut paid) = terms.heights(height, endpoint.observation.last_seal)?;
-        if segment != endpoint.segment() {
+        if drain.is_none() && segment != endpoint.segment() {
             if segment + 1 != endpoint.segment() {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -3582,8 +3589,11 @@ impl NativeBridgeV2 {
         let deadline = json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)});
         let key = self.settlement_key(&return_id);
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
-        let rescue = Self::rescue_settlement(renewal)?;
-        let packet_key = settlement_packet_key(&key, calldata, rescue);
+        let rescue_key = format!("{key}/rescue");
+        let mut packet_key = settlement_packet_key(&key, calldata, rescue);
+        if let Some((nonce, _)) = drain {
+            packet_key.push_str(&format!("/drain/{nonce}"));
+        }
         if let Some(rescue) = rescue {
             self.check_b1_payout_window_with_progress(record, renewal, true, None, None)?;
             if endpoint.latest >= rescue.inclusion_block
@@ -3594,8 +3604,11 @@ impl NativeBridgeV2 {
                     "the last qualified settlement inclusion block has closed",
                 );
             }
+            // A packet prepared during an active rescue can have an earlier deadline than its authorization.
             if (rescue.inclusion_block > inclusion || u128::from(rescue.expires_ms) > expiry)
                 && self.journal.store.get(&packet_key)?.is_none()
+                && self.journal.store.get(&rescue_key)?.as_deref()
+                    != Some(rescue.fields().to_string().as_str())
             {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -3686,7 +3699,6 @@ impl NativeBridgeV2 {
             }
         }
         if let Some(limits) = rescue {
-            let rescue_key = key + "/rescue";
             let saved = self.journal.store.get(&rescue_key)?;
             self.journal.store.put_if(
                 &rescue_key,
@@ -3705,6 +3717,17 @@ impl NativeBridgeV2 {
         calldata: &[u8],
         renewal: Option<&B1PayerRenewal>,
         awaiting_paid: bool,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        self.check_settlement_handoff(return_id, calldata, renewal, awaiting_paid, None)
+    }
+
+    fn check_settlement_handoff(
+        &self,
+        return_id: &[u8; 32],
+        calldata: &[u8],
+        renewal: Option<&B1PayerRenewal>,
+        awaiting_paid: bool,
+        drain_nonce: Option<u64>,
     ) -> Result<Option<(u64, u64, u64)>> {
         let Some(terms) = self.final_settlement_terms() else {
             return Ok(None);
@@ -3741,7 +3764,11 @@ impl NativeBridgeV2 {
             Some(limits) => limits.fields(),
             None => read(&key)?,
         };
-        let packet = read(&lookup(rescue))?;
+        let mut packet_key = lookup(rescue);
+        if let Some(nonce) = drain_nonce {
+            packet_key.push_str(&format!("/drain/{nonce}"));
+        }
+        let packet = read(&packet_key)?;
         let endpoint = self
             .certified_settlement_endpoint()?
             .expect("paced settlement");
@@ -3758,7 +3785,13 @@ impl NativeBridgeV2 {
             let segment = field(&packet, "segment")?;
             let height = field(&packet, "height")?;
             let current = endpoint.observation.header.number_u64();
-            if !(segment..=segment + 1).contains(&endpoint.segment())
+            let end = segment.saturating_add(1);
+            let matches = if drain_nonce.is_some() {
+                endpoint.segment() > end
+            } else {
+                (segment..=end).contains(&endpoint.segment())
+            };
+            if !matches
                 || current < height
                 || (current == height && packet["blockHash"] != hex(&endpoint.observation.hash))
             {
@@ -5779,9 +5812,11 @@ impl NativeBridgeV2 {
                 && request.to == self.cfg.vault
                 && self.final_settlement_terms().is_some()
         });
-        if let Some(terms) = fresh_settlement.filter(|_| !packets.is_empty()) {
-            self.resume_final_settlement(&record, request, terms, &durable, &packets)?;
-        }
+        let draining = if let Some(terms) = fresh_settlement.filter(|_| !packets.is_empty()) {
+            self.resume_final_settlement(&record, request, terms, &durable, &packets)?
+        } else {
+            false
+        };
         let mut packet = request.clone();
         let envelope = &plan["envelope"];
         if let (Some(terms), Some(saved)) = (fresh_settlement, replay) {
@@ -5821,9 +5856,10 @@ impl NativeBridgeV2 {
             );
         }
         let mut remaining =
-            self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure)?;
+            self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure, draining)?;
+        let drain_nonce = draining.then_some(packet.nonce);
         let settlement = if packet.to == self.cfg.vault {
-            self.check_final_settlement(return_id, &packet.data, renewal, false)?
+            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain_nonce)?
         } else {
             None
         };
@@ -5840,7 +5876,7 @@ impl NativeBridgeV2 {
             Some(remaining),
         )?;
         if settlement.is_some() {
-            self.check_final_settlement(return_id, &packet.data, renewal, false)?;
+            self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain_nonce)?;
         }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
     }
@@ -5855,6 +5891,7 @@ impl NativeBridgeV2 {
         packet: &TxRequest,
         renewal: Option<&B1PayerRenewal>,
         mut exposure: BTreeMap<u64, BigUint>,
+        draining: bool,
     ) -> Result<HolderPayoutWindow> {
         let plan = &record.extra["recovery"];
         let envelope = &plan["envelope"];
@@ -6004,7 +6041,10 @@ impl NativeBridgeV2 {
                 holder.map(|backlog| backlog.block),
             )
         };
-        if slot_gas == 0 || packet.gas > slot_gas || BigUint::from(slot_gas) > reserved {
+        if slot_gas == 0
+            || (!draining && packet.gas > slot_gas)
+            || BigUint::from(slot_gas) > reserved
+        {
             return fail_d(
                 Rule::CapacityPreflight,
                 "payout packet cannot preserve the admitted fallback reserve",
@@ -6014,7 +6054,7 @@ impl NativeBridgeV2 {
         let at_nonce = exposure.remove(&packet.nonce).unwrap_or_default();
         let slot_fee = BigUint::from(slot_gas) * &cap;
         let mut route = HolderPayoutWindow {
-            calls: required_calls,
+            calls: required_calls + u64::from(draining),
             duration_ms: 0,
             certified_backlog_block,
         };
@@ -6043,7 +6083,12 @@ impl NativeBridgeV2 {
                     .unwrap_or("0"),
             )?)
         };
-        let fallback = (&reserved - slot_gas) * &cap + at_nonce.max(packet_cost).max(slot_fee);
+        let at_nonce = at_nonce.max(packet_cost);
+        let fallback = if draining {
+            reserved * &cap + at_nonce
+        } else {
+            (&reserved - slot_gas) * &cap + at_nonce.max(slot_fee)
+        };
         if u128::from(packet.nonce) + u128::from(route.calls) > u128::from(maximum_nonce) + 1 {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -6303,7 +6348,7 @@ impl NativeBridgeV2 {
                 payer,
                 self.cfg.erc20.is_some(),
             )?;
-            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees)?)
+            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees, false)?)
         } else {
             None
         };

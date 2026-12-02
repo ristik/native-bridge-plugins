@@ -720,9 +720,12 @@ test({
 });
 }
 
-for (const restart of [false, true]) {
-test(restart ? 'paced recovery resumes a durable settlement at the same nonce after restart'
-  : 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete', async (t) => {
+for (const scenario of ['portable', 'rebid', 'stale'] as const) {
+test({
+  portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
+  rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
+  stale: 'paced recovery replays an exact stale settlement after two seals, then certifies one payment at the next nonce',
+}[scenario], async (t) => {
   const { open, chain, cfg, deployment, manifest, dir, rpc } = await setup(t, false, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const tipKey = key('paced wallet tip');
@@ -803,13 +806,14 @@ test(restart ? 'paced recovery resumes a durable settlement at the same nonce af
   assert.equal((await recoverStep(holder, rec, policy)).state, 'checkpoint');
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
+    const blocks = scenario === 'stale' ? 12n : 2n;
     return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
       returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 100_000n,
       throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
-      settlement: { inclusionBlock: height + 2n, paidBlock: height + 3n, expiresMs: BigInt(now()) + 15_000n },
+      settlement: { inclusionBlock: height + blocks, paidBlock: height + blocks + 1n, expiresMs: BigInt(now()) + blocks * 5000n + 5000n },
     } };
   };
-  if (restart) {
+  if (scenario !== 'portable') {
     const interrupted = t.mock.method(holder.bridge.evm, 'sendRaw', async (_raw: Uint8Array) => { throw new RpcError(429, 0, 'interrupt after journaling'); });
     assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
     assert.equal(interrupted.mock.callCount(), 1);
@@ -817,11 +821,54 @@ test(restart ? 'paced recovery resumes a durable settlement at the same nonce af
     const journal = JSON.parse(readFileSync(join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
     assert.equal(journal.pending.raw, hx(interrupted.mock.calls[0].arguments[0]));
     assert.equal(await holder.bridge.evm.receipt(saved.hash), null);
+    if (scenario === 'stale') {
+      const rollover = await open('paced rollover', rpc, tip);
+      for (let i = 0; i < 2; i++) {
+        chain.lastSealHeight = BigInt(chain.blocks.length);
+        await sealTestSegments(chain, rollover, 1);
+        if (i === 0) for (let block = 0; block < 9; block++) await chain.mine([]);
+      }
+      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.segment, verdict.minSegment + 2n);
+      chain.coldCall = async (vault, to, data) => {
+        if (!eq(to, cfg.vault)) return;
+        const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
+          [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+        const history = eq(data, saved.request.data) ? new Uint8Array() :
+          buildHistory(segments, verdict.eta, verdict.minSegment, vault.c, segments[0].before).history;
+        vault.redeem(verdict.eta, verdict.minSegment, history, { ret: verdictAbi(verdict) });
+        return [];
+      };
+    }
     clockOffset = 120_000;
     const reopened = await open('holder', rpc, tip);
-    t.mock.method(reopened.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
+    if (scenario === 'rebid') t.mock.method(reopened.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: 2n }));
     const signed = t.mock.method(reopened.signer, 'signTransaction');
     const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
+    if (scenario === 'stale') {
+      const terms = rescue();
+      await assert.rejects(recoverStep(reopened, rec, { ...terms, maxNonce: saved.request.nonce }),
+        /renewed payer authorization does not fund the remaining recovery/);
+      assert.equal(sent.mock.callCount(), 0);
+      assert.equal((await recoverStep(reopened, rec, terms)).state, 'retry');
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal(signed.mock.callCount(), 0);
+      assert.deepEqual(sent.mock.calls[0].arguments[0], unhex(journal.pending.raw));
+      const failure = (await reopened.bridge.evm.receipt(saved.hash))!;
+      assert.equal(failure.status, '0x0');
+      await reopened.bridge.verifyWithTrust((trust) => reopened.bridge.evm.verifyFailedReceipt(
+        saved.hash, cfg, trust, failure, [reopened.bridge.evm]));
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
+      const paid = await recoverStep(reopened, rec, terms);
+      assert.equal(paid.state, 'paid');
+      assert.equal(sent.mock.callCount(), 2);
+      assert.equal(signed.mock.callCount(), 1);
+      const updated = decodeSignedTx(sent.mock.calls[1].arguments[0]);
+      assert.equal(updated.request.nonce, saved.request.nonce + 1n);
+      assert.ok(!eq(updated.request.data, saved.request.data));
+      assert.deepEqual(paid.txHash, updated.hash);
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 1);
+      return;
+    }
     assert.equal((await recoverStep(reopened, rec, rescue())).state, 'paid');
     assert.equal(signed.mock.callCount(), 1);
     assert.equal(sent.mock.callCount(), 1);
