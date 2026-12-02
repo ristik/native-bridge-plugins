@@ -779,6 +779,88 @@ fn native_holder_admission_checks_rpc_block_zero_again_before_signing() {
 }
 
 #[test]
+fn legacy_holder_release_refuses_certified_pacing_before_burn() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("pacing owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("pacing payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    world.chain.set_balance(&payer, u64::MAX.into());
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &Arc::new(AtomicU64::new(0)),
+    );
+    let token = mint(&world, &bridge, &owner);
+    let plan = || bridge.plan_return(&token, &payer, &payer, None);
+    let admitted = plan().unwrap();
+
+    // The first seal becomes certified after planning and before the owner can sign.
+    let ids: Vec<_> = (1..=world.cfg.k).map(u256_64).collect();
+    let root = GapTree::build(&ids).unwrap().root();
+    let (before, after) = world.chain.with(|state| {
+        let vault = state.vault.state();
+        let after = next_head(&bridge.domain, 0, &vault.head, &root);
+        state
+            .vault
+            .set_state(
+                vault.deposits,
+                1,
+                0,
+                vault.outstanding,
+                after,
+                vault.head,
+                &[],
+                &ids,
+            )
+            .unwrap();
+        world
+            .chain
+            .holder_last_seal
+            .store(state.blocks.len() as u64, Ordering::SeqCst);
+        (vault.head, after)
+    });
+    world.chain.mine_external_logs(
+        payer,
+        [0x73; 32],
+        vec![Log {
+            address: world.cfg.vault.to_vec(),
+            topics: vec![topic::segment_sealed().to_vec(), u256_64(0).to_vec()],
+            data: segment_sealed_data(&before, &after, &ids),
+        }],
+    );
+
+    for error in [
+        plan().unwrap_err(),
+        bridge.burn(&admitted.return_id, &owner).unwrap_err(),
+    ] {
+        assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+        assert!(
+            error
+                .to_string()
+                .contains("requires paced settlement terms"),
+            "{error}"
+        );
+    }
+    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+    let record = bridge
+        .journal
+        .ret(&hex(&admitted.return_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "planned");
+    assert!(record.burn_tx.is_none());
+    assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+}
+
+#[test]
 fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewal() {
     for wuct in [false, true] {
         let (world, deployment) = world(wuct);

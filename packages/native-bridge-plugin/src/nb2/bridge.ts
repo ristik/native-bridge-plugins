@@ -1544,7 +1544,15 @@ export class NativeBridgeV2 {
     const certified = await this.retryingTrust((trust) => this.evm.certifiedExecutionHead(this.cfg, trust));
     const admittedAt = this.now();
     this.requireFreshB1Observation(certified.header.timestamp, admittedAt, peak.observationAgeMs);
-    const { segment: c, head, lastSeal } = await this.evm.vaultHeadAt(this.cfg, certified, pins.vaultRuntimeCodeHash, !!peak.finalSettlement);
+    const { segment: c, head, lastSeal } = await this.evm.vaultHeadAt(this.cfg, certified, pins.vaultRuntimeCodeHash, 'observe');
+    // Both vault variants leave slot 5 unset before the first seal.
+    if (c !== 0n) {
+      if (lastSeal !== undefined && !peak.finalSettlement) fail('CapacityPreflight', 'the certified vault requires paced settlement terms');
+      if (lastSeal === undefined && peak.finalSettlement) fail('CapacityPreflight', 'the certified vault has no paced last-seal height');
+      if (lastSeal === undefined && c === 1n && pins.deploymentBlock === 0n) {
+        fail('CapacityPreflight', 'cannot establish vault pacing after a possible block-zero seal');
+      }
+    }
     if (a > c || (a === 0n && c !== 0n) || (a === c && !eq(head, unhex(record.startHead)))) {
       fail('CapacityPreflight', 'signed start differs from the certified vault head');
     }
