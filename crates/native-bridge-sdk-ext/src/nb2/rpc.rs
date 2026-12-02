@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use super::abi::{decode_bytes_return, decode_state_return, selector, RawLog, VaultState};
 use super::config::Config;
-use super::crypto::he;
+use super::crypto::{he, hu, verify_unlock_digest};
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
 use super::header::{bind_header, encode_header, Header};
@@ -562,6 +562,43 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok((header, hash))
     }
 
+    pub(super) fn attested_certified_tip(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        key: &[u8; 33],
+        max_lag: u64,
+    ) -> Result<(Header, [u8; 32], u64)> {
+        let reply = call(
+            &*self.rpc,
+            "unicity_getCertifiedTipV1",
+            json!([hex0x(&cfg.execution_genesis)]),
+        )?;
+        let number = qty64(&reply["number"], "tip number")?;
+        let hash: [u8; 32] = fixed_of(&reply["hash"], 32, "tip hash")?
+            .try_into()
+            .unwrap();
+        let valid_until = qty64(&reply["validUntilMs"], "tip expiry")?;
+        let signature = fixed_of(&reply["signature"], 65, "tip signature")?;
+        let digest = hu(&[
+            b"nb2/certified-tip/v1",
+            &cfg.execution_genesis,
+            &number.to_be_bytes(),
+            &hash,
+            &max_lag.to_be_bytes(),
+            &valid_until.to_be_bytes(),
+        ]);
+        verify_unlock_digest(key, &digest, &signature)?;
+        let (header, certified_hash) = self.certified_execution_at(cfg, trust, number)?;
+        if hash != certified_hash {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "attested tip differs from the certified block",
+            );
+        }
+        Ok((header, hash, valid_until))
+    }
+
     /// Authenticate the segment counter at the certified head or at a retained height.
     pub fn certified_vault_segment(
         &self,
@@ -570,6 +607,19 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
     ) -> Result<(Header, [u8; 32], u64)> {
+        let (header, hash, segment, _) =
+            self.certified_vault_observation(cfg, trust, runtime, height, false)?;
+        Ok((header, hash, segment))
+    }
+
+    pub(super) fn certified_vault_observation(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        runtime: &[u8; 32],
+        height: Option<u64>,
+        paced: bool,
+    ) -> Result<(Header, [u8; 32], u64, Option<u64>)> {
         let height = match height {
             Some(height) => height,
             None => self.block_number()?.checked_sub(1).ok_or_else(|| {
@@ -587,11 +637,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
         let slot = [0u8; 32];
+        let mut last_seal_slot = [0u8; 32];
+        last_seal_slot[31] = 5;
+        let slots = if paced {
+            vec![hex0x(&slot), hex0x(&last_seal_slot)]
+        } else {
+            vec![hex0x(&slot)]
+        };
         let proof = call(
             &*self.rpc,
             "eth_getProof",
             json!([
-                hex0x(&cfg.vault), [hex0x(&slot)], {"blockHash": hex0x(&hash), "requireCanonical": true}
+                hex0x(&cfg.vault), slots, {"blockHash": hex0x(&hash), "requireCanonical": true}
             ]),
         )?;
         let nodes = |value: &Value| -> Result<Vec<Vec<u8>>> {
@@ -630,18 +687,44 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         }
         let rows = proof["storageProof"]
             .as_array()
-            .filter(|v| v.len() == 1)
+            .filter(|v| v.len() == slots.len())
             .ok_or_else(invalid)?;
+        let row = |slot| {
+            let matching = |candidate: &&Value| {
+                qty64(&candidate["key"], "vault storage key").ok() == Some(slot)
+            };
+            rows.iter().find(matching).ok_or_else(invalid)
+        };
+        let accounting_row = if paced { row(0)? } else { &rows[0] };
+        let seal_row = paced.then(|| row(5)).transpose()?;
         let value = mpt_verify(
             account.kids[2].str,
             &he(&[&slot]),
-            &nodes(&rows[0]["proof"])?,
+            &nodes(&accounting_row["proof"])?,
         )
         .map_err(|_| invalid())?;
         let packed =
             rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
-        Ok((header, hash, to_u64(&segment).ok_or_else(invalid)?))
+        let segment = to_u64(&segment).ok_or_else(invalid)?;
+        let last_seal = if paced && segment != 0 {
+            let value = mpt_verify(
+                account.kids[2].str,
+                &he(&[&last_seal_slot]),
+                &nodes(&seal_row.expect("paced proof")["proof"])?,
+            )
+            .map_err(|_| invalid())?;
+            let word =
+                rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
+            Some(
+                to_u64(&word)
+                    .filter(|n| *n > 0 && *n <= height)
+                    .ok_or_else(invalid)?,
+            )
+        } else {
+            None
+        };
+        Ok((header, hash, segment, last_seal))
     }
 
     /// The certificate of block N: witness 0 of the companion of its child N+1 (section 12.7). Not yet served while the child

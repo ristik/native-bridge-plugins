@@ -46,6 +46,7 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
+use super::header::Header;
 use super::journal::*;
 use super::recovery::{
     GapCursor, GapEntry, GapPredecessor, RecoveryAuthority, RecoveryDeployment, RecoverySession,
@@ -242,8 +243,34 @@ pub struct D2DeploymentBound {
     observation_age_ms: u64,
     run_ms: u64,
     arrivals: SealArrivalBound,
+    final_settlement: Option<FinalSettlement>,
     signing: Erc20SigningBounds,
     backlog: RecoveryBacklog,
+}
+
+#[derive(Clone, Copy)]
+struct FinalSettlement {
+    spacing: u64,
+    max_interval_ms: u64,
+    tip_policy_digest: [u8; 32],
+    tip_lag: u64,
+}
+
+impl FinalSettlement {
+    fn heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
+        let earliest = height.checked_add(1).and_then(|next| match last_seal {
+            Some(last) => last
+                .checked_add(self.spacing)
+                .map(|spaced| next.max(spaced)),
+            None => Some(next),
+        });
+        let paid = earliest
+            .and_then(|height| height.checked_add(2))
+            .ok_or_else(|| {
+                Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
+            })?;
+        Ok((paid - 1, paid))
+    }
 }
 
 struct SealArrivalBound {
@@ -340,6 +367,40 @@ impl HolderReleaseAdmission {
     pub fn from_deployment_envelopes(
         fee: &serde_json::Value,
         peak: &serde_json::Value,
+        expected_binding: [u8; 32],
+    ) -> Result<Self> {
+        Self::from_envelopes(fee, peak, None, expected_binding)
+    }
+
+    /// Load the funded wallet policy from a whole published release, including a paced deployment's block rate.
+    pub fn from_deployment_release(
+        release: &serde_json::Value,
+        expected_binding: [u8; 32],
+    ) -> Result<Self> {
+        let rate = release.get("blockRate");
+        let spacing = release["pins"]["sealSpacingBlocks"].as_u64().unwrap_or(0);
+        if rate
+            .and_then(|rate| rate["sealSpacingBlocks"].as_u64())
+            .unwrap_or(0)
+            != spacing
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "paced deployment and qualified settlement spacing differ",
+            );
+        }
+        Self::from_envelopes(
+            &release["feeEnvelope"],
+            &release["peakWindowEnvelope"],
+            rate,
+            expected_binding,
+        )
+    }
+
+    fn from_envelopes(
+        fee: &serde_json::Value,
+        peak: &serde_json::Value,
+        rate: Option<&serde_json::Value>,
         expected_binding: [u8; 32],
     ) -> Result<Self> {
         let binding = &fee["binding"];
@@ -446,7 +507,78 @@ impl HolderReleaseAdmission {
             .saturating_add(timings("importMs")?);
         let before_ordinary = restore.saturating_add(attempts.saturating_mul(ordinary_ms));
         let refresh = timings("refreshMs")?;
-        let final_ms = timings("finalMs")?.saturating_add(refresh);
+        let final_settlement = if binding.get("blockRateSha256").is_some()
+            || rate
+                .and_then(|rate| rate["sealSpacingBlocks"].as_u64())
+                .unwrap_or(0)
+                != 0
+        {
+            let rate = rate.ok_or_else(bad)?;
+            let spacing = integer(&rate["sealSpacingBlocks"])?;
+            let interval = &rate["certifiedBlockInterval"];
+            let min_interval = integer(&interval["minimumMs"])?;
+            let terms = &rate["finalSettlement"];
+            let source = &rate["observationFreshness"];
+            let implied = &rate["sealArrivals"];
+            let max_interval_ms = integer(&terms["maxCertifiedBlockIntervalMs"])?;
+            let tip_lag = integer(&source["maxTipLagBlocks"])?;
+            let policy_digest = source["tipSourcePolicySha256"].as_str().ok_or_else(bad)?;
+            let tip_policy_digest = unhex_n::<32>(policy_digest)?;
+            let curve_period = integer(&implied["periodMs"])?;
+            if binding["blockRateSha256"].as_str() != Some(&hex(&release_json_digest(rate)?))
+                || spacing < 2
+                || min_interval == 0
+                || max_interval_ms < min_interval
+                || interval["policy"] != "v1"
+                || rate["observationLagBlocks"] != 1
+                || terms["inclusionBlocksAfterEligibility"] != 1
+                || terms["paidBlocksAfterEligibility"] != 2
+                || source["walletCheck"] != "certified-tip-ancestry-v1"
+                || !source["walletRevision"].as_str().is_some_and(|revision| {
+                    revision.len() == 40
+                        && revision
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                || source["walletRevision"] != binding["walletRevision"]
+                || tip_lag > 1
+                || policy_digest != hex(&tip_policy_digest)
+                || tip_policy_digest == [0; 32]
+                || spacing
+                    .checked_sub(1)
+                    .and_then(|n| n.checked_mul(min_interval))
+                    != Some(curve_period)
+                || implied["burst"] != 0
+                || implied["perPeriod"] != 1
+                || period > curve_period
+                || arrivals.per_period < 1
+                || integer(&block_rate["burst"])? < 1
+                || !(1..=min_interval).contains(&integer(&block_rate["periodMs"])?)
+                || integer(&block_rate["perPeriod"])? < 1
+            {
+                return Err(bad().into());
+            }
+            Some(FinalSettlement {
+                spacing,
+                max_interval_ms,
+                tip_policy_digest,
+                tip_lag,
+            })
+        } else {
+            None
+        };
+        let (final_ms, final_seals) = if let Some(terms) = final_settlement {
+            let (_, paid) = terms.heights(0, Some(0))?;
+            (
+                paid.checked_mul(terms.max_interval_ms)
+                    .filter(|ms| *ms < (1 << 53))
+                    .ok_or_else(bad)?,
+                1,
+            )
+        } else {
+            let final_ms = timings("finalMs")?.saturating_add(refresh);
+            (final_ms, arrivals.over(final_ms))
+        };
         let run_ms = timings("runMs")?;
         let progress = before_ordinary.saturating_add(runs.saturating_mul(run_ms));
         let max_time_ms = integer(&bounds["maxTimeMs"])?;
@@ -497,7 +629,7 @@ impl HolderReleaseAdmission {
                 receipt_p99_ms: advance,
                 advance_peak_seals: arrivals.over(advance),
                 final_inclusion_ms: final_ms,
-                final_peak_seals: arrivals.over(final_ms),
+                final_peak_seals: final_seals,
                 qualified_for_ms: service,
                 holder_window_ms: holder,
                 holder_window_seals: arrivals.over(holder),
@@ -505,6 +637,7 @@ impl HolderReleaseAdmission {
                 advance_batch: Some(batch as usize),
             },
             arrivals,
+            final_settlement,
         };
         deployment_bound.check_parent(reference_block, &reference_base_fee_wei.into())?;
         let mut release = Self {
@@ -644,6 +777,8 @@ pub struct HolderAdmissionPrice {
     pub calls: u64,
     pub time_deadline_ms: u64,
     pub seal_deadline: u64,
+    /// Inclusion and observable Paid heights if settlement starts at the quoted endpoint.
+    pub final_settlement: Option<(u64, u64)>,
 }
 
 pub struct RestoredHolderPrice {
@@ -767,6 +902,10 @@ pub struct BridgeOptions {
     pub pins: DeploymentPins,
     pub trust: TrustInput,
     pub rpc: Arc<dyn JsonRpc>,
+    /// Independent RPC serving the release signer's live certified-tip attestations and certificates.
+    pub certified_tip_rpc: Option<Arc<dyn JsonRpc>>,
+    /// Compressed signer key authenticated by the release tip policy digest.
+    pub certified_tip_public_key: Option<[u8; 33]>,
     pub aggregator: Arc<dyn Aggregator + Send + Sync>,
     pub journal: Arc<dyn JournalStore>,
     /// k_w: the 32-byte wallet bridge key, derived from the wallet seed (see [`derive_bridge_key`]).
@@ -817,6 +956,8 @@ impl BridgeOptions {
             pins,
             trust,
             rpc,
+            certified_tip_rpc: None,
+            certified_tip_public_key: None,
             aggregator,
             journal,
             bridge_key: Zeroizing::new(bridge_key.to_vec()),
@@ -997,6 +1138,7 @@ pub struct NativeBridgeV2 {
     pub domain: [u8; 32],
     pub journal: Journal,
     pub evm: EvmReader<dyn JsonRpc>,
+    certified_tip: Option<(EvmReader<dyn JsonRpc>, [u8; 33])>,
     pub gas: Box<dyn GasModel>,
     key_scheme: String,
     /// k_w, kept out of the options.
@@ -1094,6 +1236,11 @@ impl NativeBridgeV2 {
         }
         Ok(NativeBridgeV2 {
             journal: Journal::new(o.journal, domain),
+            certified_tip: o
+                .certified_tip_rpc
+                .filter(|tip| !Arc::ptr_eq(tip, &o.rpc))
+                .map(EvmReader::new)
+                .zip(o.certified_tip_public_key),
             evm: EvmReader::new(o.rpc),
             gas: o.gas.unwrap_or_else(|| Box::new(MeasuredGasModel)),
             key_scheme: o.key_scheme.unwrap_or_else(|| DEFAULT_KEY_SCHEME.into()),
@@ -2823,6 +2970,7 @@ impl NativeBridgeV2 {
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
         let other = self.check_admission_payer(record, payer)?;
+        let mut final_snapshot = None;
         let observation = if let Some(release) = release {
             // Even before opening the certified head, the signed holder window owes at least 64 new seals.
             if let Some(net) = quote
@@ -2852,12 +3000,14 @@ impl NativeBridgeV2 {
                 release
                     .check_upper_horizon(u128::from(min_advances) + runs as u128 + 1, min_time)?;
             }
-            let (header, hash, segment) = self.retrying_trust(|trust| {
-                self.evm.certified_vault_segment(
+            let terms = self.final_settlement_terms();
+            let (header, hash, segment, last_seal) = self.retrying_trust(|trust| {
+                self.evm.certified_vault_observation(
                     &self.cfg,
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
+                    terms.is_some(),
                 )
             })?;
             let now = self.now_ms();
@@ -2914,7 +3064,14 @@ impl NativeBridgeV2 {
                 admission["baseFeeRule"] = json!("d2-deployment-bound");
             }
             *observed = segment;
-            Some((header.number_u64(), now, admission))
+            let number = header.number_u64();
+            if let Some(terms) = terms {
+                let (inclusion, paid) = terms.heights(number, last_seal)?;
+                admission["finalSettlement"] =
+                    json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid) });
+                final_snapshot = Some((header, hash));
+            }
+            Some((number, now, admission))
         } else {
             None
         };
@@ -3088,6 +3245,14 @@ impl NativeBridgeV2 {
                 "maxFeePerGas": dec(&limits.max_fee_per_gas), "attemptsBeforeFallback": dec(ordinary.attempts_before_fallback),
             });
         }
+        if let Some((header, hash)) = final_snapshot {
+            self.require_live_b1_tip(&header, &hash)?;
+            self.check_holder_observation_age(
+                header.timestamp,
+                self.now_ms(),
+                quote.observation_age_ms,
+            )?;
+        }
         record.extra.insert("recovery".into(), schedule);
         Ok(offered)
     }
@@ -3107,20 +3272,186 @@ impl NativeBridgeV2 {
         Ok(())
     }
 
+    fn final_settlement_terms(&self) -> Option<FinalSettlement> {
+        self.erc20_return_recovery
+            .as_ref()?
+            .holder_release
+            .as_ref()?
+            .deployment_bound
+            .as_ref()?
+            .final_settlement
+    }
+
+    fn require_live_b1_tip(
+        &self,
+        header: &Header,
+        hash: &[u8; 32],
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Some(terms) = self.final_settlement_terms() else {
+            return Ok(None);
+        };
+        let (reader, key) = self.certified_tip.as_ref().ok_or_else(|| {
+            Nb2Error::with_detail(
+                Rule::CapacityPreflight,
+                "the release-bound independent certified tip source is required",
+            )
+        })?;
+        if release_json_digest(&json!({"publicKey": hex(key)}))? != terms.tip_policy_digest {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "certified tip key differs from the release policy",
+            );
+        }
+        let (tip, tip_hash, valid_until) = self
+            .retrying_trust(|trust| {
+                reader.attested_certified_tip(&self.cfg, trust, key, terms.tip_lag)
+            })
+            .map_err(|error| {
+                Nb2Error::with_detail(
+                    Rule::CapacityPreflight,
+                    format!("could not verify live certified tip: {error}"),
+                )
+            })?;
+        let height = tip.number_u64();
+        let lag = height.checked_sub(header.number_u64());
+        if self.now_ms() >= valid_until
+            || lag.is_none()
+            || (lag == Some(0) && tip_hash != *hash)
+            || (lag == Some(1) && tip.parent_hash != hash)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "certified tip is expired or does not extend the observation",
+            );
+        }
+        if lag.unwrap() > 1 - terms.tip_lag {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "certified observation is stale; request a fresh quote",
+            );
+        }
+        let latest = height.checked_add(terms.tip_lag).ok_or_else(|| {
+            Nb2Error::with_detail(Rule::CapacityPreflight, "certified tip height overflow")
+        })?;
+        Ok(Some((height, latest, valid_until)))
+    }
+
+    /// Reopen the paced settlement endpoint and keep the original deadline through retries
+    /// and fee-only replacements. When awaiting Paid, reconcile the receipt before this check.
+    pub fn check_final_settlement(
+        &self,
+        return_id: &[u8; 32],
+        awaiting_paid: bool,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Some(terms) = self.final_settlement_terms() else {
+            return Ok(None);
+        };
+        let key = format!(
+            "nb2/v1/{}/settlement-window/{}",
+            super::util::to_hex(&self.domain),
+            super::util::to_hex(return_id)
+        );
+        let mut saved = self.journal.store.get(&key)?;
+        if awaiting_paid && saved.is_none() {
+            return Ok(None);
+        }
+        let (header, hash, _, last_seal) = self.retrying_trust(|trust| {
+            self.evm.certified_vault_observation(
+                &self.cfg,
+                trust,
+                &self.pins.vault_runtime_code_hash,
+                None,
+                true,
+            )
+        })?;
+        let (tip, latest, valid_until) = self
+            .require_live_b1_tip(&header, &hash)?
+            .expect("paced settlement");
+        let age = self
+            .erc20_return_recovery
+            .as_ref()
+            .expect("paced settlement")
+            .observation_age_ms;
+        self.check_holder_observation_age(header.timestamp, self.now_ms(), age)?;
+        if saved.is_none() {
+            let number = header.number_u64();
+            let (inclusion, paid) = terms.heights(number, last_seal)?;
+            let expiry = u128::from(self.now_ms())
+                + u128::from(paid - number) * u128::from(terms.max_interval_ms);
+            let candidate = json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry) }).to_string();
+            saved = if self.journal.store.put_if(&key, None, &candidate)? {
+                Some(candidate)
+            } else {
+                self.journal.store.get(&key)?
+            };
+        }
+        let window: serde_json::Value =
+            serde_json::from_str(saved.as_deref().ok_or_else(|| {
+                super::errors::wallet_err(
+                    WalletReason::JournalConflict,
+                    "settlement deadline was not retained",
+                )
+            })?)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        let now = self.now_ms();
+        if now >= valid_until {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "certified tip expired during settlement refresh",
+            );
+        }
+        let inclusion = undec64(window["inclusionBlock"].as_str().unwrap_or(""))?;
+        let paid = undec64(window["paidBlock"].as_str().unwrap_or(""))?;
+        let expires = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
+        let action_expiry = if awaiting_paid {
+            expires
+        } else {
+            expires.saturating_sub(terms.max_interval_ms)
+        };
+        if now >= action_expiry
+            || if awaiting_paid {
+                tip >= paid
+            } else {
+                latest >= inclusion
+            }
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                if awaiting_paid {
+                    "certified Paid was not observable by the settlement deadline"
+                } else {
+                    "the last qualified settlement inclusion block has closed"
+                },
+            );
+        }
+        Ok(Some((
+            inclusion,
+            paid,
+            (expires - now).min((paid - tip).saturating_mul(terms.max_interval_ms)),
+        )))
+    }
+
     fn check_holder_quote(
         &self,
         plan: &serde_json::Value,
         deadline: u64,
         max_age: u64,
     ) -> Result<()> {
-        let (header, hash, _) = self.retrying_trust(|trust| {
-            self.evm.certified_vault_segment(
-                &self.cfg,
-                trust,
-                &self.pins.vault_runtime_code_hash,
-                None,
-            )
+        let (header, hash) = self.retrying_trust(|trust| {
+            if self.final_settlement_terms().is_some() {
+                let height = undec64(plan["block"].as_str().unwrap_or(""))?;
+                self.evm.certified_execution_at(&self.cfg, trust, height)
+            } else {
+                let (header, hash, _) = self.evm.certified_vault_segment(
+                    &self.cfg,
+                    trust,
+                    &self.pins.vault_runtime_code_hash,
+                    None,
+                )?;
+                Ok((header, hash))
+            }
         })?;
+        self.require_live_b1_tip(&header, &hash)?;
         let now = self.now_ms();
         self.check_holder_observation_age(header.timestamp, now, max_age)?;
         if now >= deadline
@@ -3806,6 +4137,15 @@ impl NativeBridgeV2 {
                     calls: undec64(plan["calls"].as_str().unwrap_or(""))?,
                     time_deadline_ms,
                     seal_deadline: undec64(plan["observed"].as_str().unwrap_or(""))? + 64,
+                    final_settlement: if original["finalSettlement"].is_null() {
+                        None
+                    } else {
+                        let heights = &original["finalSettlement"];
+                        Some((
+                            undec64(heights["inclusionBlock"].as_str().unwrap_or(""))?,
+                            undec64(heights["paidBlock"].as_str().unwrap_or(""))?,
+                        ))
+                    },
                 })?;
                 self.check_holder_quote(original, time_deadline_ms, policy.observation_age_ms)?;
                 deadline = Some((time_deadline_ms, policy.observation_age_ms));
@@ -3877,19 +4217,13 @@ impl NativeBridgeV2 {
                                     .expect("B1 holder policy");
                                 self.check_erc20_bid(&policy.limits)?;
                             }
+                            self.check_deployment_burn_window(&rec.extra["recovery"]["admission"])?;
+                            holder_claim = Some(self.claim_holder_signing(&rec, &payer)?);
                             self.check_holder_quote(
                                 &rec.extra["recovery"]["admission"],
                                 deadline,
                                 age,
                             )?;
-                            self.check_deployment_burn_window(&rec.extra["recovery"]["admission"])?;
-                            if self.now_ms() >= deadline {
-                                return fail_d(
-                                    Rule::CapacityPreflight,
-                                    "the displayed admission quote expired",
-                                );
-                            }
-                            holder_claim = Some(self.claim_holder_signing(&rec, &payer)?);
                         }
                         signing = true;
                         if self.cfg.erc20.is_some() || self.holder_commitment {
@@ -4772,23 +5106,26 @@ impl NativeBridgeV2 {
             rec.sends = sends;
             self.journal.put_return(&rec)?;
         }
-        match landed {
+        let result = match landed {
             Landed::Replace(tx, pooled) => {
                 let tx_hash = tx.hash.to_vec();
                 *expired = Some((*tx, pooled));
-                Ok(ReconcileResult::Pending { tx_hash })
+                ReconcileResult::Pending { tx_hash }
             }
-            Landed::Pending => Ok(ReconcileResult::Pending {
+            Landed::Pending => ReconcileResult::Pending {
                 tx_hash: unhex(&rec.sends.last().expect("a send").hash)?,
-            }),
+            },
             Landed::Receipt(r) => {
                 let tx = unhex(&r.transaction_hash.to_lowercase())?;
-                Ok(self
-                    .verified_paid(rec, &tx)?
-                    .unwrap_or(ReconcileResult::Pending { tx_hash: tx }))
+                self.verified_paid(rec, &tx)?
+                    .unwrap_or(ReconcileResult::Pending { tx_hash: tx })
             }
-            Landed::None => Ok(ReconcileResult::NotPaid { last_failure: None }),
+            Landed::None => ReconcileResult::NotPaid { last_failure: None },
+        };
+        if !matches!(result, ReconcileResult::Paid { .. }) {
+            self.check_final_settlement(return_id, true)?;
         }
+        Ok(result)
     }
 
     /// Verify that transaction `tx` paid this return: its Paid log, from the vault, with topics [Paid, eta, recipient] and data the
@@ -5078,8 +5415,18 @@ impl NativeBridgeV2 {
                 "recovery payout exceeds the funded holder terms",
             );
         }
-        let remaining =
+        let mut remaining =
             self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure)?;
+        let settlement = if packet.to == self.cfg.vault {
+            self.check_final_settlement(return_id, false)?
+        } else {
+            None
+        };
+        if let Some((_, _, duration)) = settlement {
+            let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or(""))?;
+            remaining.duration_ms =
+                remaining.duration_ms - u128::from(final_ms) + u128::from(duration);
+        }
         self.check_b1_payout_window_with_progress(
             &record,
             renewal,
@@ -5087,6 +5434,9 @@ impl NativeBridgeV2 {
             Some(&packet),
             Some(remaining),
         )?;
+        if settlement.is_some() {
+            self.check_final_settlement(return_id, false)?;
+        }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
     }
 

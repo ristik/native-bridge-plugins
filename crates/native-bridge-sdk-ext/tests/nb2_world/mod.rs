@@ -397,7 +397,8 @@ pub struct FakeChain {
     /// Rewrite an answer of the chain.
     pub post: Mutex<Option<PostHook>>,
     pub holder_proofs: AtomicBool,
-    holder_segments: Mutex<HashMap<[u8; 32], u64>>,
+    holder_segments: Mutex<HashMap<[u8; 32], (u64, u64)>>,
+    pub holder_last_seal: AtomicU64,
     pub holder_base_fee: AtomicU64,
 }
 
@@ -437,6 +438,7 @@ impl FakeChain {
             post: Mutex::new(None),
             holder_proofs: AtomicBool::new(false),
             holder_segments: Mutex::new(HashMap::new()),
+            holder_last_seal: AtomicU64::new(0),
             holder_base_fee: AtomicU64::new(7),
         };
         {
@@ -554,11 +556,23 @@ impl FakeChain {
         c_arr_v(&input)
     }
 
-    fn holder_state(&self, segment: u64) -> ([u8; 32], Value) {
+    fn holder_state(&self, segment: u64, last_seal: u64, paced: bool) -> ([u8; 32], Value) {
         let slot = he(&[&[0; 32]]);
+        let seal_slot = he(&[&u256_64(5)]);
         let packed = (BigUint::from(segment) << 152usize) + 1u8;
-        let (storage_root, storage) =
-            build_trie(&[(slot.to_vec(), rlp_uint_enc(&packed))], Some(&slot));
+        let mut entries = vec![(slot.to_vec(), rlp_uint_enc(&packed))];
+        if last_seal != 0 {
+            entries.push((seal_slot.to_vec(), rlp_u64_enc(last_seal)));
+        }
+        let (storage_root, storage) = build_trie(&entries, Some(&slot));
+        let mut slots =
+            vec![json!({"key": "0x0", "proof": storage.iter().map(|p| h(p)).collect::<Vec<_>>()})];
+        if paced {
+            let (_, proof) = build_trie(&entries, Some(&seal_slot));
+            slots.push(
+                json!({"key": "0x5", "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() }),
+            );
+        }
         let account = he(&[&self.cfg.vault]);
         let account_rlp = rlp_list(&[
             rlp_bytes(&[]),
@@ -570,7 +584,7 @@ impl FakeChain {
         (
             state_root,
             json!({"accountProof": proof.iter().map(|p| h(p)).collect::<Vec<_>>(),
-            "storageProof": [{"key": "0x0", "proof": storage.iter().map(|p| h(p)).collect::<Vec<_>>()}]}),
+            "storageProof": slots}),
         )
     }
 
@@ -619,6 +633,7 @@ impl FakeChain {
             state_pre.extend_from_slice(r);
             txs_pre.extend_from_slice(r);
         }
+        let last_seal = self.holder_last_seal.load(Ordering::SeqCst);
         let mut header = Header {
             parent_hash: if n == 0 {
                 vec![0; 32]
@@ -628,7 +643,8 @@ impl FakeChain {
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
             state_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                self.holder_state(st.vault.state().segment).0
+                self.holder_state(st.vault.state().segment, last_seal, false)
+                    .0
             } else {
                 sha(&state_pre)
             }
@@ -677,7 +693,7 @@ impl FakeChain {
             self.holder_segments
                 .lock()
                 .unwrap()
-                .insert(hash, st.vault.state().segment);
+                .insert(hash, (st.vault.state().segment, last_seal));
         }
         st.blocks.push(Block {
             header,
@@ -954,14 +970,16 @@ impl FakeChain {
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
                 let hash = arr(&unh(&p[2]["blockHash"]));
-                let segment = self
+                let (segment, last_seal) = self
                     .holder_segments
                     .lock()
                     .unwrap()
                     .get(&hash)
                     .copied()
-                    .unwrap_or(0);
-                Ok(self.holder_state(segment).1)
+                    .unwrap_or_default();
+                Ok(self
+                    .holder_state(segment, last_seal, p[1].as_array().unwrap().len() == 2)
+                    .1)
             }
             "eth_getLogs" => {
                 let f = &p[0];

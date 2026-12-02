@@ -10,7 +10,7 @@ use native_bridge_sdk_ext::nb2::bridge::{
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
 };
-use native_bridge_sdk_ext::nb2::crypto::he;
+use native_bridge_sdk_ext::nb2::crypto::{he, hu, sign_recoverable};
 use native_bridge_sdk_ext::nb2::deposit::{
     deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
     ReceiptBacking,
@@ -27,7 +27,7 @@ use native_bridge_sdk_ext::nb2::recovery_cost::{
     Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryCalibrationRange,
     RecoveryEntry, RecoveryLimits, RecoveryShape,
 };
-use native_bridge_sdk_ext::nb2::rpc::{EvmReader, RpcError};
+use native_bridge_sdk_ext::nb2::rpc::{EvmReader, JsonRpc, RpcError};
 use native_bridge_sdk_ext::nb2::segment::gap_proof_len;
 use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
 use native_bridge_sdk_ext::nb2::tokenops::{
@@ -1441,4 +1441,242 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         .contains("funded holder budget"));
     terms.fee_budget = required_fee;
     assert_eq!(bid(&terms).unwrap().0, cap);
+}
+
+struct TipRpc {
+    chain: Arc<FakeChain>,
+    signing_key: [u8; 32],
+    policy_lag: u64,
+    gap: Arc<AtomicU64>,
+    after_one_read: Arc<AtomicU64>,
+    valid_until: Arc<AtomicU64>,
+}
+
+impl JsonRpc for TipRpc {
+    fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+        if method != "unicity_getCertifiedTipV1" {
+            return self.chain.call(method, params);
+        }
+        let genesis = self.chain.cfg.execution_genesis;
+        assert_eq!(params, json!([hex(&genesis)]));
+        let gap = self.gap.load(Ordering::SeqCst);
+        let new_gap = self.after_one_read.swap(u64::MAX, Ordering::SeqCst);
+        if new_gap != u64::MAX {
+            self.gap.store(new_gap, Ordering::SeqCst);
+        }
+        let (number, hash) = self.chain.with(|state| {
+            let block = &state.blocks[state.blocks.len() - 4 + gap as usize];
+            (block.header.number_u64(), block.hash)
+        });
+        let until = self.valid_until.load(Ordering::SeqCst);
+        let digest = hu(&[
+            b"nb2/certified-tip/v1",
+            &genesis,
+            &number.to_be_bytes(),
+            &hash,
+            &self.policy_lag.to_be_bytes(),
+            &until.to_be_bytes(),
+        ]);
+        Ok(json!({
+            "number": format!("0x{number:x}"), "hash": hex(&hash),
+            "validUntilMs": format!("0x{until:x}"),
+            "signature": hex(&sign_recoverable(&self.signing_key, &digest)),
+        }))
+    }
+}
+
+#[test]
+fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
+    for (wuct, policy_lag) in [(false, 0), (true, 1)] {
+        let (world, deployment) = world(wuct);
+        let store = World::store();
+        let clock_offset = Arc::new(AtomicU64::new(0));
+        let owner = CountOwner(local_owner(&key("paced owner")), AtomicUsize::new(0));
+        let payer = world.evm_account("paced payer");
+        world.chain.with(|state| {
+            state.nonces.insert(payer.address(), 1);
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let initial = open(
+            &world,
+            store.clone(),
+            release(&world, &deployment, 200, None),
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        let token = mint(&world, &initial, &owner);
+        let (mut fee, mut peak) = deployment_envelopes(&world, &deployment, 200, None, 1);
+        let tip_key = key("independent paced tip");
+        fee["bounds"]["ordinaryAttempts"] = json!(0);
+        fee["bounds"]["maxTimeMs"] = json!(120_000);
+        fee["bounds"]["maxBlocksInWindow"] = json!({"burst": 1, "periodMs": 1000, "perPeriod": 1});
+        peak["bounds"]["serviceHorizonMs"] = json!(120_000);
+        peak["bounds"]["advanceMs"] = json!(1000);
+        peak["bounds"]["arrivals"]["periodMs"] = json!(10_000);
+        peak["bounds"]["finalMs"] = json!(65_000);
+        let tip_public_key = local_owner(&tip_key).public_key();
+        let wallet_revision = "a".repeat(40);
+        let rate = json!({
+            "sealSpacingBlocks": 11,
+            "certifiedBlockInterval": {"policy": "v1", "minimumMs": 1000},
+            "observationLagBlocks": 1,
+            "observationFreshness": {
+                "tipSourcePolicySha256": hex(&digest(&json!({"publicKey": hex(&tip_public_key)}))),
+                "maxTipLagBlocks": policy_lag, "walletCheck": "certified-tip-ancestry-v1", "walletRevision": wallet_revision
+            },
+            "finalSettlement": {"inclusionBlocksAfterEligibility": 1, "paidBlocksAfterEligibility": 2, "maxCertifiedBlockIntervalMs": 5000},
+            "sealArrivals": {"burst": 0, "periodMs": 10000, "perPeriod": 1},
+        });
+        fee["binding"]["blockRateSha256"] = json!(hex(&digest(&rate)));
+        fee["binding"]["walletRevision"] = json!(wallet_revision);
+        fee["binding"]["admissionBoundsSha256"] = json!(hex(&digest(
+            &json!({"fee": fee["bounds"], "peak": peak["bounds"]})
+        )));
+        peak["binding"] = fee["binding"].clone();
+        let expected = digest(&fee["binding"]);
+        let doc = json!({"pins": {"sealSpacingBlocks": 11}, "feeEnvelope": fee, "peakWindowEnvelope": peak, "blockRate": rate});
+        let mut modified = doc.clone();
+        modified["blockRate"]["finalSettlement"]["paidBlocksAfterEligibility"] = json!(3);
+        assert!(HolderReleaseAdmission::from_deployment_release(&modified, expected).is_err());
+        assert!(HolderReleaseAdmission::from_deployment_envelopes(
+            &doc["feeEnvelope"],
+            &doc["peakWindowEnvelope"],
+            expected,
+        )
+        .is_err());
+        let release = HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap();
+        let mut opts = holder_options(&world, store, release, &deployment, 0, &clock_offset);
+        opts.erc20_return_recovery
+            .as_mut()
+            .unwrap()
+            .signing_bounds
+            .fee_window_ms = 120_000;
+        world.chain.with(|state| {
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+        });
+        let height = world
+            .chain
+            .with(|state| state.blocks[state.blocks.len() - 4].header.number_u64());
+        let primary_head = Arc::new(AtomicU64::new(height + 1));
+        let head = primary_head.clone();
+        world
+            .chain
+            .set_post(Some(Box::new(move |method, _, answer| {
+                let head = head.load(Ordering::SeqCst);
+                if method == "eth_blockNumber" && head != 0 {
+                    json!(format!("0x{head:x}"))
+                } else {
+                    answer
+                }
+            })));
+        let gap = Arc::new(AtomicU64::new(1 - policy_lag));
+        let after_one_read = Arc::new(AtomicU64::new(u64::MAX));
+        let valid_until = Arc::new(AtomicU64::new(u64::MAX));
+        opts.certified_tip_public_key = Some(tip_public_key);
+        opts.certified_tip_rpc = Some(Arc::new(TipRpc {
+            chain: world.chain.clone(),
+            signing_key: tip_key,
+            policy_lag,
+            gap: gap.clone(),
+            after_one_read: after_one_read.clone(),
+            valid_until: valid_until.clone(),
+        }));
+        let move_on_price = Arc::new(AtomicU64::new(u64::MAX));
+        let move_tip = move_on_price.clone();
+        opts.show_holder_price = Some(Box::new(move |price| {
+            assert_eq!(price.final_settlement, Some((height + 2, height + 3)));
+            after_one_read.store(move_tip.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        }));
+        let bridge = NativeBridgeV2::open(opts).unwrap();
+        let plan = || bridge.plan_return(&token, &payer.address(), &payer.address(), None);
+        let admitted = plan().unwrap();
+        assert_eq!(
+            admitted.record.extra["recovery"]["finalInclusionMs"],
+            "65000"
+        );
+        assert_eq!(
+            admitted.record.extra["recovery"]["admission"]["finalArrivals"],
+            "1"
+        );
+        gap.store(2 - policy_lag, Ordering::SeqCst);
+        assert!(plan()
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert!(bridge
+            .burn(&admitted.return_id, &owner)
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        gap.store(1 - policy_lag, Ordering::SeqCst);
+        valid_until.store(1, Ordering::SeqCst);
+        assert!(plan()
+            .unwrap_err()
+            .to_string()
+            .contains("certified tip is expired"));
+        valid_until.store(u64::MAX, Ordering::SeqCst);
+        move_on_price.store(2 - policy_lag, Ordering::SeqCst);
+        assert!(bridge
+            .burn(&admitted.return_id, &owner)
+            .unwrap_err()
+            .to_string()
+            .contains("request a fresh quote"));
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        move_on_price.store(u64::MAX, Ordering::SeqCst);
+        gap.store(1 - policy_lag, Ordering::SeqCst);
+        bridge.burn(&admitted.return_id, &owner).unwrap();
+        assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+
+        primary_head.store(0, Ordering::SeqCst);
+        gap.store(2, Ordering::SeqCst);
+        let seal = world.chain.with(|state| {
+            let seal = state.blocks.len() as u64;
+            world.chain.holder_last_seal.store(seal, Ordering::SeqCst);
+            let v = state.vault.state();
+            state
+                .vault
+                .set_state(
+                    v.deposits,
+                    1,
+                    63,
+                    v.outstanding,
+                    v.head,
+                    v.previous_head,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            world.chain.mine(state, vec![]);
+            world.chain.mine(state, vec![]);
+            seal
+        });
+        let limit = |waiting| bridge.check_final_settlement(&admitted.return_id, waiting);
+        assert_eq!(limit(false).unwrap(), Some((seal + 12, seal + 13, 65_000)));
+        let mine = |count| {
+            world.chain.with(|state| {
+                for _ in 0..count {
+                    world.chain.mine(state, vec![]);
+                }
+            })
+        };
+        mine(11 - policy_lag);
+        assert_eq!(limit(false).unwrap().unwrap().0, seal + 12);
+        mine(1);
+        assert!(limit(false)
+            .unwrap_err()
+            .to_string()
+            .contains("inclusion block has closed"));
+        mine(policy_lag);
+        assert_eq!(limit(true).unwrap().unwrap().1, seal + 13);
+        mine(1);
+        assert!(limit(true)
+            .unwrap_err()
+            .to_string()
+            .contains("certified Paid was not observable"));
+    }
 }

@@ -1264,6 +1264,7 @@ async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array,
     request, caps: checkNextBid && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid,
   });
   else await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
+  if (checkNextBid) await w.bridge.checkFinalSettlement(rec.returnId);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1315,6 +1316,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   });
   else await check();
   await w.bridge.checkB1PayoutWindow(rec, true, renewal, schedule, { request, caps: limits, checkNextBid: eq(saved.to, cfg.vault) });
+  if (eq(saved.to, cfg.vault)) await w.bridge.checkFinalSettlement(rec.returnId);
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
@@ -1468,10 +1470,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         return { packet, gaps, price: quoteRecovery(packet.shape, release.calibration, limits) };
       };
       let settlement;
+      const certified = await w.bridge.certifiedSettlementEndpoint();
       try {
-        const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
+        const { segment } = certified ?? await w.bridge.evm.vaultState(w.bridge.cfg.vault);
         if (segment - start <= batch) {
-          const { endpoint, gaps } = await gapHistory(w, rec, s, archive, start, head, segment, Number(batch));
+          const { endpoint, gaps } = await gapHistory(w, rec, s, archive, start, head, certified ?? segment, Number(batch));
           if (endpoint - start < batch) settlement = await settle(gaps);
         }
       } catch (e) {
@@ -1566,6 +1569,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         request, caps: stale ? qualifiedPolicy : policy, checkNextBid: stale,
       });
     }
+    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId);
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
@@ -1632,6 +1636,7 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
   const caps = { ...admittedRecoveryLimits(w, rec), ...terms };
   const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
   const isSettle = eq(request.to, w.bridge.cfg.vault);
+  const settlement = isSettle ? await w.bridge.checkFinalSettlement(rec.returnId) : undefined;
   const inclusionTime = (tx: TxRequest) => eq(tx.to, w.bridge.cfg.vault)
     ? uint(plan.finalInclusionMs)
     : eq(tx.data.subarray(0, 4), checkpointSelectors[0])
@@ -1647,9 +1652,12 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
     ? await w.bridge.b1PayoutSchedule(rec, payer, request.nonce, renewal, caps, continuation) ?? continuation : exact;
   const fees = await reservedFees(w, rec, payer, undefined, request.nonce, policy);
   const atNonce = maxFee(fees.replacementFee, request.gas * request.maxFeePerGas);
+  if (settlement) {
+    route.durationMs += settlement.durationMs - uint(plan.finalInclusionMs);
+  }
   if (drainFirst && checkpoint === undefined) {
     route.calls += 1n;
-    route.durationMs += exact.durationMs;
+    if (!settlement) route.durationMs += exact.durationMs;
     route.fee += atNonce;
   } else if (atNonce > slot) {
     route.fee += atNonce - slot;
@@ -1781,7 +1789,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (b1 && pending.cut.kind === 'settle' && !preflight) {
       const cfg = w.bridge.cfg;
       const endpoint = (cursor.gap?.cursor?.next ?? uint(rec.a)) + BigInt(pending.cut.gaps.length);
-      const { segment } = await w.bridge.verifyWithTrust(async (trust) =>
+      const { segment } = await w.bridge.certifiedSettlementEndpoint() ?? await w.bridge.verifyWithTrust(async (trust) =>
         w.bridge.evm.vaultHeadAt(cfg, await w.bridge.evm.certifiedExecutionHead(cfg, trust), w.pins.vaultRuntimeCodeHash));
       stale = segment > endpoint + 1n;
       latestBeyondEndpoint = !stale && (await w.bridge.evm.vaultState(cfg.vault)).segment > endpoint + 1n;
@@ -1822,6 +1830,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
       request, caps: stale && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid: stale,
     });
+    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId);
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
@@ -1830,7 +1839,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     }
     mined = await outcome();
   }
-  const unresolved = (): RecoveryResult => {
+  const unresolved = async (): Promise<RecoveryResult> => {
     // a marker that a failed receipt was seen (no blind resend), not a budget: a failure not certified yet stays pending
     if (failed || pending.failureProofReads !== undefined) {
       const reads = Math.min((pending.failureProofReads ?? 0) + 1, FAILURE_PROOF_READS);
@@ -1842,6 +1851,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       }
     }
     if (pruned) return { state: 'needs-archive', txHash: hash, missing };
+    if (pending.cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, true);
     return { state: 'pending', txHash: hash };
   };
   if (mined === 'missing' || mined === 'pending') return unresolved();

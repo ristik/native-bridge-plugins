@@ -257,3 +257,11 @@ The order covers a send mined between two reads, and backends of a load-balanced
  "amount":"100","ownerKey":"0x02…","firstOwner":"0xd9987883014101582102…","rho":"0x9a…","status":"submitted","backedUp":true,
  "sends":[{"hash":"0x4f…","raw":"0x02f8…","nonce":"0","gas":"147516","at":"1763200000000"}],"plannedBlock":"1204"}
 ```
+
+Paced recovery stores its first settlement deadline under
+`nb2/v1/<D>/settlement-window/<returnId>`. Both identifiers are lowercase
+hexadecimal without `0x`. The object holds `inclusionBlock`, `paidBlock` and
+`expiresMs` as decimal strings. The write uses compare-and-swap before the
+settlement signature. The original deadlines apply across refresh, retries
+and replacements. A certified Paid receipt can still close the return after
+the window expires.

@@ -352,7 +352,8 @@ The SDK schedules all cuts before signing. Future predecessor receipts are price
 Let `A(t)` bound new seals in any interval of duration `t`. Require `A(W) ≤ 64`. Let `P` bound restore, burn certification, import, allowed ordinary attempts and all Run waits. Set `D = c₀ − a + 64 + A(P)`. For batch `q` and maximum Advance-to-usable-proof time `τ` including retries, require `b = A(τ) < q`. Budget `ceil(D/(q−b))` Advances and every terminal suffix below `q`, including zero. Both service and fee horizons must cover `W + P + ceil(D/(q−b)) × τ` plus bounded final inclusion and refresh. Allow at most one new seal through inclusion from a current endpoint, zero from a previous endpoint.
 
 For a B1 release, the wallet takes the holder, restore, burn, import, Run,
-Advance, final inclusion and refresh windows from `peakWindowEnvelope`.
+Advance and refresh windows from `peakWindowEnvelope`. An unpaced release uses
+the published final time bound. A paced release uses the height rule below.
 It uses the same envelope's `maxRunCalls` and `advanceBatch` with the ordinary
 attempt limit in `feeEnvelope`. The payer supplies a fee cap and authorization
 window that must cover the resulting schedule.
@@ -456,3 +457,59 @@ the full fallback, with one maximum fee per payable nonce. The wallet shows
 the final ceiling before it asks the holder to sign. A missing or exceeded
 bound returns `CapacityPreflight`. The signed part can still be spent on
 Unicity after a refused preflight.
+
+### Paced final settlement
+
+A paced B1 release publishes `blockRate` and authenticates the whole object
+through both envelopes' `binding.blockRateSha256`. It includes the deployed
+seal spacing L, the v1 minimum certified block interval I, the observation
+freshness policy and the maximum certified block interval through settlement.
+For the private campaign the proposed values are L = 11, I = 1,000 ms and
+5,000 ms per certified block through settlement. With at most one unseen
+block, the seal arrival curve uses period `(L − 1) × I` and one seal per
+period. The fee block curve covers that unseen block in its burst.
+
+For a certified endpoint at H, both wallets authenticate the vault state and
+the last seal height S. The first possible new seal is
+`E = max(H + 1, S + L)`, or `H + 1` before the first seal. Successful
+settlement is due by `E + 1` and observable certified Paid by `E + 2`. A
+current endpoint can tolerate the one seal that can intervene before inclusion.
+Immediately after a seal, those deadlines are 12 and 13 blocks away. Admission
+reserves `L + 2` blocks at the published wall-clock allowance per block since
+the final endpoint can be reached after catch-up. Once the final window starts,
+refresh and fee-only replacements share its deadline. Wallets continue to
+reconcile certified payment evidence after a deadline expires.
+
+Configure a separate certified-tip RPC and its compressed signer key in
+`BridgeOptions.certifiedTipRpc` and `certifiedTipPublicKey` (TypeScript),
+`BridgeOptions.certified_tip_rpc` and `certified_tip_public_key` (Rust), or
+with `--certified-tip-rpc` and `--certified-tip-key` in the reference wallet.
+Rust callers load the whole published release with
+`HolderReleaseAdmission::from_deployment_release`.
+
+The release's `observationFreshness.tipSourcePolicySha256` is the canonical
+SHA-256 of the compact JSON object `{"publicKey":"0x..."}`, using the lowercase
+hex compressed signer key. Publish the digest as lowercase hex with a
+`0x` prefix. The release attests its service's
+`maxTipLagBlocks` (d), and the service attests that the reported certified block
+is within d through the signed expiry, including read and verification
+latency. A recent execution timestamp alone supplies no height-lag bound.
+
+The wallet calls `unicity_getCertifiedTipV1` with the execution genesis hash
+as its single argument. The reply contains `number` and `validUntilMs` as hex
+quantities, the 32-byte `hash`, and the 65-byte `signature` as hex data.
+The signature uses the release's compressed secp256k1 key and encodes low-s
+`r || s || recoveryId`. It covers SHA-256 of these bytes in order.
+
+1. ASCII `nb2/certified-tip/v1`
+2. The 32-byte execution genesis hash
+3. The tip height as a big-endian uint64
+4. The 32-byte certified execution block hash
+5. The release's d as a big-endian uint64
+6. The expiry in Unix milliseconds as a big-endian uint64
+
+The source also serves the attested block and its child certificate through
+the standard execution and companion methods. At quote, before the burn
+signature, and at settlement refresh, the wallet validates the certificate,
+requires the same block hash or a direct child of the snapshot, and enforces
+`0 ≤ T − H` and `T − H + d ≤ 1`. A stale snapshot requires a fresh quote.

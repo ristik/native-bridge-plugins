@@ -175,6 +175,7 @@ export interface Faults {
 
 export class FakeChain implements JsonRpc {
   public importedTipEpoch = 100n;
+  public lastSealHeight = 0n;
   public readonly blocks: Block[] = [];
   public readonly vault: VaultModel;
   public readonly balances = new Map<string, bigint>();
@@ -218,6 +219,7 @@ export class FakeChain implements JsonRpc {
     for (const [address, nonce] of this.nonces) copy.nonces.set(address, nonce);
     for (const [address, code] of this.code) copy.code.set(address, code);
     copy.certificateAuthority = this.certificateAuthority;
+    copy.lastSealHeight = this.lastSealHeight;
     return copy;
   }
 
@@ -246,7 +248,7 @@ export class FakeChain implements JsonRpc {
     });
     const trie = buildTrie(enc.map((e, i) => [rlpIndexKey(i), e]), null);
     const s = this.vault.state();
-    const slots = [(s.deposits << 200n) | (s.segment << 152n) | (s.population << 144n) | s.outstanding, 0n, 0n];
+    const slots = [(s.deposits << 200n) | (s.segment << 152n) | (s.population << 144n) | s.outstanding, 0n, 0n, 0n, 0n, this.lastSealHeight];
     slots[1 + Number(s.segment % 2n)] = beInt(s.head);
     slots[2 - Number(s.segment % 2n)] = beInt(s.previousHead);
     const storage = buildTrie(vaultStorage(slots), null);
