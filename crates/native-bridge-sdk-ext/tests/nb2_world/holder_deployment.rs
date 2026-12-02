@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
-    B1PayerRenewal, B1SettlementLimits, BridgeOptions, Erc20ActivationPins,
+    B1Drain, B1PayerRenewal, B1SettlementLimits, BridgeOptions, Erc20ActivationPins,
     Erc20RecoveryCheckpoint, Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2,
     ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
 };
@@ -906,6 +906,8 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             base_fee_ceiling_wei: None,
             fresh_terms: false,
             settlement: None,
+            checkpoint_nonce: None,
+            drain: None,
             max_fee_per_gas: 3_000_000u64.into(),
             max_priority_fee_per_gas: 200_000u64.into(),
             max_nonce: 255,
@@ -1409,6 +1411,8 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         base_fee_ceiling_wei: Some(maximum),
         fresh_terms: true,
         settlement: None,
+        checkpoint_nonce: None,
+        drain: None,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         // With an arrival of one, the 68 uncovered seals already use all
@@ -1495,7 +1499,10 @@ impl JsonRpc for TipRpc {
 
 #[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
-    for (wuct, policy_lag) in [(false, 0), (true, 0), (true, 1)] {
+    for (wuct, policy_lag, uncovered) in
+        [(false, 0, 2), (true, 0, 16), (true, 0, 120), (true, 1, 0)]
+    {
+        let tranches = uncovered == 120;
         let (world, deployment) = world(wuct);
         let store = World::store();
         let clock_offset = Arc::new(AtomicU64::new(0));
@@ -1820,6 +1827,8 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 base_fee_ceiling_wei: Some(capped),
                 fresh_terms: true,
                 settlement: None,
+                checkpoint_nonce: None,
+                drain: None,
                 max_fee_per_gas: (BigUint::from(capped) + 100_000u64) * 2u8,
                 max_priority_fee_per_gas: 200_000u64.into(),
                 max_nonce: 200,
@@ -1836,6 +1845,28 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 paid_block: head + 2,
                 expires_ms: wall + 15_000,
             });
+            if tranches {
+                let drain = B1PayerRenewal {
+                    settlement: None,
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: original.hash,
+                    }),
+                    ..renewal.clone()
+                };
+                assert!(bridge
+                    .holder_recovery_bid(
+                        &admitted.return_id,
+                        &settlement,
+                        &[&original.raw],
+                        true,
+                        Some(&drain),
+                        Some(original.hash)
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires a proven-stale settlement"));
+            }
             let ready = bridge.certified_settlement_endpoint().unwrap().unwrap();
             assert!(bridge
                 .bind_final_settlement(&admitted.return_id, &packet, &ready, Some(&renewal))
@@ -1951,7 +1982,6 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             let answer = VerifierAnswer::Ret(verdict_abi(&verdict));
             let start_head = endpoint.head();
             let mut gaps = Vec::new();
-            let uncovered = if wuct { 16 } else { 2 };
             for index in 0..uncovered {
                 let (block, log) = world.chain.with(|state| {
                     if index > 0 {
@@ -2070,58 +2100,137 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             let attempts = sends();
             let signatures = count_payer.1.load(Ordering::SeqCst);
             let limits = renewal.settlement.unwrap();
-            for settlement in [
-                B1SettlementLimits {
-                    inclusion_block: height + 1,
-                    paid_block: height + 2,
-                    ..limits
-                },
-                B1SettlementLimits {
-                    inclusion_block: height + 5,
-                    paid_block: height + 6,
-                    ..limits
-                },
-                B1SettlementLimits {
-                    expires_ms: wall + 25_000,
-                    ..limits
-                },
-            ] {
-                renewal.settlement = Some(settlement);
-                assert!(replay(&renewal).unwrap_err().to_string().contains(
+            let mut drain = renewal.clone();
+            if tranches {
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unqualified catch-up horizon"));
+                let checkpoint = B1PayerRenewal {
+                    checkpoint_nonce: Some(settlement.nonce),
+                    settlement: None,
+                    ..renewal.clone()
+                };
+                assert!(replay(&checkpoint)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("checkpoint authorization only covers a checkpoint"));
+                drain = B1PayerRenewal {
+                    expires_ms: wall + 10_000,
+                    through_block: height + 3,
+                    base_fee_ceiling_wei: Some(2_000_000),
+                    settlement: None,
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: original.hash,
+                    }),
+                    max_nonce: settlement.nonce,
+                    max_fee_per_gas: old.max_fee_per_gas.clone(),
+                    max_priority_fee_per_gas: old.max_priority_fee_per_gas.clone(),
+                    fee_budget: BigUint::from(old.gas) * &old.max_fee_per_gas,
+                    ..renewal.clone()
+                };
+                let wrong = B1PayerRenewal {
+                    drain: Some(B1Drain {
+                        nonce: settlement.nonce,
+                        tx_hash: [1; 32],
+                    }),
+                    ..drain.clone()
+                };
+                assert!(replay(&wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact saved settlement"));
+                let short = B1PayerRenewal {
+                    expires_ms: wall + 9_999,
+                    ..drain.clone()
+                };
+                assert!(replay(&short)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not cover certified failure"));
+                let underfunded = B1PayerRenewal {
+                    fee_budget: &drain.fee_budget - 1u8,
+                    ..drain.clone()
+                };
+                assert!(replay(&underfunded)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds the authorized fee budget"));
+                let replacement = B1PayerRenewal {
+                    max_fee_per_gas: 3_000_000u64.into(),
+                    max_priority_fee_per_gas: 200_000u64.into(),
+                    fee_budget: BigUint::from(old.gas) * 3_000_000u64,
+                    ..drain.clone()
+                };
+                assert!(
+                    reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &settlement,
+                            &[&original.raw],
+                            true,
+                            Some(&replacement),
+                            None
+                        )
+                        .unwrap()
+                        .0
+                        > old.max_fee_per_gas
+                );
+            } else {
+                for settlement in [
+                    B1SettlementLimits {
+                        inclusion_block: height + 1,
+                        paid_block: height + 2,
+                        ..limits
+                    },
+                    B1SettlementLimits {
+                        inclusion_block: height + 5,
+                        paid_block: height + 6,
+                        ..limits
+                    },
+                    B1SettlementLimits {
+                        expires_ms: wall + 25_000,
+                        ..limits
+                    },
+                ] {
+                    renewal.settlement = Some(settlement);
+                    assert!(replay(&renewal).unwrap_err().to_string().contains(
                     "stale settlement leaves too little time or too few blocks for certified Paid"
                 ));
-                assert_eq!(sends(), attempts);
-                assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
-            }
-            renewal.settlement = Some(limits);
-            let first_tip = std::mem::replace(&mut renewal.first_tip, 1u8.into());
-            world.chain.set_post(Some(Box::new(|method, _, answer| {
-                if method == "eth_maxPriorityFeePerGas" {
-                    json!("0x2")
-                } else {
-                    answer
+                    assert_eq!(sends(), attempts);
+                    assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
                 }
-            })));
-            assert!(replay(&renewal)
-                .unwrap_err()
-                .to_string()
-                .contains("cannot cover inclusion"));
-            world.chain.set_post(None);
-            renewal.first_tip = first_tip;
+                renewal.settlement = Some(limits);
+                let first_tip = std::mem::replace(&mut renewal.first_tip, 1u8.into());
+                world.chain.set_post(Some(Box::new(|method, _, answer| {
+                    if method == "eth_maxPriorityFeePerGas" {
+                        json!("0x2")
+                    } else {
+                        answer
+                    }
+                })));
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot cover inclusion"));
+                world.chain.set_post(None);
+                renewal.first_tip = first_tip;
 
-            let max_nonce = renewal.max_nonce;
-            // The saved failure plus one Advance and settlement fits. Reserve
-            // the second Advance allowed by a seal during the failed call.
-            renewal.max_nonce = settlement.nonce + 2;
-            assert!(replay(&renewal)
-                .unwrap_err()
-                .to_string()
-                .contains("fallback nonce slots"));
-            renewal.max_nonce = max_nonce;
+                let max_nonce = renewal.max_nonce;
+                // The saved failure plus one Advance and settlement fits. Reserve
+                // the second Advance allowed by a seal during the failed call.
+                renewal.max_nonce = settlement.nonce + 2;
+                assert!(replay(&renewal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fallback nonce slots"));
+                renewal.max_nonce = max_nonce;
+            }
             assert_eq!(sends(), attempts);
             assert_eq!(count_payer.1.load(Ordering::SeqCst), signatures);
             assert_eq!(
-                replay(&renewal).unwrap(),
+                replay(&drain).unwrap(),
                 (old.max_fee_per_gas, old.max_priority_fee_per_gas)
             );
             assert_eq!(reader.send_raw(&original.raw).unwrap(), original.hash);
@@ -2172,13 +2281,41 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     data: advance.calldata,
                     ..settlement.clone()
                 };
+                let tranche = if tranches {
+                    B1PayerRenewal {
+                        checkpoint_nonce: Some(nonce),
+                        settlement: None,
+                        max_nonce: nonce,
+                        through_block: reader.block_number().unwrap() + 50,
+                        expires_ms: world.chain.with(|state| {
+                            state.blocks[state.blocks.len() - 2].header.timestamp * 1000
+                        }) + 130_000,
+                        ..renewal.clone()
+                    }
+                } else {
+                    renewal.clone()
+                };
+                if tranches {
+                    assert!(reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &request,
+                            &[],
+                            true,
+                            Some(&drain),
+                            None
+                        )
+                        .unwrap_err()
+                        .to_string()
+                        .contains("drain authorization requires"));
+                }
                 (request.max_fee_per_gas, request.max_priority_fee_per_gas) = reopened
                     .holder_recovery_bid(
                         &admitted.return_id,
                         &request,
                         &[],
                         true,
-                        Some(&renewal),
+                        Some(&tranche),
                         None,
                     )
                     .unwrap();
@@ -2224,6 +2361,20 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 nonce += 1;
             }
             let refreshed = reopened.certified_settlement_endpoint().unwrap().unwrap();
+            let prepared_at = reader.block_number().unwrap() - 1;
+            if tranches {
+                let now = world
+                    .chain
+                    .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000)
+                    + 120_000;
+                renewal.through_block = prepared_at + 50;
+                renewal.expires_ms = now + 30_000;
+                renewal.settlement = Some(B1SettlementLimits {
+                    inclusion_block: prepared_at + 2,
+                    paid_block: prepared_at + 3,
+                    expires_ms: now + 15_000,
+                });
+            }
             let prior = GapPredecessor {
                 seq: receipts.len() as u64,
                 receipt: receipts.last().unwrap(),
@@ -2246,7 +2397,6 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 data: updated.calldata,
                 ..settlement
             };
-            let prepared_at = reader.block_number().unwrap() - 1;
             assert_eq!(
                 reopened
                     .check_final_settlement(&admitted.return_id, &next.data, Some(&renewal), false)

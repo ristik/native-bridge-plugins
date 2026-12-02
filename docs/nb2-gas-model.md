@@ -484,9 +484,10 @@ to reconcile certified payment evidence after a deadline expires.
 
 After the original payer authorization expires, explicit `freshTerms` may
 fund a rescue once payment and outstanding sends have been checked. The
-payer authorization for a paced rescue includes `settlement.inclusionBlock`,
-`settlement.paidBlock`, and `settlement.expiresMs` as absolute limits within
-the certified packet window. The same authorization keeps those limits on
+payer authorization for a full paced rescue includes `settlement.inclusionBlock`,
+`settlement.paidBlock`, and `settlement.expiresMs` as absolute limits. A paying
+packet must also satisfy the limits of the certified endpoint used to build it.
+The same authorization keeps its absolute limits on
 every device. A resolved Complete backup carries the retained limits, and
 the receiving wallet still takes payer consent from its explicit policy.
 
@@ -494,6 +495,11 @@ An exact signed and journaled settlement can use fresh terms at the existing
 unused nonce. The wallet verifies the prior bids and receipts and keeps the
 call unchanged. A replay uses the same signed bytes. A replacement changes
 only the fees.
+
+When the signed call is provably stale, whole-route consent must still cover its
+certified failure, catch-up, and certified payment. A separate `drain` renewal
+can authorize only the stale call and its certification. Checkpoint renewals
+and the final settlement use their own subsequent authorizations.
 
 Rust relayers capture `certified_settlement_endpoint` before preparing the
 witnesses, call `bind_final_settlement` with that endpoint and the assembled

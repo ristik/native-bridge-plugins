@@ -197,7 +197,9 @@ digest of compact UTF-8 JSON with keys sorted lexicographically. The object cont
 `maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
 Numbers are unsigned decimal strings, with the replacement count as a JSON
 integer and an absent transaction cap as an empty string. A checkpoint
-authorization also contains its `checkpointNonce` as a decimal string.
+authorization also contains its `checkpointNonce` as a decimal string. A drain
+authorization includes the `drain` object with its decimal `nonce` and signed
+`txHash`.
 
 Readers also recognize the older TypeScript whole-return hash with an empty
 `checkpointNonce` and the older Rust Keccak-256 hash of a JSON array containing

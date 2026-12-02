@@ -56,8 +56,13 @@ export function readPayerPolicy(path: string): PayerPolicy {
   const r = p.renewal;
   if (r !== undefined && (!r || typeof r.returnId !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.returnId) || !Number.isSafeInteger(r.maxReplacementsPerNonce) ||
     r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64 || (r.freshTerms !== undefined && r.freshTerms !== true))) throw new Error('invalid renewed B1 payer authorization');
+  if (r?.drain !== undefined && (!r.drain || typeof r.drain.txHash !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.drain.txHash) ||
+      r.freshTerms !== true || r.checkpointNonce !== undefined || r.settlement !== undefined || r.baseFeeCeilingWei === undefined)) {
+    throw new Error('invalid drain authorization');
+  }
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
     freshTerms: r.freshTerms,
+    drain: r.drain && { nonce: uint(r.drain.nonce), txHash: r.drain.txHash },
     settlement: r.settlement === undefined ? undefined : {
       inclusionBlock: uint(r.settlement?.inclusionBlock), paidBlock: uint(r.settlement?.paidBlock), expiresMs: uint(r.settlement?.expiresMs),
     },
@@ -210,7 +215,7 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
   const replacementFee = replacing === undefined ? 0n : byNonce.get(replacing) ?? 0n;
   if (replacing !== undefined) byNonce.delete(replacing);
   const attempts = Array.from(byNonce, ([nonce, fee]) => ({ nonce, fee, renewed: renewed.has(nonce) }));
-  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), cumulative, replacementFee, attempts };
+  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), cumulative: cumulative && !policy?.renewal?.drain, replacementFee, attempts };
 }
 
 function recoveryEmitter(w: Wallet): Uint8Array | undefined {
@@ -1317,7 +1322,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
       throw new Nb2Error('CapacityPreflight', 'lower recovery bid exceeds the remaining payer limits');
     }
   };
-  await recoveryReceiptPreflight(w, rec, journal, from, request);
+  await savedSettlementIsStale(!!renewal?.drain, () => recoveryReceiptPreflight(w, rec, journal, from, request));
   if (cfg.erc20) await w.bridge.checkErc20Payer(rec, from, true, undefined, {
     nonce, remainingCalls: schedule?.calls ?? 1n, renewedB1: !!renewal, maxNonce: limits.maxNonce, beforeSigning: check,
   });
@@ -1331,8 +1336,8 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   if (renewal) (journal.renewals ??= {})[hx(tx.hash)] = [b1PayerRenewalId(renewal, policy)];
   await w.bridge.journal.stageB1Payout(rec.returnId, { route: 'recovery', raw: hx(tx.raw), continuation: journal });
   await finishStagedRecovery(w, rec);
-  await recordReceiptRefusal(w, rec, journal, from, request,
-    () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true);
+  await savedSettlementIsStale(!!renewal?.drain, () => recordReceiptRefusal(w, rec, journal, from, request,
+    () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true));
   if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy, schedule);
   return tx.hash;
 }
@@ -1408,6 +1413,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     const known = attempts.map((attempt) => ({ to: attempt.request.to, hash: attempt.hash }));
     const admitted = rec.recovery?.admission;
     const renewal = policy.renewal;
+    if (renewal?.drain && (!expired || !stale)) {
+      throw new Nb2Error('CapacityPreflight', 'drain authorization requires its exact proven-stale saved settlement');
+    }
     const started = current.sends.some((send) => !send.renewals?.length) ||
       recoveryPackets(journal).some((raw) => !journal.renewals?.[hx(decodeSignedTx(bytes(raw)).hash)]?.length);
     const reservedNonce = replacing ?? (admitted || w.bridge.cfg.erc20 ? await w.bridge.evm.nonce(w.signer.address) : undefined);
@@ -1421,8 +1429,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     }
     const reservations = await reservedFees(w, current, w.signer.address, undefined, reservedNonce, policy);
     const checkpointNonce = renewal?.checkpointNonce;
+    const single = checkpointNonce !== undefined || !!renewal?.drain;
     let remainingCalls: bigint;
-    if (checkpointNonce !== undefined) {
+    if (single) {
       remainingCalls = 1n;
     } else if (journal.complete && !rec.recovery?.admission) {
       rec = { ...rec, recovery: await qualifySettlement(w, rec, policy, cursor.gap?.cursor?.next ?? uint(rec.a), replacing) };
@@ -1536,29 +1545,29 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       const maxNonce = qualifiedPolicy.maxNonce < admittedMaxNonce || renewal ? qualifiedPolicy.maxNonce : admittedMaxNonce;
       const otherPacket = expired !== undefined || reservations.replacementFee > 0n;
       await w.bridge.checkErc20Payer(current, w.signer.address, true, undefined, {
-        nonce, renewedB1: !!renewal, remainingCalls: remainingCalls + ordinaryCalls + BigInt(stale), maxNonce, beforeSigning: async (other) => {
+        nonce, renewedB1: !!renewal, remainingCalls: remainingCalls + (single ? 0n : ordinaryCalls + BigInt(stale)), maxNonce, beforeSigning: async (other) => {
           const fees = await reservedFees(w, current, w.signer.address, undefined, nonce, policy);
           const live = await limitsOf(w, { ...qualifiedPolicy, maxNonce }, w.signer.address, fees, replacing, other,
             !!admitted);
           const bid = qualifiedBid(live, admitted ? await bidsAtNonce(nonce) : []);
-          if (stale) qualifiedBid(live, []);
+          if (stale && !renewal?.drain) qualifiedBid(live, []);
           if (bid && (bid.maxFeePerGas !== request.maxFeePerGas || bid.maxPriorityFeePerGas !== request.maxPriorityFeePerGas)) {
             throw new Nb2Error('CapacityPreflight', 'recovery bid changed before signing');
           }
           const fullSchedule = other.contestedDrain || otherPacket || fees.replacementFee > 0n;
-          const pricedSuffix = checkpointNonce === undefined && (admitted || (fullSchedule && !journal.complete))
+          const pricedSuffix = !single && (admitted || (fullSchedule && !journal.complete))
             ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, live, renewal, stale) : undefined;
-          const suffix = checkpointNonce !== undefined ? { calls: 1n, fee: request.gas * live.maxFeePerGas } :
+          const suffix = single ? { calls: 1n, fee: renewal?.drain ? quote.fee : request.gas * live.maxFeePerGas } :
             journal.complete && !admitted ? { calls: remainingCalls, fee: uint(rec.recovery!.totalFee) }
             : pricedSuffix ?? { calls: 1n, fee: quote.fee };
           if (renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
           const continuation = maxFee(suffix.fee, quote.fee);
           const ordinary = uint(current.recovery?.ordinary?.gas ?? '0') * live.maxFeePerGas;
-          const retryCalls = fullSchedule && checkpointNonce === undefined ? ordinaryCalls : 0n;
-          const reserve = stale
+          const retryCalls = fullSchedule && !single ? ordinaryCalls : 0n;
+          const reserve = stale && !single
             ? continuationReserve(suffix.fee, ordinary, retryCalls) + maxFee(quote.fee, fees.replacementFee)
             : maxFee(continuationReserve(continuation, ordinary, retryCalls), fees.replacementFee);
-          const calls = suffix.calls + retryCalls + BigInt(stale);
+          const calls = suffix.calls + retryCalls + BigInt(stale && !single);
           const evm = w.bridge.evm;
           const pending = await evm.nonce(w.signer.address);
           const nonceChanged = !expired && pending !== nonce;
@@ -1642,6 +1651,8 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
   if (!plan?.admission) return;
   const renewal = policy?.renewal;
   const checkpoint = renewal?.checkpointNonce;
+  const drain = renewal?.drain;
+  const single = checkpoint !== undefined || !!drain;
   const terms = policy && (renewal || drainFirst) ? recoveryPayerPolicy(rec, policy) : undefined;
   const caps = { ...admittedRecoveryLimits(w, rec), ...terms };
   const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
@@ -1650,18 +1661,21 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
     ? uint(plan.finalInclusionMs)
     : eq(tx.data.subarray(0, 4), checkpointSelectors[0])
       ? w.bridge.b1RemainingRunWindow(1).durationMs : uint(plan.receiptP99Ms);
-  const slot = request.gas * (checkpoint === undefined ? bid : request.maxFeePerGas);
+  const slot = request.gas * (single ? request.maxFeePerGas : bid);
   const exact = { calls: 1n, fee: slot, durationMs: inclusionTime(request) };
   if (checkpoint !== undefined && (request.nonce !== checkpoint || isSettle)) {
     throw new Nb2Error('CapacityPreflight', 'checkpoint authorization only covers a checkpoint at its specified nonce');
   }
-  const continuation = checkpoint === undefined
+  if (drain && (!isSettle || request.nonce !== drain.nonce)) {
+    throw new Nb2Error('CapacityPreflight', 'drain authorization requires its exact saved settlement and nonce');
+  }
+  const continuation = !single
     ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, caps, renewal, drainFirst && isSettle) : exact;
-  const route: B1PayoutSchedule = checkpoint === undefined
+  const route: B1PayoutSchedule = !single
     ? await w.bridge.b1PayoutSchedule(rec, payer, request.nonce, renewal, caps, continuation) ?? continuation : exact;
   const fees = await reservedFees(w, rec, payer, undefined, request.nonce, policy);
   const atNonce = maxFee(fees.replacementFee, request.gas * request.maxFeePerGas);
-  if (drainFirst && checkpoint === undefined) {
+  if (drainFirst && !single) {
     route.calls += 1n;
     route.fee += atNonce;
   } else if (atNonce > slot) {
@@ -1677,7 +1691,7 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
     route.durationMs = settlement.durationMs;
   } else if (settlement) {
     route.durationMs = beforeFinalMs + settlement.durationMs;
-  } else if (drainFirst && checkpoint === undefined) {
+  } else if (drainFirst && !single) {
     route.durationMs += exact.durationMs;
   }
   if (terms) {

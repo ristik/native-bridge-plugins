@@ -145,7 +145,15 @@ impl B1SettlementLimits {
         json!({"inclusionBlock": dec(self.inclusion_block), "paidBlock": dec(self.paid_block), "expiresMs": dec(self.expires_ms)})
     }
 }
+/// One stale settlement, anchored to its exact signed journal entry.
+#[derive(Clone, Copy)]
+pub struct B1Drain {
+    pub nonce: u64,
+    pub tx_hash: [u8; 32],
+}
+
 /// Explicit payer terms for an existing B1 return.
+#[derive(Clone)]
 pub struct B1PayerRenewal {
     pub return_id: [u8; 32],
     pub expires_ms: u64,
@@ -156,6 +164,8 @@ pub struct B1PayerRenewal {
     /// Explicit protocol-maximum rescue after a deployment-bound authorization expires.
     pub fresh_terms: bool,
     pub settlement: Option<B1SettlementLimits>,
+    pub checkpoint_nonce: Option<u64>,
+    pub drain: Option<B1Drain>,
     pub max_fee_per_gas: BigUint,
     pub max_priority_fee_per_gas: BigUint,
     pub max_nonce: u64,
@@ -200,6 +210,15 @@ impl B1PayerRenewal {
         if let Some(settlement) = self.settlement {
             fields.insert("settlement", settlement.fields());
         }
+        if let Some(nonce) = self.checkpoint_nonce {
+            fields.insert("checkpointNonce", json!(dec(nonce)));
+        }
+        if let Some(drain) = self.drain {
+            fields.insert(
+                "drain",
+                json!({"nonce": dec(drain.nonce), "txHash": hex(&drain.tx_hash)}),
+            );
+        }
         fields
     }
 
@@ -210,7 +229,12 @@ impl B1PayerRenewal {
     }
 
     fn journal_ids(&self) -> Vec<String> {
-        if self.base_fee_ceiling_wei.is_some() || self.fresh_terms || self.settlement.is_some() {
+        if self.base_fee_ceiling_wei.is_some()
+            || self.fresh_terms
+            || self.settlement.is_some()
+            || self.checkpoint_nonce.is_some()
+            || self.drain.is_some()
+        {
             return vec![self.journal_id()];
         }
         let mut fields = self.journal_fields();
@@ -312,8 +336,13 @@ impl SettlementEndpoint {
     }
 }
 
-fn settlement_packet_key(key: &str, calldata: &[u8], rescue: Option<B1SettlementLimits>) -> String {
-    let scope = rescue.map_or_else(
+fn settlement_packet_key(
+    key: &str,
+    calldata: &[u8],
+    rescue: Option<B1SettlementLimits>,
+    drain: Option<B1Drain>,
+) -> String {
+    let mut scope = rescue.map_or_else(
         || "original".to_owned(),
         |limits| {
             format!(
@@ -322,6 +351,10 @@ fn settlement_packet_key(key: &str, calldata: &[u8], rescue: Option<B1Settlement
             )
         },
     );
+    if let Some(drain) = drain {
+        scope.push('-');
+        scope.push_str(&hex(&drain.tx_hash));
+    }
     format!("{key}/{scope}/{}", super::util::to_hex(&he(&[calldata])))
 }
 
@@ -3444,6 +3477,16 @@ impl NativeBridgeV2 {
         let Some(renewal) = renewal.filter(|terms| terms.fresh_terms) else {
             return Ok(None);
         };
+        if renewal.drain.is_some() {
+            return Ok(Some(B1SettlementLimits {
+                inclusion_block: renewal.through_block.saturating_sub(1),
+                paid_block: renewal.through_block,
+                expires_ms: renewal.expires_ms,
+            }));
+        }
+        if renewal.checkpoint_nonce.is_some() && renewal.settlement.is_none() {
+            return Ok(None);
+        }
         let limits = renewal.settlement.filter(|limits| {
             limits.inclusion_block > 0 && limits.inclusion_block.checked_add(1) == Some(limits.paid_block)
                 && limits.paid_block <= renewal.through_block
@@ -3463,6 +3506,12 @@ impl NativeBridgeV2 {
         endpoint: &SettlementEndpoint,
         renewal: Option<&B1PayerRenewal>,
     ) -> Result<()> {
+        if renewal.is_some_and(|terms| terms.drain.is_some() || terms.checkpoint_nonce.is_some()) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "scoped renewal cannot authorize payment",
+            );
+        }
         if self.final_settlement_terms().is_none() {
             return Ok(());
         }
@@ -3500,6 +3549,14 @@ impl NativeBridgeV2 {
     ) -> Result<bool> {
         let key = self.settlement_key(&renewal.return_id);
         let rescue = Self::rescue_settlement(Some(renewal))?;
+        if renewal.drain.is_some_and(|drain| {
+            drain.nonce != request.nonce || !packets.contains_key(&drain.tx_hash)
+        }) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "drain authorization requires its exact saved settlement and nonce",
+            );
+        }
         if packets.is_empty() || packets.keys().any(|hash| !durable.contains_key(hash)) {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -3539,11 +3596,17 @@ impl NativeBridgeV2 {
             .certified_settlement_endpoint()?
             .expect("paced settlement");
         let draining = segment.saturating_add(1) < endpoint.segment();
+        if renewal.drain.is_some() && !draining {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "drain authorization requires a proven-stale settlement",
+            );
+        }
         if !draining
             && self
                 .journal
                 .store
-                .get(&settlement_packet_key(&key, &request.data, rescue))?
+                .get(&settlement_packet_key(&key, &request.data, rescue, None))?
                 .is_some()
         {
             return Ok(false);
@@ -3597,7 +3660,8 @@ impl NativeBridgeV2 {
         let key = self.settlement_key(&return_id);
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
         let rescue_key = format!("{key}/rescue");
-        let mut packet_key = settlement_packet_key(&key, calldata, rescue);
+        let drain_scope = renewal.and_then(|terms| terms.drain);
+        let mut packet_key = settlement_packet_key(&key, calldata, rescue, drain_scope);
         if let Some((nonce, _)) = drain {
             packet_key.push_str(&format!("/drain/{nonce}"));
         }
@@ -3706,7 +3770,7 @@ impl NativeBridgeV2 {
                 );
             }
         }
-        if let Some(limits) = rescue {
+        if let Some(limits) = rescue.filter(|_| drain_scope.is_none()) {
             let saved = self.journal.store.get(&rescue_key)?;
             self.journal.store.put_if(
                 &rescue_key,
@@ -3751,7 +3815,8 @@ impl NativeBridgeV2 {
         };
         let key = self.settlement_key(return_id);
         let mut rescue = Self::rescue_settlement(renewal)?;
-        let lookup = |rescue| settlement_packet_key(&key, calldata, rescue);
+        let drain_scope = renewal.and_then(|terms| terms.drain);
+        let lookup = |rescue| settlement_packet_key(&key, calldata, rescue, drain_scope);
         if awaiting_paid && (rescue.is_none() || self.journal.store.get(&lookup(rescue))?.is_none())
         {
             rescue = None;
@@ -3829,6 +3894,18 @@ impl NativeBridgeV2 {
         let paid = bound("paidBlock")?;
         let expires = bound("expiresMs")?;
         if let (Some((_, route)), Some(head)) = (drain, live_head) {
+            if drain_scope.is_some() {
+                let duration = u128::from(terms.max_interval_ms) * 2;
+                if u128::from(head) + 2 > u128::from(paid)
+                    || u128::from(now) + duration > u128::from(expires)
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "drain authorization does not cover certified failure",
+                    );
+                }
+                return Ok(Some((inclusion, paid, duration as u64)));
+            }
             // The drain and payout each need inclusion and a certifying child. The
             // intervening route also needs both blocks per call or its longer allowance.
             let interim = u128::from(route.calls.saturating_sub(2)) * 2;
@@ -4979,6 +5056,21 @@ impl NativeBridgeV2 {
                 "settlement limits require fresh payer terms",
             );
         }
+        let drain_only = renewal.is_some_and(|terms| terms.drain.is_some());
+        if drain_only
+            && renewal.is_some_and(|terms| {
+                !terms.fresh_terms
+                    || self.final_settlement_terms().is_none()
+                    || terms.settlement.is_some()
+                    || terms.checkpoint_nonce.is_some()
+                    || !terms
+                        .base_fee_ceiling_wei
+                        .is_some_and(|cap| (1..=MAX_BASE_FEE).contains(&cap))
+                    || terms.through_block < 2
+            })
+        {
+            return fail_d(Rule::CapacityPreflight, "invalid drain authorization");
+        }
         let deployment_bound =
             admission.filter(|value| value["baseFeeRule"] == "d2-deployment-bound");
         let ceiling = if let Some(admission) = deployment_bound {
@@ -4999,7 +5091,7 @@ impl NativeBridgeV2 {
                 let through = undec64(window["throughBlock"].as_str().unwrap_or(""))?;
                 let expires = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
                 let valid = if terms.fresh_terms {
-                    terms.base_fee_ceiling_wei == Some(MAX_BASE_FEE)
+                    (drain_only || terms.base_fee_ceiling_wei == Some(MAX_BASE_FEE))
                         && terms.first_tip != BigUint::default()
                 } else {
                     (1..=qualified.base_fee_ceiling_wei).contains(
@@ -5089,10 +5181,8 @@ impl NativeBridgeV2 {
                     "recovery exceeds the release service horizon",
                 );
             }
-            (
-                release.check_horizon(u128::from(window.calls), window.duration_ms)?,
-                window.duration_ms,
-            )
+            let blocks = release.check_horizon(u128::from(window.calls), window.duration_ms)?;
+            (if drain_only { 2 } else { blocks }, window.duration_ms)
         } else {
             (1, 0)
         };
@@ -5206,7 +5296,9 @@ impl NativeBridgeV2 {
                     let window = &original["feeWindow"];
                     let through = undec64(window["throughBlock"].as_str().unwrap_or(""))?;
                     let expiry = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
-                    if (handoff_head >= through || now >= expiry) != terms.fresh_terms {
+                    if !drain_only
+                        && (handoff_head >= through || now >= expiry) != terms.fresh_terms
+                    {
                         return fail_d(
                             Rule::CapacityPreflight,
                             "fresh B1 terms require an expired deployment-bound authorization",
@@ -5244,6 +5336,12 @@ impl NativeBridgeV2 {
         request: &TxRequest,
         terms: &B1PayerRenewal,
     ) -> Result<()> {
+        if terms.drain.is_some() || terms.checkpoint_nonce.is_some() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "scoped renewal cannot pay an ordinary settlement",
+            );
+        }
         let mut fees = BTreeMap::new();
         fees.insert(request.nonce, &request.max_fee_per_gas * request.gas);
         let ids = terms.journal_ids();
@@ -5777,6 +5875,23 @@ impl NativeBridgeV2 {
                 "recovery packet is outside the admitted route",
             );
         }
+        let drain_only = renewal.is_some_and(|terms| terms.drain.is_some());
+        if drain_only && request.to != self.cfg.vault {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "drain authorization requires its exact saved settlement and nonce",
+            );
+        }
+        if let Some(nonce) = renewal.and_then(|terms| terms.checkpoint_nonce) {
+            if request.to != policy.deployment.recovery
+                || request.nonce != nonce
+                || !(request.data.get(..4) == Some(&sel("run(bytes)"))
+                    || request.data.get(..4) == Some(&sel("advanceGaps(bytes)")))
+                || self.evm.nonce(&payer, "finalized")? != nonce
+            {
+                return fail_d(Rule::CapacityPreflight, "checkpoint authorization only covers a checkpoint at its specified finalized nonce");
+            }
+        }
         let durable = self.holder_payer_bids(&record, &payer, request.nonce)?;
         let mut bids = durable.clone();
         let mut exposure = self.journal.holder_fee_maxima(
@@ -5864,6 +5979,12 @@ impl NativeBridgeV2 {
         } else {
             false
         };
+        if drain_only && !draining {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "drain authorization requires its exact proven-stale saved settlement",
+            );
+        }
         let mut packet = request.clone();
         let envelope = &plan["envelope"];
         if let (Some(terms), Some(saved)) = (fresh_settlement, replay) {
@@ -5928,7 +6049,7 @@ impl NativeBridgeV2 {
             Some(&packet),
             Some(remaining),
         )?;
-        if draining {
+        if draining && !drain_only {
             // The saved bid can still be viable when the authorization's first
             // bid at the next nonce falls below the market.
             let mut next = packet.clone();
@@ -5953,6 +6074,22 @@ impl NativeBridgeV2 {
         draining: bool,
     ) -> Result<HolderPayoutWindow> {
         let plan = &record.extra["recovery"];
+        if let Some(terms) = renewal.filter(|terms| terms.drain.is_some()) {
+            let fee = (BigUint::from(packet.gas) * &packet.max_fee_per_gas)
+                .max(exposure.remove(&packet.nonce).unwrap_or_default());
+            if fee > terms.fee_budget || fee > self.evm.balance_at(payer, "finalized")? {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "drain bid exceeds the authorized fee budget or balance",
+                );
+            }
+            return Ok(HolderPayoutWindow {
+                calls: 1,
+                duration_ms: 0,
+                certified_backlog_block: None,
+            });
+        }
+        let checkpoint = renewal.and_then(|terms| terms.checkpoint_nonce).is_some();
         let envelope = &plan["envelope"];
         let original_cap = undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?;
         if original_cap == BigUint::default() {
@@ -6041,15 +6178,19 @@ impl NativeBridgeV2 {
                             .over(((cuts.len() - runs) as u64).saturating_mul(terms.run_ms))
                     })
             };
-            let advances = remaining_recovery_advances(
-                batch,
-                cuts.len(),
-                recovery_advance_calls(plan, cuts.len(), attempts)?,
-                completed,
-                progress.as_ref().and_then(|progress| progress.covered),
-                holder.as_ref(),
-                projected_arrivals,
-            )?;
+            let advances = if checkpoint {
+                u64::from(packet.data.get(..4) == Some(&sel("advanceGaps(bytes)")))
+            } else {
+                remaining_recovery_advances(
+                    batch,
+                    cuts.len(),
+                    recovery_advance_calls(plan, cuts.len(), attempts)?,
+                    completed,
+                    progress.as_ref().and_then(|progress| progress.covered),
+                    holder.as_ref(),
+                    projected_arrivals,
+                )?
+            };
             let mut limits = policy.limits.clone();
             limits.gas = undec64(envelope["gas"].as_str().unwrap_or(""))?;
             limits.calldata_bytes = envelope["calldataBytes"].as_u64().unwrap_or(0) as usize;
@@ -6122,7 +6263,11 @@ impl NativeBridgeV2 {
         let at_nonce = exposure.remove(&packet.nonce).unwrap_or_default();
         let slot_fee = BigUint::from(slot_gas) * &cap;
         let mut route = HolderPayoutWindow {
-            calls: required_calls + u64::from(draining),
+            calls: if checkpoint {
+                1
+            } else {
+                required_calls + u64::from(draining)
+            },
             duration_ms: 0,
             certified_backlog_block,
         };
@@ -6152,7 +6297,18 @@ impl NativeBridgeV2 {
             )?)
         };
         let at_nonce = at_nonce.max(packet_cost);
-        let fallback = if draining {
+        if checkpoint {
+            route.duration_ms = u128::from(
+                if packet.data.get(..4) == Some(&sel("advanceGaps(bytes)")) {
+                    advance_ms
+                } else {
+                    run_ms
+                },
+            );
+        }
+        let fallback = if checkpoint {
+            at_nonce
+        } else if draining {
             reserved * &cap + at_nonce
         } else {
             (&reserved - slot_gas) * &cap + at_nonce.max(slot_fee)
@@ -6375,7 +6531,20 @@ impl NativeBridgeV2 {
         if index_progress {
             for (index, (receipt, covered)) in receipts.iter().enumerate() {
                 let completed = index + 1;
-                let gas = price(completed, *covered)?.map(|(_, gas)| gas);
+                let gas = match price(completed, *covered) {
+                    Ok(price) => price.map(|(_, gas)| gas),
+                    // A certified checkpoint still advances the cursor when the
+                    // rest of the route cannot be quoted in one window.
+                    Err(error)
+                        if error.rule().is_some_and(|rule| {
+                            rule.rule == Rule::CapacityPreflight
+                                && rule.detail.as_deref() == Some("unqualified catch-up horizon")
+                        }) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.journal.index_recovery_progress(
                     self.cfg.chain_id,
                     &record,
@@ -6385,6 +6554,7 @@ impl NativeBridgeV2 {
                     *covered,
                 )?;
             }
+            return Ok(None);
         }
         if let Some((calls, gas)) = price(
             receipts.len(),

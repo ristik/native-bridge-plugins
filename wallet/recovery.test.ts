@@ -763,16 +763,18 @@ test({
 });
 }
 
-for (const scenario of ['portable', 'rebid', 'stale', 'stale-wuct'] as const) {
+for (const scenario of ['portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
   'stale-wuct': 'paced WUCT recovery pays after a delayed restart with a stale settlement and 16 uncovered segments',
+  'stale-tranches': 'paced WUCT recovery drains a stale nonce and pays across windows with 120 uncovered segments',
 }[scenario], async (t) => {
-  const wuct = scenario === 'stale-wuct';
+  const tranches = scenario === 'stale-tranches';
+  const wuct = scenario === 'stale-wuct' || tranches;
   const stale = scenario === 'stale' || wuct;
-  const uncovered = wuct ? 16 : 2;
+  const uncovered = tranches ? 120 : wuct ? 16 : 2;
   const { open, chain, cfg, deployment, manifest, dir, rpc } = await setup(t, false, true, wuct);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const tipKey = key('paced wallet tip');
@@ -881,6 +883,13 @@ test({
     const journal = JSON.parse(readFileSync(join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
     assert.equal(journal.pending.raw, hx(interrupted.mock.calls[0].arguments[0]));
     assert.equal(await holder.bridge.evm.receipt(saved.hash), null);
+    if (tranches) {
+      await assert.rejects(recoverStep(holder, rec, { ...policy, renewal: {
+        ...rescue().renewal!, settlement: undefined, baseFeeCeilingWei: 2_000_000n,
+        drain: { nonce: saved.request.nonce, txHash: hx(saved.hash) },
+      } }), /requires a proven-stale settlement/);
+      assert.equal(interrupted.mock.callCount(), 1);
+    }
     let gaps: Uint8Array[] = [];
     if (stale) {
       const rollover = await open('paced rollover', rpc, tip);
@@ -916,7 +925,7 @@ test({
       const { renewal } = terms;
       const limits = renewal!.settlement!;
       const height = chain.blocks.at(-2)!.header.number;
-      for (const settlement of [
+      for (const settlement of tranches ? [] : [
         { ...limits, inclusionBlock: height + 1n, paidBlock: height + 2n },
         { ...limits, inclusionBlock: height + 5n, paidBlock: height + 6n },
         { ...limits, expiresMs: BigInt(now()) + 25_000n },
@@ -926,11 +935,32 @@ test({
         assert.equal(sent.mock.callCount(), 0);
         assert.equal(signed.mock.callCount(), 0);
       }
-      await assert.rejects(recoverStep(reopened, rec, { ...terms, maxNonce: saved.request.nonce + 2n }),
-        /renewed payer authorization does not fund the remaining recovery/);
+      let drain = terms;
+      if (tranches) {
+        await assert.rejects(recoverStep(reopened, rec, terms), /unqualified catch-up horizon/);
+        const checkpoint = { ...renewal!, settlement: undefined, checkpointNonce: saved.request.nonce };
+        await assert.rejects(recoverStep(reopened, rec, { ...terms, renewal: checkpoint }), /checkpoint authorization only covers a checkpoint/);
+        drain = { ...terms, maxNonce: saved.request.nonce, maxFeePerGas: saved.request.maxFeePerGas,
+          maxPriorityFeePerGas: saved.request.maxPriorityFeePerGas, feeBudget: saved.request.gas * saved.request.maxFeePerGas,
+          renewal: { ...renewal!, settlement: undefined, baseFeeCeilingWei: 2_000_000n,
+            throughBlock: height + 3n, expiresMs: BigInt(now()) + 10_000n,
+            drain: { nonce: saved.request.nonce, txHash: hx(saved.hash) } } };
+        await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
+          drain: { nonce: saved.request.nonce, txHash: hx(key('different persisted settlement')) } } }), /exact saved settlement/);
+        await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
+          expiresMs: BigInt(now()) + 9_999n } }), /drain authorization does not cover certified failure/);
+        await assert.rejects(recoverStep(reopened, rec, { ...drain, feeBudget: drain.feeBudget - 1n }),
+          /exceeds the renewed B1 payer limits/);
+        const policyFile = join(dir, 'drain-policy.json');
+        writeFileSync(policyFile, JSON.stringify(drain, (_key, value) => typeof value === 'bigint' ? String(value) : value));
+        drain = readPayerPolicy(policyFile);
+      } else {
+        await assert.rejects(recoverStep(reopened, rec, { ...terms, maxNonce: saved.request.nonce + 2n }),
+          /renewed payer authorization does not fund the remaining recovery/);
+      }
       assert.equal(sent.mock.callCount(), 0);
       assert.equal(signed.mock.callCount(), 0);
-      assert.equal((await recoverStep(reopened, rec, terms)).state, 'retry');
+      assert.equal((await recoverStep(reopened, rec, drain)).state, 'retry');
       assert.equal(sent.mock.callCount(), 1);
       assert.equal(signed.mock.callCount(), 0);
       assert.deepEqual(sent.mock.calls[0].arguments[0], unhex(journal.pending.raw));
@@ -939,6 +969,7 @@ test({
       await reopened.bridge.verifyWithTrust((trust) => reopened.bridge.evm.verifyFailedReceipt(
         saved.hash, cfg, trust, failure, [reopened.bridge.evm]));
       assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
+      if (tranches) await assert.rejects(recoverStep(reopened, rec, drain), /requires its exact proven-stale saved settlement/);
       const settle = chain.coldCall!;
       let predecessor: { seq: bigint; cursor?: { next: bigint; head: Uint8Array } } = { seq: prior.seq };
       let receipt = prior.receipt;
@@ -953,19 +984,26 @@ test({
           assert.deepEqual(data, advance.calldata);
           return [{ address: to, topics: advance.event!.topics, data: advance.event!.data }];
         };
-        const step = await recoverStep(reopened, rec, terms);
+        const nonce = saved.request.nonce + BigInt(index) + 1n;
+        const tranche = tranches ? { ...terms, maxNonce: nonce, renewal: { ...rescue().renewal!,
+          settlement: undefined, checkpointNonce: nonce, expiresMs: BigInt(now()) + 10_000n } } : terms;
+        const step = await recoverStep(reopened, rec, tranche);
         assert.equal(step.state, 'checkpoint');
         receipt = await recoveryRpcSource(reopened.bridge.evm, step.txHash!)(deployment.recovery, advance.event!);
         predecessor = { seq: predecessor.seq + 1n, cursor: { next: advance.next, head: advance.head! } };
       }
+      const preparedAt = chain.blocks.at(-2)!.header.number;
+      const final = tranches ? { ...terms, renewal: { ...rescue().renewal!, settlement: {
+        inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, expiresMs: BigInt(now()) + 15_000n,
+      } } } : terms;
       sent.mock.mockImplementationOnce(async (raw: Uint8Array) => {
         const { request } = decodeSignedTx(raw);
         const preparedAt = chain.blocks.at(-2)!.header.number;
-        assert.deepEqual(await reopened.bridge.checkFinalSettlement(rec.returnId, request.data, renewal),
+        assert.deepEqual(await reopened.bridge.checkFinalSettlement(rec.returnId, request.data, final.renewal),
           { inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, durationMs: 15_000n });
         return send(raw);
       });
-      const paid = await recoverStep(reopened, rec, terms);
+      const paid = await recoverStep(reopened, rec, final);
       assert.equal(paid.state, 'paid');
       assert.equal(sent.mock.callCount(), advances + 2);
       assert.equal(signed.mock.callCount(), advances + 1);
