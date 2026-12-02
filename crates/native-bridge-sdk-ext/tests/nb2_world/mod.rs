@@ -15,7 +15,8 @@ use native_bridge_sdk_ext::nb2::abi::{revert_data, selector, ErrArg};
 use native_bridge_sdk_ext::nb2::bridge::{derive_bridge_key, BridgeOptions, DeploymentPins};
 use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_arr_v, c_bytes, c_tag, c_uint};
 use native_bridge_sdk_ext::nb2::config::{
-    asset_uct, derive_coin, derive_type, domain_of, encode_config, test_params, Build, Config,
+    asset_uct, derive_coin, derive_type, domain_of, encode_config, production_params, test_params,
+    Build, Config,
 };
 use native_bridge_sdk_ext::nb2::crypto::{he, hu};
 use native_bridge_sdk_ext::nb2::deposit::{deposited_data, topic};
@@ -503,6 +504,22 @@ impl FakeChain {
         })
     }
 
+    /// Mine an exact signed packet for the recovery contracts simulated by the holder fixture.
+    pub fn mine_holder_recovery(&self, raw: Vec<u8>, logs: Vec<Log>) {
+        self.with(|st| {
+            let mut receipt = self.execute(st, &raw);
+            assert_eq!(
+                receipt.status, 0,
+                "the world delegates recovery calls to the fixture"
+            );
+            receipt.status = 1;
+            receipt.revert = None;
+            receipt.logs = logs;
+            self.mine_receipts(st, &[raw], vec![receipt]);
+            self.mine(st, vec![]);
+        });
+    }
+
     fn holder_technical_record() -> Vec<u8> {
         c_arr(&[
             &c_uint(1),
@@ -660,7 +677,12 @@ impl FakeChain {
 
     /// The verifier inside the vault: the plug-in's own relation (the Solidity verifier is NB2-05's).
     fn verifier_answer(&self, evidence: &[u8]) -> VerifierAnswer {
-        match verify_return(&self.gamma, evidence, &self.root.trust, &test_params()) {
+        let params = if self.holder_proofs.load(Ordering::SeqCst) {
+            production_params()
+        } else {
+            test_params()
+        };
+        match verify_return(&self.gamma, evidence, &self.root.trust, &params) {
             Ok(v) => VerifierAnswer::Ret(verdict_abi(&v)),
             Err(Error::Rule(e)) => VerifierAnswer::Revert(revert_data(e.rule, &[])),
             Err(e) => panic!("fake chain verifier: {e}"),

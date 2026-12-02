@@ -696,12 +696,35 @@ export class Journal {
     const path = this.payerSendPath(chainId, payer, history);
     const scope = `${chainId}/${toHex(payer)}`;
     await this.requireNonceFenceFeeIndex(scope, await this.store.get(`nb2/payer/v1/${scope}`));
-    const prefix = `nb2/payer-fees/v1/${path}/`;
-    const keys = await this.store.list(prefix);
-    if ((keys.length > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
+    const fees = await this.readPayerFeeMaxima(path);
+    if ((fees.size > 0 || await this.store.get(`nb2/payer-sends/v1/${path}`) !== null) &&
         !await this.payerHistoryComplete(path)) unsupportedErc20Return();
+    return fees;
+  }
+
+  /** Deployment-bound exposure is scoped to the return and payer, across all authorizations. */
+  public async holderFeeMaxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array, erc20: boolean): Promise<Map<bigint, bigint>> {
+    if (erc20) return this.payerFeeMaxima(record, chainId, payer);
+    if (record.domain !== hex(this.domain)) refuse('BadInput', 'return belongs to another payer journal domain');
+    const history = await this.ret(record.returnId) ?? record;
+    requireExecutionPayer(history, payer);
+    const fees = await this.readPayerFeeMaxima(this.payerSendPath(chainId, payer, history));
+    const staged = await this.stagedB1Payout(history.returnId);
+    const packets = [...history.sends.map(({ raw }) => raw), ...record.sends.map(({ raw }) => raw)];
+    if (staged) packets.push(staged.route === 'ordinary' ? staged.send.raw : staged.raw);
+    for (const raw of packets) {
+      const { from, request } = decodeSignedTx(unhex(raw));
+      if (!eqBytes(from, payer) || request.chainId !== chainId) continue;
+      const fee = request.gas * request.maxFeePerGas;
+      if (fee > (fees.get(request.nonce) ?? 0n)) fees.set(request.nonce, fee);
+    }
+    return fees;
+  }
+
+  private async readPayerFeeMaxima(path: string): Promise<Map<bigint, bigint>> {
+    const prefix = `nb2/payer-fees/v1/${path}/`;
     const fees = new Map<bigint, bigint>();
-    for (const key of keys) {
+    for (const key of await this.store.list(prefix)) {
       const value = await this.store.get(key);
       if (value === null) refuse('JournalNotPersisted', 'signed fee disappeared during payer reconciliation');
       fees.set(undec(key.slice(prefix.length)), undec(value));

@@ -1688,7 +1688,7 @@ export class NativeBridgeV2 {
 
   /** Receipt reconciliation remains available after expiry. This gate protects sending or signing. */
   public async checkB1PayoutWindow(record: ReturnRecord, started: boolean, renewal?: B1PayerRenewal,
-    remaining?: { calls: bigint; durationMs: bigint }): Promise<void> {
+    remaining?: { calls: bigint; durationMs: bigint }, packet?: { request: B1Bid; caps?: B1Bid }): Promise<void> {
     const admission = record.recovery?.admission;
     if (!admission) {
       if (renewal || this.opts.pins.b1Admission?.fee?.bounds?.baseFeeRule === 'd2-deployment-bound') {
@@ -1732,14 +1732,19 @@ export class NativeBridgeV2 {
             renewal.throughBlock > originalThrough || renewal.expiresMs > originalExpiry))) {
         fail('CapacityPreflight', 'B1 payer terms are outside the authenticated deployment fee policy');
       }
-      const live = await this.evm.fees();
-      if (block.header.baseFeePerGas > ceiling || live.baseFee > ceiling) {
-        const base = block.header.baseFeePerGas > live.baseFee ? block.header.baseFeePerGas : live.baseFee;
-        if (!renewal) await this.journal.recordB1FeeBreach(record.returnId, base, this.now());
-        fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
-      }
     } else if (renewal && (renewal.baseFeeCeilingWei !== undefined || renewal.freshTerms)) {
       fail('CapacityPreflight', 'deployment-bound renewal requires a deployment-bound admission');
+    }
+    if (deployment || (packet && this.cfg.erc20 && this.requiresB1Admission())) {
+      if (packet && renewal && !packet.caps) fail('CapacityPreflight', 'renewed B1 payer authorization requires fee caps');
+      const { ceiling, caps } = b1PayoutBid(record.recovery!, renewal, packet?.caps);
+      const live = await this.evm.fees();
+      const base = deployment && block.header.baseFeePerGas > live.baseFee ? block.header.baseFeePerGas : live.baseFee;
+      if (base > ceiling) {
+        if (deployment && !renewal) await this.journal.recordB1FeeBreach(record.returnId, base, this.now());
+        fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
+      }
+      if (packet) b1RecoveryBid(packet.request, caps, 0, { ...live, baseFee: base });
     }
     const expiresMs = renewal?.expiresMs ?? (originalExpiry < releaseExpiry ? originalExpiry : releaseExpiry);
     const throughBlock = renewal?.throughBlock ?? (originalThrough < releaseThrough ? originalThrough : releaseThrough);
@@ -1753,13 +1758,13 @@ export class NativeBridgeV2 {
       fail('CapacityPreflight', 'fresh B1 terms require an expired deployment-bound authorization');
     }
     this.requireFreshB1Observation(block.header.timestamp, now, peak.observationAgeMs);
-    if (state && (BigInt(now) > undec(admission.admittedAtMs) + BigInt(admission.holderWindowMs) ||
+    if (state && (BigInt(now) >= undec(admission.admittedAtMs) + BigInt(admission.holderWindowMs) ||
         state.segment > undec(record.recovery!.observed) + 64n)) {
       fail('CapacityPreflight', 'the original holder window expired; renewed payer authorization is required');
     }
     if ((remaining && (remaining.calls > blocks || blocks > BigInt(fee.maxBlocks) ||
         remaining.calls > BigInt(fee.maxCalls) || time > BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)))) ||
-        BigInt(now) + time >= expiresMs || head + blocks > throughBlock) {
+        BigInt(now) >= expiresMs || BigInt(now) + time > expiresMs || head + blocks > throughBlock) {
       fail('CapacityPreflight', 'B1 payer authorization does not cover the remaining time or blocks');
     }
   }
@@ -2030,7 +2035,7 @@ export class NativeBridgeV2 {
         hex(tx.hash) !== staged.send.hash || dec(tx.request.nonce) !== staged.send.nonce) {
       refuse('BadInput', 'staged ordinary payout does not match the return');
     }
-    if (this.cfg.erc20) await this.journal.retainPayerSend(record, raw);
+    if (this.cfg.erc20 || record.recovery.admission.baseFeeRule === 'd2-deployment-bound') await this.journal.retainPayerSend(record, raw);
     await this.journal.indexDurableSend(raw);
     if (!alreadySaved) {
       record.executionPayer ??= hex(tx.from);
@@ -2330,7 +2335,7 @@ export class NativeBridgeV2 {
             }
           }
           if (renewal) {
-            this.checkOrdinaryRenewalBudget(fresh, signer.address, request, 0, renewal, renewedLimits);
+            await this.checkOrdinaryRenewalBudget(fresh, signer.address, request, 0, renewal, renewedLimits);
             await this.checkB1RenewalNonces(signer.address, expired?.nonce, known);
           }
           if (this.cfg.erc20) {
@@ -2347,7 +2352,8 @@ export class NativeBridgeV2 {
           } else {
             await options.admit?.(structuredClone(request), structuredClone(fresh.sends));
           }
-          if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length), renewal);
+          if (qualified) await this.checkB1PayoutWindow(fresh, fresh.sends.some((send) => !send.renewals?.length),
+            renewal, undefined, { request, caps: renewedLimits });
         }, replace, qualified && b1PayoutBid(fresh.recovery!, renewal, renewedLimits));
       if (qualified) {
         const send = this.sendRecord(tx);
@@ -2464,7 +2470,8 @@ export class NativeBridgeV2 {
           const remainder = continuationReserve(fallback, ordinary, attempts) - allowance;
           needed = remainder + (needed > allowance ? needed : allowance);
         }
-        if (typeof authorization?.feeBudget === 'bigint' && needed + (options.b1Renewal ? 0n : fees.prior) > authorization.feeBudget) {
+        const cumulative = plan.admission?.baseFeeRule === 'd2-deployment-bound';
+        if (typeof authorization?.feeBudget === 'bigint' && needed + (options.b1Renewal && !cumulative ? 0n : fees.prior) > authorization.feeBudget) {
           fail('CapacityPreflight', 'remaining continuation schedule exceeds the authorized payer fee budget');
         }
         if (needed > await this.freeErc20PayerBalance(payer, other)) {
@@ -2822,7 +2829,7 @@ export class NativeBridgeV2 {
         if (!renewal && send.renewals?.length) fail('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
         await this.checkB1PayoutWindow(rec, true, renewal);
         if (renewal) {
-          const id = this.checkOrdinaryRenewalBudget(rec, from, request, raw.length, renewal, authorization?.b1PayerLimits);
+          const id = await this.checkOrdinaryRenewalBudget(rec, from, request, raw.length, renewal, authorization?.b1PayerLimits);
           await this.checkB1RenewalNonces(from, request.nonce, sameNonce.map((candidate) => ({ to: request.to, hash: unhex(candidate.hash) })));
           if (!send.renewals?.includes(id)) {
             (send.renewals ??= []).push(id);
@@ -2847,13 +2854,16 @@ export class NativeBridgeV2 {
     return { state: 'pending', txHash };
   }
 
-  private checkOrdinaryRenewalBudget(record: ReturnRecord, payer: Uint8Array, request: TxRequest, signedBytes: number,
-    renewal: B1PayerRenewal, caps: RedeemOptions['erc20Policy']): string {
+  private async checkOrdinaryRenewalBudget(record: ReturnRecord, payer: Uint8Array, request: TxRequest, signedBytes: number,
+    renewal: B1PayerRenewal, caps: RedeemOptions['erc20Policy']): Promise<string> {
     if (renewal.checkpointNonce !== undefined) fail('CapacityPreflight', 'checkpoint authorization cannot pay an ordinary settlement');
     checkB1RenewedPayout(request, signedBytes, caps);
     const ids = b1PayerRenewalIds(renewal, caps);
-    const prior = new Map<bigint, bigint>([[request.nonce, request.gas * request.maxFeePerGas]]);
-    for (const send of record.sends) {
+    const cumulative = record.recovery?.admission?.baseFeeRule === 'd2-deployment-bound';
+    const prior = cumulative ? await this.journal.holderFeeMaxima(record, request.chainId, payer, !!this.cfg.erc20) : new Map<bigint, bigint>();
+    const cost = request.gas * request.maxFeePerGas;
+    if (cost > (prior.get(request.nonce) ?? 0n)) prior.set(request.nonce, cost);
+    for (const send of cumulative ? [] : record.sends) {
       const nonce = undec(send.nonce);
       if (nonce !== request.nonce && !ids.some((id) => send.renewals?.includes(id))) continue;
       const { from, request: tx } = decodeSignedTx(unhex(send.raw));
