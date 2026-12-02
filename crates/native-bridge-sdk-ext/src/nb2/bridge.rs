@@ -5913,36 +5913,36 @@ impl NativeBridgeV2 {
                 start_head,
             };
             let from_block = undec64(&record.from_block)?;
-            // The archived seals from the Advance's start through the newest seal, whose receipt
-            // certifies the folded head.
-            let archive = |start: u64| -> Result<ArchivedSeals> {
-                let Some(newest) = self
-                    .evm
-                    .newest_seal(&self.cfg.vault, self.pins.deployment_block)?
-                else {
+            // The archived seals from the Advance's start through the segment count read with the
+            // archive head from certified vault storage, never the last log a listing returned.
+            let archive = |start: u64, trust: &TrustInput| -> Result<ArchivedSeals> {
+                let observation = self.evm.certified_vault_observation(
+                    &self.cfg,
+                    trust,
+                    &self.pins.vault_runtime_code_hash,
+                    None,
+                    true,
+                )?;
+                let Some(head) = observation.head.filter(|_| observation.segment > start) else {
                     return refuse(
                         WalletReason::EvidenceMissing,
-                        "the vault has no certified seal",
+                        "the certified vault has no sealed segment beyond the checkpoint",
                     );
                 };
-                let Some(index) = newest.topics.get(1) else {
-                    return refuse(WalletReason::ProviderFault, "malformed SegmentSealed log");
-                };
-                let end = topic_index(index) + 1;
-                let logs = self
-                    .evm
-                    .segment_logs(&self.cfg.vault, from_block, start, end)?;
-                let terminal = self.evm.receipt_proof(
-                    &newest.transaction_hash,
+                let logs = self.evm.segment_logs(
                     &self.cfg.vault,
-                    &topic::segment_sealed(),
+                    from_block,
+                    start,
+                    observation.segment,
                 )?;
-                Ok((
-                    logs.into_iter()
+                Ok(ArchivedSeals {
+                    logs: logs
+                        .into_iter()
                         .map(|log| (topic_index(&log.topics[1]), log.data))
                         .collect(),
-                    terminal.encoded,
-                ))
+                    segment: observation.segment,
+                    head,
+                })
             };
             self.retrying_trust(|trust| {
                 let session = RecoverySession::create(

@@ -2428,6 +2428,33 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                             .unwrap_err();
                         assert!(error.to_string().contains(refusal), "{error}");
                     }
+                    // A listing that withholds the newest certified seal cannot end the archive
+                    // early, even though the authorized Advance's own witnesses are genuine.
+                    let newest = verdict.min_segment + uncovered - 1;
+                    let sent = sends();
+                    world
+                        .chain
+                        .with(|state| state.faults.hide_segments.insert(newest));
+                    let error = reopened
+                        .holder_recovery_bid(
+                            &admitted.return_id,
+                            &request,
+                            &[],
+                            true,
+                            Some(&tranche),
+                            None,
+                        )
+                        .unwrap_err();
+                    world
+                        .chain
+                        .with(|state| state.faults.hide_segments.remove(&newest));
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("no SegmentSealed log of segment {newest}")),
+                        "{error}"
+                    );
+                    assert_eq!(sends(), sent);
                     assert_eq!(count_payer.1.load(Ordering::SeqCst), signed);
                 }
                 (request.max_fee_per_gas, request.max_priority_fee_per_gas) = reopened

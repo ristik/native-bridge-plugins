@@ -599,14 +599,14 @@ impl RecoverySession {
     /// packet from the candidate's predecessor receipt and gap witnesses, which packet
     /// construction authenticates, and require byte equality. An Advance must carry the
     /// admitted batch, and its witnesses must equal the exclusion proofs of the archived seals
-    /// that fold to the certified terminal seal.
+    /// that fold to the vault head certified with the vault's current segment count.
     #[cfg(feature = "host")]
     pub(crate) fn check_checkpoint(
         &self,
         trust: &TrustInput,
         calldata: &[u8],
         plan: &CheckpointPlan<'_>,
-        archive: &dyn Fn(u64) -> Result<ArchivedSeals>,
+        archive: &dyn Fn(u64, &TrustInput) -> Result<ArchivedSeals>,
     ) -> Result<()> {
         let CheckpointPlan {
             run_cuts,
@@ -696,13 +696,30 @@ impl RecoverySession {
             let (from, head) = cursor
                 .as_ref()
                 .map_or((self.verdict.min_segment, start_head), |c| (c.next, c.head));
-            let (logs, terminal) = archive(from)?;
+            let ArchivedSeals {
+                logs,
+                segment,
+                head: certified_head,
+            } = archive(from, trust)?;
             let logs = logs
                 .iter()
                 .map(|(index, data)| (*index, data.as_slice()))
                 .collect::<Vec<_>>();
-            let certified =
-                self.archived_gaps(trust, from, head, &logs, &terminal, advance_gaps)?;
+            let mut folded = head;
+            let (end, certified, paid) =
+                self.fold_archived(from, &mut folded, &logs, advance_gaps)?;
+            if end != segment || folded != certified_head {
+                return fail_d(
+                    Rule::SegmentLog,
+                    "archived seals do not fold to the certified vault head",
+                );
+            }
+            if paid {
+                return refuse(
+                    WalletReason::AlreadyPaid,
+                    "return appears in a certified sealed segment",
+                );
+            }
             if certified != gaps {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -1038,9 +1055,14 @@ pub struct GapCursor {
     pub next: u64,
     pub head: Hash,
 }
-/// SegmentSealed logs (index, data) from a start segment, and the receipt of the last one's seal.
+/// SegmentSealed logs (index, data) from a start segment through the vault's segment count, and
+/// that count and archive head read from certified vault storage at one execution block.
 #[cfg(feature = "host")]
-pub(crate) type ArchivedSeals = (Vec<(u64, Vec<u8>)>, Vec<u8>);
+pub(crate) struct ArchivedSeals {
+    pub logs: Vec<(u64, Vec<u8>)>,
+    pub segment: u64,
+    pub head: Hash,
+}
 /// The journaled schedule and finalized progress that a checkpoint renewal continues.
 #[cfg(feature = "host")]
 #[derive(Clone, Copy)]
@@ -1083,33 +1105,7 @@ impl RecoverySession {
         terminal_seal: &[u8],
         limit: usize,
     ) -> Result<Vec<Vec<u8>>> {
-        let end = start
-            .checked_add(logs.len() as u64)
-            .filter(|end| *end <= MAX_SEGMENT);
-        let Some(end) =
-            end.filter(|_| start >= self.verdict.min_segment && !logs.is_empty() && limit <= 1024)
-        else {
-            return fail_d(Rule::Shape, "archived gap range");
-        };
-        let mut paths = Vec::new();
-        let mut paid = false;
-        for (i, &(index, data)) in logs.iter().enumerate() {
-            if index != start + i as u64 {
-                return fail_d(Rule::SegmentLog, "nonconsecutive archived seals");
-            }
-            let segment = check_segment_log(&self.verdict.domain, self.cfg.k, index, &head, data)?;
-            if segment.z.contains(&self.verdict.eta) {
-                paid = true;
-            } else if i < limit {
-                paths.push(
-                    GapTree::build(&segment.z)
-                        .unwrap()
-                        .prove(&self.verdict.eta)
-                        .unwrap(),
-                );
-            }
-            head = segment.after;
-        }
+        let (end, paths, paid) = self.fold_archived(start, &mut head, logs, limit)?;
         self.authority.accept(trust, &self.cfg)?;
         let seal = verify_seal_receipt(
             &self.cfg,
@@ -1130,6 +1126,45 @@ impl RecoverySession {
             );
         }
         Ok(paths)
+    }
+
+    /// Fold consecutive archived seal logs from `head`, returning the end segment, up to `limit`
+    /// exclusion proofs, and whether a sealed segment contains this return.
+    fn fold_archived(
+        &self,
+        start: u64,
+        head: &mut Hash,
+        logs: &[(u64, &[u8])],
+        limit: usize,
+    ) -> Result<(u64, Vec<Vec<u8>>, bool)> {
+        let end = start
+            .checked_add(logs.len() as u64)
+            .filter(|end| *end <= MAX_SEGMENT);
+        let Some(end) =
+            end.filter(|_| start >= self.verdict.min_segment && !logs.is_empty() && limit <= 1024)
+        else {
+            return fail_d(Rule::Shape, "archived gap range");
+        };
+        let mut paths = Vec::new();
+        let mut paid = false;
+        for (i, &(index, data)) in logs.iter().enumerate() {
+            if index != start + i as u64 {
+                return fail_d(Rule::SegmentLog, "nonconsecutive archived seals");
+            }
+            let segment = check_segment_log(&self.verdict.domain, self.cfg.k, index, head, data)?;
+            if segment.z.contains(&self.verdict.eta) {
+                paid = true;
+            } else if i < limit {
+                paths.push(
+                    GapTree::build(&segment.z)
+                        .unwrap()
+                        .prove(&self.verdict.eta)
+                        .unwrap(),
+                );
+            }
+            *head = segment.after;
+        }
+        Ok((end, paths, paid))
     }
 
     /// Materialize consecutive exclusion proofs from certified vault seal receipts.
