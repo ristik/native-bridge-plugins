@@ -409,7 +409,15 @@ recorded cap, tip and expiry. A fee breach pauses signing and rebroadcast while
 receipt reconciliation continues. Production ERC20 funding uses the reference
 wallet for the deployment-specific signed fee envelope. Rust continuation
 relayers use `holder_recovery_bid` with their journaled packets to price a
-fresh bid or check a saved bid before rebroadcast.
+fresh bid or check a saved bid before rebroadcast. Retain each signed recovery
+packet in the payer journal before offering it to the network. A replay passes
+the exact saved bytes with the earlier packets.
+
+An in-window renewal inherits the burn's fee rule and stays within the signed
+deadline and release caps. Once a deployment-bound authorization has expired,
+a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and an
+explicit protocol-maximum ceiling. That authorization funds the remaining
+route with its new bid and preserves the exposure already recorded per nonce.
 
 With a 2,000,000 wei/gas ceiling, a 100,000 wei/gas tip and one replacement,
 the first cap is 2,100,000 wei/gas. The maximum replacement is 2,310,001 wei/gas

@@ -543,7 +543,7 @@ impl RecoveryProgress {
     }
 }
 
-fn remaining_recovery_fee(
+pub(crate) fn remaining_recovery_fee(
     plan: &Value,
     progress: Option<&RecoveryProgress>,
     ordinary_used: u64,
@@ -908,6 +908,10 @@ impl Journal {
         let payer = payer_send_path(tx.request.chain_id, &tx.from, record);
         let fee = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
         if record.has_deployment_fee_bound() {
+            if !self.payer_history_complete(&payer)? {
+                self.read_payer_fee_maxima(&payer)?;
+                self.complete_payer_history(&payer)?;
+            }
             let key = format!(
                 "nb2/payer-bids/v1/{payer}/{}/{}",
                 tx.request.nonce,
@@ -1189,6 +1193,40 @@ impl Journal {
             &scope,
             self.store.get(&format!("nb2/payer/v1/{scope}"))?.as_deref(),
         )?;
+        self.read_payer_fee_maxima(&path)
+    }
+
+    pub(crate) fn holder_fee_maxima(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        erc20: bool,
+    ) -> Result<BTreeMap<u64, BigUint>> {
+        record.require_execution_payer(payer)?;
+        let mut fees = if erc20 {
+            self.payer_fee_maxima(record, chain_id, payer)?
+        } else {
+            self.read_payer_fee_maxima(&payer_send_path(chain_id, payer, record))?
+        };
+        for send in &record.sends {
+            let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
+            if tx.from != payer || tx.request.chain_id != chain_id {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "ordinary bid history differs from the payer and chain",
+                );
+            }
+            let fee = BigUint::from(tx.request.gas) * tx.request.max_fee_per_gas;
+            let old = fees.entry(tx.request.nonce).or_default();
+            if fee > *old {
+                *old = fee;
+            }
+        }
+        Ok(fees)
+    }
+
+    fn read_payer_fee_maxima(&self, path: &str) -> Result<BTreeMap<u64, BigUint>> {
         let prefix = format!("nb2/payer-fees/v1/{path}/");
         let keys = self.store.list(&prefix)?;
         if (!keys.is_empty()
@@ -1196,7 +1234,7 @@ impl Journal {
                 .store
                 .get(&format!("nb2/payer-sends/v1/{path}"))?
                 .is_some())
-            && !self.payer_history_complete(&path)?
+            && !self.payer_history_complete(path)?
         {
             return unsupported_erc20_return();
         }
@@ -1219,9 +1257,14 @@ impl Journal {
         chain_id: u64,
         payer: &[u8],
         nonce: u64,
+        erc20: bool,
     ) -> Result<PayerBids> {
-        let fees = self.payer_fee_maxima(record, chain_id, payer)?;
         let path = payer_send_path(chain_id, payer, record);
+        let fees = if erc20 {
+            self.payer_fee_maxima(record, chain_id, payer)?
+        } else {
+            self.read_payer_fee_maxima(&path)?
+        };
         let prefix = format!("nb2/payer-bids/v1/{path}/{nonce}/");
         let mut highest = BigUint::default();
         let mut bids = BTreeMap::new();

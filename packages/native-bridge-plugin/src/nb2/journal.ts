@@ -177,6 +177,7 @@ export interface ReturnRecord extends Base {
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
       baseFeeRule?: 'd2-deployment-bound';
+      startingNonce?: Dec;
       /** Absolute expiry and the full remaining block/time allowance at holder signing. */
       feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
     };

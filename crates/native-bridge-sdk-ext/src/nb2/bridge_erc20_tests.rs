@@ -2790,12 +2790,20 @@ fn deployment_bound_bids_match_the_published_example_and_preserve_the_replacemen
         "baseFeeRule": "d2-deployment-bound", "baseFeeCeilingWei": sample["baseFeeCeilingWei"],
         "inclusionTipWei": sample["inclusionTipWei"], "maxReplacementsPerNonce": sample["maxReplacementsPerNonce"],
         "replacementFeeCapWei": sample["replacementFeeCapWei"],
+        "assetClass": "erc20-exact", "ordinaryAttempts": 0,
         "maxTimeMs": 5000, "maxCalls": 8, "maxBlocks": 1579,
         "maxBlocksInWindow": {"burst": 5, "periodMs": 1000, "perPeriod": 1},
         "erc20Reference": {"block": 20, "blockHash": hex(&[3; 32]), "baseFeeWei": sample["referenceBaseFeeWei"],
-            "throughBlock": 1599, "liveFeeWei": "0", "liveTipWei": "0"},
+            "throughBlock": 1599, "liveFeeWei": "0", "liveTipWei": "0",
+            "ordinaryGasCapacity": sample["ordinaryGasCapacity"],
+            "d2": [{"throughBlock": 1599, "maxOrdinaryGas": 14000000, "floorWei": "1000000", "denominator": 8}]},
     });
-    let peak = json!({ "holderWindowMs": 1000 });
+    let peak = json!({
+        "holderWindowMs": 1000, "observationAgeMs": 1000, "serviceHorizonMs": 5000,
+        "advanceMs": 1, "ordinaryMs": 0, "restoreMs": 0, "burnMs": 1, "importMs": 0,
+        "refreshMs": 0, "finalMs": 1, "runMs": 1, "maxRunCalls": 8, "advanceBatch": 3,
+        "arrivals": {"burst": 0, "periodMs": 1000, "perPeriod": 1},
+    });
     let digest = |v: &Value| -> [u8; 32] { Sha256::digest(serde_json::to_vec(v).unwrap()).into() };
     let binding =
         json!({ "admissionBoundsSha256": hex(&digest(&json!({"fee": fee, "peak": peak}))) });
@@ -2805,6 +2813,9 @@ fn deployment_bound_bids_match_the_published_example_and_preserve_the_replacemen
     let release =
         HolderReleaseAdmission::from_deployment_envelopes(&fee_envelope, &peak_envelope, expected)
             .unwrap();
+    let qualified = release.deployment_bound.as_ref().unwrap();
+    assert!(qualified.check_parent(21, &1_000_000u64.into()).is_ok());
+    assert!(qualified.check_parent(21, &1_000_001u64.into()).is_err());
     let first = release.first_fee();
     let maximum = release.maximum_bid().unwrap();
     assert_eq!(first, amount("firstFeeWei"));
@@ -3023,6 +3034,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         through_block: n("throughBlock"),
         first_tip: amount("firstTip"),
         base_fee_ceiling_wei: None,
+        fresh_terms: false,
         max_fee_per_gas: amount("maxFeePerGas"),
         max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
         max_nonce: n("maxNonce"),

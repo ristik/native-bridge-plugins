@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { toHex } from '../../src/bytes.js';
 import {
-  arrivals, b1CalibrationDigest, b1RecoveryBid, B1_RECEIPT_BYTES, checkB1Lineage, forwardReserve, HOLDER_COMMITMENT_SPECIFICATION, maxBaseFeeThrough, qualifiedErc20Fees, wholePathPrice,
+  arrivals, b1CalibrationDigest, b1RecoveryBid, B1_RECEIPT_BYTES, checkB1Lineage, forwardReserve, HOLDER_COMMITMENT_SPECIFICATION, maxBaseFeeThrough, qualifiedB1Fees, wholePathPrice,
   type AdmissionBinding, type FeeEnvelope, type PeakWindowEnvelope,
 } from '../../src/nb2/admission.js';
 import { addressWord } from '../../src/nb2/abi.js';
@@ -43,10 +43,11 @@ test('deployment-bound pricing covers the D2 gas boundary and a scheduled child 
   const late = { ...early, throughBlock: 1579, maxOrdinaryGas: sample.ordinaryGasCapacity / 2, floorWei: sample.baseFeeCeilingWei };
   const reference = { block: 0, blockHash: digest, baseFeeWei: sample.referenceBaseFeeWei, throughBlock: 1579,
     ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0' };
-  const price = (d2: NonNullable<NonNullable<FeeEnvelope['bounds']>['erc20Reference']>['d2']) =>
-    qualifiedErc20Fees({ ...fee, assetClass: 'erc20-exact', baseFeeRule: 'd2-deployment-bound', baseFeeCeilingWei: sample.baseFeeCeilingWei,
+  const price = (d2: NonNullable<NonNullable<FeeEnvelope['bounds']>['erc20Reference']>['d2'],
+    observed?: { number: bigint; baseFeePerGas: bigint }) =>
+    qualifiedB1Fees({ ...fee, assetClass: 'erc20-exact', baseFeeRule: 'd2-deployment-bound', baseFeeCeilingWei: sample.baseFeeCeilingWei,
       inclusionTipWei: sample.inclusionTipWei, replacementFeeCapWei: sample.replacementFeeCapWei,
-      maxReplacementsPerNonce: sample.maxReplacementsPerNonce, erc20Reference: { ...reference, d2 } });
+      maxReplacementsPerNonce: sample.maxReplacementsPerNonce, erc20Reference: { ...reference, d2 } }, observed);
   const { first, maximum, ceiling, tip } = price([early, late]);
   assert.equal(first.maxFeePerGas, BigInt(sample.firstFeeWei));
   assert.equal(maximum.maxFeePerGas, BigInt(sample.replacementFeeCapWei));
@@ -55,6 +56,8 @@ test('deployment-bound pricing covers the D2 gas boundary and a scheduled child 
   assert.throws(() => price([{ ...early, throughBlock: 6 }, late]), refusal);
   assert.throws(() => price([early, { ...late, floorWei: String(ceiling + 1n) }]), refusal);
   assert.throws(() => price([early]), refusal);
+  assert.doesNotThrow(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_000n }));
+  assert.throws(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_001n }), /certified parent exceeds the D2 projection/);
   assert.throws(() => b1RecoveryBid(first, maximum, 1, { baseFee: ceiling + 1n, priority: tip }, [first]), refusal);
   assert.throws(() => b1RecoveryBid(first, maximum, 1, { baseFee: ceiling, priority: tip }, [first, maximum]), refusal);
 });

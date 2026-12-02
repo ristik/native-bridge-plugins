@@ -3,6 +3,8 @@
 //! (preflight.test.ts) and the custody fixes of the nbp#76 review (review.test.ts).
 #![cfg(feature = "host")]
 
+#[path = "nb2_world/holder_deployment.rs"]
+mod holder_deployment;
 mod nb2_world;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -916,6 +918,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             through_block: head + 8,
             first_tip: big(1),
             base_fee_ceiling_wei: None,
+            fresh_terms: false,
             max_fee_per_gas: big(15),
             max_priority_fee_per_gas: big(1),
             max_nonce: 20,
@@ -954,6 +957,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 through_block,
                 first_tip: big(1),
                 base_fee_ceiling_wei: None,
+                fresh_terms: false,
                 max_fee_per_gas: big(15),
                 max_priority_fee_per_gas: big(1),
                 max_nonce: 20,

@@ -135,7 +135,7 @@ export function b1BaseFeeCeiling(fee: NonNullable<FeeEnvelope['bounds']>): bigin
 }
 
 /** Validate the release's pricing parent and the fee-policy bounds through last inclusion. */
-export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
+export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observed?: { number: bigint; baseFeePerGas: bigint }) {
   const ref = fee.erc20Reference;
   const deploymentBound = fee.baseFeeRule === 'd2-deployment-bound';
   const ceiling = b1BaseFeeCeiling(fee);
@@ -158,6 +158,10 @@ export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
     }
     let at = ref.block;
     let bound = base;
+    if (observed && (observed.number < BigInt(at) || observed.number > BigInt(ref.throughBlock) ||
+        (observed.number === BigInt(at) && observed.baseFeePerGas > bound))) {
+      fail('CapacityPreflight', 'certified parent is outside the D2 projection');
+    }
     const target = BigInt(ref.ordinaryGasCapacity / 2);
     for (const range of ref.d2) {
       if (!range || !boundedInt(range.throughBlock, at + 1, ref.throughBlock) ||
@@ -176,6 +180,9 @@ export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>) {
         if (bound < floor) bound = floor;
         if (bound > MAX_BASE_FEE) bound = MAX_BASE_FEE;
         if (bound > ceiling) fail('CapacityPreflight', 'D2 fee policy exceeds the qualified ceiling');
+        if (observed?.number === BigInt(at + 1) && observed.baseFeePerGas > bound) {
+          fail('CapacityPreflight', 'certified parent exceeds the D2 projection');
+        }
       }
     }
     if (at !== ref.throughBlock) fail('CapacityPreflight', 'D2 fee policy ends before the payout horizon');
@@ -226,8 +233,10 @@ export interface B1PayerRenewal {
   expiresMs: bigint;
   throughBlock: bigint;
   firstTip: bigint;
-  /** Omit for existing protocol-maximum payer authorizations. */
+  /** Omit to inherit the authenticated burn's ceiling. */
   baseFeeCeilingWei?: bigint;
+  /** Explicit protocol-maximum rescue after the deployment-bound authorization expires. */
+  freshTerms?: true;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
   maxReplacementsPerNonce: number;
@@ -235,12 +244,30 @@ export interface B1PayerRenewal {
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
 
+/** Use the burn's fee rule for ordinary and recovery packets, including renewed authorizations. */
+export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
+  const admission = plan.admission!;
+  const original = { maxFeePerGas: BigInt(admission.firstFee), maxPriorityFeePerGas: BigInt(admission.firstTip) };
+  const originalCaps = { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) };
+  const deployment = admission.baseFeeRule === 'd2-deployment-bound' && renewal?.freshTerms !== true;
+  const ceiling = renewal?.baseFeeCeilingWei ?? (deployment || !renewal ? original.maxFeePerGas - original.maxPriorityFeePerGas : MAX_BASE_FEE);
+  const tip = renewal?.firstTip ?? original.maxPriorityFeePerGas;
+  const caps = renewedCaps && !deployment ? renewedCaps : {
+    maxFeePerGas: renewedCaps && renewedCaps.maxFeePerGas < originalCaps.maxFeePerGas ? renewedCaps.maxFeePerGas : originalCaps.maxFeePerGas,
+    maxPriorityFeePerGas: renewedCaps && renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas
+      ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
+  };
+  return { ceiling, first: { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip },
+    caps, replacementLimit: renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce };
+}
+
 /** The shared TS and Rust authorization encoding in the private payout journal. */
 function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
   return {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
     firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
+    freshTerms: renewal.freshTerms,
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -255,7 +282,7 @@ export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): 
 export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined) {
+  if (renewal.checkpointNonce === undefined && renewal.baseFeeCeilingWei === undefined && renewal.freshTerms === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
       fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];

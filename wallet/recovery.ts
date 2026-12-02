@@ -1,4 +1,4 @@
-import { b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, checkB1RenewedPayout, MAX_BASE_FEE, type B1PayerRenewal } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, checkB1RenewedPayout, type B1PayerRenewal } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 /** Durable, key-independent NB2-C return continuation for the reference wallet. */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
@@ -54,8 +54,9 @@ export function readPayerPolicy(path: string): PayerPolicy {
   }
   const r = p.renewal;
   if (r !== undefined && (!r || typeof r.returnId !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.returnId) || !Number.isSafeInteger(r.maxReplacementsPerNonce) ||
-    r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64)) throw new Error('invalid renewed B1 payer authorization');
+    r.maxReplacementsPerNonce < 0 || r.maxReplacementsPerNonce > 64 || (r.freshTerms !== undefined && r.freshTerms !== true))) throw new Error('invalid renewed B1 payer authorization');
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
+    freshTerms: r.freshTerms,
     baseFeeCeilingWei: r.baseFeeCeilingWei === undefined ? undefined : uint(r.baseFeeCeilingWei),
     firstTip: uint(r.firstTip), checkpointNonce: r.checkpointNonce === undefined ? undefined : uint(r.checkpointNonce), maxReplacementsPerNonce: r.maxReplacementsPerNonce };
   return { gas: uint(p.gas), signedBytes: p.signedBytes, calldataBytes: p.calldataBytes, maxNonce: uint(p.maxNonce),
@@ -572,7 +573,8 @@ async function qualifyRestoredSchedule(w: Wallet, release: ReleaseRecovery, rec:
   const { runCuts, advanceGaps, observed: admittedObserved, progressEnd, admission } = rec.recovery!;
   if (!cursor.gap) checkSchedule(rec, w.bridge.returnHeadroom(held).operations);
   const { cfg, evm } = w.bridge;
-  const limits = executionLimits ?? admittedRecoveryLimits(w, rec);
+  const payerLimits = executionLimits ?? admittedRecoveryLimits(w, rec);
+  const limits = admission && renewal ? { ...payerLimits, ...b1PayoutBid(rec.recovery!, renewal, payerLimits).caps } : payerLimits;
   const gaps = quoteRecoveryGapBatch(cfg.K, advanceGaps, release.calibration, limits, admission?.receiptBytes);
   if (!gaps) {
     throw new Nb2Error('CapacityPreflight', 'portable gap batch or settlement suffix is outside the release limits');
@@ -1223,7 +1225,6 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   const { request: saved, from } = lower;
   const { nonce } = saved;
   if (await evm.nonce(from, 'latest') !== nonce) return lower.hash;
-  const admission = rec.recovery!.admission!;
   const original = rec.recovery!.envelope!;
   const renewal = policy.renewal;
   if (!renewal && journal.renewals?.[hx(lower.hash)]?.length) {
@@ -1236,13 +1237,11 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, journal: Recover
   const limits = { ...policy, maxFeePerGas: cap(policy.maxFeePerGas, original.maxFeePerGas),
     maxPriorityFeePerGas: cap(policy.maxPriorityFeePerGas, original.maxPriorityFeePerGas), maxNonce: cap(policy.maxNonce, original.maxNonce),
     feeBudget: cap(policy.feeBudget, rec.recovery!.totalFee) };
-  const tip = renewal?.firstTip ?? uint(admission.firstTip);
   const bid = async (live: { baseFee: bigint; priority: bigint }) => {
     const previous = cfg.erc20 ? await w.bridge.journal.qualifiedPayerBids(rec, cfg.chainId, from, nonce)
       : attempts.map(({ request }) => request);
-    return b1RecoveryBid({
-      maxFeePerGas: renewal ? (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + tip : uint(admission.firstFee), maxPriorityFeePerGas: tip,
-    }, limits, renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce, live, previous);
+    const { first, caps, replacementLimit } = b1PayoutBid(rec.recovery!, renewal, limits);
+    return b1RecoveryBid(first, caps, replacementLimit, live, previous);
   };
   const request = { ...saved, ...await bid(await evm.fees()) };
   const check = async (other?: PayerCommitments) => {
@@ -1378,8 +1377,10 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     const limit = (a: bigint, b: bigint) => a < b ? a : b;
     const qualifiedPolicy = admitted && caps ? { ...policy,
       gas: limit(policy.gas, uint(caps.gas)), maxNonce: renewal ? policy.maxNonce : limit(policy.maxNonce, uint(caps.maxNonce)),
-      maxFeePerGas: renewal ? policy.maxFeePerGas : limit(policy.maxFeePerGas, uint(caps.maxFeePerGas)),
-      maxPriorityFeePerGas: renewal ? policy.maxPriorityFeePerGas : limit(policy.maxPriorityFeePerGas, uint(caps.maxPriorityFeePerGas)),
+      ...(renewal ? b1PayoutBid(rec.recovery!, renewal, policy).caps : {
+        maxFeePerGas: limit(policy.maxFeePerGas, uint(caps.maxFeePerGas)),
+        maxPriorityFeePerGas: limit(policy.maxPriorityFeePerGas, uint(caps.maxPriorityFeePerGas)),
+      }),
       signedBytes: Math.min(policy.signedBytes, caps.signedBytes), calldataBytes: Math.min(policy.calldataBytes, caps.calldataBytes),
       feeBudget: renewal ? policy.feeBudget : limit(policy.feeBudget, uint(rec.recovery!.totalFee)),
     } : policy;
@@ -1390,9 +1391,8 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       const bids = nonce === undefined ? [] : w.bridge.cfg.erc20
         ? await w.bridge.journal.qualifiedPayerBids(current, live.chainId, w.signer.address, nonce)
         : attempts.map(({ request }) => request);
-      const firstTip = renewal?.firstTip ?? uint(admitted.firstTip);
-      return b1RecoveryBid({ maxFeePerGas: renewal ? (renewal.baseFeeCeilingWei ?? MAX_BASE_FEE) + firstTip : uint(admitted.firstFee), maxPriorityFeePerGas: firstTip },
-        live, renewal?.maxReplacementsPerNonce ?? admitted.maxReplacementsPerNonce, live.liveFees, bids);
+      const { first, caps, replacementLimit } = b1PayoutBid(rec.recovery!, renewal, live);
+      return b1RecoveryBid(first, caps, replacementLimit, live.liveFees, bids);
     };
     let renewedSchedule = renewal && checkpointNonce === undefined ? await qualifyRestoredSchedule(w, release, rec, journal, cursor, limits, renewal) : undefined;
     if (renewedSchedule) {

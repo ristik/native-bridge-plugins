@@ -426,6 +426,25 @@ test({
   const burned = await bridge.burn(plan.returnId, watched, { b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks); } });
   assert.equal(signerCalls, 1);
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
+  if (deploymentBound) {
+    const window = saved.recovery!.admission!.feeWindow!;
+    const omitted = { returnId: saved.returnId, throughBlock: BigInt(window.throughBlock),
+      expiresMs: BigInt(window.expiresMs), firstTip, maxReplacementsPerNonce: 1 };
+    const loose = { maxFeePerGas: replacementFee + 1n, maxPriorityFeePerGas: replacementTip + 1n };
+    head = await saneHead();
+    await bridge.checkB1PayoutWindow(saved, true, omitted);
+    await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, omitted, loose);
+    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, loose, omitted, loose), { rule: 'CapacityPreflight' });
+    for (const invalid of [{ ...omitted, maxReplacementsPerNonce: 2 }, { ...omitted, firstTip: firstTip + 1n },
+      { ...omitted, throughBlock: omitted.throughBlock + 1n }, { ...omitted, expiresMs: omitted.expiresMs + 1n }]) {
+      await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /outside the authenticated deployment fee policy/);
+    }
+    const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: MAX_BASE_FEE, throughBlock: throughBlock + 10n };
+    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, fresh), /require an expired deployment-bound authorization/);
+    head = throughBlock;
+    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, omitted), /require an expired deployment-bound authorization/);
+    await bridge.checkB1PayoutWindow(saved, true, fresh);
+  }
   head = throughBlock - 1n;
   await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip });
   head = throughBlock;
