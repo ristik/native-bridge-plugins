@@ -258,10 +258,17 @@ The order covers a send mined between two reads, and backends of a load-balanced
  "sends":[{"hash":"0x4f…","raw":"0x02f8…","nonce":"0","gas":"147516","at":"1763200000000"}],"plannedBlock":"1204"}
 ```
 
-Paced recovery stores its first settlement deadline under
+Paced recovery stores its settlement window under
 `nb2/v1/<D>/settlement-window/<returnId>`. Both identifiers are lowercase
 hexadecimal without `0x`. The object holds `inclusionBlock`, `paidBlock` and
-`expiresMs` as decimal strings. The write uses compare-and-swap before the
-settlement signature. The original deadlines apply across refresh, retries
-and replacements. A certified Paid receipt can still close the return after
-the window expires.
+`expiresMs` as decimal strings. The window uses the certified endpoint and
+observation time from before packet preparation. The compare-and-swap precedes
+simulation and signing. A child row under this key, scoped to the payer window
+and the Keccak-256 of exact settlement calldata, retains the packet's own
+certified block, segment, observation time and deadlines. Fee-only replacements
+reuse that row. The original window still limits a refreshed packet.
+
+A rescue window additionally stores `rescueUntilMs` and `rescueThroughBlock`
+from its explicit payer authorization. It opens after expiry and reconciliation
+of outstanding sends. A portable Complete without local authorization requires
+fresh payer consent. Certified Paid can still close the return after expiry.

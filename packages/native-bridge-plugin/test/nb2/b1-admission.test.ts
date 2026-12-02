@@ -291,16 +291,22 @@ test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
     assert.equal(inclusionBlock - chain.lastSealHeight, 12n);
     assert.equal(paidBlock - chain.lastSealHeight, 13n);
     const id = hex(admitted.returnId);
-    const opened = await strict.checkFinalSettlement(id);
+    const endpoint = (await strict.certifiedSettlementEndpoint())!;
+    const calldata = HE(ascii('redeemRecovered(bytes)')).slice(0, 4);
+    await strict.bindFinalSettlement((await strict.journal.ret(id))!, {
+      calldata, head: endpoint.head, next: endpoint.segment, requiredSignerEpoch: 0n, event: null,
+      shape: { ...row('redeemRecovered', 0, 0).max, calldataBytes: calldata.length },
+    }, endpoint);
+    const opened = await strict.checkFinalSettlement(id, calldata);
     assert.deepEqual(opened, { inclusionBlock, paidBlock, durationMs: 65_000n });
     while (chain.blocks.at(-2)!.header.number < inclusionBlock - 1n - BigInt(tipLag)) await chain.mine([]);
-    assert.equal((await strict.checkFinalSettlement(id))?.inclusionBlock, inclusionBlock);
+    assert.equal((await strict.checkFinalSettlement(id, calldata))?.inclusionBlock, inclusionBlock);
     await chain.mine([]);
-    await assert.rejects(strict.checkFinalSettlement(id), /last qualified settlement inclusion block has closed/);
+    await assert.rejects(strict.checkFinalSettlement(id, calldata), /last qualified settlement inclusion block has closed/);
     while (chain.blocks.at(-2)!.header.number < paidBlock - 1n) await chain.mine([]);
-    assert.equal((await strict.checkFinalSettlement(id, true))?.paidBlock, paidBlock);
+    assert.equal((await strict.checkFinalSettlement(id, calldata, undefined, true))?.paidBlock, paidBlock);
     await chain.mine([]);
-    await assert.rejects(strict.checkFinalSettlement(id, true), /certified Paid was not observable/);
+    await assert.rejects(strict.checkFinalSettlement(id, calldata, undefined, true), /certified Paid was not observable/);
     return;
   }
   const altered = structuredClone(strictOptions.pins.b1Admission!);

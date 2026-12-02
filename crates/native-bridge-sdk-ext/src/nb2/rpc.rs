@@ -28,6 +28,14 @@ use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
 
+pub(super) struct CertifiedVaultObservation {
+    pub header: Header,
+    pub hash: [u8; 32],
+    pub segment: u64,
+    pub last_seal: Option<u64>,
+    pub head: Option<[u8; 32]>,
+}
+
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
 
 /// A JSON-RPC error object (`code != 0`), a gateway refusal (an HTTP status and its error text, `code == 0`), or a transport
@@ -607,9 +615,8 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
     ) -> Result<(Header, [u8; 32], u64)> {
-        let (header, hash, segment, _) =
-            self.certified_vault_observation(cfg, trust, runtime, height, false)?;
-        Ok((header, hash, segment))
+        let observation = self.certified_vault_observation(cfg, trust, runtime, height, false)?;
+        Ok((observation.header, observation.hash, observation.segment))
     }
 
     pub(super) fn certified_vault_observation(
@@ -619,7 +626,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         runtime: &[u8; 32],
         height: Option<u64>,
         paced: bool,
-    ) -> Result<(Header, [u8; 32], u64, Option<u64>)> {
+    ) -> Result<CertifiedVaultObservation> {
         let height = match height {
             Some(height) => height,
             None => self.block_number()?.checked_sub(1).ok_or_else(|| {
@@ -636,19 +643,16 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        let slot = [0u8; 32];
-        let mut last_seal_slot = [0u8; 32];
-        last_seal_slot[31] = 5;
-        let slots = if paced {
-            vec![hex0x(&slot), hex0x(&last_seal_slot)]
-        } else {
-            vec![hex0x(&slot)]
-        };
+        let slots: &[_] = if paced { &[0, 1, 2, 5] } else { &[0] };
+        let keys: Vec<_> = slots
+            .iter()
+            .map(|slot| hex0x(&super::util::u256_64(*slot)))
+            .collect();
         let proof = call(
             &*self.rpc,
             "eth_getProof",
             json!([
-                hex0x(&cfg.vault), slots, {"blockHash": hex0x(&hash), "requireCanonical": true}
+                hex0x(&cfg.vault), keys, {"blockHash": hex0x(&hash), "requireCanonical": true}
             ]),
         )?;
         let nodes = |value: &Value| -> Result<Vec<Vec<u8>>> {
@@ -695,36 +699,47 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             };
             rows.iter().find(matching).ok_or_else(invalid)
         };
-        let accounting_row = if paced { row(0)? } else { &rows[0] };
-        let seal_row = paced.then(|| row(5)).transpose()?;
-        let value = mpt_verify(
-            account.kids[2].str,
-            &he(&[&slot]),
-            &nodes(&accounting_row["proof"])?,
-        )
-        .map_err(|_| invalid())?;
-        let packed =
-            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
-        let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
-        let segment = to_u64(&segment).ok_or_else(invalid)?;
-        let last_seal = if paced && segment != 0 {
+        let read_slot = |slot, row: &Value| {
             let value = mpt_verify(
                 account.kids[2].str,
-                &he(&[&last_seal_slot]),
-                &nodes(&seal_row.expect("paced proof")["proof"])?,
+                &he(&[&super::util::u256_64(slot)]),
+                &nodes(&row["proof"])?,
             )
             .map_err(|_| invalid())?;
-            let word =
-                rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)?;
+            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
+        };
+        let packed = read_slot(0, if paced { row(0)? } else { &rows[0] })?;
+        let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
+        let segment = to_u64(&segment).ok_or_else(invalid)?;
+        let head = if paced {
+            row(1)?;
+            row(2)?;
+            row(5)?;
+            let index = 1 + segment % 2;
+            let head = read_slot(index, row(index)?)?;
+            if head == BigUint::default() {
+                return Err(invalid());
+            }
+            Some(super::util::u256(&head))
+        } else {
+            None
+        };
+        let last_seal = if paced && segment != 0 {
             Some(
-                to_u64(&word)
+                to_u64(&read_slot(5, row(5)?)?)
                     .filter(|n| *n > 0 && *n <= height)
                     .ok_or_else(invalid)?,
             )
         } else {
             None
         };
-        Ok((header, hash, segment, last_seal))
+        Ok(CertifiedVaultObservation {
+            header,
+            hash,
+            segment,
+            last_seal,
+            head,
+        })
     }
 
     /// The certificate of block N: witness 0 of the companion of its child N+1 (section 12.7). Not yet served while the child

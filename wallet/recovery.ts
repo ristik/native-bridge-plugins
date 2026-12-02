@@ -1264,7 +1264,7 @@ async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array,
     request, caps: checkNextBid && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid,
   });
   else await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
-  if (checkNextBid) await w.bridge.checkFinalSettlement(rec.returnId);
+  if (checkNextBid) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1316,7 +1316,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   });
   else await check();
   await w.bridge.checkB1PayoutWindow(rec, true, renewal, schedule, { request, caps: limits, checkNextBid: eq(saved.to, cfg.vault) });
-  if (eq(saved.to, cfg.vault)) await w.bridge.checkFinalSettlement(rec.returnId);
+  if (eq(saved.to, cfg.vault)) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal);
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
@@ -1490,6 +1490,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       } else {
         const { packet, gaps, price } = authenticated ? await settle(authenticated.gaps) : settlement!;
         cut = { kind: 'settle', gaps: gaps.map(hx) };
+        if (price) await w.bridge.bindFinalSettlement(rec, packet, certified, renewal, w.signer.address);
         ({ calldata, requiredSignerEpoch } = packet);
         quote = price;
         to = w.bridge.cfg.vault;
@@ -1569,7 +1570,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         request, caps: stale ? qualifiedPolicy : policy, checkNextBid: stale,
       });
     }
-    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId);
+    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal);
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
@@ -1636,7 +1637,7 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
   const caps = { ...admittedRecoveryLimits(w, rec), ...terms };
   const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
   const isSettle = eq(request.to, w.bridge.cfg.vault);
-  const settlement = isSettle ? await w.bridge.checkFinalSettlement(rec.returnId) : undefined;
+  const settlement = isSettle ? await w.bridge.checkFinalSettlement(rec.returnId, request.data, renewal) : undefined;
   const inclusionTime = (tx: TxRequest) => eq(tx.to, w.bridge.cfg.vault)
     ? uint(plan.finalInclusionMs)
     : eq(tx.data.subarray(0, 4), checkpointSelectors[0])
@@ -1830,7 +1831,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
       request, caps: stale && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid: stale,
     });
-    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId);
+    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal);
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
@@ -1851,7 +1852,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       }
     }
     if (pruned) return { state: 'needs-archive', txHash: hash, missing };
-    if (pending.cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, true);
+    if (pending.cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, true);
     return { state: 'pending', txHash: hash };
   };
   if (mined === 'missing' || mined === 'pending') return unresolved();

@@ -476,9 +476,22 @@ settlement is due by `E + 1` and observable certified Paid by `E + 2`. A
 current endpoint can tolerate the one seal that can intervene before inclusion.
 Immediately after a seal, those deadlines are 12 and 13 blocks away. Admission
 reserves `L + 2` blocks at the published wall-clock allowance per block since
-the final endpoint can be reached after catch-up. Once the final window starts,
-refresh and fee-only replacements share its deadline. Wallets continue to
-reconcile certified payment evidence after a deadline expires.
+the final endpoint can be reached after catch-up. The certified endpoint and observation time used to prepare a settlement
+are retained against its exact calldata. Signing and fee-only replacements
+check that packet's deadlines and the authorization's original window. A
+refreshed terminal packet must also fit the original window. Wallets continue
+to reconcile certified payment evidence after a deadline expires.
+
+After the original payer authorization expires, explicit `freshTerms` may
+open a new settlement window once outstanding sends have been reconciled.
+A portable Complete without the original journal's window and signing claim
+requires fresh payer consent after expiry before starting settlement.
+
+Rust relayers capture `certified_settlement_endpoint` before preparing the
+witnesses, call `bind_final_settlement` with that endpoint and the assembled
+packet, then use `holder_recovery_bid` to price signatures and replacements.
+After reconciling receipts, use `check_final_settlement` with the exact
+calldata to check the certified Paid deadline.
 
 Configure a separate certified-tip RPC and its compressed signer key in
 `BridgeOptions.certifiedTipRpc` and `certifiedTipPublicKey` (TypeScript),

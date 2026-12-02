@@ -49,14 +49,15 @@ use super::gas::{
 use super::header::Header;
 use super::journal::*;
 use super::recovery::{
-    GapCursor, GapEntry, GapPredecessor, RecoveryAuthority, RecoveryDeployment, RecoverySession,
+    GapCursor, GapEntry, GapPacket, GapPredecessor, RecoveryAuthority, RecoveryDeployment,
+    RecoverySession,
 };
 use super::recovery_cost::{
     admitted_recovery_gas, check_recovery_calibration, preflight_recovery_with_signing_bounds,
     quote_erc20_call, recovery_catch_up_calls, AdmissionContext, Erc20OrdinaryBound,
     Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix,
 };
-use super::rpc::{Estimate, EvmReader, JsonRpc, ReceiptJson, SendError};
+use super::rpc::{CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError};
 use super::rules::{
     burn_index, capacity_exceeded, capacity_preflight, check_state_read, topic_index,
     verify_seal_receipt, Preflight, PreflightResult, SealReceipt,
@@ -271,6 +272,38 @@ impl FinalSettlement {
             })?;
         Ok((paid - 1, paid))
     }
+}
+
+/// A wallet-authenticated endpoint captured before settlement witnesses are prepared.
+pub struct SettlementEndpoint {
+    domain: [u8; 32],
+    release_binding: [u8; 32],
+    observation: CertifiedVaultObservation,
+    observed_at: u64,
+    tip: u64,
+    latest: u64,
+    valid_until: u64,
+}
+
+impl SettlementEndpoint {
+    pub fn segment(&self) -> u64 {
+        self.observation.segment
+    }
+
+    pub fn head(&self) -> [u8; 32] {
+        self.observation.head.expect("paced observation")
+    }
+}
+
+fn settlement_packet_key(key: &str, window: &serde_json::Value, calldata: &[u8]) -> String {
+    let scope = match window["rescueUntilMs"].as_str() {
+        Some(until) => format!(
+            "{until}-{}",
+            window["rescueThroughBlock"].as_str().unwrap_or("")
+        ),
+        None => "original".to_owned(),
+    };
+    format!("{key}/{scope}/{}", super::util::to_hex(&he(&[calldata])))
 }
 
 struct SealArrivalBound {
@@ -3001,7 +3034,13 @@ impl NativeBridgeV2 {
                     .check_upper_horizon(u128::from(min_advances) + runs as u128 + 1, min_time)?;
             }
             let terms = self.final_settlement_terms();
-            let (header, hash, segment, last_seal) = self.retrying_trust(|trust| {
+            let CertifiedVaultObservation {
+                header,
+                hash,
+                segment,
+                last_seal,
+                ..
+            } = self.retrying_trust(|trust| {
                 self.evm.certified_vault_observation(
                     &self.cfg,
                     trust,
@@ -3336,26 +3375,13 @@ impl NativeBridgeV2 {
         Ok(Some((height, latest, valid_until)))
     }
 
-    /// Reopen the paced settlement endpoint and keep the original deadline through retries
-    /// and fee-only replacements. When awaiting Paid, reconcile the receipt before this check.
-    pub fn check_final_settlement(
-        &self,
-        return_id: &[u8; 32],
-        awaiting_paid: bool,
-    ) -> Result<Option<(u64, u64, u64)>> {
-        let Some(terms) = self.final_settlement_terms() else {
-            return Ok(None);
-        };
-        let key = format!(
-            "nb2/v1/{}/settlement-window/{}",
-            super::util::to_hex(&self.domain),
-            super::util::to_hex(return_id)
-        );
-        let mut saved = self.journal.store.get(&key)?;
-        if awaiting_paid && saved.is_none() {
+    /// Capture the certified endpoint before preparing the settlement packet.
+    pub fn certified_settlement_endpoint(&self) -> Result<Option<SettlementEndpoint>> {
+        if self.final_settlement_terms().is_none() {
             return Ok(None);
         }
-        let (header, hash, _, last_seal) = self.retrying_trust(|trust| {
+        let observed_at = self.now_ms();
+        let observation = self.retrying_trust(|trust| {
             self.evm.certified_vault_observation(
                 &self.cfg,
                 trust,
@@ -3365,44 +3391,256 @@ impl NativeBridgeV2 {
             )
         })?;
         let (tip, latest, valid_until) = self
-            .require_live_b1_tip(&header, &hash)?
+            .require_live_b1_tip(&observation.header, &observation.hash)?
             .expect("paced settlement");
         let age = self
             .erc20_return_recovery
             .as_ref()
             .expect("paced settlement")
             .observation_age_ms;
-        self.check_holder_observation_age(header.timestamp, self.now_ms(), age)?;
-        if saved.is_none() {
-            let number = header.number_u64();
-            let (inclusion, paid) = terms.heights(number, last_seal)?;
-            let expiry = u128::from(self.now_ms())
-                + u128::from(paid - number) * u128::from(terms.max_interval_ms);
-            let candidate = json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry) }).to_string();
-            saved = if self.journal.store.put_if(&key, None, &candidate)? {
-                Some(candidate)
-            } else {
-                self.journal.store.get(&key)?
-            };
+        self.check_holder_observation_age(observation.header.timestamp, self.now_ms(), age)?;
+        Ok(Some(SettlementEndpoint {
+            domain: self.domain,
+            release_binding: self.holder_release()?.binding,
+            observation,
+            observed_at,
+            tip,
+            latest,
+            valid_until,
+        }))
+    }
+
+    fn settlement_key(&self, return_id: &[u8; 32]) -> String {
+        format!(
+            "nb2/v1/{}/settlement-window/{}",
+            super::util::to_hex(&self.domain),
+            super::util::to_hex(return_id)
+        )
+    }
+
+    /// Retain the certified observation for these exact settlement bytes. Call after constructing
+    /// the witnesses against the captured endpoint and before simulating or pricing a bid.
+    pub fn bind_final_settlement(
+        &self,
+        return_id: &[u8; 32],
+        packet: &GapPacket,
+        endpoint: &SettlementEndpoint,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<()> {
+        let Some(terms) = self.final_settlement_terms() else {
+            return Ok(());
+        };
+        let record = self.return_record(return_id)?;
+        if record.status == "paid"
+            || record.burned.is_none()
+            || endpoint.domain != self.domain
+            || endpoint.release_binding != self.holder_release()?.binding
+            || packet.calldata.get(..4) != Some(&sel("redeemRecovered(bytes)"))
+            || packet.next != endpoint.segment()
+            || packet.head.unwrap_or(unhex_n(&record.start_head)?) != endpoint.head()
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "settlement packet does not match the certified endpoint used to prepare it",
+            );
         }
-        let window: serde_json::Value =
-            serde_json::from_str(saved.as_deref().ok_or_else(|| {
+        let height = endpoint.observation.header.number_u64();
+        let (inclusion, paid) = terms.heights(height, endpoint.observation.last_seal)?;
+        let expiry = u128::from(endpoint.observed_at)
+            + u128::from(paid - height) * u128::from(terms.max_interval_ms);
+        let deadline = json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)});
+        let key = self.settlement_key(return_id);
+        let saved = self.journal.store.get(&key)?;
+        let mut window = match &saved {
+            Some(saved) => {
+                serde_json::from_str(saved).map_err(|error| Error::Other(error.to_string()))?
+            }
+            None => serde_json::Value::Null,
+        };
+        let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
+        let prior_rescue = window["rescueUntilMs"].as_str().map(undec64).transpose()?;
+        let prior_through = window["rescueThroughBlock"]
+            .as_str()
+            .map(undec64)
+            .transpose()?;
+        let fresh = renewal.is_some_and(|terms| terms.fresh_terms);
+        let new_rescue = fresh
+            && prior_rescue.map_or(true, |until| {
+                self.now_ms() >= until
+                    || prior_through.is_some_and(|through| endpoint.tip >= through)
+            });
+        if saved.is_none() || new_rescue {
+            window = deadline.clone();
+            if new_rescue {
+                let renewal = renewal.expect("fresh terms");
+                if prior_rescue == Some(renewal.expires_ms)
+                    && prior_through == Some(renewal.through_block)
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "fresh settlement authorization expired",
+                    );
+                }
+                self.check_b1_payout_window_with_progress(
+                    &record,
+                    Some(renewal),
+                    true,
+                    None,
+                    None,
+                )?;
+                let eta = unhex(record.eta.as_deref().unwrap_or(""))?;
+                if self.find_paid_receipt(&record, &eta)?.is_some() {
+                    return refuse(
+                        WalletReason::NotPending,
+                        "reconcile the observed settlement before using fresh terms",
+                    );
+                }
+                let latest = self.evm.nonce(&payer, "latest")?;
+                if self.evm.nonce(&payer, "finalized")? != latest
+                    || self.evm.nonce(&payer, "pending")? != latest
+                    || self
+                        .journal
+                        .holder_fee_maxima(
+                            &record,
+                            self.cfg.chain_id,
+                            &payer,
+                            self.cfg.erc20.is_some(),
+                        )?
+                        .keys()
+                        .any(|nonce| *nonce >= latest)
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "reconcile outstanding payer nonces before using renewed B1 authorization",
+                    );
+                }
+                window["rescueUntilMs"] = json!(dec(renewal.expires_ms));
+                window["rescueThroughBlock"] = json!(dec(renewal.through_block));
+            } else {
+                let scope = format!("{}/{}", self.cfg.chain_id, super::util::to_hex(&payer));
+                let local_claim = self
+                    .journal
+                    .store
+                    .get(&format!("nb2/b1-payer/v1/{scope}"))?;
+                let expected = format!(
+                    "{}return/{}#sign:",
+                    self.journal.prefix,
+                    super::util::to_hex(return_id)
+                );
+                if !local_claim.is_some_and(|claim| claim.starts_with(&expected)) {
+                    return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
+                }
+            }
+            if !self
+                .journal
+                .store
+                .put_if(&key, saved.as_deref(), &window.to_string())?
+            {
+                return refuse(
+                    WalletReason::JournalConflict,
+                    "settlement window changed during preparation",
+                );
+            }
+        }
+        if fresh != window["rescueUntilMs"].is_string() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "settlement requires the retained payer authorization",
+            );
+        }
+        let mut bound = deadline;
+        bound["segment"] = json!(dec(endpoint.segment()));
+        bound["height"] = json!(dec(height));
+        bound["blockHash"] = json!(hex(&endpoint.observation.hash));
+        bound["observedAtMs"] = json!(dec(endpoint.observed_at));
+        let packet_key = settlement_packet_key(&key, &window, &packet.calldata);
+        if !self
+            .journal
+            .store
+            .put_if(&packet_key, None, &bound.to_string())?
+        {
+            let raw = self.journal.store.get(&packet_key)?.ok_or_else(|| {
                 super::errors::wallet_err(
                     WalletReason::JournalConflict,
-                    "settlement deadline was not retained",
+                    "settlement packet disappeared during preparation",
                 )
-            })?)
-            .map_err(|error| Error::Other(error.to_string()))?;
+            })?;
+            let saved: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
+            if undec64(saved["observedAtMs"].as_str().unwrap_or(""))? > endpoint.observed_at
+                || undec64(saved["height"].as_str().unwrap_or(""))? > height
+            {
+                return refuse(
+                    WalletReason::JournalConflict,
+                    "settlement packet was retained against a newer observation",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the window and endpoint bound to this packet, including for fee-only replacements.
+    /// When awaiting Paid, reconcile the receipt before this check.
+    pub fn check_final_settlement(
+        &self,
+        return_id: &[u8; 32],
+        calldata: &[u8],
+        renewal: Option<&B1PayerRenewal>,
+        awaiting_paid: bool,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Some(terms) = self.final_settlement_terms() else {
+            return Ok(None);
+        };
+        let read = |key| -> Result<serde_json::Value> {
+            let saved = self.journal.store.get(key)?.ok_or_else(|| {
+                Nb2Error::with_detail(
+                    Rule::CapacityPreflight,
+                    "settlement packet has no retained certified endpoint",
+                )
+            })?;
+            serde_json::from_str(&saved).map_err(|error| Error::Other(error.to_string()))
+        };
+        let key = self.settlement_key(return_id);
+        let window = read(&key)?;
+        if !awaiting_paid
+            && renewal.is_some_and(|terms| terms.fresh_terms) != window["rescueUntilMs"].is_string()
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "settlement requires a packet prepared under the authorized window",
+            );
+        }
+        let packet = read(&settlement_packet_key(&key, &window, calldata))?;
+        let endpoint = self
+            .certified_settlement_endpoint()?
+            .expect("paced settlement");
         let now = self.now_ms();
-        if now >= valid_until {
+        if now >= endpoint.valid_until {
             return fail_d(
                 Rule::CapacityPreflight,
                 "certified tip expired during settlement refresh",
             );
         }
-        let inclusion = undec64(window["inclusionBlock"].as_str().unwrap_or(""))?;
-        let paid = undec64(window["paidBlock"].as_str().unwrap_or(""))?;
-        let expires = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
+        let field =
+            |value: &serde_json::Value, name: &str| undec64(value[name].as_str().unwrap_or(""));
+        if !awaiting_paid {
+            let segment = field(&packet, "segment")?;
+            let height = field(&packet, "height")?;
+            let current = endpoint.observation.header.number_u64();
+            if !(segment..=segment + 1).contains(&endpoint.segment())
+                || current < height
+                || (current == height && packet["blockHash"] != hex(&endpoint.observation.hash))
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "settlement packet no longer matches the certified endpoint",
+                );
+            }
+        }
+        let bound = |name| Ok::<_, Error>(field(&window, name)?.min(field(&packet, name)?));
+        let inclusion = bound("inclusionBlock")?;
+        let paid = bound("paidBlock")?;
+        let expires = bound("expiresMs")?;
         let action_expiry = if awaiting_paid {
             expires
         } else {
@@ -3410,9 +3648,9 @@ impl NativeBridgeV2 {
         };
         if now >= action_expiry
             || if awaiting_paid {
-                tip >= paid
+                endpoint.tip >= paid
             } else {
-                latest >= inclusion
+                endpoint.latest >= inclusion
             }
         {
             return fail_d(
@@ -3427,7 +3665,7 @@ impl NativeBridgeV2 {
         Ok(Some((
             inclusion,
             paid,
-            (expires - now).min((paid - tip).saturating_mul(terms.max_interval_ms)),
+            (expires - now).min((paid - endpoint.tip).saturating_mul(terms.max_interval_ms)),
         )))
     }
 
@@ -5084,18 +5322,8 @@ impl NativeBridgeV2 {
             }
             return Ok(ReconcileResult::NotPaid { last_failure: None });
         };
-        let eta = unhex(&eta_hex)?;
-        for l in self
-            .evm
-            .paid(&self.cfg.vault, &eta, undec64(&rec.from_block)?)?
-        {
-            let Some(p) = decode_paid(&l) else { continue };
-            if l.address != self.cfg.vault || p.eta != eta {
-                continue;
-            }
-            if let Some(v) = self.verified_paid(rec.clone(), &l.transaction_hash)? {
-                return Ok(v);
-            }
+        if let Some(result) = self.find_paid_receipt(&rec, &unhex(&eta_hex)?)? {
+            return Ok(result);
         }
         if let Some(payer) = payer {
             rec.require_execution_payer(payer)?;
@@ -5122,10 +5350,24 @@ impl NativeBridgeV2 {
             }
             Landed::None => ReconcileResult::NotPaid { last_failure: None },
         };
-        if !matches!(result, ReconcileResult::Paid { .. }) {
-            self.check_final_settlement(return_id, true)?;
-        }
         Ok(result)
+    }
+
+    fn find_paid_receipt(&self, rec: &ReturnRecord, eta: &[u8]) -> Result<Option<ReconcileResult>> {
+        for log in self
+            .evm
+            .paid(&self.cfg.vault, eta, undec64(&rec.from_block)?)?
+        {
+            let Some(paid) = decode_paid(&log) else {
+                continue;
+            };
+            if log.address == self.cfg.vault && paid.eta == eta {
+                if let Some(result) = self.verified_paid(rec.clone(), &log.transaction_hash)? {
+                    return Ok(Some(result));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Verify that transaction `tx` paid this return: its Paid log, from the vault, with topics [Paid, eta, recipient] and data the
@@ -5263,7 +5505,9 @@ impl NativeBridgeV2 {
 
     /// Price a continuation packet from the journaled holder terms. After reconciling receipts,
     /// supply every earlier signed recovery packet, including mined failures and packets from a prior
-    /// process. Retain the signed packet with the payer journal before offering it to the network. For rebroadcast, compare the result to the saved packet before offering its bytes.
+    /// process. Bind a paced settlement with [Self::bind_final_settlement] before pricing it.
+    /// Retain the signed packet with the payer journal before offering it to the network.
+    /// For rebroadcast, compare the result to the saved packet before offering its bytes.
     pub fn holder_recovery_bid(
         &self,
         return_id: &[u8; 32],
@@ -5418,7 +5662,7 @@ impl NativeBridgeV2 {
         let mut remaining =
             self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure)?;
         let settlement = if packet.to == self.cfg.vault {
-            self.check_final_settlement(return_id, false)?
+            self.check_final_settlement(return_id, &packet.data, renewal, false)?
         } else {
             None
         };
@@ -5435,7 +5679,7 @@ impl NativeBridgeV2 {
             Some(remaining),
         )?;
         if settlement.is_some() {
-            self.check_final_settlement(return_id, false)?;
+            self.check_final_settlement(return_id, &packet.data, renewal, false)?;
         }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
     }
