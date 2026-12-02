@@ -1722,7 +1722,7 @@ export class NativeBridgeV2 {
 
   /** Receipt reconciliation remains available after expiry. This gate protects sending or signing. */
   public async checkB1PayoutWindow(record: ReturnRecord, started: boolean, renewal?: B1PayerRenewal,
-    remaining?: { calls: bigint; durationMs: bigint }, packet?: { request: B1Bid; caps?: B1Bid }): Promise<void> {
+    remaining?: { calls: bigint; durationMs: bigint }, packet?: { request: B1Bid; caps?: B1Bid; checkNextBid?: boolean }): Promise<void> {
     const admission = record.recovery?.admission;
     if (!admission) {
       if (renewal || this.opts.pins.b1Admission?.fee?.bounds?.baseFeeRule === 'd2-deployment-bound') {
@@ -1769,16 +1769,20 @@ export class NativeBridgeV2 {
     } else if (renewal && (renewal.baseFeeCeilingWei !== undefined || renewal.freshTerms)) {
       fail('CapacityPreflight', 'deployment-bound renewal requires a deployment-bound admission');
     }
-    if (deployment || (packet && this.cfg.erc20 && this.requiresB1Admission())) {
+    if (deployment || packet?.checkNextBid || (packet && this.cfg.erc20 && this.requiresB1Admission())) {
       if (packet && renewal && !packet.caps) fail('CapacityPreflight', 'renewed B1 payer authorization requires fee caps');
-      const { ceiling, caps } = b1PayoutBid(record.recovery!, renewal, packet?.caps);
+      const { ceiling, first, caps } = b1PayoutBid(record.recovery!, renewal, packet?.caps);
       const live = await this.evm.fees();
       const base = deployment && block.header.baseFeePerGas > live.baseFee ? block.header.baseFeePerGas : live.baseFee;
       if (base > ceiling) {
         if (deployment && !renewal) await this.journal.recordB1FeeBreach(record.returnId, base, this.now());
         fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
       }
-      if (packet) b1RecoveryBid(packet.request, caps, 0, { ...live, baseFee: base });
+      if (packet) {
+        const market = { ...live, baseFee: base };
+        b1RecoveryBid(packet.request, caps, 0, market);
+        if (packet.checkNextBid) b1RecoveryBid(first, caps, 0, market);
+      }
     }
     const expiresMs = renewal?.expiresMs ?? (originalExpiry < releaseExpiry ? originalExpiry : releaseExpiry);
     const throughBlock = renewal?.throughBlock ?? (originalThrough < releaseThrough ? originalThrough : releaseThrough);

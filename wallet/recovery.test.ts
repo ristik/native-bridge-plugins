@@ -159,7 +159,7 @@ test({
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
-  'stale-bid': 'deployment-bound stale settlement needs another nonce and can replay a fee-only bump at the higher tip',
+  'stale-bid': 'deployment-bound stale replay reserves arrivals and pays under fresh terms with the higher market tip',
   ordinary: 'B1 ordinary payout replays the indexed attempt after restart with zero replacements',
   'deployment-bound': 'deployment-bound native payout restarts with a pending packet and pays once when fees return',
   'deployment-recovery': 'deployment-bound recovery enforces the final holder deadline and cumulative budget across renewals',
@@ -208,7 +208,7 @@ test({
   doc.peakWindowEnvelope = { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
     evidenceSha256: word, holderWindowMs: cumulative ? 128_000 : 128_001,
     observationAgeMs: cumulative ? 200_000 : 2000, serviceHorizonMs: 200_000,
-    arrivals: { burst: 0, periodMs: 2001, perPeriod: cumulative || staleBid ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
+    arrivals: { burst: 0, periodMs: 2001, perPeriod: cumulative ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
     runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: q } };
   if (deploymentBound) binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: doc.feeEnvelope.bounds, peak: doc.peakWindowEnvelope.bounds });
   doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
@@ -636,16 +636,15 @@ test({
     sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave settlement pending'); });
     assert.equal((await resumePayout(relay, restored, original)).state, 'pending');
     const saved = decodeSignedTx(sent.mock.calls[0].arguments[0]);
-    assert.equal(saved.request.nonce, original.maxNonce);
-    assert.equal(saved.request.nonce, BigInt(restored.recovery!.envelope!.maxNonce));
-    await sealTestSegments(chain, await open('rollover'), 2);
-    const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' ?
-      [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+    assert.equal(saved.request.nonce + 1n, BigInt(restored.recovery!.envelope!.maxNonce));
+    const rollover = await open('rollover');
+    await sealTestSegments(chain, rollover, 2);
     const start = BigInt(seals);
     chain.coldCall = async (vault, to, data) => {
       if (!eq(to, cfg.vault)) return;
-      const history = eq(data, saved.request.data) ? new Uint8Array() :
-        buildHistory(segments.slice(seals), eta, start, vault.c, segments[seals].before).history;
+      const segments = chain.vault.events.flatMap((event) => event.name === 'SegmentSealed' && event.segment >= start ?
+        [{ index: event.segment, before: event.before, after: event.after, z: event.ids, root: GapTree.build(event.ids)!.root }] : []);
+      const history = eq(data, saved.request.data) ? new Uint8Array() : buildHistory(segments, eta, start, vault.c, segments[0].before).history;
       vault.redeem(main.eta, start, history, { ret: verdictAbi({ ...main, minSegment: start }) });
       return [];
     };
@@ -658,13 +657,30 @@ test({
     assert.equal(await relay.bridge.evm.nonce(relay.signer.address, 'latest'), saved.request.nonce);
 
     const window = restored.recovery!.admission!.feeWindow!;
-    // Reserve the failed replay, one Advance for the uncovered seals, and payout.
-    const renewedMaxNonce = saved.request.nonce + 2n;
-    terms = { ...policy, maxNonce: renewedMaxNonce, renewal: {
+    const inWindow = { ...policy, renewal: {
       returnId: restored.returnId, firstTip: tip, maxReplacementsPerNonce: 1,
       throughBlock: BigInt(window.throughBlock), expiresMs: BigInt(window.expiresMs),
     } };
-    const market = t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: tip + 1n }));
+    const marketTip = tip + 1n;
+    t.mock.method(relay.bridge.evm, 'fees', async () => ({ baseFee: 7n, priority: marketTip }));
+    await assert.rejects(resumePayout(relay, restored, inWindow), /cannot cover inclusion/);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.equal(await relay.bridge.evm.balance(relay.signer.address), balance);
+
+    await sealTestSegments(chain, rollover, q - 3);
+    const head = await relay.bridge.evm.saneHead();
+    assert.ok(head >= BigInt(window.throughBlock));
+    assert.equal(chain.vault.c - start, BigInt(q - 1));
+    assert.equal(restored.recovery!.admission!.finalArrivals, '1');
+    assert.equal(restored.recovery!.admission!.advanceArrivals, '1');
+    // One Advance can cover the current 63 seals. An arrival during replay
+    // requires two Advances, as well as a slot each for the replay and payout.
+    const renewedMaxNonce = saved.request.nonce + 3n;
+    terms = { ...policy, maxNonce: renewedMaxNonce, maxFeePerGas: MAX_BASE_FEE + marketTip, renewal: {
+      ...inWindow.renewal, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, firstTip: marketTip,
+      throughBlock: head + 50n, expiresMs: BigInt(clock()) + 50_000n,
+    } };
     await assert.rejects(resumePayout(relay, restored, { ...terms, maxNonce: renewedMaxNonce - 1n }),
       /renewed payer authorization does not fund the remaining recovery/);
     assert.equal(sign.mock.callCount(), 0);
@@ -672,16 +688,19 @@ test({
     sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave fee-only replacement pending'); });
     assert.equal((await resumePayout(relay, restored, terms)).state, 'pending');
     const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
-    assert.deepEqual(replacement.request, { ...saved.request, maxFeePerGas: lastFee, maxPriorityFeePerGas: replacementBid(tip) });
+    assert.deepEqual(replacement.request, { ...saved.request, maxFeePerGas: terms.maxFeePerGas, maxPriorityFeePerGas: replacementBid(tip) });
+    await assert.rejects(resumePayout(relay, restored, { ...terms, renewal: { ...terms.renewal!, firstTip: tip } }), /cannot cover inclusion/);
+    assert.equal(sent.mock.callCount(), 2);
+    assert.equal(sign.mock.callCount(), 1);
     assert.equal((await resumePayout(relay, restored, terms)).state, 'retry');
     assert.deepEqual(sent.mock.calls[2].arguments[0], sent.mock.calls[1].arguments[0]);
     assert.equal((await relay.bridge.evm.receipt(replacement.hash))?.status, '0x0');
     assert.equal(sign.mock.callCount(), 1);
-    market.mock.restore();
     const paid = await resumePayout(relay, restored, terms);
     assert.equal(sent.mock.callCount(), 4);
     const payout = decodeSignedTx(sent.mock.calls[3].arguments[0]);
     assert.equal(payout.request.nonce, replacement.request.nonce + 1n);
+    assert.equal(payout.request.maxPriorityFeePerGas, marketTip);
     assert.ok(!eq(payout.request.data, replacement.request.data));
     const mined = chain.blocks.flatMap((block) => block.receipts).find(({ tx }) => eq(tx, payout.hash));
     assert.equal(paid.state, 'paid', mined?.revert ? hx(mined.revert) : undefined);
