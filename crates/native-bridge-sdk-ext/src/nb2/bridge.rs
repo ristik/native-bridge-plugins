@@ -88,6 +88,8 @@ pub struct DeploymentPins {
     pub gamma: Vec<u8>,
     pub build: Build,
     pub vault_runtime_code_hash: [u8; 32],
+    /// Immutable deployment spacing. New holder burns require a digest-bound value, including explicit zero.
+    pub seal_spacing_blocks: Option<u64>,
     pub max_encoded_tx_bytes: u64,
     pub user_gas_limit: u64,
     pub gas_reserve: u64,
@@ -3104,13 +3106,16 @@ impl NativeBridgeV2 {
                     trust,
                     &self.pins.vault_runtime_code_hash,
                     None,
-                    if terms.is_some() {
-                        VaultProofSlots::Paced
-                    } else {
-                        VaultProofSlots::Segment
-                    },
+                    VaultProofSlots::Archive,
                 )
             })?;
+            if self.pins.seal_spacing_blocks != Some(terms.map_or(0, |terms| terms.spacing)) {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "holder policy seal spacing differs from the authenticated deployment",
+                );
+            }
+            self.check_vault_pacing(segment, last_seal)?;
             let now = self.now_ms();
             self.check_holder_observation_age(header.timestamp, now, quote.observation_age_ms)?;
             if segment < a {
@@ -3381,6 +3386,29 @@ impl NativeBridgeV2 {
             .deployment_bound
             .as_ref()?
             .final_settlement
+    }
+
+    fn check_vault_pacing(&self, segment: u64, last_seal: Option<u64>) -> Result<()> {
+        // Slot 5 is unset for either vault variant before the first seal.
+        if segment == 0 {
+            return Ok(());
+        }
+        // A single paced seal at block zero also leaves the slot unset.
+        match (last_seal, self.final_settlement_terms().is_some()) {
+            (Some(_), false) => fail_d(
+                Rule::CapacityPreflight,
+                "the certified vault requires paced settlement terms",
+            ),
+            (None, true) => fail_d(
+                Rule::CapacityPreflight,
+                "the certified vault has no paced last-seal height",
+            ),
+            (None, false) if segment == 1 && self.pins.deployment_block == 0 => fail_d(
+                Rule::CapacityPreflight,
+                "cannot establish vault pacing after a possible block-zero seal",
+            ),
+            _ => Ok(()),
+        }
     }
 
     fn require_live_b1_tip(
@@ -4306,6 +4334,16 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "holder release deployment binding differs from the pinned digest",
+            );
+        }
+        if !self
+            .pins
+            .seal_spacing_blocks
+            .is_some_and(|spacing| binding["sealSpacingBlocks"].as_u64() == Some(spacing))
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release lacks matching authenticated deployment seal spacing",
             );
         }
         let token = self.cfg.erc20.as_ref().map(|erc20| erc20.token);
@@ -5936,29 +5974,7 @@ impl NativeBridgeV2 {
                         "the certified vault has no sealed segment beyond the checkpoint",
                     );
                 };
-                // The pinned vault writes slot 5 at every paced seal. A single seal could
-                // leave it unset only at block zero, where its height is also zero.
-                match (observation.last_seal, self.final_settlement_terms()) {
-                    (Some(_), None) => {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "the certified vault requires paced settlement terms",
-                        );
-                    }
-                    (None, Some(_)) => {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "the certified vault has no paced last-seal height",
-                        );
-                    }
-                    (None, None) if observation.segment == 1 && self.pins.deployment_block == 0 => {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "cannot establish vault pacing after a possible block-zero seal",
-                        );
-                    }
-                    _ => {}
-                }
+                self.check_vault_pacing(observation.segment, observation.last_seal)?;
                 let logs = self.evm.segment_logs(
                     &self.cfg.vault,
                     from_block,

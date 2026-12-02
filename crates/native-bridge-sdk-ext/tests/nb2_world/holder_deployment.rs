@@ -415,6 +415,7 @@ fn deployment_envelopes(
         "genesis": hex(&world.cfg.execution_genesis),
         "gammaSha256": hex(&Sha256::digest(&world.pins.gamma)),
         "vaultRuntime": hex(&world.pins.vault_runtime_code_hash),
+        "sealSpacingBlocks": world.pins.seal_spacing_blocks,
         "verifierRuntime": hex(&world.cfg.verifier_code_hash),
         "profileSha256": hex(&world.cfg.semantic_profile_hash),
         "recoveryRuntime": hex(&deployment.runtime_hash),
@@ -776,6 +777,149 @@ fn native_holder_admission_checks_rpc_block_zero_again_before_signing() {
     world.chain.set_post(None);
     bridge.burn(&plan.return_id, &owner).unwrap();
     assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_holder_release_requires_an_authenticated_zero_spacing_before_the_first_seal() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("unsealed owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("unsealed payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    world.chain.set_balance(&payer, u64::MAX.into());
+    let unpaced = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &unpaced, &owner);
+    let admitted = unpaced.plan_return(&token, &payer, &payer, None).unwrap();
+    assert_eq!(admitted.c_obs, 0);
+
+    let (mut fee, mut peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
+    fee["binding"]["sealSpacingBlocks"] = json!(11);
+    peak["binding"] = fee["binding"].clone();
+    for (spacing, detail) in [
+        (Some(11), "holder policy seal spacing differs"),
+        (
+            Some(0),
+            "lacks matching authenticated deployment seal spacing",
+        ),
+        (None, "lacks matching authenticated deployment seal spacing"),
+    ] {
+        let release =
+            HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+                .unwrap();
+        let mut opts = holder_options(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        opts.pins.seal_spacing_blocks = spacing;
+        let bridge = NativeBridgeV2::open(opts).unwrap();
+        let planning = bridge.plan_return(&token, &payer, &payer, None);
+        let burn = bridge.burn(&admitted.return_id, &owner);
+        for error in [planning.unwrap_err(), burn.unwrap_err()] {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(detail), "{error}");
+        }
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+    }
+    unpaced.burn(&admitted.return_id, &owner).unwrap();
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_holder_release_refuses_certified_pacing_before_burn() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("pacing owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("pacing payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    world.chain.set_balance(&payer, u64::MAX.into());
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &Arc::new(AtomicU64::new(0)),
+    );
+    let token = mint(&world, &bridge, &owner);
+    let plan = || bridge.plan_return(&token, &payer, &payer, None);
+    let admitted = plan().unwrap();
+
+    // The first seal becomes certified after planning and before the owner can sign.
+    let ids: Vec<_> = (1..=world.cfg.k).map(u256_64).collect();
+    let root = GapTree::build(&ids).unwrap().root();
+    let (before, after) = world.chain.with(|state| {
+        let vault = state.vault.state();
+        let after = next_head(&bridge.domain, 0, &vault.head, &root);
+        state
+            .vault
+            .set_state(
+                vault.deposits,
+                1,
+                0,
+                vault.outstanding,
+                after,
+                vault.head,
+                &[],
+                &ids,
+            )
+            .unwrap();
+        world
+            .chain
+            .holder_last_seal
+            .store(state.blocks.len() as u64, Ordering::SeqCst);
+        (vault.head, after)
+    });
+    world.chain.mine_external_logs(
+        payer,
+        [0x73; 32],
+        vec![Log {
+            address: world.cfg.vault.to_vec(),
+            topics: vec![topic::segment_sealed().to_vec(), u256_64(0).to_vec()],
+            data: segment_sealed_data(&before, &after, &ids),
+        }],
+    );
+
+    for error in [
+        plan().unwrap_err(),
+        bridge.burn(&admitted.return_id, &owner).unwrap_err(),
+    ] {
+        assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+        assert!(
+            error
+                .to_string()
+                .contains("requires paced settlement terms"),
+            "{error}"
+        );
+    }
+    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+    let record = bridge
+        .journal
+        .ret(&hex(&admitted.return_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "planned");
+    assert!(record.burn_tx.is_none());
+    assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
 }
 
 #[test]
@@ -1796,7 +1940,8 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         [(false, 0, 2), (true, 0, 16), (true, 0, 120), (true, 1, 0)]
     {
         let tranches = uncovered == 120;
-        let (world, deployment) = world(wuct);
+        let (mut world, deployment) = world(wuct);
+        world.pins.seal_spacing_blocks = Some(11);
         let store = World::store();
         let clock_offset = Arc::new(AtomicU64::new(0));
         let owner = CountOwner(local_owner(&key("paced owner")), AtomicUsize::new(0));

@@ -10,13 +10,15 @@ import {
 } from '../../src/nb2/admission.js';
 import { addressWord } from '../../src/nb2/abi.js';
 import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
-import { ascii, u64 } from '../../src/nb2/cbor.js';
+import { ascii, u64, u256 } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
+import { TOPIC } from '../../src/nb2/deposit.js';
 import { Journal, MemoryJournalStore } from '../../src/nb2/journal.js';
 import { signTx } from '../../src/nb2/evm.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
+import { GapTree, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
 import { decodeToken } from '../../src/nb2/token.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { FakeAggregator, FakeChain, evmAccount, key, makeConfig, makeRoot } from './world.js';
@@ -157,8 +159,12 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
   assert.equal(quoteRecovery(maxShape, { ...calibration, ranges: [{ ...atGasCap, execution: atGasCap.execution + 1n }] }, bounds), null);
 });
 
-for (const policy of ['legacy', 'deployment', 'paced-d0', 'paced-d1']) {
-test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
+for (const [policy, pacingMismatch] of [
+  ['legacy', false], ['deployment', false], ['paced-d0', false], ['paced-d1', false],
+  ['legacy', true], ['paced-d0', true],
+] as const) {
+test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsistent with ${policy} admission`
+  : `native planReturn and burn enforce ${policy} admission`, async (t) => {
   const deploymentBound = policy !== 'legacy';
   const paced = policy.startsWith('paced');
   const tipLag = Number(policy.endsWith('d1'));
@@ -184,6 +190,7 @@ test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
   const pins = new Uint8Array(32).fill(0x59);
   const binding: AdmissionBinding = {
     genesis: hex(cfg.executionGenesis), gammaSha256: hex(sha256(chain.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
+    sealSpacingBlocks: blockRate?.sealSpacingBlocks ?? 0,
     verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
     receiptRule: digest, emitterDigest: digest, blockPolicySha256: digest, calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
     specification: HOLDER_COMMITMENT_SPECIFICATION,
@@ -224,7 +231,7 @@ test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
         signature: hex(concat(sig.subarray(1), sig.subarray(0, 1))) } as T;
     },
   };
-  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now, ...(paced && { certifiedTipRpc, certifiedTipPublicKey: tipKey }), pins: { ...opts.pins, b1Admission: {
+  const strictOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now, ...(paced && { certifiedTipRpc, certifiedTipPublicKey: tipKey }), pins: { ...opts.pins, sealSpacingBlocks: binding.sealSpacingBlocks, b1Admission: {
     walletRevision, blockRate, expectedBinding: b1CalibrationDigest(binding), fee: { schema: 'unicity-nb2-fee-v1', binding, qualification: 'qualified', bounds: checkedFee },
     peak: { schema: 'unicity-nb2-peak-v1', binding, qualification: 'qualified', bounds: checkedPeak },
   } } };
@@ -243,6 +250,34 @@ test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
     limits: { ...bounds, maxFeePerGas: deploymentBound ? BigInt(sample.replacementFeeCapWei) : (1n << 62n) + 1n,
       maxPriorityFeePerGas: deploymentBound ? BigInt(sample.replacementTipWei) : 1n,
       maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n }, feeWindowMs: paced ? 120_000n : 2000n, ordinaryAttempts: 0n };
+  if (pacingMismatch) {
+    const plan = () => strict.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
+    const admitted = await plan();
+    const tx = await signTx(payer, { chainId: cfg.chainId, nonce: await strict.evm.nonce(payer.address), to: recovery,
+      data: new Uint8Array(), value: 0n, gas: 1_000_000n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n });
+    // The certified seal appears between planning and burn. Its slot 5 disagrees with the policy.
+    if (!paced) chain.lastSealHeight = BigInt(chain.blocks.length);
+    chain.coldCall = async (vault) => {
+      const { deposits, outstanding, head: before } = vault.state();
+      const ids = Array.from({ length: Number(cfg.K) }, (_, i) => u256(BigInt(i + 1)));
+      const after = nextHead(chain.domain, 0n, before, GapTree.build(ids)!.root);
+      vault.setState(deposits, 1n, 0n, outstanding, after, before, [], ids);
+      return [{ address: cfg.vault, topics: [TOPIC.SegmentSealed, u256(0n)], data: segmentSealedData(before, after, ids) }];
+    };
+    await chain.mine([tx.raw]);
+    await chain.mine([]);
+    chain.coldCall = undefined;
+    const expected = { rule: 'CapacityPreflight', message: paced ? /no paced last-seal height/ : /requires paced settlement terms/ };
+    let signed = 0;
+    const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+    const before = agg.calls;
+    await assert.rejects(plan(), expected);
+    await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => {} }), expected);
+    assert.equal(signed, 0);
+    assert.equal(agg.calls, before);
+    assert.equal((await strict.journal.ret(hex(admitted.returnId)))!.status, 'planned');
+    return;
+  }
   if (paced) {
     const plan = () => strict.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
     const modified = structuredClone(strictOptions.pins.b1Admission!);
@@ -363,6 +398,31 @@ test(`native planReturn and burn enforce ${policy} admission`, async (t) => {
   chain.balances.set(toHex(payer.address), gasBudget - 1n);
   let signed = 0;
   const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+  if (policy === 'legacy') {
+    await t.test('requires authenticated zero spacing before the first seal', async () => {
+      assert.equal(chain.vault.state().segment, 0n);
+      const release = strictOptions.pins.b1Admission!;
+      const pacedBinding = { ...binding, sealSpacingBlocks: 11 };
+      chain.balances.set(toHex(payer.address), live);
+      for (const sealSpacingBlocks of [11, 0, undefined]) {
+        const other = await NativeBridgeV2.open({ ...strictOptions, pins: {
+          ...strictOptions.pins, sealSpacingBlocks, b1Admission: {
+            ...release, expectedBinding: b1CalibrationDigest(pacedBinding),
+            fee: { ...release.fee!, binding: pacedBinding }, peak: { ...release.peak!, binding: pacedBinding },
+          },
+        } });
+        other.evm.call = strict.evm.call;
+        other.evm.fees = strict.evm.fees;
+        const expected = { rule: 'CapacityPreflight', message: sealSpacingBlocks === 11
+          ? /holder policy seal spacing differs/ : /lacks matching authenticated deployment seal spacing/ };
+        await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
+        await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission, showPrice: () => {} }), expected);
+        assert.equal(signed, 0);
+        assert.equal(agg.calls, burned);
+      }
+      chain.balances.set(toHex(payer.address), gasBudget - 1n);
+    });
+  }
   await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('refused price') }), refusal);
   assert.equal(signed, 0);
   assert.equal(agg.calls, burned);

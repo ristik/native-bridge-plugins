@@ -167,6 +167,8 @@ export interface DeploymentPins {
   gamma: Uint8Array;
   build: Build;
   vaultRuntimeCodeHash: Uint8Array;
+  /** Immutable deployment spacing. New holder burns require a digest-bound value, including explicit zero. */
+  sealSpacingBlocks?: number;
   maxEncodedTxBytes: bigint;
   userGasLimit: bigint;
   gasReserve: bigint;
@@ -1503,6 +1505,9 @@ export class NativeBridgeV2 {
         : fee.assetClass !== 'native-eoa' || binding.tokenRuntime !== null)) {
       fail('CapacityPreflight', 'B1 admission does not bind the wallet, rules, asset and deployment');
     }
+    if (!boundedInt(pins.sealSpacingBlocks, 0) || binding.sealSpacingBlocks !== pins.sealSpacingBlocks) {
+      fail('CapacityPreflight', 'holder release lacks matching authenticated deployment seal spacing');
+    }
     const { deployment, calibration } = input;
     const genesis = await this.evm.headerByNumber(0n);
     if (!genesis || !eq(genesis.hash, this.cfg.executionGenesis)) fail('CapacityPreflight', 'RPC execution genesis differs from the release');
@@ -1544,7 +1549,18 @@ export class NativeBridgeV2 {
     const certified = await this.retryingTrust((trust) => this.evm.certifiedExecutionHead(this.cfg, trust));
     const admittedAt = this.now();
     this.requireFreshB1Observation(certified.header.timestamp, admittedAt, peak.observationAgeMs);
-    const { segment: c, head, lastSeal } = await this.evm.vaultHeadAt(this.cfg, certified, pins.vaultRuntimeCodeHash, !!peak.finalSettlement);
+    const { segment: c, head, lastSeal } = await this.evm.vaultHeadAt(this.cfg, certified, pins.vaultRuntimeCodeHash, 'observe');
+    if (pins.sealSpacingBlocks !== (peak.finalSettlement?.sealSpacingBlocks ?? 0)) {
+      fail('CapacityPreflight', 'holder policy seal spacing differs from the authenticated deployment');
+    }
+    // Both vault variants leave slot 5 unset before the first seal.
+    if (c !== 0n) {
+      if (lastSeal !== undefined && !peak.finalSettlement) fail('CapacityPreflight', 'the certified vault requires paced settlement terms');
+      if (lastSeal === undefined && peak.finalSettlement) fail('CapacityPreflight', 'the certified vault has no paced last-seal height');
+      if (lastSeal === undefined && c === 1n && pins.deploymentBlock === 0n) {
+        fail('CapacityPreflight', 'cannot establish vault pacing after a possible block-zero seal');
+      }
+    }
     if (a > c || (a === 0n && c !== 0n) || (a === c && !eq(head, unhex(record.startHead)))) {
       fail('CapacityPreflight', 'signed start differs from the certified vault head');
     }

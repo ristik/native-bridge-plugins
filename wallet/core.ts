@@ -117,14 +117,20 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
   }
   const blockRate = release.blockRate as NonNullable<DeploymentPins['b1Admission']>['blockRate'];
-  if (qualifiedAdmission && peak?.qualification === 'qualified' &&
-      (p.sealSpacingBlocks ?? 0) !== (blockRate?.sealSpacingBlocks ?? 0)) {
+  const sealSpacingBlocks = p.sealSpacingBlocks;
+  if (sealSpacingBlocks !== undefined &&
+      (typeof sealSpacingBlocks !== 'number' || !Number.isSafeInteger(sealSpacingBlocks) || sealSpacingBlocks < 0)) {
+    throw new Nb2Error('CapacityPreflight', 'invalid deployment sealSpacingBlocks pin');
+  }
+  if (qualifiedAdmission && peak?.qualification === 'qualified' && sealSpacingBlocks !== undefined &&
+      sealSpacingBlocks !== (blockRate?.sealSpacingBlocks ?? 0)) {
     throw new Nb2Error('CapacityPreflight', 'paced deployment and qualified settlement spacing differ');
   }
   return {
     ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
+    ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
     returnReserveSegments: BigInt(p.returnReserveSegments as number), deploymentBlock: BigInt(p.deploymentBlock as number), stateReadOnly: p.stateReadOnly as boolean,
     ...(erc20 ? { erc20: {

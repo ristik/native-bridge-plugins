@@ -729,11 +729,11 @@ export class EvmReader {
     return { ...block, validUntilMs };
   }
 
-  /** Open the pinned vault's accounting and head slots at an already UC-authenticated header. */
-  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, paced = false): Promise<CertifiedVaultHead & { lastSeal?: bigint }> {
+  /** Open certified vault storage. 'observe' authenticates slot 5 even when it is absent. */
+  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, pacing: boolean | 'observe' = false): Promise<CertifiedVaultHead & { lastSeal?: bigint }> {
     // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
     // slots 1 and 2 hold the alternating heads. Pin every proof read to the same block.
-    const slots = [0n, 1n, 2n, ...(paced ? [5n] : [])];
+    const slots = [0n, 1n, 2n, ...(pacing ? [5n] : [])];
     const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>(
       'eth_getProof', [hexOf(cfg.vault), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
     if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified vault state');
@@ -768,8 +768,10 @@ export class EvmReader {
       const head = readSlot(1n + segment % 2n);
       readSlot(2n - segment % 2n);
       if (head === 0n) throw new Error('active vault head is absent');
-      const lastSeal = paced && segment !== 0n ? readSlot(5n) : undefined;
-      if (lastSeal !== undefined && (lastSeal === 0n || lastSeal > block.header.number)) throw new Error('invalid last seal height');
+      const height = pacing ? readSlot(5n) : 0n;
+      if (height > block.header.number || (segment === 0n && height !== 0n) ||
+        (pacing === true && segment !== 0n && height === 0n)) throw new Error('invalid last seal height');
+      const lastSeal = height === 0n ? undefined : height;
       return { segment, head: u256(head), lastSeal };
     } catch (e) {
       return refuse('ProviderFault', `vault state proof does not verify: ${(e as Error).message}`);
