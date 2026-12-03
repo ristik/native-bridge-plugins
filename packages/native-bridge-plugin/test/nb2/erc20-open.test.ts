@@ -364,7 +364,7 @@ test({
   const bridge = await NativeBridgeV2.open(bridgeOptions);
   const header = bridge.evm.headerByNumber.bind(bridge.evm);
   bridge.evm.headerByNumber = (n) => n === 0n ? Promise.resolve({ header: x.chain.blocks[0].header, hash: x.cfg.executionGenesis }) : header(n);
-  bridge.evm.vaultHeadAt = async () => ({ segment: 0n, head: genesisHead(bridge.domain, 64n) });
+  bridge.evm.vaultHeadAt = async () => ({ segment: 0n, population: 0n, head: genesisHead(bridge.domain, 64n) });
   x.finalized(await bridge.evm.nonce(x.payer.address, 'latest'));
   x.chain.fund(x.payer.address, 10n ** 29n);
   const b1 = { ...input, calibration: { ...input.calibration, ranges }, ordinaryRanges: [], feeWindowMs: 200_000n, ordinaryAttempts: 0n,

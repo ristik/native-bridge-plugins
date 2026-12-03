@@ -38,6 +38,7 @@ pub(super) struct CertifiedVaultObservation {
     pub header: Header,
     pub hash: [u8; 32],
     pub segment: u64,
+    pub population: u64,
     pub last_seal: Option<u64>,
     pub head: Option<[u8; 32]>,
 }
@@ -732,6 +733,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         row(1)?;
         row(2)?;
         let packed = read_slot(0, row(0)?)?;
+        let population = to_u64(&((&packed >> 144usize) & BigUint::from(255u8)))
+            .filter(|&m| m < cfg.k)
+            .ok_or_else(invalid)?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
         let segment = to_u64(&segment).ok_or_else(invalid)?;
         let head = if read_head {
@@ -763,6 +767,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             header,
             hash,
             segment,
+            population,
             last_seal,
             head,
         })

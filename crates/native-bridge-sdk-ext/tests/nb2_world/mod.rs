@@ -386,7 +386,7 @@ type PreHook =
     Box<dyn Fn(&str, &Value) -> Option<core::result::Result<Value, RpcError>> + Send + Sync>;
 type PostHook = Box<dyn Fn(&str, &Value, Value) -> Value + Send + Sync>;
 
-type HolderVaultState = (u64, u64, [u8; 32]);
+type HolderVaultState = (u64, u64, u64, [u8; 32]);
 
 pub struct FakeChain {
     pub root: Arc<Root>,
@@ -528,6 +528,16 @@ impl FakeChain {
         });
     }
 
+    pub fn mine_holder_failure(&self, raw: Vec<u8>, reason: Vec<u8>) {
+        self.with(|st| {
+            let mut receipt = self.execute(st, &raw);
+            assert_eq!(receipt.status, 0);
+            receipt.revert = Some(reason);
+            self.mine_receipts(st, &[raw], vec![receipt]);
+            self.mine(st, vec![]);
+        });
+    }
+
     fn holder_technical_record() -> Vec<u8> {
         c_arr(&[
             &c_uint(1),
@@ -561,13 +571,15 @@ impl FakeChain {
     pub fn holder_state(
         &self,
         segment: u64,
+        population: u64,
         last_seal: u64,
         head: [u8; 32],
         slots: &[u64],
     ) -> ([u8; 32], Value) {
         let slot = he(&[&[0; 32]]);
         let seal_slot = he(&[&u256_64(5)]);
-        let packed = (BigUint::from(segment) << 152usize) + 1u8;
+        let packed =
+            (BigUint::from(segment) << 152usize) + (BigUint::from(population) << 144usize) + 1u8;
         let head_slot = he(&[&u256_64(1 + segment % 2)]);
         let mut entries = vec![
             (slot.to_vec(), rlp_uint_enc(&packed)),
@@ -659,7 +671,7 @@ impl FakeChain {
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
             state_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                self.holder_state(vault.segment, last_seal, vault.head, &[])
+                self.holder_state(vault.segment, vault.population, last_seal, vault.head, &[])
                     .0
             } else {
                 sha(&state_pre)
@@ -706,10 +718,10 @@ impl FakeChain {
         }
         let hash = he(&[&encode_header(&header)]);
         if self.holder_proofs.load(Ordering::SeqCst) {
-            self.holder_segments
-                .lock()
-                .unwrap()
-                .insert(hash, (vault.segment, last_seal, vault.head));
+            self.holder_segments.lock().unwrap().insert(
+                hash,
+                (vault.segment, vault.population, last_seal, vault.head),
+            );
         }
         st.blocks.push(Block {
             header,
@@ -990,14 +1002,16 @@ impl FakeChain {
                     return Err(err(400, 0, "unsupported vault proof slots"));
                 }
                 let hash = arr(&unh(&p[2]["blockHash"]));
-                let (segment, last_seal, head) = self
+                let (segment, population, last_seal, head) = self
                     .holder_segments
                     .lock()
                     .unwrap()
                     .get(&hash)
                     .copied()
                     .unwrap_or_default();
-                Ok(self.holder_state(segment, last_seal, head, &slots).1)
+                Ok(self
+                    .holder_state(segment, population, last_seal, head, &slots)
+                    .1)
             }
             "eth_getLogs" => {
                 let f = &p[0];

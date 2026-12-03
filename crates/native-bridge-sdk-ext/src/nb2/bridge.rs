@@ -19,7 +19,7 @@
 //! The calls are synchronous; calls on the same journal record are serialized within the process, and the store's
 //! compare-and-swap serializes them across processes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -302,12 +302,19 @@ pub struct D2DeploymentBound {
 #[derive(Clone, Copy)]
 struct FinalSettlement {
     spacing: u64,
+    inclusion_after_eligibility: u64,
+    paid_after_eligibility: u64,
     max_interval_ms: u64,
     tip_policy_digest: [u8; 32],
     tip_lag: u64,
 }
 
 impl FinalSettlement {
+    fn landing_lag(self) -> u64 {
+        // The payload at the next height is already fixed when a bid is released.
+        1 + self.inclusion_after_eligibility
+    }
+
     fn heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
         let earliest = height.checked_add(1).and_then(|next| match last_seal {
             Some(last) => last
@@ -315,12 +322,39 @@ impl FinalSettlement {
                 .map(|spaced| next.max(spaced)),
             None => Some(next),
         });
+        let earliest = earliest.ok_or_else(|| {
+            Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
+        })?;
         let paid = earliest
-            .and_then(|height| height.checked_add(2))
+            .checked_add(self.paid_after_eligibility)
             .ok_or_else(|| {
                 Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
             })?;
-        Ok((paid - 1, paid))
+        Ok((earliest + self.inclusion_after_eligibility, paid))
+    }
+
+    fn idle_bounds(self, height: u64) -> Result<(u64, u64, u64)> {
+        // The certified observation already has an execution child at height + 1.
+        let quote_height = height.checked_add(1 + self.tip_lag).ok_or_else(|| {
+            Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
+        })?;
+        let (ready, paid) = self.heights(quote_height, None)?;
+        // The packet tolerates one intervening seal and must land before the second can arrive.
+        let (endpoint, _) = self.heights(height, None)?;
+        let before_second =
+            endpoint.saturating_add(self.spacing - self.inclusion_after_eligibility - 1);
+        Ok((ready, paid, before_second))
+    }
+
+    fn packet_heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
+        if last_seal
+            .is_some_and(|seal| u128::from(seal) + u128::from(self.spacing) > u128::from(height))
+        {
+            return self.heights(height, last_seal);
+        }
+        let (ready, paid, before_second) = self.idle_bounds(height)?;
+        let inclusion = ready.min(before_second);
+        Ok((inclusion, paid - (ready - inclusion)))
     }
 }
 
@@ -331,13 +365,16 @@ pub struct SettlementEndpoint {
     observation: CertifiedVaultObservation,
     observed_at: u64,
     tip: u64,
-    latest: u64,
     valid_until: u64,
 }
 
 impl SettlementEndpoint {
     pub fn segment(&self) -> u64 {
         self.observation.segment
+    }
+
+    pub fn population(&self) -> u64 {
+        self.observation.population
     }
 
     pub fn head(&self) -> [u8; 32] {
@@ -706,12 +743,23 @@ impl HolderReleaseAdmission {
             {
                 return Err(bad().into());
             }
-            Some(FinalSettlement {
+            let final_settlement = FinalSettlement {
                 spacing,
+                inclusion_after_eligibility: integer(&terms["inclusionBlocksAfterEligibility"])?,
+                paid_after_eligibility: integer(&terms["paidBlocksAfterEligibility"])?,
                 max_interval_ms,
                 tip_policy_digest,
                 tip_lag,
-            })
+            };
+            let (ready, _, before_second) = final_settlement.idle_bounds(0)?;
+            // The idle window must leave a block of slack beyond the earliest handoff.
+            if ready >= before_second {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "paced settlement policy has no usable payout height",
+                );
+            }
+            Some(final_settlement)
         } else {
             None
         };
@@ -3234,7 +3282,7 @@ impl NativeBridgeV2 {
             *observed = segment;
             let number = header.number_u64();
             if let Some(terms) = terms {
-                let (inclusion, paid) = terms.heights(number, last_seal)?;
+                let (inclusion, paid) = terms.packet_heights(number, last_seal)?;
                 admission["finalSettlement"] =
                     json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid) });
                 final_snapshot = Some((header, hash));
@@ -3473,11 +3521,7 @@ impl NativeBridgeV2 {
         }
     }
 
-    fn require_live_b1_tip(
-        &self,
-        header: &Header,
-        hash: &[u8; 32],
-    ) -> Result<Option<(u64, u64, u64)>> {
+    fn require_live_b1_tip(&self, header: &Header, hash: &[u8; 32]) -> Result<Option<(u64, u64)>> {
         let Some(terms) = self.final_settlement_terms() else {
             return Ok(None);
         };
@@ -3521,10 +3565,7 @@ impl NativeBridgeV2 {
                 "certified observation is stale; request a fresh quote",
             );
         }
-        let latest = height.checked_add(terms.tip_lag).ok_or_else(|| {
-            Nb2Error::with_detail(Rule::CapacityPreflight, "certified tip height overflow")
-        })?;
-        Ok(Some((height, latest, valid_until)))
+        Ok(Some((height, valid_until)))
     }
 
     /// Capture the certified endpoint before preparing the settlement packet.
@@ -3542,7 +3583,7 @@ impl NativeBridgeV2 {
                 VaultProofSlots::Paced,
             )
         })?;
-        let (tip, latest, valid_until) = self
+        let (tip, valid_until) = self
             .require_live_b1_tip(&observation.header, &observation.hash)?
             .expect("paced settlement");
         let age = self
@@ -3557,7 +3598,6 @@ impl NativeBridgeV2 {
             observation,
             observed_at,
             tip,
-            latest,
             valid_until,
         }))
     }
@@ -3732,10 +3772,12 @@ impl NativeBridgeV2 {
         let return_id = unhex_n::<32>(&record.return_id)?;
         let height = endpoint.observation.header.number_u64();
         let rescue = Self::rescue_settlement(renewal)?;
+        let key = self.settlement_key(&return_id);
         // A known failure has its own nonce and uses the payer's absolute rescue limits.
         let drain = replacing
             .filter(|_| rescue.is_some() && segment.saturating_add(1) < endpoint.segment());
-        let (mut inclusion, mut paid) = terms.heights(height, endpoint.observation.last_seal)?;
+        let (mut inclusion, mut paid) =
+            terms.packet_heights(height, endpoint.observation.last_seal)?;
         if drain.is_none() && segment != endpoint.segment() {
             if segment + 1 != endpoint.segment() {
                 return fail_d(
@@ -3744,8 +3786,9 @@ impl NativeBridgeV2 {
                 );
             }
             // A packet for the previous segment must land before the next possible seal.
-            inclusion -= 2;
-            paid -= 2;
+            let current = terms.heights(height, endpoint.observation.last_seal)?;
+            inclusion = current.0 - terms.landing_lag();
+            paid = current.1 - terms.landing_lag();
         }
         let expiry = u128::from(endpoint.observed_at)
             + u128::from(paid - height) * u128::from(terms.max_interval_ms);
@@ -3754,7 +3797,6 @@ impl NativeBridgeV2 {
         } else {
             json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)})
         };
-        let key = self.settlement_key(&return_id);
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
         let rescue_key = format!("{key}/rescue");
         let drain_scope = renewal.and_then(|terms| terms.drain);
@@ -3762,10 +3804,31 @@ impl NativeBridgeV2 {
         if let Some((nonce, _)) = drain {
             packet_key.push_str(&format!("/drain/{nonce}"));
         }
+        let original = if rescue.is_none() {
+            self.journal.store.get(&key)?
+        } else {
+            None
+        };
+        if drain.is_none() {
+            let limit = match (rescue, original.as_deref()) {
+                (Some(rescue), _) => rescue.inclusion_block,
+                (None, Some(raw)) => {
+                    let limits: serde_json::Value = serde_json::from_str(raw)
+                        .map_err(|error| Error::Other(error.to_string()))?;
+                    undec64(limits["inclusionBlock"].as_str().unwrap_or(""))?
+                }
+                (None, None) => inclusion,
+            };
+            self.check_closing_settlement(endpoint, terms, inclusion.min(limit))?;
+        }
         if let Some(rescue) = rescue {
             self.check_b1_payout_window_with_progress(record, renewal, true, None, None)?;
-            if endpoint.latest >= rescue.inclusion_block
-                || self.now_ms() >= rescue.expires_ms.saturating_sub(terms.max_interval_ms)
+            if drain.is_none()
+                && (self.settlement_live_head(endpoint, terms)? + u128::from(terms.landing_lag())
+                    > u128::from(rescue.inclusion_block)
+                    || u128::from(self.now_ms())
+                        + u128::from(terms.landing_lag()) * u128::from(terms.max_interval_ms)
+                        > u128::from(rescue.expires_ms))
             {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -3815,7 +3878,7 @@ impl NativeBridgeV2 {
                     "reconcile outstanding payer nonces before using renewed B1 authorization",
                 );
             }
-        } else if self.journal.store.get(&key)?.is_none() {
+        } else if original.is_none() {
             let scope = format!("{}/{}", self.cfg.chain_id, super::util::to_hex(&payer));
             let claim = self
                 .journal
@@ -3829,10 +3892,12 @@ impl NativeBridgeV2 {
             if !claim.is_some_and(|claim| claim.starts_with(&expected)) {
                 return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
             }
+            let mut original = deadline.clone();
+            original["nonce"] = json!(dec(self.evm.nonce(&payer, "latest")?));
             if !self
                 .journal
                 .store
-                .put_if(&key, None, &deadline.to_string())?
+                .put_if(&key, None, &original.to_string())?
             {
                 return refuse(
                     WalletReason::JournalConflict,
@@ -3874,6 +3939,37 @@ impl NativeBridgeV2 {
                 saved.as_deref(),
                 &limits.fields().to_string(),
             )?;
+        }
+        Ok(())
+    }
+
+    fn settlement_live_head(
+        &self,
+        endpoint: &SettlementEndpoint,
+        terms: FinalSettlement,
+    ) -> Result<u128> {
+        Ok(u128::from(self.evm.block_number()?.max(endpoint.tip)) + u128::from(terms.tip_lag))
+    }
+
+    fn check_closing_settlement(
+        &self,
+        endpoint: &SettlementEndpoint,
+        terms: FinalSettlement,
+        inclusion: u64,
+    ) -> Result<()> {
+        if endpoint.population() + 1 == self.cfg.k
+            && terms
+                .heights(
+                    endpoint.observation.header.number_u64(),
+                    endpoint.observation.last_seal,
+                )?
+                .0
+                > inclusion
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "closing settlement cannot be placed within the qualified inclusion window",
+            );
         }
         Ok(())
     }
@@ -3942,12 +4038,8 @@ impl NativeBridgeV2 {
         let endpoint = self
             .certified_settlement_endpoint()?
             .expect("paced settlement");
-        let live_head = drain
-            .map(|_| {
-                self.evm
-                    .block_number()
-                    .map(|head| head.max(endpoint.latest.saturating_add(1)))
-            })
+        let live_head = (!awaiting_paid)
+            .then(|| self.settlement_live_head(&endpoint, terms))
             .transpose()?;
         let now = self.now_ms();
         if now >= endpoint.valid_until {
@@ -3990,10 +4082,15 @@ impl NativeBridgeV2 {
         let inclusion = bound("inclusionBlock")?;
         let paid = bound("paidBlock")?;
         let expires = bound("expiresMs")?;
+        let interval = u128::from(terms.max_interval_ms);
+        let landing = u128::from(terms.landing_lag());
         if let (Some((_, route)), Some(head)) = (drain, live_head) {
+            let certify =
+                u128::from(terms.paid_after_eligibility - terms.inclusion_after_eligibility);
+            let handoff = landing + certify;
             if drain_scope.is_some() {
-                let duration = u128::from(terms.max_interval_ms) * 2;
-                if u128::from(head) + 2 > u128::from(paid)
+                let duration = interval * handoff;
+                if head + handoff > u128::from(paid)
                     || u128::from(now) + duration > u128::from(expires)
                 {
                     return fail_d(
@@ -4012,10 +4109,9 @@ impl NativeBridgeV2 {
                 self.holder_release()?
                     .check_upper_horizon(0, route.duration_ms)?
             };
-            let paid_at = u128::from(head) + 4 + interim.max(allowance);
-            let interval = u128::from(terms.max_interval_ms);
-            let duration = 4 * interval + (interim * interval).max(route.duration_ms);
-            if paid_at - 1 > u128::from(inclusion)
+            let paid_at = head + 2 * handoff + interim.max(allowance);
+            let duration = 2 * handoff * interval + (interim * interval).max(route.duration_ms);
+            if paid_at - certify > u128::from(inclusion)
                 || paid_at > u128::from(paid)
                 || u128::from(now) + duration > u128::from(expires)
             {
@@ -4026,18 +4122,16 @@ impl NativeBridgeV2 {
             }
             return Ok(Some((inclusion, paid, duration as u64)));
         }
-        let action_expiry = if awaiting_paid {
-            expires
-        } else {
-            expires.saturating_sub(terms.max_interval_ms)
-        };
-        if now >= action_expiry
-            || if awaiting_paid {
-                endpoint.tip >= paid
-            } else {
-                endpoint.latest >= inclusion
+        if !awaiting_paid {
+            self.check_closing_settlement(&endpoint, terms, inclusion)?;
+        }
+        if match live_head {
+            Some(head) => {
+                head + landing > u128::from(inclusion)
+                    || u128::from(now) + landing * interval > u128::from(expires)
             }
-        {
+            None => now >= expires || endpoint.tip >= paid,
+        } {
             return fail_d(
                 Rule::CapacityPreflight,
                 if awaiting_paid {
@@ -5950,7 +6044,7 @@ impl NativeBridgeV2 {
     /// supply every earlier signed recovery packet, including mined failures and packets from a prior
     /// process. Bind a paced settlement with [Self::bind_final_settlement] before pricing it.
     /// Retain the signed packet with the payer journal before offering it to the network.
-    /// For rebroadcast, compare the result to the saved packet before offering its bytes.
+    /// Use [Self::offer_holder_recovery] to repeat these checks at broadcast time.
     pub fn holder_recovery_bid(
         &self,
         return_id: &[u8; 32],
@@ -6096,6 +6190,24 @@ impl NativeBridgeV2 {
             self.cfg.erc20.is_some(),
         )?;
         let mut packets = BTreeMap::new();
+        let original_key = (request.to == self.cfg.vault
+            && self.final_settlement_terms().is_some()
+            && !renewal.is_some_and(|terms| terms.fresh_terms))
+        .then(|| self.settlement_key(return_id));
+        let original_nonce = if let Some(key) = &original_key {
+            let raw = self.journal.store.get(key)?.ok_or_else(|| {
+                Nb2Error::with_detail(
+                    Rule::CapacityPreflight,
+                    "settlement packet has no retained certified endpoint",
+                )
+            })?;
+            let saved: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
+            saved["nonce"].as_str().map(undec64).transpose()?
+        } else {
+            None
+        };
+        let mut history_nonces = BTreeSet::new();
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
             if tx.request.nonce == request.nonce {
@@ -6113,6 +6225,22 @@ impl NativeBridgeV2 {
                     Rule::CapacityPreflight,
                     "recovery bid history differs from the payer and nonce",
                 );
+            }
+            if let Some(key) = original_key.as_ref().filter(|_| original_nonce.is_none()) {
+                if tx.request.to == self.cfg.vault
+                    && tx.request.value == BigUint::default()
+                    && tx.request.data.get(..4) == Some(&sel("redeemRecovered(bytes)"))
+                    && self
+                        .journal
+                        .store
+                        .get(&settlement_packet_key(key, &tx.request.data, None, None))?
+                        .is_some()
+                    && self
+                        .holder_payer_bids(&record, &payer, tx.request.nonce)?
+                        .contains_key(&tx.hash)
+                {
+                    history_nonces.insert(tx.request.nonce);
+                }
             }
             let cost = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
             let old = exposure.entry(tx.request.nonce).or_default();
@@ -6251,9 +6379,80 @@ impl NativeBridgeV2 {
             self.apply_holder_bid(plan, envelope, &mut next, renewal, &BTreeMap::new())?;
         }
         if settlement.is_some() {
+            if original_key.is_some() {
+                let retained = original_nonce.or_else(|| {
+                    history_nonces
+                        .first()
+                        .copied()
+                        .filter(|_| history_nonces.len() == 1)
+                });
+                match retained {
+                    None => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "original settlement nonce is unknown; fresh payer terms are required",
+                        )
+                    }
+                    Some(nonce) if nonce != packet.nonce => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "another settlement nonce requires fresh payer terms",
+                        )
+                    }
+                    Some(_) => (),
+                }
+            }
             self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain)?;
         }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
+    }
+
+    /// Offer exact journaled recovery bytes after refreshing the market and settlement deadline.
+    /// A throttled send returns `false` so the caller can reconcile receipts before retrying.
+    pub fn offer_holder_recovery(
+        &self,
+        return_id: &[u8; 32],
+        raw: &[u8],
+        earlier_packets: &[&[u8]],
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<bool> {
+        let record = self.return_record(return_id)?;
+        let tx = decode_signed_tx(raw).map_err(Error::Other)?;
+        if !self
+            .holder_payer_bids(&record, &tx.from, tx.request.nonce)?
+            .contains_key(&tx.hash)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "recovery broadcast requires the exact durable signed packet",
+            );
+        }
+        if self.cfg.erc20.is_some() {
+            self.journal
+                .prepare_payer_broadcast(&record, self.cfg.chain_id, raw)?;
+        }
+        let mut history = earlier_packets.to_vec();
+        history.push(raw);
+        let bid = self.holder_recovery_bid(
+            return_id,
+            &tx.request,
+            &history,
+            true,
+            renewal,
+            Some(tx.hash),
+        )?;
+        if bid
+            != (
+                tx.request.max_fee_per_gas,
+                tx.request.max_priority_fee_per_gas,
+            )
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "recovery broadcast bid differs from the signed packet",
+            );
+        }
+        self.send_raw_tolerant(raw)
     }
 
     /// Reprice the remaining admitted route at the authorized cap. A signed packet

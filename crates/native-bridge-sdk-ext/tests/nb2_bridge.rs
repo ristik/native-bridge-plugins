@@ -104,7 +104,7 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
     let w = setup();
     let segment = 64;
     let runtime = he(&[&w.chain.vault_code]);
-    let (state_root, mut proof) = w.chain.holder_state(segment, 0, [1; 32], &[0, 1, 2]);
+    let (state_root, mut proof) = w.chain.holder_state(segment, 0, 0, [1; 32], &[0, 1, 2]);
     proof["storageProof"].as_array_mut().unwrap().rotate_left(1);
     let mut parent = w.chain.with(|state| state.blocks[0].clone());
     parent.header.number = big(1);
@@ -815,7 +815,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         });
         use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
         use native_bridge_sdk_ext::nb2::header::encode_header;
-        let (state_root, proof) = x.w.chain.holder_state(65, 0, [1; 32], &[0, 1, 2]);
+        let (state_root, proof) = x.w.chain.holder_state(65, 0, 0, [1; 32], &[0, 1, 2]);
         parent.header.state_root = state_root.to_vec();
         parent.hash = he(&[&encode_header(&parent.header)]);
         child.header.parent_hash = parent.hash.to_vec();

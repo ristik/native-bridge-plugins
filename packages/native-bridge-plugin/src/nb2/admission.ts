@@ -264,6 +264,8 @@ export interface BlockRate {
 
 type FinalSettlement = {
   sealSpacingBlocks: number;
+  inclusionBlocksAfterEligibility: number;
+  paidBlocksAfterEligibility: number;
   maxCertifiedBlockIntervalMs: number;
   tipSourcePolicySha256: string;
   tipMaxLagBlocks: number;
@@ -471,8 +473,11 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
       !boundedInt(f.maxBlocksInWindow?.perPeriod, 1)) {
     fail('CapacityPreflight', 'invalid paced settlement or certified tip policy');
   }
-  const finalSettlement = { sealSpacingBlocks: spacing, maxCertifiedBlockIntervalMs: final.maxCertifiedBlockIntervalMs,
+  const finalSettlement = { sealSpacingBlocks: spacing, ...final,
     tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
+  const { ready, beforeSecondSeal } = idleSettlementBounds(0n, finalSettlement);
+  // The idle window must leave a block of slack beyond the earliest handoff.
+  if (ready >= beforeSecondSeal) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
   return { fee: f, peak: { ...p, finalSettlement } };
 }
 
@@ -551,11 +556,32 @@ export function checkB1Receipt(proof: DepositProof): void {
   checkAuthorityWidth(proof.uc);
 }
 
-export function settlementHeights(height: bigint, lastSeal: bigint | undefined, terms: Pick<FinalSettlement, 'sealSpacingBlocks'>) {
+export function settlementHeights(height: bigint, lastSeal: bigint | undefined, terms: Pick<FinalSettlement, 'sealSpacingBlocks'> &
+  Partial<Pick<FinalSettlement, 'inclusionBlocksAfterEligibility' | 'paidBlocksAfterEligibility'>>) {
   const next = height + 1n;
   const spaced = lastSeal === undefined ? next : lastSeal + BigInt(terms.sealSpacingBlocks);
   const earliest = next > spaced ? next : spaced;
-  return { inclusionBlock: earliest + 1n, paidBlock: earliest + 2n };
+  return { inclusionBlock: earliest + BigInt(terms.inclusionBlocksAfterEligibility ?? 1), paidBlock: earliest + BigInt(terms.paidBlocksAfterEligibility ?? 2) };
+}
+
+function idleSettlementBounds(height: bigint, terms: FinalSettlement) {
+  // The certified observation already has an execution child at height + 1.
+  const live = height + 1n + BigInt(terms.tipMaxLagBlocks);
+  const ready = settlementHeights(live, undefined, terms).inclusionBlock;
+  // The packet tolerates one intervening seal and must land before the second can arrive.
+  const endpoint = settlementHeights(height, undefined, terms);
+  const beforeSecondSeal = endpoint.inclusionBlock + BigInt(terms.sealSpacingBlocks - terms.inclusionBlocksAfterEligibility - 1);
+  return { ready, beforeSecondSeal };
+}
+
+/** Use the sampled execution child once spacing no longer determines placement. */
+export function settlementPacketHeights(height: bigint, lastSeal: bigint | undefined, terms: FinalSettlement) {
+  if (lastSeal !== undefined && lastSeal + BigInt(terms.sealSpacingBlocks) >= height + 1n) {
+    return settlementHeights(height, lastSeal, terms);
+  }
+  const { ready, beforeSecondSeal } = idleSettlementBounds(height, terms);
+  const inclusionBlock = ready < beforeSecondSeal ? ready : beforeSecondSeal;
+  return { inclusionBlock, paidBlock: inclusionBlock + BigInt(terms.paidBlocksAfterEligibility - terms.inclusionBlocksAfterEligibility) };
 }
 
 function finalSettlementReserve(peak: B1PeakBounds) {

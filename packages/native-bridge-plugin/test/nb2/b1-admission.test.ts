@@ -289,12 +289,38 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
       /invalid paced settlement or certified tip policy/);
     const admitted = await plan();
     const height = chain.blocks.at(-2)!.header.number;
-    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 2n, paidBlock: height + 3n });
+    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 3n + BigInt(tipLag), paidBlock: height + 4n + BigInt(tipLag) });
     assert.equal(admitted.record.recovery?.finalInclusionMs, '65000');
     assert.equal(admitted.record.recovery?.admission?.finalArrivals, '1');
     const before = agg.calls;
     let signed = 0;
     const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+    for (const spacing of [2, tipLag + 3, tipLag + 4]) {
+      const adjusted = structuredClone(strictOptions.pins.b1Admission!);
+      adjusted.blockRate!.sealSpacingBlocks = spacing;
+      adjusted.blockRate!.sealArrivals!.periodMs = (spacing - 1) * 1000;
+      adjusted.peak!.bounds!.arrivals.periodMs = (spacing - 1) * 1000;
+      const adjustedBinding = { ...binding, sealSpacingBlocks: spacing, blockRateSha256: b1CalibrationDigest(adjusted.blockRate),
+        admissionBoundsSha256: b1CalibrationDigest({ fee: adjusted.fee!.bounds, peak: adjusted.peak!.bounds }) };
+      adjusted.fee!.binding = adjustedBinding;
+      adjusted.peak!.binding = adjustedBinding;
+      adjusted.expectedBinding = b1CalibrationDigest(adjustedBinding);
+      const shortSpacing = await NativeBridgeV2.open({
+        ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: spacing, b1Admission: adjusted },
+      });
+      const quote = () => shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
+      if (spacing === tipLag + 4) {
+        shortSpacing.evm.call = strict.evm.call;
+        shortSpacing.evm.fees = strict.evm.fees;
+        assert.deepEqual((await quote()).price?.finalSettlement, admitted.price?.finalSettlement);
+      } else {
+        const expected = { rule: 'CapacityPreflight', message: /no usable payout height/ };
+        await assert.rejects(quote(), expected);
+        await assert.rejects(shortSpacing.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('unusable quote') }), expected);
+        assert.equal(signed, 0);
+        assert.equal(agg.calls, before);
+      }
+    }
     observedGap = () => 2 - tipLag;
     await assert.rejects(plan(), /observation is stale; request a fresh quote/);
     await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('stale quote') }), /request a fresh quote/);
@@ -336,7 +362,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     }, endpoint);
     const opened = await strict.checkFinalSettlement(id, calldata);
     assert.deepEqual(opened, { inclusionBlock, paidBlock, durationMs: 65_000n });
-    while (chain.blocks.at(-2)!.header.number < inclusionBlock - 1n - BigInt(tipLag)) await chain.mine([]);
+    while (chain.blocks.at(-1)!.header.number < inclusionBlock - 2n - BigInt(tipLag)) await chain.mine([]);
     assert.equal((await strict.checkFinalSettlement(id, calldata))?.inclusionBlock, inclusionBlock);
     await chain.mine([]);
     await assert.rejects(strict.checkFinalSettlement(id, calldata), /last qualified settlement inclusion block has closed/);

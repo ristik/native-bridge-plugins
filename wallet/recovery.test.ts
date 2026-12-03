@@ -765,15 +765,22 @@ test({
 });
 }
 
-for (const scenario of ['next-block', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'idle-boundary-d0', 'idle-boundary-d1', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
+  'late-send': 'paced recovery explicitly refuses broadcast if the head reaches E after signing',
+  'failed-settlement': 'paced recovery refuses another original-terms signature after a different mined failure, including a reopened base-version journal',
+  'idle-boundary-d0': 'paced recovery broadcasts before the first seal at the minimum spacing with zero tip lag',
+  'idle-boundary-d1': 'paced recovery broadcasts before the first seal at the minimum spacing with one-block tip lag',
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
   'stale-wuct': 'paced WUCT recovery pays after a delayed restart with a stale settlement and 16 uncovered segments',
   'stale-tranches': 'paced WUCT recovery drains a stale nonce and pays across windows with 120 uncovered segments',
 }[scenario], async (t) => {
+  const idleBoundary = scenario.startsWith('idle-boundary-');
+  const tipLag = scenario === 'idle-boundary-d1' ? 1 : 0;
+  const spacing = idleBoundary ? tipLag + 4 : 11;
   const tranches = scenario === 'stale-tranches';
   const wuct = scenario === 'stale-wuct' || tranches;
   const stale = scenario === 'stale' || wuct;
@@ -789,7 +796,7 @@ test({
     if (method !== 'unicity_getCertifiedTipV1') return rpc.call<T>(method, params);
     const block = chain.blocks.at(-2)!;
     const validUntil = now() + 500;
-    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(block.header.number), block.hash, u64(0), u64(validUntil));
+    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(block.header.number), block.hash, u64(tipLag), u64(validUntil));
     const signature = secp256k1.sign(digest, tipKey, { prehash: false, format: 'recovered' });
     return { number: quantity(block.header.number), hash: hx(block.hash), validUntilMs: quantity(validUntil),
       signature: hx(concat(signature.subarray(1), signature.subarray(0, 1))) } as T;
@@ -801,16 +808,16 @@ test({
     max.entry === 'run' || max.gaps <= 3).map((range: any) => ({
     ...range, max: { ...range.max, receiptBytes: 26_489 }, maxSignedBytes: 524_288, maxGas: '24000000',
   }));
-  doc.pins.sealSpacingBlocks = 11;
-  doc.blockRate = { sealSpacingBlocks: 11, certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 }, observationLagBlocks: 1,
-    observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hx(publicKey) }), maxTipLagBlocks: 0,
+  doc.pins.sealSpacingBlocks = spacing;
+  doc.blockRate = { sealSpacingBlocks: spacing, certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 }, observationLagBlocks: 1,
+    observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hx(publicKey) }), maxTipLagBlocks: tipLag,
       walletCheck: 'certified-tip-ancestry-v1', walletRevision },
     finalSettlement: { inclusionBlocksAfterEligibility: 1, paidBlocksAfterEligibility: 2, maxCertifiedBlockIntervalMs: 5000 },
-    sealArrivals: { burst: 0, periodMs: 10_000, perPeriod: 1 } };
+    sealArrivals: { burst: 0, periodMs: (spacing - 1) * 1000, perPeriod: 1 } };
   const reference = chain.blocks.at(-2)!;
   const throughBlock = Number(reference.header.number) + (wuct ? 1579 : 200);
   const binding: Record<string, unknown> = {
-    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 11,
+    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: spacing,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: hx(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION, blockRateSha256: b1CalibrationDigest(doc.blockRate),
@@ -842,6 +849,9 @@ test({
   chain.fund(holder.signer.address, 10n ** 29n);
   const policy = { ...caps, maxFeePerGas: 2_000_001n, maxPriorityFeePerGas: 1n, feeBudget: 10n ** 29n,
     maxTransactionFee: 10n ** 28n, feeWindowMs: 120_000n };
+  if (scenario === 'failed-settlement') {
+    policy.feeBudget = (await planReturn(holder, 'coin', undefined, undefined, policy)).price!.totalFee;
+  }
   const file = join(dir, 'paced-burn.json');
   await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
   const [rec] = await holder.bridge.journal.returns();
@@ -870,13 +880,32 @@ test({
     from = run.end;
   }
   assert.ok(prior);
-  if (scenario === 'next-block') {
+  if (idleBoundary) {
+    chain.coldCall = payWithoutGaps;
+    chain.simulateExact = true;
+    const h = chain.blocks.at(-2)!.header.number;
+    const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+    const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
+      assert.equal(chain.blocks.at(-1)!.header.number, h + 1n);
+      await chain.mine([]);
+      return send(raw);
+    });
+    const paid = await recoverStep(holder, rec, policy);
+    assert.equal(paid.state, 'paid');
+    assert.equal(sent.mock.callCount(), 1);
+    const receipt = (await holder.bridge.evm.receipt(paid.txHash!))!;
+    assert.equal(BigInt(receipt.blockNumber), h + 3n);
+    assert.equal(chain.blocks.at(-2)!.header.number, h + 3n);
+    return;
+  }
+  if (scenario === 'next-block' || scenario === 'late-send' || scenario === 'failed-settlement') {
     const seal = BigInt(chain.blocks.length);
     chain.lastSealHeight = seal;
     await sealTestSegments(chain, holder, 1);
     const { deposits, segment, outstanding, head, previousHead } = chain.vault.state();
     const refill = Array.from({ length: Number(cfg.K - 1n) }, (_, i) => HE(u256(1000n + BigInt(i))));
-    chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
+    const refillSegment = () => chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
+    if (scenario !== 'failed-settlement') refillSegment();
     const sealed = chain.vault.events.find((event) => event.name === 'SegmentSealed')!;
     const tree = GapTree.build(sealed.ids)!;
     const gaps = [tree.prove(verdict.eta)!];
@@ -884,17 +913,23 @@ test({
     const packet = await session.gaps('redeemRecovered', holder.trust, prior.receipt, { seq: prior.seq }, gaps, startHead);
     const history = buildHistory([{ index: sealed.segment, before: sealed.before, after: sealed.after, z: sealed.ids, root: tree.root }],
       verdict.eta, verdict.minSegment, segment, startHead).history;
+    const eligible = seal + 11n;
+    const tooSoon = () => new RpcError(200, 3, `SealTooSoon(${eligible})`, selector('SealTooSoon(uint256)') + hx(u256(eligible)).slice(2));
     chain.coldCall = async (vault, to, data) => {
       if (!eq(to, cfg.vault)) return;
       assert.deepEqual(data, packet.calldata);
+      if (!chain.simulating && scenario === 'failed-settlement') {
+        assert.equal(vault.state().population, cfg.K - 1n);
+        throw new Nb2Error('LiabilityUnderflow', undefined, ['0', '1']);
+      }
       vault.redeem(verdict.eta, verdict.minSegment, history, answer);
       return [];
     };
     chain.simulateExact = true;
 
-    const eligible = seal + 11n;
     const liveHead = () => chain.blocks.at(-1)!.header.number;
     const heights: { state: bigint; simulated: bigint }[] = [];
+    let historicalReplays = 0;
     const provider = holder.bridge.evm.rpc;
     const call = provider.call.bind(provider);
     t.mock.method(provider, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
@@ -906,34 +941,110 @@ test({
       if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(cfg.vault) && tx.data === hx(packet.calldata)) {
         const tag = params[1];
         const finalized = typeof tag === 'object';
-        const state = finalized ? lastCertified.header.number : tag === 'latest' ? liveHead() : BigInt(tag as string);
-        if (finalized) assert.deepEqual(tag, { blockHash: hx(lastCertified.hash), requireCanonical: true });
         const block = params[3] as { number: string } | undefined;
+        const base = finalized ? chain.blocks.find(({ hash }) => hx(hash) === (tag as { blockHash: string }).blockHash)! :
+          tag === 'latest' ? chain.blocks.at(-1)! : chain.blocks[Number(BigInt(tag as string))];
+        const state = base.header.number;
         if (block) {
+          if (finalized) assert.deepEqual(tag, { blockHash: hx(lastCertified.hash), requireCanonical: true });
           assert.equal(params[2], null);
           assert.deepEqual(block, { number: quantity(liveHead() + 1n) });
         }
+        if (finalized && !block) historicalReplays++;
         heights.push({ state, simulated: block ? BigInt(block.number) : state });
-        if (heights.at(-1)!.simulated < eligible) {
-          throw new RpcError(200, 3, `SealTooSoon(${eligible})`, selector('SealTooSoon(uint256)') + hx(u256(eligible)).slice(2));
-        }
+        const closing = scenario !== 'failed-settlement' || (base.slots[0] >> 144n & 255n) === cfg.K - 1n;
+        if (closing && heights.at(-1)!.simulated < eligible) throw tooSoon();
         return chain.call<T>(method, params);
       }
       return call<T>(method, params);
     });
-    const sign = t.mock.method(holder.signer, 'signTransaction');
+    const signTxRequest = holder.signer.signTransaction.bind(holder.signer);
+    const sign = t.mock.method(holder.signer, 'signTransaction', async (request: Parameters<typeof signTxRequest>[0]) => {
+      const signed = await signTxRequest(request);
+      if (scenario === 'late-send') await chain.mine([]);
+      return signed;
+    });
     const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+    const failure = scenario === 'failed-settlement';
+    const windowKey = `nb2/v1/${hx(holder.bridge.domain).slice(2)}/settlement-window/${rec.returnId.slice(2)}`;
+    let originalWindow: string | null = null;
     const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
-      assert.equal(liveHead(), seal + 10n);
+      assert.equal(liveHead(), eligible - (failure ? 4n : 1n));
+      originalWindow = await holder.bridge.journal.store.get(windowKey);
+      if (failure) refillSegment();
       // The next payload is already fixed. The submitted packet can enter its child.
       await chain.mine([]);
       return send(raw);
     });
+    if (failure) {
+      // Leave enough time for a second bid under the original cutoff, if the wallet allowed it.
+      while (liveHead() < eligible - 4n) await chain.mine([]);
+      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.population, 0n);
+      const failed = await recoverStep(holder, rec, policy);
+      assert.equal(failed.state, 'retry');
+      const receipt = (await holder.bridge.evm.receipt(failed.txHash!))!;
+      assert.equal(receipt.status, '0x0');
+      assert.equal(BigInt(receipt.blockNumber), eligible - 2n);
+      const [mined] = chain.blocks[Number(BigInt(receipt.blockNumber))].receipts;
+      assert.equal(hx(mined.revert!.subarray(0, 4)), selector('LiabilityUnderflow(uint256,uint256)'));
+      assert.equal(liveHead(), eligible - 1n);
+      const endpoint = (await holder.bridge.certifiedSettlementEndpoint())!;
+      assert.equal(endpoint.population, cfg.K - 1n);
+      assert.equal(endpoint.lastSeal, seal);
+      assert.equal((await holder.bridge.checkFinalSettlement(rec.returnId, packet.calldata))?.inclusionBlock, eligible + 1n);
+      await assert.rejects(recoverStep(holder, rec, policy), {
+        rule: 'CapacityPreflight', message: /another settlement nonce requires fresh payer terms/,
+      });
+      assert.ok(originalWindow);
+      assert.equal(await holder.bridge.journal.store.get(windowKey), originalWindow);
+      assert.equal(historicalReplays, 0);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
+
+      // The base version retired the failure into attempts and stored the window without a nonce.
+      const recoveryPath = join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`);
+      const retired = JSON.parse(readFileSync(recoveryPath, 'utf8'));
+      assert.equal(retired.pending, undefined);
+      const earlier = retired.attempts.find((raw: string) => hx(decodeSignedTx(unhex(raw)).hash) === hx(failed.txHash!));
+      assert.ok(earlier);
+      const { nonce, ...baseWindow } = JSON.parse(originalWindow);
+      const firstNonce = decodeSignedTx(unhex(earlier)).request.nonce;
+      assert.equal(nonce, String(firstNonce));
+      const base = JSON.stringify(baseWindow);
+      assert.equal(await holder.bridge.journal.store.putIf(windowKey, originalWindow, base), true);
+
+      const reopened = await open('holder', provider, tip);
+      const signAfterUpgrade = t.mock.method(reopened.signer, 'signTransaction');
+      const sendAfterUpgrade = t.mock.method(reopened.bridge.evm, 'sendRaw');
+      assert.equal(await reopened.bridge.evm.nonce(reopened.signer.address), firstNonce + 1n);
+      await assert.rejects(reopened.bridge.checkFinalSettlement(rec.returnId, packet.calldata, undefined, false, firstNonce + 1n),
+        /original settlement nonce is unknown; fresh payer terms/);
+      assert.equal((await reopened.bridge.checkFinalSettlement(rec.returnId, packet.calldata, undefined, false,
+        firstNonce, undefined, () => [unhex(earlier)]))?.inclusionBlock, eligible + 1n);
+      await assert.rejects(recoverStep(reopened, rec, policy),
+        { rule: 'CapacityPreflight', message: /another settlement nonce requires fresh payer terms/ });
+      assert.equal(signAfterUpgrade.mock.callCount(), 0);
+      assert.equal(sendAfterUpgrade.mock.callCount(), 0);
+      assert.equal(await reopened.bridge.journal.store.get(windowKey), base);
+      return;
+    }
     while (liveHead() < eligible - 2n) await chain.mine([]);
     await assert.rejects(recoverStep(holder, rec, policy), /SealTooSoon/);
     assert.equal(sign.mock.callCount(), 0);
     assert.equal(sent.mock.callCount(), 0);
     await chain.mine([]);
+    if (scenario === 'late-send') {
+      await assert.rejects(recoverStep(holder, rec, policy), /last qualified settlement inclusion block has closed/);
+      assert.equal(liveHead(), eligible);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 0);
+      await chain.mine([]);
+      const late = await holder.bridge.certifiedSettlementEndpoint();
+      assert.equal(late!.population, cfg.K - 1n);
+      await assert.rejects(holder.bridge.bindFinalSettlement(rec, packet, late), /closing settlement cannot be placed/);
+      return;
+    }
     const paid = await recoverStep(holder, rec, policy);
     assert.equal(paid.state, 'paid');
     assert.equal(sign.mock.callCount(), 1);
@@ -948,7 +1059,7 @@ test({
   }
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
-    const blocks = stale ? 40n : 2n;
+    const blocks = stale ? 40n : 3n;
     return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
       returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 125_000n,
       throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
@@ -1023,12 +1134,12 @@ test({
         drain = { ...terms, maxNonce: saved.request.nonce, maxFeePerGas: saved.request.maxFeePerGas,
           maxPriorityFeePerGas: saved.request.maxPriorityFeePerGas, feeBudget: saved.request.gas * saved.request.maxFeePerGas,
           renewal: { ...renewal!, settlement: undefined, baseFeeCeilingWei: 2_000_000n,
-            throughBlock: height + 3n, expiresMs: BigInt(now()) + 10_000n,
+            throughBlock: height + 4n, expiresMs: BigInt(now()) + 15_000n,
             drain: { nonce: saved.request.nonce, txHash: hx(saved.hash) } } };
         await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
           drain: { nonce: saved.request.nonce, txHash: hx(key('different persisted settlement')) } } }), /exact saved settlement/);
         await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
-          expiresMs: BigInt(now()) + 9_999n } }), /drain authorization does not cover certified failure/);
+          expiresMs: BigInt(now()) + 14_999n } }), /drain authorization does not cover certified failure/);
         await assert.rejects(recoverStep(reopened, rec, { ...drain, feeBudget: drain.feeBudget - 1n }),
           /exceeds the renewed B1 payer limits/);
         const policyFile = join(dir, 'drain-policy.json');
@@ -1074,13 +1185,13 @@ test({
       }
       const preparedAt = chain.blocks.at(-2)!.header.number;
       const final = tranches ? { ...terms, renewal: { ...rescue().renewal!, settlement: {
-        inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, expiresMs: BigInt(now()) + 15_000n,
+        inclusionBlock: preparedAt + 3n, paidBlock: preparedAt + 4n, expiresMs: BigInt(now()) + 15_000n,
       } } } : terms;
       sent.mock.mockImplementationOnce(async (raw: Uint8Array) => {
         const { request } = decodeSignedTx(raw);
         const preparedAt = chain.blocks.at(-2)!.header.number;
         assert.deepEqual(await reopened.bridge.checkFinalSettlement(rec.returnId, request.data, final.renewal),
-          { inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, durationMs: 15_000n });
+          { inclusionBlock: preparedAt + 3n, paidBlock: preparedAt + 4n, durationMs: tranches ? 15_000n : 20_000n });
         return send(raw);
       });
       const paid = await recoverStep(reopened, rec, final);

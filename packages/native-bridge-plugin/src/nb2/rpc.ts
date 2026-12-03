@@ -737,7 +737,7 @@ export class EvmReader {
   }
 
   /** Open certified vault storage. 'observe' authenticates slot 5 even when it is absent. */
-  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, pacing: boolean | 'observe' = false): Promise<CertifiedVaultHead & { lastSeal?: bigint }> {
+  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, pacing: boolean | 'observe' = false): Promise<CertifiedVaultHead & { population: bigint; lastSeal?: bigint }> {
     // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
     // slots 1 and 2 hold the alternating heads. Pin every proof read to the same block.
     const slots = [0n, 1n, 2n, ...(pacing ? [5n] : [])];
@@ -771,7 +771,10 @@ export class EvmReader {
         if (word === null || (value !== null && word === 0n)) throw new Error('noncanonical storage value');
         return word;
       };
-      const segment = (readSlot(0n) >> 152n) & ((1n << 48n) - 1n);
+      const packed = readSlot(0n);
+      const segment = (packed >> 152n) & ((1n << 48n) - 1n);
+      const population = (packed >> 144n) & 255n;
+      if (population >= cfg.K) throw new Error('invalid segment population');
       const head = readSlot(1n + segment % 2n);
       readSlot(2n - segment % 2n);
       if (head === 0n) throw new Error('active vault head is absent');
@@ -779,7 +782,7 @@ export class EvmReader {
       if (height > block.header.number || (segment === 0n && height !== 0n) ||
         (pacing === true && segment !== 0n && height === 0n)) throw new Error('invalid last seal height');
       const lastSeal = height === 0n ? undefined : height;
-      return { segment, head: u256(head), lastSeal };
+      return { segment, head: u256(head), population, lastSeal };
     } catch (e) {
       return refuse('ProviderFault', `vault state proof does not verify: ${(e as Error).message}`);
     }
