@@ -224,30 +224,30 @@ fn continuation(cfg: &Config, recovery: [u8; 20], fee_budget: u64) -> Erc20Retur
             vault_runtime_hash: calibration.vault_runtime_hash(),
         },
         calibration,
-        signing_bounds: Erc20SigningBounds {
-            fee_window_ms: 400_000,
-            progress_window_ms: 100_000,
-            max_run_calls: 16,
-            advance_window_ms: 2_000,
-        },
-        ordinary_attempts: Some((1, 1_000)),
-        observation_age_ms: 0,
-        holder_release: None,
-        backlog: RecoveryBacklog {
-            signed_start: 0,
-            observed: 0,
-            during_progress: 3,
-            peak_seals: 1,
-            elapsed_ms: 1_000,
-            receipt_p99_ms: 1_000,
-            advance_peak_seals: 1,
-            final_inclusion_ms: 25,
-            final_peak_seals: 1,
-            qualified_for_ms: 200_000,
-            holder_window_ms: 0,
-            holder_window_seals: 0,
-            progress_window_ms: 0,
-            advance_batch: None,
+        ordinary_attempts: 1,
+        admission: ReturnAdmission::Timed {
+            ordinary_inclusion_ms: 1_000,
+            signing_bounds: Erc20SigningBounds {
+                fee_window_ms: 400_000,
+                progress_window_ms: 100_000,
+                max_run_calls: 16,
+                advance_window_ms: 2_000,
+            },
+            backlog: RecoveryBacklog {
+                signed_start: 0,
+                observed: 0,
+                during_progress: 3,
+                peak_seals: 1,
+                elapsed_ms: 1_000,
+                receipt_p99_ms: 1_000,
+                advance_peak_seals: 1,
+                final_inclusion_ms: 25,
+                final_peak_seals: 1,
+                qualified_for_ms: 200_000,
+                holder_window_ms: 0,
+                holder_window_seals: 0,
+                progress_window_ms: 0,
+            },
         },
         limits: RecoveryLimits {
             signed_bytes: 524_288,
@@ -261,6 +261,13 @@ fn continuation(cfg: &Config, recovery: [u8; 20], fee_budget: u64) -> Erc20Retur
             balance: 1_000_000_000_000u64.into(),
             fee_budget: fee_budget.into(),
         },
+    }
+}
+
+fn backlog_of(quote: &Erc20ReturnRecovery) -> &RecoveryBacklog {
+    match &quote.admission {
+        ReturnAdmission::Timed { backlog, .. } => backlog,
+        ReturnAdmission::Qualified(_) => panic!("expected timed admission bounds"),
     }
 }
 
@@ -508,7 +515,7 @@ fn recovery_session_and_quote_reject_one_mismatched_config_field() {
                 limits: &quote.limits,
             },
             &held,
-            &quote.backlog,
+            backlog_of(&quote),
             None,
         )
         .err()
@@ -589,7 +596,7 @@ fn erc20_caps_and_funding_limits_are_inclusive() {
             12_000_000u64.into(),
             2,
             2,
-            &model.backlog,
+            backlog_of(&model),
             limits,
             bounds,
             ordinary,
@@ -1001,7 +1008,7 @@ fn peer_paid_while_the_evm_signer_is_outstanding_keeps_the_payer_reserved() {
         assert_reserved();
     });
     let error = bridge
-        .sign_redeem_tx(&active, &signer, &tx, None)
+        .sign_redeem_tx(&active, &signer, &tx, None, None)
         .unwrap_err();
     assert!(error.to_string().contains("signer disconnected"), "{error}");
     assert_reserved();
@@ -1968,7 +1975,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .limits
         .fee_budget = packet_fee.into();
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request, None)
+        .sign_redeem_tx(&first, &signer, &request, None, None)
         .unwrap_err();
     assert!(
         err.to_string().contains("authorized payer fee budget"),
@@ -1982,7 +1989,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .fee_budget = total.into();
     rpc.balance.store(total + packet_fee, Ordering::SeqCst);
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request, None)
+        .sign_redeem_tx(&first, &signer, &request, None, None)
         .unwrap_err();
     assert!(err.to_string().contains("free payer balance"), "{err}");
     rpc.balance.store(total * 3, Ordering::SeqCst);
@@ -1993,7 +2000,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .limits
         .max_fee_per_gas = 20u8.into();
     let err = bridge
-        .sign_redeem_tx(&first, &signer, &request, None)
+        .sign_redeem_tx(&first, &signer, &request, None, None)
         .unwrap_err();
     assert!(
         err.to_string().contains("authorized payer fee budget"),
@@ -2006,7 +2013,7 @@ fn contested_ordinary_signing_requires_the_remaining_fee_budget_and_free_balance
         .limits
         .fee_budget = (total * 2).into();
     bridge
-        .sign_redeem_tx(&second, &signer, &request, None)
+        .sign_redeem_tx(&second, &signer, &request, None, None)
         .unwrap();
     assert!(bridge
         .check_erc20_payer(&first, &payer, false, None)
@@ -2088,7 +2095,7 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
     assert!(quote_erc20_call(tx.data.len(), tx.gas, &limits).is_some());
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits.clone();
     let error = bridge
-        .sign_redeem_tx(&first, &signer, &tx, None)
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
         .unwrap_err();
     assert!(
         error.to_string().contains("outside the release limits"),
@@ -2099,7 +2106,7 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
     limits.signed_bytes = high;
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits.clone();
     let error = bridge
-        .sign_redeem_tx(&first, &signer, &tx, None)
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
         .unwrap_err();
     assert!(
         error.to_string().contains("outside the release limits"),
@@ -2107,7 +2114,9 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
     );
     limits.signed_bytes += 1;
     bridge.erc20_return_recovery.as_mut().unwrap().limits = limits;
-    bridge.sign_redeem_tx(&second, &signer, &tx, None).unwrap();
+    bridge
+        .sign_redeem_tx(&second, &signer, &tx, None, None)
+        .unwrap();
 }
 
 #[test]
@@ -2243,7 +2252,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .limits
         .fee_budget = &needed + 19u8;
     let error = bridge
-        .sign_redeem_tx(&first, &signer, &tx, None)
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
         .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
@@ -2261,7 +2270,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .limits
         .fee_budget = needed + 20u8;
     let error = bridge
-        .sign_redeem_tx(&first, &signer, &tx, None)
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
         .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
@@ -2274,7 +2283,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .limits
         .fee_budget = &required + 19u8;
     let error = bridge
-        .sign_redeem_tx(&first, &signer, &tx, None)
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
         .unwrap_err();
     assert!(
         error.to_string().contains("authorized payer fee budget"),
@@ -2286,7 +2295,9 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .unwrap()
         .limits
         .fee_budget = required + 20u8;
-    bridge.sign_redeem_tx(&first, &signer, &tx, None).unwrap();
+    bridge
+        .sign_redeem_tx(&first, &signer, &tx, None, None)
+        .unwrap();
     let fees = bridge
         .journal
         .payer_fees(&first, chain, &payer, tx.nonce)
@@ -2472,7 +2483,7 @@ fn a_second_ordinary_payer_cannot_sign_or_rebroadcast_an_already_bound_return() 
                 .unwrap_err(),
             bridge.submit_redeem(&return_id, &signer).unwrap_err(),
             bridge
-                .sign_redeem_tx(&record, &signer, &next, None)
+                .sign_redeem_tx(&record, &signer, &next, None, None)
                 .unwrap_err(),
             bridge
                 .journal
@@ -2556,7 +2567,7 @@ fn ordinary_signer_cannot_return_altered_nonce_or_bid_after_the_fence() {
         journal: &bridge.journal,
     };
     let error = bridge
-        .sign_redeem_tx(&rec, &signer, &request, None)
+        .sign_redeem_tx(&rec, &signer, &request, None, None)
         .unwrap_err();
     assert!(error.to_string().contains("another transaction"), "{error}");
     assert!(bridge
@@ -2565,7 +2576,9 @@ fn ordinary_signer_cannot_return_altered_nonce_or_bid_after_the_fence() {
         .list("nb2/payer-sends/v1/")
         .unwrap()
         .is_empty());
-    let exact = bridge.sign_redeem_tx(&rec, &key, &request, None).unwrap();
+    let exact = bridge
+        .sign_redeem_tx(&rec, &key, &request, None, None)
+        .unwrap();
     assert_eq!(exact.request, request);
 }
 
@@ -2665,38 +2678,21 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
     }
     let runtime = arr(&bytes(&fixture["vaultRuntime"]));
     let origin = EvmReader::new(Arc::new(Archive(fixture["origin"]["calls"].clone())));
-    let (header, block_hash, observed) = origin
-        .certified_vault_segment(&cfg, &trust, &runtime, Some(n(&admission["block"])))
-        .unwrap();
-    assert_eq!(hex(&block_hash), admission["blockHash"].as_str().unwrap());
-    assert_eq!(header.timestamp * 1000, n(&admission["admittedAtMs"]));
-    assert_eq!(observed, n(&plan["observed"]));
+    let block = origin.certified_execution_head(&cfg, &trust).unwrap();
+    assert_eq!(block.header.number_u64(), n(&admission["block"]));
+    assert_eq!(hex(&block.hash), admission["blockHash"].as_str().unwrap());
+    let vault = origin.vault_at(&cfg, &block, &runtime, 0).unwrap();
+    assert_eq!(vault.segment, n(&plan["observed"]));
     let restored = EvmReader::new(Arc::new(Archive(fixture["restored"]["calls"].clone())));
-    let (_, _, current) = restored
-        .certified_vault_segment(&cfg, &trust, &runtime, None)
-        .unwrap();
+    let block = restored.certified_execution_head(&cfg, &trust).unwrap();
+    let current = restored
+        .vault_at(&cfg, &block, &runtime, 0)
+        .unwrap()
+        .segment;
     assert_eq!(current, 64);
     let batch = plan["advanceGaps"].as_u64().unwrap() as usize;
-    let backlog = RecoveryBacklog {
-        signed_start: undec64(&record.a).unwrap(),
-        observed: n(&plan["observed"]),
-        during_progress: 0,
-        peak_seals: 0,
-        elapsed_ms: 0,
-        receipt_p99_ms: n(&plan["receiptP99Ms"]),
-        advance_peak_seals: n(&admission["advanceArrivals"]),
-        final_inclusion_ms: n(&plan["finalInclusionMs"]),
-        final_peak_seals: n(&admission["finalArrivals"]),
-        qualified_for_ms: n(&plan["qualifiedForMs"]),
-        holder_window_ms: admission["holderWindowMs"].as_u64().unwrap(),
-        holder_window_seals: 0,
-        progress_window_ms: 0,
-        advance_batch: Some(batch),
-    };
-    let advances =
-        recovery_catch_up_calls(batch, &backlog, Some((0, current, n(&plan["progressEnd"]))))
-            .unwrap();
-    assert_eq!(advances, 66);
+    let advances = b1_advances(current - undec64(&record.a).unwrap(), batch);
+    assert_eq!(advances, 21);
     let row = |entry, operations, gaps| RecoveryCalibrationRange {
         min_receipt_bytes: 0,
         max: RecoveryShape {
@@ -2749,8 +2745,104 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
         undec(fixture["remainingFee"].as_str().unwrap()).unwrap()
     );
     let mut altered = record;
-    altered.extra.get_mut("recovery").unwrap()["progressEnd"] = json!("67");
+    altered.extra.get_mut("recovery").unwrap()["calls"] = json!("16");
     assert_ne!(transfer.mask, b1_burn_mask(&altered).unwrap());
+}
+
+#[test]
+fn qualified_bids_follow_the_market_and_stay_within_the_payer_caps() {
+    let caps = |max_replacements| PayoutCaps {
+        fee: 100u8.into(),
+        tip: 5u8.into(),
+        max_replacements,
+    };
+    let market = |base: u8, tip: u8| Market {
+        base_fee: base.into(),
+        priority: tip.into(),
+    };
+    let bid = |caps: PayoutCaps, market: Market, prior: &[(u8, u8)]| {
+        let prior = prior
+            .iter()
+            .enumerate()
+            .map(|(i, &(fee, tip))| ([i as u8; 32], (fee.into(), tip.into())))
+            .collect();
+        caps.bid(&market, &prior).ok()
+    };
+    let is = |fee: u8, tip: u8| Some((fee.into(), tip.into()));
+    assert_eq!(bid(caps(0), market(7, 0), &[]), is(15, 1));
+    assert_eq!(bid(caps(0), market(60, 2), &[]), is(100, 2));
+    assert_eq!(bid(caps(0), market(95, 5), &[]), is(100, 5));
+    assert_eq!(bid(caps(0), market(96, 5), &[]), None);
+    assert_eq!(bid(caps(0), market(7, 6), &[]), None);
+    assert_eq!(bid(caps(0), market(7, 1), &[(15, 1)]), None);
+    assert_eq!(bid(caps(2), market(7, 1), &[(15, 1), (17, 2)]), is(19, 3));
+    assert_eq!(bid(caps(1), market(7, 1), &[(90, 1)]), is(100, 2));
+    assert_eq!(bid(caps(1), market(7, 1), &[(91, 1)]), None);
+}
+
+#[test]
+fn the_release_bounds_the_route_from_the_signed_start() {
+    let release = |max_calls| HolderReleaseAdmission {
+        binding: [0; 32],
+        deployment: json!({}),
+        bounds: AdmissionBounds {
+            erc20: false,
+            ordinary_attempts: 1,
+            max_run_calls: 4,
+            advance_batch: 3,
+            reserve_segments: 8,
+            settlement_retries: 2,
+            max_calls,
+            max_replacements_per_nonce: 0,
+        },
+        generation_profile: None,
+    };
+    // 4 Runs, 12 segments in batches of 3, the settlement with 2 retries, and 1 ordinary attempt.
+    let reserve = release(12).forward_reserve(10, 14, 4, 1).unwrap();
+    assert_eq!(
+        (reserve.advances, reserve.settlements, reserve.calls),
+        (4, 3, 12)
+    );
+    for (max_calls, start, observed, runs) in [(11, 10, 14, 4), (12, 10, 14, 5), (12, 15, 14, 4)] {
+        assert!(release(max_calls)
+            .forward_reserve(start, observed, runs, 1)
+            .is_err());
+    }
+}
+
+#[test]
+fn rust_shares_the_typescript_renewal_digests() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-renewal.json"
+    ))
+    .unwrap();
+    let terms = &fixture["terms"];
+    let n = |name: &str| undec64(terms[name].as_str().unwrap()).unwrap();
+    let amount = |name: &str| undec(terms[name].as_str().unwrap()).unwrap();
+    let renewal = B1PayerRenewal {
+        return_id: unhex_n(terms["returnId"].as_str().unwrap()).unwrap(),
+        restored: None,
+        max_fee_per_gas: amount("maxFeePerGas"),
+        max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
+        max_nonce: n("maxNonce"),
+        fee_budget: amount("feeBudget"),
+        max_transaction_fee: None,
+        max_replacements_per_nonce: terms["maxReplacementsPerNonce"].as_u64().unwrap() as usize,
+    };
+    assert_eq!(renewal.journal_id(), fixture["tag"].as_str().unwrap());
+    for (index, earlier_fees) in [Some(1_000_000u64.into()), None].into_iter().enumerate() {
+        let consent = B1PayerRenewal {
+            restored: Some(RestoredConsent {
+                journal: [0x5a; 32],
+                earlier_fees,
+            }),
+            ..renewal.clone()
+        };
+        assert_eq!(
+            consent.journal_id(),
+            fixture["restoredTags"][index].as_str().unwrap()
+        );
+    }
 }
 
 #[test]

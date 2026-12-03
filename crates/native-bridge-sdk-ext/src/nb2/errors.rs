@@ -8,11 +8,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 macro_rules! rules {
-    (erc20 = [$($erc20:ident),*]; $($sec:literal => [$($name:ident),* $(,)?]),* $(,)?) => {
+    (erc20 = [$($erc20:ident),*]; pacing = [$($pacing:ident),*]; $($sec:literal => [$($name:ident),* $(,)?]),* $(,)?) => {
         /// A section 14 rule.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[allow(missing_docs)]
-        pub enum Rule { $($($name,)*)* $($erc20,)* }
+        pub enum Rule { $($($name,)*)* $($erc20,)* $($pacing,)* }
 
         impl Rule {
             /// Every rule, in section 14 order.
@@ -21,19 +21,22 @@ macro_rules! rules {
             /// ERC20 profile rule extensions.
             pub const ERC20: &'static [Rule] = &[$(Rule::$erc20),*];
 
+            /// The seal spacing check, added to the vault after section 14.5.
+            pub const PACING: &'static [Rule] = &[$(Rule::$pacing),*];
+
             /// The rule's name (`AlreadyPaid`).
             pub fn name(self) -> &'static str {
-                match self { $($(Rule::$name => stringify!($name),)*)* $(Rule::$erc20 => stringify!($erc20),)* }
+                match self { $($(Rule::$name => stringify!($name),)*)* $(Rule::$erc20 => stringify!($erc20),)* $(Rule::$pacing => stringify!($pacing),)* }
             }
 
             /// Its section (`14.5`).
             pub fn section(self) -> &'static str {
-                match self { $($(Rule::$name => $sec,)*)* $(Rule::$erc20 => "ERC20",)* }
+                match self { $($(Rule::$name => $sec,)*)* $(Rule::$erc20 => "ERC20",)* $(Rule::$pacing => "pacing",)* }
             }
 
             /// The rule of a name.
             pub fn from_name(s: &str) -> Option<Rule> {
-                match s { $($(stringify!($name) => Some(Rule::$name),)*)* $(stringify!($erc20) => Some(Rule::$erc20),)* _ => None }
+                match s { $($(stringify!($name) => Some(Rule::$name),)*)* $(stringify!($erc20) => Some(Rule::$erc20),)* $(stringify!($pacing) => Some(Rule::$pacing),)* _ => None }
             }
         }
     };
@@ -41,6 +44,7 @@ macro_rules! rules {
 
 rules! {
     erc20 = [BadCredit, ExcessDebit, InsufficientBacking, TokenCallFailed];
+    pacing = [SealTooSoon];
     "14.1" => [Truncated, Trailing, NonCanonical, Shape, Tag, Version, Length, IntRange, InputTooLarge, ConfigShape, EvidenceShape],
     "14.2" => [MintDomain, DepositUC, DepositHeader, ReceiptPath, ReceiptType, ReceiptStatus, LogIndex, LogEmitter, LogTopics,
         LogData, SecretOpening, MintSalt, MintType, MintOwner, MintData, MintReason],
@@ -117,6 +121,7 @@ impl Nb2Error {
     /// Retry after trust-history refresh or, for an ambiguous on-chain refusal, after seal import.
     pub fn retryable(&self) -> bool {
         RETRYABLE_RULES.contains(&self.rule)
+            || self.rule == Rule::SealTooSoon
             || self.inner.as_ref().is_some_and(|i| {
                 i.retryable()
                     || (self.rule == Rule::VerifierRefused && is_retryable_verifier_refusal(i.rule))
@@ -324,6 +329,17 @@ pub fn wrap(outer: Rule, e: Error) -> Error {
         Error::Rule(inner) => Error::Rule(Nb2Error::wrapping(outer, inner)),
         other => other,
     }
+}
+
+/// The payout would close a segment before the vault admits its next seal. Nothing was signed: `args` holds the block whose
+/// certification to wait for, and then the same return can continue.
+pub fn seal_too_soon(until: impl fmt::Display) -> Error {
+    Error::Rule(Nb2Error {
+        detail: Some(alloc::format!(
+            "this payout closes a segment and the vault admits its next seal from block {until}. Wait for that block to be certified, then retry the same return"
+        )),
+        ..Nb2Error::with_args(Rule::SealTooSoon, alloc::vec![until.to_string()])
+    })
 }
 
 /// A wallet refusal.

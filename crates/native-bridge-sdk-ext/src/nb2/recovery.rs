@@ -595,11 +595,12 @@ impl RecoverySession {
         self.verdict.eta
     }
 
-    /// Bind a candidate Run or Advance to this session at its finalized progress. Rebuild the
-    /// packet from the candidate's predecessor receipt and gap witnesses, which packet
-    /// construction authenticates, and require byte equality. An Advance must carry the
-    /// admitted batch, and its witnesses must equal the exclusion proofs of the archived seals
-    /// that fold to the vault head certified with the vault's current segment count.
+    /// Bind a candidate Run, Advance or settlement to this session at its finalized progress.
+    /// Rebuild the packet from the candidate's predecessor receipt and gap witnesses, which packet
+    /// construction authenticates, and require byte equality. An Advance must carry the admitted
+    /// batch, a settlement less. Their witnesses must equal the exclusion proofs of the archived
+    /// seals that fold to the vault head certified with the vault's current segment count.
+    /// Returns the segment a settlement proves through.
     #[cfg(feature = "host")]
     pub(crate) fn check_checkpoint(
         &self,
@@ -607,7 +608,7 @@ impl RecoverySession {
         calldata: &[u8],
         plan: &CheckpointPlan<'_>,
         archive: &dyn Fn(u64, &TrustInput) -> Result<ArchivedSeals>,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let CheckpointPlan {
             run_cuts,
             advance_gaps,
@@ -625,6 +626,8 @@ impl RecoverySession {
         else {
             return mismatch();
         };
+        let settle = calldata[..4] == he(&[b"redeemRecovered(bytes)"])[..4];
+        let mut endpoint = None;
         let rebuilt = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
             if covered.is_some() || completed >= run_cuts.len() {
                 return mismatch();
@@ -646,17 +649,18 @@ impl RecoverySession {
                 Some((completed as u64, receipt))
             };
             self.run(from, run_cuts[completed], trust, prior)?.calldata
-        } else if calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
+        } else if settle || calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
             if completed < run_cuts.len() || (completed == run_cuts.len()) != covered.is_none() {
                 return mismatch();
             }
-            // kind || blob(receipt) || count || start head on the first Advance || witnesses
+            // kind || blob(receipt) || count || start head before the first witnesses || witnesses
             let Some(receipt) = rest.get(1..).and_then(take_blob) else {
                 return mismatch();
             };
             let after = &rest[1 + 4 + receipt.len()..];
             let width = gap_proof_len(self.cfg.k);
-            let anchor = if covered.is_none() { 32 } else { 0 };
+            let anchored = covered.is_none() && after.get(..2) != Some(&[0, 0]);
+            let anchor = if anchored { 32 } else { 0 };
             let gaps = match (after.get(..2), after.get(2 + anchor..)) {
                 (Some(count), Some(witnesses))
                     if width > 0
@@ -687,7 +691,13 @@ impl RecoverySession {
                     Some(GapCursor { next, head })
                 }
             };
-            if gaps.len() != advance_gaps {
+            if settle && gaps.len() >= advance_gaps {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "settlement must carry fewer gaps than the admitted batch",
+                );
+            }
+            if !settle && gaps.len() != advance_gaps {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "Advance must cover the admitted gap batch",
@@ -696,51 +706,58 @@ impl RecoverySession {
             let (from, head) = cursor
                 .as_ref()
                 .map_or((self.verdict.min_segment, start_head), |c| (c.next, c.head));
-            let ArchivedSeals {
-                logs,
-                segment,
-                head: certified_head,
-            } = archive(from, trust)?;
-            let logs = logs
-                .iter()
-                .map(|(index, data)| (*index, data.as_slice()))
-                .collect::<Vec<_>>();
-            let mut folded = head;
-            let (end, certified, paid) =
-                self.fold_archived(from, &mut folded, &logs, advance_gaps)?;
-            if end != segment || folded != certified_head {
-                return fail_d(
-                    Rule::SegmentLog,
-                    "archived seals do not fold to the certified vault head",
-                );
-            }
-            if paid {
-                return refuse(
-                    WalletReason::AlreadyPaid,
-                    "return appears in a certified sealed segment",
-                );
-            }
-            if certified != gaps {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "Advance witnesses differ from the certified vault history",
-                );
+            if !gaps.is_empty() {
+                let ArchivedSeals {
+                    logs,
+                    segment,
+                    head: certified_head,
+                } = archive(from, trust)?;
+                let logs = logs
+                    .iter()
+                    .map(|(index, data)| (*index, data.as_slice()))
+                    .collect::<Vec<_>>();
+                let mut folded = head;
+                let (end, certified, paid) =
+                    self.fold_archived(from, &mut folded, &logs, gaps.len())?;
+                if end != segment || folded != certified_head {
+                    return fail_d(
+                        Rule::SegmentLog,
+                        "archived seals do not fold to the certified vault head",
+                    );
+                }
+                if paid {
+                    return refuse(
+                        WalletReason::AlreadyPaid,
+                        "return appears in a certified sealed segment",
+                    );
+                }
+                if certified != gaps {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "gap witnesses differ from the certified vault history",
+                    );
+                }
             }
             let prior = GapPredecessor {
                 seq: completed as u64,
                 receipt,
                 cursor,
             };
-            let start = covered.is_none().then_some(start_head);
-            self.gaps(GapEntry::Advance, trust, &prior, &gaps, start)?
-                .calldata
+            let start = anchored.then_some(start_head);
+            let entry = if settle {
+                endpoint = Some(from + gaps.len() as u64);
+                GapEntry::Redeem
+            } else {
+                GapEntry::Advance
+            };
+            self.gaps(entry, trust, &prior, &gaps, start)?.calldata
         } else {
             return mismatch();
         };
         if rebuilt != calldata {
             return mismatch();
         }
-        Ok(())
+        Ok(endpoint)
     }
 
     fn event(&self, kind: EventKind, data: Vec<u8>) -> RecoveryEvent {

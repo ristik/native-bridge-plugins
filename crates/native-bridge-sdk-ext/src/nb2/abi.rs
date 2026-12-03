@@ -52,6 +52,7 @@ pub fn error_signature(r: Rule) -> Option<&'static str> {
         Rule::VerifierRefused => "VerifierRefused(bytes)",
         Rule::LiabilityUnderflow => "LiabilityUnderflow(uint256,uint256)",
         Rule::BadConfig => "BadConfig(uint256)",
+        Rule::SealTooSoon => "SealTooSoon(uint256)",
         _ => return None,
     })
 }
@@ -237,6 +238,7 @@ pub fn decode_revert(data: &[u8]) -> Option<DecodedError> {
     let rule = *Rule::ALL
         .iter()
         .chain(Rule::ERC20)
+        .chain(Rule::PACING)
         .find(|r| selector_of(**r) == data[..4])?;
     let types = arg_types(rule);
     let body = &data[4..];
@@ -284,7 +286,7 @@ pub enum RedeemAction {
     Reconcile,
     /// StaleEndpoint: two rollovers since the history was built; rebuild it, never change the burn.
     RebuildHistory,
-    /// FutureIndex: the vault has not reached a (cannot arise from section 12.2).
+    /// FutureIndex: the vault has not reached a (cannot arise from section 12.2). SealTooSoon: the next seal is not admitted yet.
     Wait,
     /// BadGapProof, ChainMismatch, BadHistoryLength: a wrong proof or start head, repairable without a new burn.
     RepairProof,
@@ -314,7 +316,7 @@ pub fn classify_redeem_error(e: Option<&DecodedError>) -> RedeemAction {
     match e.rule {
         Rule::AlreadyPaid => RedeemAction::Reconcile,
         Rule::StaleEndpoint => RedeemAction::RebuildHistory,
-        Rule::FutureIndex => RedeemAction::Wait,
+        Rule::FutureIndex | Rule::SealTooSoon => RedeemAction::Wait,
         Rule::BadGapProof | Rule::ChainMismatch | Rule::BadHistoryLength => {
             RedeemAction::RepairProof
         }

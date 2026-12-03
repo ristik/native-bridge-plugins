@@ -314,8 +314,7 @@ fn prescribed_cold_calls_match_t1() {
 #[test]
 fn cold_admission_prices_the_terminal_bound_and_refuses_one_unit_over() {
     use native_bridge_sdk_ext::nb2::recovery_cost::{
-        preflight_recovery, preflight_recovery_with_signing_bounds, quote_recovery,
-        AdmissionContext, Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration,
+        preflight_recovery, quote_recovery, AdmissionContext, RecoveryBacklog, RecoveryCalibration,
         RecoveryCalibrationRange, RecoveryEntry, RecoveryLimits, RecoveryShape,
     };
     struct Calibration([u8; 32], [u8; 32], Vec<RecoveryCalibrationRange>);

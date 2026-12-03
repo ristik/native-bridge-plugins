@@ -62,6 +62,100 @@ fn sim_rule(w: &World, from: &[u8], data: &[u8]) -> Option<Rule> {
     }
 }
 
+#[test]
+fn vault_state_is_proven_at_the_certified_head() {
+    use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
+    use native_bridge_sdk_ext::nb2::header::encode_header;
+
+    struct Reader {
+        parent: Value,
+        child: Value,
+        companion: Value,
+        proof: Value,
+    }
+
+    impl JsonRpc for Reader {
+        fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+            Ok(match method {
+                "eth_blockNumber" => json!("0x2"),
+                "eth_getBlockByNumber" if params[0] == "0x1" => self.parent.clone(),
+                "eth_getBlockByNumber" if params[0] == "0x2" => self.child.clone(),
+                "unicity_getSealCompanionV1" if params[0] == self.child["hash"] => {
+                    self.companion.clone()
+                }
+                "eth_getProof" => {
+                    assert_eq!(
+                        params[1],
+                        json!([0, 1, 2, 5].map(|slot| hex0x(&u256_64(slot))))
+                    );
+                    assert_eq!(
+                        params[2],
+                        json!({"blockHash": self.parent["hash"], "requireCanonical": true})
+                    );
+                    self.proof.clone()
+                }
+                _ => Value::Null,
+            })
+        }
+    }
+
+    let w = setup();
+    let segment = 64;
+    let runtime = he(&[&w.chain.vault_code]);
+    let state = HolderState {
+        segment,
+        head: [1; 32],
+        ..Default::default()
+    };
+    let (state_root, mut proof) = w
+        .chain
+        .holder_state(&state, &w.chain.cfg.vault, &[0, 1, 2, 5]);
+    proof["storageProof"].as_array_mut().unwrap().rotate_left(1);
+    let mut parent = w.chain.with(|state| state.blocks[0].clone());
+    parent.header.number = big(1);
+    parent.header.state_root = state_root.to_vec();
+    parent.hash = he(&[&encode_header(&parent.header)]);
+    let mut child = parent.clone();
+    child.header.number = big(2);
+    child.header.parent_hash = parent.hash.to_vec();
+    child.hash = he(&[&encode_header(&child.header)]);
+    let technical = c_arr(&[
+        &c_uint(1),
+        &c_uint(1),
+        b"\x61a",
+        &c_bytes(&[1]),
+        &c_bytes(&[1]),
+    ]);
+    let uc = make_uc_with_technical_record(
+        &w.root,
+        w.chain.cfg.evm_partition,
+        &state_root,
+        &parent.hash,
+        parent.header.timestamp,
+        &technical,
+    );
+    let reader = EvmReader::new(Arc::new(Reader {
+        parent: FakeChain::header_json(&parent),
+        child: FakeChain::header_json(&child),
+        companion: json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}}),
+        proof,
+    }));
+    let block = reader
+        .certified_execution_head(&w.chain.cfg, &w.root.trust)
+        .unwrap();
+    let vault = reader.vault_at(&w.chain.cfg, &block, &runtime, 0).unwrap();
+    assert_eq!(
+        (block.hash, vault.segment, vault.head, vault.last_seal),
+        (parent.hash, segment, [1; 32], None)
+    );
+    // Another runtime, or a seal height that contradicts the pinned spacing.
+    for (runtime, spacing) in [([8; 32], 0), (runtime, 11)] {
+        assert!(reader
+            .vault_at(&w.chain.cfg, &block, &runtime, spacing)
+            .is_err());
+    }
+}
+
 /// deposit, collect, mint.
 fn minted(b: &NativeBridgeV2, payer: &LocalKeySigner, owner: &LocalOwner, v: u64) -> Vec<u8> {
     let p = b.plan_deposit(&big(v), &owner.public_key()).unwrap();
@@ -698,6 +792,96 @@ fn deployed_quorum_refusal_is_retryable_until_seal_import() {
 
     x.w.chain.set_pre(None);
     assert_eq!(x.b.submit_redeem(&id, &x.payer).unwrap().state(), "paid");
+}
+
+#[test]
+fn a_qualified_return_from_before_the_payer_budget_only_reconciles_its_certified_payment() {
+    struct CountSigner<'a>(&'a LocalKeySigner, AtomicUsize);
+    impl EvmSigner for CountSigner<'_> {
+        fn address(&self) -> [u8; 20] {
+            self.0.address()
+        }
+        fn sign_transaction(&self, tx: &TxRequest) -> core::result::Result<Vec<u8>, String> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.sign_transaction(tx)
+        }
+    }
+
+    let x = WitnessWorld::new();
+    let id = x.burned();
+    let signer = CountSigner(&x.payer, AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let captured = sends.clone();
+    x.w.chain.set_pre(Some(Box::new(move |method, _| {
+        (method == "eth_sendRawTransaction").then(|| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError {
+                status: 429,
+                code: 0,
+                message: "rate limited".into(),
+                data: None,
+            })
+        })
+    })));
+    let admit = |schema: Option<&str>| {
+        let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
+        let mut admission = json!({"baseFeeRule": "d2-deployment-bound"});
+        if let Some(schema) = schema {
+            admission["schema"] = json!(schema);
+        }
+        record.extra.insert(
+            "recovery".into(),
+            json!({"observed": "1", "admission": admission}),
+        );
+        put_return(&x.b.journal, &record);
+    };
+    let terms = B1PayerRenewal {
+        return_id: id,
+        restored: None,
+        max_fee_per_gas: big(15),
+        max_priority_fee_per_gas: big(1),
+        max_nonce: 20,
+        fee_budget: big(100_000_000),
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 0,
+    };
+    let refused = |result: Result<ReconcileResult>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+        assert!(
+            error.to_string().contains("predates the payer budget"),
+            "{error}"
+        );
+    };
+    for schema in [None, Some("unicity-nb2-admission-v1")] {
+        admit(schema);
+        refused(x.b.submit_redeem(&id, &signer));
+        refused(x.b.submit_redeem_with_renewal(&id, &signer, &terms));
+    }
+    assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+
+    // An older version already signed and offered this payout.
+    let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
+    record.extra.remove("recovery");
+    put_return(&x.b.journal, &record);
+    assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "pending");
+    admit(None);
+    refused(x.b.reconcile(&id));
+    refused(x.b.reconcile_with_renewal(&id, &terms));
+    refused(x.b.submit_redeem(&id, &signer));
+    assert_eq!(signer.1.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+
+    x.w.chain.set_pre(None);
+    let saved = x.b.journal.ret(&hex(&id)).unwrap().unwrap().sends[0]
+        .raw
+        .clone();
+    EvmReader::new(x.w.chain.clone() as Arc<dyn JsonRpc>)
+        .send_raw(&unhex(&saved).unwrap())
+        .unwrap();
+    assert_eq!(x.b.reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "paid");
+    assert_eq!(signer.1.load(Ordering::SeqCst), 1);
 }
 
 #[test]

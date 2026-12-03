@@ -43,8 +43,8 @@ fn rust_reopens_the_typescript_native_signed_send() {
             .unwrap();
     let record: ReturnRecord = serde_json::from_value(fixture["record"].clone()).unwrap();
     assert_eq!(
-        record.extra["recovery"]["admission"]["baseFeeRule"],
-        "d2-deployment-bound"
+        record.extra["recovery"]["admission"]["schema"],
+        native_bridge_sdk_ext::nb2::journal::B1_ADMISSION_SCHEMA
     );
     let raw = unhex(fixture["raw"].as_str().unwrap()).unwrap();
     let tx = decode_signed_tx(&raw).unwrap();

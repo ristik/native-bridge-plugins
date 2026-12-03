@@ -16,17 +16,42 @@ use num_bigint::BigUint;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::abi::{decode_bytes_return, decode_state_return, selector, RawLog, VaultState};
+use super::abi::{
+    decode_bytes_return, decode_state_return, selector, DecodedError, ErrArg, RawLog, VaultState,
+};
 use super::config::Config;
-use super::crypto::{he, hu, verify_unlock_digest};
+use super::crypto::he;
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
 use super::header::{bind_header, encode_header, Header};
-use super::mpt::{build_trie, mpt_lookup, mpt_verify};
+use super::mpt::{build_trie, mpt_lookup};
 use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_u64, rlp_uint, rlp_uint_enc};
 use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
+
+/// A header and hash authenticated by the execution certificate, from the wallet's trust pin.
+#[derive(Debug, Clone)]
+pub struct CertifiedBlock {
+    pub header: Header,
+    pub hash: [u8; 32],
+}
+
+/// Vault storage proven at one certified block.
+#[derive(Debug, Clone)]
+pub struct CertifiedVault {
+    pub segment: u64,
+    pub population: u64,
+    pub head: [u8; 32],
+    pub last_seal: Option<u64>,
+}
+
+struct AccountProof {
+    nonce: u64,
+    balance: BigUint,
+    code_hash: Option<Vec<u8>>,
+    words: Vec<BigUint>,
+}
 
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
 
@@ -550,45 +575,34 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok((header, hash))
     }
 
-        let number = qty64(&reply["number"], "tip number")?;
-        let hash: [u8; 32] = fixed_of(&reply["hash"], 32, "tip hash")?
-            .try_into()
-            .unwrap();
-        let valid_until = qty64(&reply["validUntilMs"], "tip expiry")?;
-        let signature = fixed_of(&reply["signature"], 65, "tip signature")?;
-        let digest = hu(&[
-            b"nb2/certified-tip/v1",
-            &cfg.execution_genesis,
-            &number.to_be_bytes(),
-            &hash,
-            &max_lag.to_be_bytes(),
-            &valid_until.to_be_bytes(),
-        ]);
-        verify_unlock_digest(key, &digest, &signature)?;
-        let (header, certified_hash) = self.certified_execution_at(cfg, trust, number)?;
-        if hash != certified_hash {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "attested tip differs from the certified block",
-            );
-        }
-        Ok((header, hash, valid_until))
+    /// The newest block whose certificate this reader serves.
+    pub fn certified_execution_head(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+    ) -> Result<CertifiedBlock> {
+        let height = self.block_number()?.checked_sub(1).ok_or_else(|| {
+            super::errors::wallet_err(
+                WalletReason::EvidenceMissing,
+                "no certified execution block",
+            )
+        })?;
+        let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
+        Ok(CertifiedBlock { header, hash })
     }
 
-        Ok((observation.header, observation.hash, observation.segment))
-    }
-
+    /// Open an account and its storage slots at a certified block.
+    fn proof_at(
+        &self,
+        block: &CertifiedBlock,
+        address: &[u8; 20],
+        slots: &[u64],
+    ) -> Result<AccountProof> {
         let invalid = || {
             super::errors::wallet_err(
                 WalletReason::ProviderFault,
-                "invalid certified vault state proof",
+                "certified state proof does not verify",
             )
-        };
-        let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        // The gateway admits these two key lists, including for a segment-only read.
-        let slots: &[_] = match proof_slots {
-            VaultProofSlots::Segment => &[0, 1, 2],
-            VaultProofSlots::Archive | VaultProofSlots::Paced => &[0, 1, 2, 5],
         };
         let keys: Vec<_> = slots
             .iter()
@@ -598,9 +612,15 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             &*self.rpc,
             "eth_getProof",
             json!([
-                hex0x(&cfg.vault), keys, {"blockHash": hex0x(&hash), "requireCanonical": true}
+                hex0x(address), keys, {"blockHash": hex0x(&block.hash), "requireCanonical": true}
             ]),
         )?;
+        if proof.is_null() {
+            return refuse(
+                WalletReason::EvidenceMissing,
+                "no account and storage proof for the certified state",
+            );
+        }
         let nodes = |value: &Value| -> Result<Vec<Vec<u8>>> {
             let rows = value
                 .as_array()
@@ -615,23 +635,34 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                     if raw.is_empty() {
                         return Err(invalid());
                     }
-                    bytes_of(row, "vault proof node")
+                    bytes_of(row, "state proof node")
                 })
                 .collect()
         };
-        let account = mpt_verify(
-            &header.state_root,
-            &he(&[&cfg.vault]),
+        let leaf = mpt_lookup(
+            &block.header.state_root,
+            &he(&[address]),
             &nodes(&proof["accountProof"])?,
         )
         .map_err(|_| invalid())?;
-        let account = rlp_decode(&account).map_err(|_| invalid())?;
+        let Some(leaf) = leaf else {
+            return if slots.is_empty() {
+                Ok(AccountProof {
+                    nonce: 0,
+                    balance: BigUint::default(),
+                    code_hash: None,
+                    words: Vec::new(),
+                })
+            } else {
+                Err(invalid())
+            };
+        };
+        let account = rlp_decode(&leaf).map_err(|_| invalid())?;
         if !account.list
             || account.kids.len() != 4
-            || account.kids[2].list
-            || account.kids[2].str.len() != 32
-            || account.kids[3].list
-            || account.kids[3].str != runtime
+            || account.kids[2..]
+                .iter()
+                .any(|hash| hash.list || hash.str.len() != 32)
         {
             return Err(invalid());
         }
@@ -639,64 +670,97 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             .as_array()
             .filter(|v| v.len() == slots.len())
             .ok_or_else(invalid)?;
-        let row = |slot| {
-            let matching = |candidate: &&Value| {
-                qty64(&candidate["key"], "vault storage key").ok() == Some(slot)
-            };
-            rows.iter().find(matching).ok_or_else(invalid)
-        };
-        let lookup_slot = |slot, row: &Value| {
-            mpt_lookup(
-                account.kids[2].str,
-                &he(&[&super::util::u256_64(slot)]),
-                &nodes(&row["proof"])?,
+        let words = slots
+            .iter()
+            .map(|slot| {
+                let row = rows
+                    .iter()
+                    .find(|row| qty64(&row["key"], "storage key").ok() == Some(*slot))
+                    .ok_or_else(invalid)?;
+                let value = mpt_lookup(
+                    account.kids[2].str,
+                    &he(&[&super::util::u256_64(*slot)]),
+                    &nodes(&row["proof"])?,
+                )
+                .map_err(|_| invalid())?;
+                value.map_or(Ok(BigUint::default()), |value| {
+                    rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(AccountProof {
+            nonce: rlp_u64(&account.kids[0]).ok_or_else(invalid)?,
+            balance: rlp_uint(&account.kids[1], 32).ok_or_else(invalid)?,
+            code_hash: Some(account.kids[3].str.to_vec()),
+            words,
+        })
+    }
+
+    /// The payer's nonce and balance at a certified block.
+    pub fn account_at(&self, block: &CertifiedBlock, address: &[u8; 20]) -> Result<(u64, BigUint)> {
+        let account = self.proof_at(block, address, &[])?;
+        Ok((account.nonce, account.balance))
+    }
+
+    /// Open certified vault storage, including the last seal height required by the deployment's seal spacing.
+    pub fn vault_at(
+        &self,
+        cfg: &Config,
+        block: &CertifiedBlock,
+        runtime: &[u8; 32],
+        spacing: u64,
+    ) -> Result<CertifiedVault> {
+        let invalid = |what: &str| {
+            super::errors::wallet_err(
+                WalletReason::ProviderFault,
+                format!("vault state proof does not verify: {what}"),
             )
         };
-        let read_slot = |slot, row: &Value| {
-            let value = lookup_slot(slot, row)?.ok_or_else(invalid)?;
-            rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
-        };
-        row(1)?;
-        row(2)?;
-        let packed = read_slot(0, row(0)?)?;
-        let population = to_u64(&((&packed >> 144usize) & BigUint::from(255u8)))
+        // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
+        // slots 1 and 2 hold the alternating heads.
+        let proof = self.proof_at(block, &cfg.vault, &[0, 1, 2, 5])?;
+        if proof.code_hash.as_deref() != Some(runtime) {
+            return Err(invalid("vault account does not match the pinned runtime"));
+        }
+        let population = to_u64(&((&proof.words[0] >> 144usize) & BigUint::from(255u8)))
             .filter(|&m| m < cfg.k)
-            .ok_or_else(invalid)?;
-        let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
-        let segment = to_u64(&segment).ok_or_else(invalid)?;
-        let head = if read_head {
-            let index = 1 + segment % 2;
-            let head = read_slot(index, row(index)?)?;
-            if head == BigUint::default() {
-                return Err(invalid());
-            }
-            Some(super::util::u256(&head))
-        } else {
-            None
-        };
-        let last_seal = if read_head {
-            let seal = lookup_slot(5, row(5)?)?
-                .map(|value| {
-                    rlp_u64(&rlp_decode(&value).map_err(|_| invalid())?)
-                        .filter(|n| segment != 0 && *n > 0 && *n <= height)
-                        .ok_or_else(invalid)
-                })
-                .transpose()?;
-            if paced && segment != 0 && seal.is_none() {
-                return Err(invalid());
-            }
-            seal
-        } else {
-            None
-        };
-        Ok(CertifiedVaultObservation {
-            header,
-            hash,
+            .ok_or_else(|| invalid("invalid segment population"))?;
+        let segment = to_u64(&((&proof.words[0] >> 152usize) & BigUint::from((1u64 << 48) - 1)))
+            .ok_or_else(|| invalid("invalid segment"))?;
+        let head = &proof.words[1 + (segment % 2) as usize];
+        if *head == BigUint::default() {
+            return Err(invalid("active vault head is absent"));
+        }
+        let height = to_u64(&proof.words[3])
+            .filter(|height| {
+                // The vault writes slot 5 at every seal when spacing is enabled, and never otherwise.
+                *height <= block.header.number_u64()
+                    && (*height == 0 || (segment != 0 && spacing != 0))
+                    && (spacing == 0 || segment == 0 || *height != 0)
+            })
+            .ok_or_else(|| invalid("last seal height differs from the deployment spacing"))?;
+        Ok(CertifiedVault {
             segment,
             population,
-            last_seal,
-            head,
+            head: super::util::u256(head),
+            last_seal: (height != 0).then_some(height),
         })
+    }
+
+    /// The identifiers paid into the open segment at a certified block.
+    pub fn vault_ids_at(
+        &self,
+        cfg: &Config,
+        block: &CertifiedBlock,
+        at: &CertifiedVault,
+    ) -> Result<Vec<[u8; 32]>> {
+        if at.population == 0 {
+            return Ok(Vec::new());
+        }
+        let first = 16 + at.segment % 2 * cfg.k;
+        let slots: Vec<_> = (first..first + at.population).collect();
+        let proof = self.proof_at(block, &cfg.vault, &slots)?;
+        Ok(proof.words.iter().map(super::util::u256).collect())
     }
 
     /// The certificate of block N: witness 0 of the companion of its child N+1 (section 12.7). Not yet served while the child
@@ -1218,11 +1282,25 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             }, at]),
         ) {
             let rule = revert_data_of(&error).and_then(|raw| super::abi::decode_revert(&raw));
-            if rule.is_some_and(|decoded| decoded.rule == Rule::StaleEndpoint) {
-                return fail_d(
-                    Rule::StaleEndpoint,
-                    "payout history expired at the finalized head",
-                );
+            match rule {
+                Some(decoded) if decoded.rule == Rule::StaleEndpoint => {
+                    return fail_d(
+                        Rule::StaleEndpoint,
+                        "payout history expired at the finalized head",
+                    )
+                }
+                Some(decoded) if decoded.rule == Rule::AlreadyPaid => {
+                    return refuse(
+                        WalletReason::AlreadyPaid,
+                        "the vault reports the return as paid at the finalized head. Reconcile its Paid receipt",
+                    )
+                }
+                Some(DecodedError { rule: Rule::SealTooSoon, args, .. }) => {
+                    if let Some(ErrArg::Int(until)) = args.first() {
+                        return Err(super::errors::seal_too_soon(until));
+                    }
+                }
+                _ => (),
             }
             return Err(error.into());
         }

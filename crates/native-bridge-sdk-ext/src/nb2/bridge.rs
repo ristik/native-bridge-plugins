@@ -35,7 +35,9 @@ use super::abi::{
     DecodedError, ErrArg, RedeemAction,
 };
 use super::cbor::{c_arr, c_bytes};
-use super::config::{build_params, config_identities, decode_config, domain_of, Build, Config};
+use super::config::{
+    build_params, config_identities, decode_config, domain_of, Build, Config, MAX_SEGMENT,
+};
 use super::crypto::{he, hmac_sha256, hu, parse_key};
 use super::deposit::{
     decode_receipt_backing, deposit_intent_secret, deposit_salt, encode_receipt_backing,
@@ -48,17 +50,17 @@ use super::gas::{
 };
 use super::journal::*;
 use super::recovery::{
-    ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPacket, GapPredecessor,
-    RecoveryAuthority, RecoveryDeployment, RecoverySession,
+    ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
+    RecoveryDeployment, RecoverySession,
 };
 use super::recovery_cost::{
-    admitted_recovery_gas, check_recovery_calibration, preflight_recovery_with_signing_bounds,
-    quote_erc20_call, recovery_catch_up_calls, AdmissionContext, Erc20OrdinaryBound,
-    Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix,
+    admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
+    preflight_recovery_with_signing_bounds, quote_erc20_call, quote_qualified_recovery,
+    AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration,
+    RecoveryLimits, RecoverySuffix,
 };
 use super::rpc::{
-    CertifiedVaultObservation, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
-    VaultProofSlots,
+    CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
 };
 use super::rules::{
     burn_index, capacity_exceeded, capacity_preflight, check_state_read, topic_index,
@@ -119,32 +121,35 @@ fn erc20_create2(factory: &[u8; 20], salt: &[u8; 32], initcode: &[u8; 32]) -> [u
 
 type Callback<A, R> = Box<dyn Fn(A) -> R + Send + Sync>;
 
-/// Authenticated continuation calibration, qualified backlog bounds and payer policy.
+/// Authenticated continuation calibration, admission bounds and payer policy.
 pub struct Erc20ReturnRecovery {
     pub deployment: RecoveryDeployment,
     pub calibration: Box<dyn RecoveryCalibration + Send + Sync>,
     /// Upper limits for the payer. The bridge further caps them by the deployment and live balance.
     pub limits: RecoveryLimits,
-    pub signing_bounds: Erc20SigningBounds,
-    /// Maximum mined ordinary attempts before fallback and maximum time per attempt in milliseconds.
-    pub ordinary_attempts: Option<(u64, u64)>,
-    /// Maximum age of the certified observation when a funded holder window is configured.
-    pub observation_age_ms: u64,
-    /// Bounds and complete admission identity from the independently pinned release envelopes.
-    pub holder_release: Option<HolderReleaseAdmission>,
+    /// Maximum mined ordinary attempts before fallback.
+    pub ordinary_attempts: u64,
+    pub admission: ReturnAdmission,
 }
 
-impl B1SettlementLimits {
-    fn fields(self) -> serde_json::Value {
-        json!({"inclusionBlock": dec(self.inclusion_block), "paidBlock": dec(self.paid_block), "expiresMs": dec(self.expires_ms)})
-    }
+/// What bounds the route of a new burn.
+pub enum ReturnAdmission {
+    /// The bounds of a qualified release. The payer's fee budget has no expiry.
+    Qualified(Box<HolderReleaseAdmission>),
+    /// Measured arrivals and times of a test deployment. The bridge reads the signed start and the current segment for each quote.
+    Timed {
+        backlog: RecoveryBacklog,
+        signing_bounds: Erc20SigningBounds,
+        /// Maximum time per ordinary attempt in milliseconds.
+        ordinary_inclusion_ms: u64,
+    },
 }
 
-impl SettlementRescue {
-    fn fields(self) -> serde_json::Value {
-        let mut fields = self.limits.fields();
-        if let Some(nonce) = self.nonce {
-            fields["settlementNonce"] = json!(dec(nonce));
+impl Erc20ReturnRecovery {
+    fn release(&self) -> Option<&HolderReleaseAdmission> {
+        match &self.admission {
+            ReturnAdmission::Qualified(release) => Some(release),
+            ReturnAdmission::Timed { .. } => None,
         }
     }
 }
@@ -158,7 +163,7 @@ pub struct RestoredConsent {
     pub earlier_fees: Option<BigUint>,
 }
 
-/// Explicit payer terms for an existing B1 return.
+/// New payer terms for the remaining work of one existing B1 return. Nothing in them expires.
 #[derive(Clone)]
 pub struct B1PayerRenewal {
     pub return_id: [u8; 32],
@@ -219,56 +224,30 @@ impl B1PayerRenewal {
 const FEE_ONLY_REPLACEMENT: &str =
     "payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding";
 const D2_ORDINARY_CAPACITY: u64 = 60_000_000;
+/// Blocks over which a new certified head is also linked to the saved one by its parent hashes.
+const CERTIFIED_HEAD_WALK: u64 = 32;
+pub const RETURN_MARKET_FEES: &str =
+    "Your return competes with other EVM transactions at market fees. Higher fees can delay payout.";
 
-const IDLE_SETTLEMENT_WINDOW_VERSION: u64 = 1;
-
-impl FinalSettlement {
-
+/// Execution bounds of a qualified release. Fee amounts are the payer's choice and are not part of it.
+#[derive(Debug, Clone, Copy)]
+struct AdmissionBounds {
+    erc20: bool,
+    ordinary_attempts: u64,
+    max_run_calls: usize,
+    advance_batch: usize,
+    reserve_segments: u64,
+    settlement_retries: u64,
+    max_calls: u64,
+    max_replacements_per_nonce: usize,
 }
 
-impl SettlementEndpoint {
-    pub fn segment(&self) -> u64 {
-        self.observation.segment
-    }
-
-    pub fn population(&self) -> u64 {
-        self.observation.population
-    }
-
-    pub fn head(&self) -> [u8; 32] {
-        self.observation.head.expect("paced observation")
-    }
-}
-
-impl SealArrivalBound {
-    fn over(&self, ms: u64) -> u64 {
-        if ms == 0 {
-            return 0;
-        }
-        self.burst
-            .saturating_add(ms.div_ceil(self.period_ms).saturating_mul(self.per_period))
-    }
-}
-
-impl D2DeploymentBound {
-
-}
-
+/// A release authenticated against its independently pinned binding.
 pub struct HolderReleaseAdmission {
-    /// Independently pinned digest of the published release binding.
-    pub binding: [u8; 32],
-    /// The published binding object, authenticated against `binding` at new-burn admission.
-    /// Older signed returns can resume with only the digest.
-    pub deployment_binding: Option<serde_json::Value>,
-    /// Fee terms committed to by the binding. Releases without them can't sign or broadcast.
-    pub deployment_bound: D2DeploymentBound,
-    pub inclusion_tip: BigUint,
-    pub max_replacements_per_nonce: usize,
-    pub max_calls: u64,
-    pub max_blocks: u64,
-    pub blocks_burst: u64,
-    pub blocks_period_ms: u64,
-    pub blocks_per_period: u64,
+    binding: [u8; 32],
+    deployment: serde_json::Value,
+    bounds: AdmissionBounds,
+    generation_profile: Option<Vec<u8>>,
 }
 
 fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
@@ -281,310 +260,247 @@ fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
 }
 
 impl HolderReleaseAdmission {
-    /// Supply the exact `b1-profile.json` bytes for new deployment-bound burns.
-    /// Admission checks them against the approved release's `blockPolicySha256`.
-    pub fn with_generation_profile(mut self, profile: Vec<u8>) -> Self {
-        self.deployment_bound.generation_profile = Some(profile);
-        self
-    }
-
-        let spacing = release["pins"]["sealSpacingBlocks"].as_u64().unwrap_or(0);
-        if rate
-            .and_then(|rate| rate["sealSpacingBlocks"].as_u64())
-            .unwrap_or(0)
-            != spacing
+    /// Load the `admissionEnvelope` of a published release. `expected_binding` comes from the wallet's own release pin.
+    pub fn from_envelope(envelope: &serde_json::Value, expected_binding: [u8; 32]) -> Result<Self> {
+        let invalid =
+            || Nb2Error::with_detail(Rule::CapacityPreflight, "invalid B1 admission bounds");
+        let (binding, bounds) = (&envelope["binding"], &envelope["bounds"]);
+        if envelope["schema"] != B1_ADMISSION_SCHEMA
+            || envelope["qualification"] != "qualified"
+            || !bounds.is_object()
         {
             return fail_d(
                 Rule::CapacityPreflight,
-                "paced deployment and qualified settlement spacing differ",
+                "the release has no qualified B1 admission bounds",
             );
         }
-        Self::from_envelopes(
-            &release["feeEnvelope"],
-            &release["peakWindowEnvelope"],
-            rate,
-            expected_binding,
-        )
-    }
-
-        let bounds = &fee["bounds"];
-        let reference = &bounds["erc20Reference"];
-        let block_rate = &bounds["maxBlocksInWindow"];
-        let bad = || {
-            Nb2Error::with_detail(
-                Rule::CapacityPreflight,
-                "invalid deployment-bound B1 envelope",
-            )
-        };
-        let published = json!({ "fee": bounds, "peak": peak["bounds"] });
-        if fee["schema"] != "unicity-nb2-fee-v1"
-            || peak["schema"] != "unicity-nb2-peak-v1"
-            || fee["qualification"] != "qualified"
-            || peak["qualification"] != "qualified"
-            || bounds["baseFeeRule"] != "d2-deployment-bound"
-            || binding != &peak["binding"]
+        if release_json_digest(binding)? != expected_binding
             || binding["admissionBoundsSha256"].as_str()
-                != Some(&hex(&release_json_digest(&published)?))
-            || release_json_digest(binding)? != expected_binding
+                != Some(&hex(&release_json_digest(bounds)?))
         {
-            return Err(bad().into());
+            return fail_d(
+                Rule::CapacityPreflight,
+                "B1 admission bounds differ from the release binding",
+            );
         }
-        let integer = |value: &serde_json::Value| value.as_u64().ok_or_else(bad);
-        let decimal = |value: &serde_json::Value| {
-            value
-                .as_str()
-                .ok_or_else(bad)
-                .and_then(|s| s.parse::<u64>().map_err(|_| bad()))
-        };
-        let amount = |value: &serde_json::Value| undec(value.as_str().unwrap_or(""));
-        let live_fee = amount(&reference["liveFeeWei"])?;
-        let live_tip = amount(&reference["liveTipWei"])?;
-        if (live_fee == BigUint::default()) != (live_tip == BigUint::default()) {
-            return Err(bad().into());
+        let specification = serde_json::from_value(binding["specification"].clone()).ok();
+        if !holder_commitment_binding(specification.as_ref())? {
+            return Err(invalid().into());
         }
         let erc20 = match bounds["assetClass"].as_str() {
             Some("erc20-exact") => true,
             Some("native-eoa") => false,
-            _ => return Err(bad().into()),
+            _ => return Err(invalid().into()),
         };
-        let reference_block = integer(&reference["block"])?;
-        let through_block = integer(&reference["throughBlock"])?;
-        let base_fee_ceiling_wei = decimal(&bounds["baseFeeCeilingWei"])?;
-        let reference_base_fee_wei = decimal(&reference["baseFeeWei"])?;
-        let ordinary_capacity = integer(&reference["ordinaryGasCapacity"])?;
-        if through_block
-            .checked_sub(reference_block)
-            .map_or(true, |n| !(1..=100_000).contains(&n))
-            || !(1..=MAX_BASE_FEE).contains(&base_fee_ceiling_wei)
-            || !(1..=base_fee_ceiling_wei).contains(&reference_base_fee_wei)
-            || ordinary_capacity < 2
-            || ordinary_capacity % 2 != 0
+        let evidence = bounds["evidenceSha256"].as_str().unwrap_or("");
+        let evidence = evidence.strip_prefix("0x").unwrap_or(evidence);
+        if evidence.len() != 64
+            || !evidence
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || evidence.bytes().all(|b| b == b'0')
         {
-            return Err(bad().into());
+            return Err(invalid().into());
         }
-        let mut at = reference_block;
-        let mut d2 = Vec::new();
-        // Keep old terms readable for recovery. New quotes also pass check_admission_policy.
-        for range in reference["d2"].as_array().ok_or_else(bad)? {
-            let through = integer(&range["throughBlock"])?;
-            let gas = integer(&range["maxOrdinaryGas"])?;
-            let floor = decimal(&range["floorWei"])?;
-            let denominator = integer(&range["denominator"])?;
-            if through <= at
-                || through > through_block
-                || gas > ordinary_capacity
-                || !(1..=MAX_BASE_FEE).contains(&floor)
-                || denominator == 0
-            {
-                return Err(bad().into());
-            }
-            d2.push(D2Interval {
-                through,
-                gas,
-                floor,
-                denominator,
-            });
-            at = through;
-        }
-        let p = &peak["bounds"];
-        let timings = |key| integer(&p[key]);
-        let burst = integer(&p["arrivals"]["burst"])?;
-        let period = integer(&p["arrivals"]["periodMs"])?;
-        let per_period = integer(&p["arrivals"]["perPeriod"])?;
-        if period == 0 {
-            return Err(bad().into());
-        }
-        let arrivals = SealArrivalBound {
-            burst,
-            period_ms: period,
-            per_period,
+        let bounded = |key: &str, range: core::ops::RangeInclusive<u64>| {
+            bounds[key]
+                .as_u64()
+                .filter(|value| range.contains(value))
+                .ok_or_else(invalid)
         };
-        let runs = timings("maxRunCalls")?;
-        let batch = timings("advanceBatch")?;
-        let holder = timings("holderWindowMs")?;
-        let age = timings("observationAgeMs")?;
-        let advance = timings("advanceMs")?;
-        let attempts = integer(&bounds["ordinaryAttempts"])?;
-        let ordinary_ms = timings("ordinaryMs")?;
-        let restore = timings("restoreMs")?
-            .saturating_add(timings("burnMs")?)
-            .saturating_add(timings("importMs")?);
-        let before_ordinary = restore.saturating_add(attempts.saturating_mul(ordinary_ms));
-        let refresh = timings("refreshMs")?;
-        let final_settlement = if binding.get("blockRateSha256").is_some()
-            || rate
-                .and_then(|rate| rate["sealSpacingBlocks"].as_u64())
-                .unwrap_or(0)
-                != 0
-        {
-            let rate = rate.ok_or_else(bad)?;
-            let spacing = integer(&rate["sealSpacingBlocks"])?;
-            let interval = &rate["certifiedBlockInterval"];
-            let min_interval = integer(&interval["minimumMs"])?;
-            let terms = &rate["finalSettlement"];
-            let source = &rate["observationFreshness"];
-            let implied = &rate["sealArrivals"];
-            let max_interval_ms = integer(&terms["maxCertifiedBlockIntervalMs"])?;
-            let tip_lag = integer(&source["maxTipLagBlocks"])?;
-            let policy_digest = source["tipSourcePolicySha256"].as_str().ok_or_else(bad)?;
-            let tip_policy_digest = unhex_n::<32>(policy_digest)?;
-            let curve_period = integer(&implied["periodMs"])?;
-            if binding["blockRateSha256"].as_str() != Some(&hex(&release_json_digest(rate)?))
-                || spacing < 2
-                || min_interval == 0
-                || max_interval_ms < min_interval
-                || interval["policy"] != "v1"
-                || rate["observationLagBlocks"] != 1
-                || terms["inclusionBlocksAfterEligibility"] != 1
-                || terms["paidBlocksAfterEligibility"] != 2
-                || source["walletCheck"] != "certified-tip-ancestry-v1"
-                || !source["walletRevision"].as_str().is_some_and(|revision| {
-                    revision.len() == 40
-                        && revision
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-                || source["walletRevision"] != binding["walletRevision"]
-                || tip_lag > 1
-                || policy_digest != hex(&tip_policy_digest)
-                || tip_policy_digest == [0; 32]
-                || spacing
-                    .checked_sub(1)
-                    .and_then(|n| n.checked_mul(min_interval))
-                    != Some(curve_period)
-                || implied["burst"] != 0
-                || implied["perPeriod"] != 1
-                || period > curve_period
-                || arrivals.per_period < 1
-                || integer(&block_rate["burst"])? < 1
-                || !(1..=min_interval).contains(&integer(&block_rate["periodMs"])?)
-                || integer(&block_rate["perPeriod"])? < 1
-            {
-                return Err(bad().into());
-            }
-            let final_settlement = FinalSettlement {
-                spacing,
-                inclusion_after_eligibility: integer(&terms["inclusionBlocksAfterEligibility"])?,
-                paid_after_eligibility: integer(&terms["paidBlocksAfterEligibility"])?,
-                max_interval_ms,
-                tip_policy_digest,
-                tip_lag,
-            };
-            // Older releases may be reopened at their minimum spacing.
-            final_settlement.require_preparation_slack(0)?;
-            Some(final_settlement)
-        } else {
-            None
-        };
-        let (final_ms, final_seals) = if let Some(terms) = final_settlement {
-            let (_, paid) = terms.heights(0, Some(0))?;
-            (
-                paid.checked_mul(terms.max_interval_ms)
-                    .filter(|ms| *ms < (1 << 53))
-                    .ok_or_else(bad)?,
-                1,
-            )
-        } else {
-            let final_ms = timings("finalMs")?.saturating_add(refresh);
-            (final_ms, arrivals.over(final_ms))
-        };
-        let run_ms = timings("runMs")?;
-        let progress = before_ordinary.saturating_add(runs.saturating_mul(run_ms));
-        let max_time_ms = integer(&bounds["maxTimeMs"])?;
-        let service = max_time_ms.min(timings("serviceHorizonMs")?);
-        if !(1..=if erc20 { 32 } else { 604 }).contains(&runs)
-            || !(1..=1024).contains(&batch)
-            || (erc20 && batch != 3)
-            || holder == 0
-            || age == 0
-            || advance == 0
-            || run_ms == 0
-            || final_ms == 0
-            || progress == 0
-            || (attempts > 0 && ordinary_ms == 0)
-            || service == 0
-        {
-            return Err(bad().into());
-        }
-        let deployment_bound = D2DeploymentBound {
-            authenticated_quote: [0; 32],
-            generation_profile: None,
-            base_fee_ceiling_wei,
-            reference_block,
-            reference_base_fee_wei,
-            through_block,
-            max_time_ms,
-            reference_hash: unhex_n(reference["blockHash"].as_str().ok_or_else(bad)?)?,
-            replacement_fee_cap_wei: amount(&bounds["replacementFeeCapWei"])?,
-            live_bid: (live_fee != BigUint::default()).then_some((live_fee, live_tip)),
-            ordinary_capacity,
-            d2,
-            erc20,
-            observation_age_ms: age,
-            run_ms,
-            ordinary_attempts: (attempts > 0).then_some((attempts, ordinary_ms)),
-            ordinary_progress_seals: arrivals.over(before_ordinary.saturating_add(refresh)),
-            signing: Erc20SigningBounds {
-                fee_window_ms: service,
-                progress_window_ms: progress,
-                max_run_calls: runs as usize,
-                advance_window_ms: advance,
-            },
-            backlog: RecoveryBacklog {
-                signed_start: 0,
-                observed: 0,
-                during_progress: arrivals.over(progress),
-                peak_seals: 0,
-                elapsed_ms: period,
-                receipt_p99_ms: advance,
-                advance_peak_seals: arrivals.over(advance),
-                final_inclusion_ms: final_ms,
-                final_peak_seals: final_seals,
-                qualified_for_ms: service,
-                holder_window_ms: holder,
-                holder_window_seals: arrivals.over(holder),
-                progress_window_ms: progress,
-                advance_batch: Some(batch as usize),
-            },
-            arrivals,
-            final_settlement,
-        };
-        deployment_bound.check_parent(reference_block, &reference_base_fee_wei.into())?;
-        let mut release = Self {
+        Ok(Self {
             binding: expected_binding,
-            deployment_binding: Some(binding.clone()),
-            deployment_bound,
-            inclusion_tip: amount(&bounds["inclusionTipWei"])?,
-            max_replacements_per_nonce: usize::try_from(integer(
-                &bounds["maxReplacementsPerNonce"],
-            )?)
-            .map_err(|_| bad())?,
-            max_calls: integer(&bounds["maxCalls"])?,
-            max_blocks: integer(&bounds["maxBlocks"])?,
-            blocks_burst: integer(&block_rate["burst"])?,
-            blocks_period_ms: integer(&block_rate["periodMs"])?,
-            blocks_per_period: integer(&block_rate["perPeriod"])?,
-        };
-        release.deployment_bound.authenticated_quote = release.quote_digest();
-        Ok(release)
+            deployment: binding.clone(),
+            bounds: AdmissionBounds {
+                erc20,
+                ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 0 } else { 64 })?,
+                max_run_calls: bounded("maxRunCalls", 1..=if erc20 { 32 } else { 604 })? as usize,
+                advance_batch: bounded("advanceBatch", if erc20 { 3..=3 } else { 1..=1024 })?
+                    as usize,
+                reserve_segments: bounded("reserveSegments", 1..=1024)?,
+                settlement_retries: bounded("settlementRetries", 0..=64)?,
+                max_calls: bounded("maxCalls", 1..=(1 << 53) - 1)?,
+                max_replacements_per_nonce: bounded("maxReplacementsPerNonce", 0..=64)? as usize,
+            },
+            generation_profile: None,
+        })
     }
 
+    /// Supply the exact `b1-profile.json` bytes, which new burns check against the release's `blockPolicySha256`.
+    pub fn with_generation_profile(mut self, profile: Vec<u8>) -> Self {
+        self.generation_profile = Some(profile);
+        self
+    }
+
+    fn check_generation_profile(&self) -> Result<()> {
+        let Some(profile) = self
+            .generation_profile
+            .as_deref()
+            .filter(|bytes| self.deployment["blockPolicySha256"] == hex(&Sha256::digest(bytes)))
+        else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "missing or mismatched B1 generation profile",
+            );
+        };
+        let profile: serde_json::Value = serde_json::from_slice(profile).map_err(|_| {
+            Nb2Error::with_detail(Rule::CapacityPreflight, "invalid B1 generation profile")
+        })?;
+        let capacity = profile["maxGas"].as_u64().and_then(|max| {
+            let system = profile["systemGas"].as_u64().filter(|&gas| gas != 0)?;
+            let forced = profile["forcedGas"].as_u64()?;
+            max.checked_sub(system)?.checked_sub(forced)
+        });
+        if capacity != Some(D2_ORDINARY_CAPACITY)
+            || profile["ordinaryCapacity"].as_u64() != capacity
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "D2 ordinary gas capacity differs from the required generation capacity",
+            );
+        }
+        Ok(())
+    }
+
+    /// Count the calls from the signed start through payment, with the release's reserve of later seals.
+    fn forward_reserve(
+        &self,
+        a: u64,
+        c: u64,
+        runs: usize,
+        ordinary: u64,
+    ) -> Result<ForwardReserve> {
+        let bounds = &self.bounds;
+        let target = c.saturating_add(bounds.reserve_segments);
+        if c < a || target > MAX_SEGMENT || runs > bounds.max_run_calls {
+            return fail_d(Rule::CapacityPreflight, "unqualified head or Run schedule");
+        }
+        let advances = b1_advances(target - a, bounds.advance_batch);
+        let settlements = 1 + bounds.settlement_retries;
+        let calls = runs as u64 + advances + settlements + ordinary;
+        if calls > bounds.max_calls {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "recovery exceeds the release call bound",
+            );
+        }
+        Ok(ForwardReserve {
+            advances,
+            settlements,
+            calls,
+        })
+    }
+}
+
+struct ForwardReserve {
+    advances: u64,
+    settlements: u64,
+    calls: u64,
+}
+
+/// Count the Advances a settlement carrying up to `batch - 1` gaps still needs for `owed` sealed segments.
+fn b1_advances(owed: u64, batch: usize) -> u64 {
+    owed / batch as u64
 }
 
 fn replacement_bid(bid: &BigUint) -> BigUint {
     bid + bid / 10u8 + 1u8
 }
 
+/// A fee cap and a priority fee cap, in wei per gas.
+type B1Bid = (BigUint, BigUint);
+
+struct PayoutCaps {
+    fee: BigUint,
+    tip: BigUint,
+    max_replacements: usize,
+}
+
+/// Current fees: the base fee of a certified block and the node's tip suggestion.
+struct Market {
+    base_fee: BigUint,
+    priority: BigUint,
+}
+
+impl PayoutCaps {
+    /// Bid twice the certified base fee plus the tip, or the replacement minimum, and never more than these caps.
+    fn bid(&self, market: &Market, prior: &PayerBids) -> Result<B1Bid> {
+        if self.max_replacements > 64 || prior.len() > self.max_replacements {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "replacement count exceeds the admitted limit",
+            );
+        }
+        let mut tip = market.priority.clone().max(1u8.into());
+        let mut fee = (BigUint::from(2u8) * &market.base_fee + &tip).min(self.fee.clone());
+        for (old_fee, old_tip) in prior.values() {
+            fee = fee.max(replacement_bid(old_fee));
+            tip = tip.max(replacement_bid(old_tip));
+        }
+        self.check(&(fee.clone(), tip.clone()), market)?;
+        Ok((fee, tip))
+    }
+
+    /// A bid must stay within these caps and be able to pay for the next block.
+    fn check(&self, bid: &B1Bid, market: &Market) -> Result<()> {
+        let (fee, tip) = bid;
+        if *fee > self.fee
+            || *tip > self.tip
+            || *tip < market.priority
+            || *fee < &market.base_fee + tip
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                format!(
+                    "the payer's fee caps cannot cover current fees (base {}, tip {} wei per gas). Wait for fees to fall or raise the caps",
+                    market.base_fee, market.priority
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Vault state, payer nonce and payer balance proven at one certified block.
+struct CertifiedPayerState {
+    block: CertifiedBlock,
+    vault: CertifiedVault,
+    live: Vec<[u8; 32]>,
+    nonce: u64,
+    balance: BigUint,
+}
+
+struct PayoutState {
+    nonce: u64,
+    segment: u64,
+    balance: BigUint,
+    market: Market,
+}
+
+struct PayoutCall<'a> {
+    nonce: u64,
+    to: &'a [u8; 20],
+    bid: Option<B1Bid>,
+    /// The last sealed segment a recovered settlement covers. The vault accepts its current segment and the one before.
+    endpoint: Option<u64>,
+    /// This return already has a signed packet at the nonce, so it can be replaced.
+    replaceable: bool,
+}
+
 pub struct HolderAdmissionPrice {
+    /// The reserve: every priced call at its gas limit and the payer's fee cap.
     pub total_fee: BigUint,
+    /// The same calls at the certified base fee and the current tip.
+    pub estimated_fee: BigUint,
+    pub base_fee_per_gas: BigUint,
     /// Show these market terms alongside the priced limits before owner signing.
     pub market_fee_disclosure: String,
     pub max_fee_per_gas: BigUint,
+    pub max_priority_fee_per_gas: BigUint,
     pub calls: u64,
-    pub time_deadline_ms: u64,
-    pub seal_deadline: u64,
-    /// Inclusion and observable Paid heights if settlement starts at the quoted endpoint.
-    pub final_settlement: Option<(u64, u64)>,
+    /// Seals after the quote that the reserve still covers.
+    pub reserve_segments: u64,
+    pub settlement_retries: u64,
 }
 
 pub struct RestoredHolderPrice {
@@ -651,21 +567,9 @@ fn recovery_advance_calls(plan: &serde_json::Value, runs: usize, ordinary: u64) 
         })
 }
 
-    };
-    if completed > runs && covered.is_none() {
-        return unsupported_erc20_return();
-    }
-    let covered = covered.unwrap_or(backlog.signed_start);
-    let observed = (*observed).max(covered);
-    let target = projected_arrivals.map_or(
-        if completed < runs {
-            *progress_end
-        } else {
-            observed
-        },
-        |arrivals| observed.saturating_add(arrivals),
-    );
-    recovery_catch_up_calls(batch, backlog, Some((covered, observed, target)))
+fn signed_at(record: &ReturnRecord, nonce: u64) -> bool {
+    let nonce = dec(nonce);
+    record.sends.iter().any(|send| send.nonce == nonce)
 }
 
 /// The bridge's inputs.
@@ -935,40 +839,32 @@ pub struct NativeBridgeV2 {
     gas_fits: Mutex<Option<bool>>,
     erc20_return_recovery: Option<Erc20ReturnRecovery>,
     holder_commitment: bool,
+    /// Sealed history already proven free of each return, as the next segment and the head before it. It only ever grows.
+    unpaid_history: Mutex<HashMap<String, (u64, [u8; 32])>>,
     show_holder_price: Option<Callback<HolderAdmissionPrice, Result<()>>>,
     backup_holder_return: Option<Callback<ReturnRecord, Result<()>>>,
     unsafe_test_trust: bool,
 }
 
 impl NativeBridgeV2 {
-    fn construct(mut o: BridgeOptions) -> Result<Self> {
+    fn construct(o: BridgeOptions) -> Result<Self> {
         let holder_commitment = holder_commitment_binding(o.release_specification.as_ref())?;
         let cfg = decode_config(&o.pins.gamma, &build_params(o.pins.build))?;
-        if let Some(policy) = &mut o.erc20_return_recovery {
-            if let Some(release) = policy
-                .holder_release
-                .as_ref()
-                .map(|release| &release.deployment_bound)
+        if let Some(policy) = &o.erc20_return_recovery {
+            if policy.release().is_some() != holder_commitment {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "return admission differs from the release specification binding",
+                );
+            }
+            if policy
+                .release()
+                .is_some_and(|release| release.bounds.erc20 != cfg.erc20.is_some())
             {
-                if release.erc20 != cfg.erc20.is_some() {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "holder release asset class differs from the deployment",
-                    );
-                }
-                let payer_window = policy.signing_bounds.fee_window_ms;
-                policy.backlog = release.backlog.clone();
-                policy.signing_bounds = release.signing.clone();
-                policy.signing_bounds.fee_window_ms =
-                    payer_window.min(release.signing.fee_window_ms);
-                policy.ordinary_attempts = policy
-                    .ordinary_attempts
-                    .zip(release.ordinary_attempts)
-                    .map(|((caller, _), (released, inclusion_ms))| {
-                        (caller.min(released), inclusion_ms)
-                    })
-                    .filter(|(attempts, _)| *attempts > 0);
-                policy.observation_age_ms = release.observation_age_ms;
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "holder release asset class differs from the deployment",
+                );
             }
         }
         let domain = domain_of(&o.pins.gamma);
@@ -1022,6 +918,7 @@ impl NativeBridgeV2 {
             gas_fits: Mutex::new(None),
             erc20_return_recovery: o.erc20_return_recovery,
             holder_commitment,
+            unpaid_history: Mutex::new(HashMap::new()),
             show_holder_price: o.show_holder_price,
             backup_holder_return: o.backup_holder_return,
             unsafe_test_trust: o.unsafe_test_trust,
@@ -2466,7 +2363,7 @@ impl NativeBridgeV2 {
             if self.cfg.erc20.is_some() {
                 record.extra.insert("erc20PayerState".into(), json!(1));
             }
-            let (c_obs, ordinary) = self.admit_return(&mut record, token, &held.amount, &recipient, a, payer)?;
+            let (c_obs, ordinary, _) = self.admit_return(&mut record, token, &held.amount, &recipient, a, payer)?;
             if let Some(existing) = self.journal.ret_for_update(&hex(&return_id))? {
                 let existing = if self.cfg.erc20.is_some() {
                     self.journal.require_erc20_return_state(self.cfg.chain_id, &existing)?.unwrap_or(existing)
@@ -2646,7 +2543,7 @@ impl NativeBridgeV2 {
         recipient: &[u8; 20],
         a: u64,
         payer: &[u8],
-    ) -> Result<(u64, Option<PreflightResult>)> {
+    ) -> Result<(u64, Option<PreflightResult>, Option<HolderAdmissionPrice>)> {
         self.require_erc20_qualification()?;
         if self.holder_commitment
             && self.cfg.erc20.is_none()
@@ -2671,9 +2568,30 @@ impl NativeBridgeV2 {
             }
             Err(error) => return Err(error),
         };
-        let offered =
-            self.quote_erc20_continuation(record, source, a, &mut observed, payer, ordinary)?;
-        Ok((observed, ordinary.filter(|_| offered)))
+        let release = self
+            .erc20_return_recovery
+            .as_ref()
+            .and_then(Erc20ReturnRecovery::release);
+        let (offered, price) = if let Some(release) = release {
+            let payer = payer
+                .try_into()
+                .map_err(|_| Error::Other("invalid payer address".into()))?;
+            let (offered, price) = self.quote_holder_return(
+                record,
+                source,
+                a,
+                &mut observed,
+                payer,
+                ordinary,
+                release,
+            )?;
+            (offered, Some(price))
+        } else {
+            let offered =
+                self.quote_erc20_continuation(record, source, a, observed, payer, ordinary)?;
+            (offered, None)
+        };
+        Ok((observed, ordinary.filter(|_| offered), price))
     }
 
     fn return_record(&self, id: &[u8; 32]) -> Result<ReturnRecord> {
@@ -2694,12 +2612,173 @@ impl NativeBridgeV2 {
         }
     }
 
-    fn quote_erc20_continuation(
+    /// Price a qualified return from one certified block: the whole recovered route and the offered ordinary settlements at
+    /// the payer's cap, with the release's reserve of later seals and settlement retries.
+    #[allow(clippy::too_many_arguments)]
+    fn quote_holder_return(
         &self,
         record: &mut ReturnRecord,
         source: &[u8],
         a: u64,
         observed: &mut u64,
+        payer: &[u8; 20],
+        ordinary: Option<PreflightResult>,
+        release: &HolderReleaseAdmission,
+    ) -> Result<(bool, HolderAdmissionPrice)> {
+        let policy = self.holder_policy()?;
+        let bounds = &release.bounds;
+        self.check_holder_release_deployment(release, &policy.deployment)?;
+        self.verify_erc20_recovery_release(policy)?;
+        let token = decode_token(source)?;
+        let operations = check_qualified_lineage(&token, bounds.erc20)?;
+        let state = self.certified_payer_state(payer)?;
+        let segment = state.vault.segment;
+        if segment < a
+            || (a == 0 && segment != 0)
+            || (a == segment && hex(&state.vault.head) != record.start_head)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "signed start differs from the certified vault head",
+            );
+        }
+        *observed = segment;
+        let other = self.check_holder_payer(record, payer, state.nonce)?;
+        let market = self.market(&state.block)?;
+        let mut limits = policy.limits.clone();
+        limits.signed_bytes = limits
+            .signed_bytes
+            .min(self.pins.max_encoded_tx_bytes as usize);
+        limits.gas = limits.gas.min(self.pins.user_gas_limit);
+        limits.balance = limits
+            .balance
+            .min(self.erc20_free_balance(payer, &other)?)
+            .min(state.balance.clone());
+        let caps = PayoutCaps {
+            fee: limits.max_fee_per_gas.clone(),
+            tip: limits.max_priority_fee_per_gas.clone(),
+            max_replacements: bounds.max_replacements_per_nonce,
+        };
+        let (_, tip) = caps.bid(&market, &PayerBids::new())?;
+        let route = quote_qualified_recovery(
+            source,
+            &token,
+            self.cfg.k,
+            bounds.advance_batch,
+            &*policy.calibration,
+            &limits,
+            bounds.erc20,
+        )?;
+        if route.run.len() > bounds.max_run_calls {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "the Run schedule exceeds the release limit",
+            );
+        }
+        let run_cuts: Vec<_> = route.run.iter().map(|call| call.shape.operations).collect();
+        if run_cuts.iter().sum::<usize>() != operations {
+            return fail_d(Rule::CapacityPreflight, "incomplete lineage schedule");
+        }
+        let attempts = bounds.ordinary_attempts.min(policy.ordinary_attempts);
+        let ordinary = ordinary
+            .filter(|_| attempts > 0)
+            .and_then(|preflight| {
+                let proofs = preflight.need.max(segment - a + bounds.reserve_segments);
+                if proofs > 1024 {
+                    return None;
+                }
+                let return_data = encode_return_data(&ReturnData {
+                    d: self.domain,
+                    asset: self.cfg.asset,
+                    recipient: unhex_n(&record.recipient).ok()?,
+                    amount: undec(&record.amount).ok()?,
+                    min_index: a,
+                });
+                let evidence = evidence_of(source).len() + burn_pair_bound(return_data.len());
+                let gas = self.gas.redeem_gas_limit(&RedeemShape {
+                    evidence_bytes: evidence,
+                    lineage: &lineage_of(&token),
+                    pending_transactions: 1,
+                    proofs,
+                    k: self.cfg.k,
+                })?;
+                let history = 32 + proofs as usize * super::segment::gap_proof_len(self.cfg.k);
+                Some((
+                    gas.max(preflight.gas),
+                    redeem_calldata_length(evidence, history),
+                ))
+            })
+            .and_then(|(gas, bytes)| {
+                quote_erc20_call(bytes, gas, &limits).map(|(_, fee)| (gas, bytes, fee))
+            });
+        let attempts = if ordinary.is_some() { attempts } else { 0 };
+        let reserve = release.forward_reserve(a, segment, run_cuts.len(), attempts)?;
+        let mut total_fee = route.run.iter().map(|call| &call.fee).sum::<BigUint>()
+            + &route.advance.fee * reserve.advances
+            + &route.settle.fee * reserve.settlements;
+        if let Some((_, _, fee)) = &ordinary {
+            total_fee += fee * attempts;
+        }
+        if total_fee > limits.fee_budget || total_fee > limits.balance {
+            return fail_d(
+                Rule::CapacityPreflight,
+                format!(
+                    "this return reserves {total_fee} wei. Fund the payer or approve a larger fee budget"
+                ),
+            );
+        }
+        self.check_erc20_nonce(payer, u128::from(reserve.calls), limits.max_nonce, &other)?;
+        let mut plan = json!({
+            "generation": hex(&super::recovery::recovery_generation(&policy.deployment.salt, &self.domain)),
+            "calls": dec(reserve.calls),
+            "totalFee": dec(&total_fee),
+            "runCuts": run_cuts,
+            "advanceGaps": bounds.advance_batch,
+            "observed": dec(segment),
+            "admission": {
+                "schema": B1_ADMISSION_SCHEMA, "binding": hex(&release.binding),
+                "receiptBytes": super::recovery_cost::B1_RECEIPT_BYTES,
+                "maxReplacementsPerNonce": bounds.max_replacements_per_nonce,
+                "block": dec(state.block.header.number_u64()), "blockHash": hex(&state.block.hash),
+                "startingNonce": dec(state.nonce),
+            },
+            "envelope": { "gas": dec(limits.gas), "signedBytes": limits.signed_bytes, "calldataBytes": limits.calldata_bytes,
+                "maxNonce": dec(limits.max_nonce), "maxFeePerGas": dec(&limits.max_fee_per_gas),
+                "maxPriorityFeePerGas": dec(&limits.max_priority_fee_per_gas) },
+        });
+        if let Some((gas, bytes, _)) = &ordinary {
+            plan["ordinary"] = json!({
+                "gas": dec(gas), "calldataBytes": bytes,
+                "maxFeePerGas": dec(&limits.max_fee_per_gas), "attemptsBeforeFallback": dec(attempts),
+            });
+        }
+        record.extra.insert("recovery".into(), plan);
+        let gas = &total_fee / &limits.max_fee_per_gas;
+        let price = HolderAdmissionPrice {
+            estimated_fee: gas * (&market.base_fee + tip),
+            base_fee_per_gas: market.base_fee,
+            market_fee_disclosure: format!(
+                "{RETURN_MARKET_FEES} This quote reserves {total_fee} wei for {} transactions at no more than {} wei/gas. \
+                 Above that cap, or once the reserve is used, the wallet pauses. Wait for fees to fall, or raise the cap or the budget. \
+                 The payout has no deadline, and other returns can delay it.",
+                reserve.calls, limits.max_fee_per_gas
+            ),
+            max_fee_per_gas: limits.max_fee_per_gas,
+            max_priority_fee_per_gas: limits.max_priority_fee_per_gas,
+            calls: reserve.calls,
+            reserve_segments: bounds.reserve_segments,
+            settlement_retries: bounds.settlement_retries,
+            total_fee,
+        };
+        Ok((ordinary.is_some(), price))
+    }
+
+    fn quote_erc20_continuation(
+        &self,
+        record: &mut ReturnRecord,
+        source: &[u8],
+        a: u64,
+        observed: u64,
         payer: &[u8],
         ordinary: Option<PreflightResult>,
     ) -> Result<bool> {
@@ -2712,22 +2791,14 @@ impl NativeBridgeV2 {
                 "a bounded ERC20 continuation quote is required",
             );
         };
-        if self.holder_commitment && quote.backlog.holder_window_ms == 0 {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "a qualified holder window is required",
-            );
-        }
-        let release = self
-            .holder_commitment
-            .then(|| self.holder_release())
-            .transpose()?;
-        if let Some(release) = release {
-            self.check_holder_release_deployment(release, &quote.deployment)?;
-            if let Some(terms) = self.final_settlement_terms() {
-                terms.require_preparation_slack(1)?;
-            }
-        }
+        let ReturnAdmission::Timed {
+            backlog,
+            signing_bounds,
+            ordinary_inclusion_ms,
+        } = &quote.admission
+        else {
+            return fail_d(Rule::CapacityPreflight, "missing timed admission bounds");
+        };
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
         let other = self.check_admission_payer(record, payer)?;
@@ -2738,7 +2809,7 @@ impl NativeBridgeV2 {
         limits.gas = limits.gas.min(self.pins.user_gas_limit);
         limits.balance = limits.balance.min(self.erc20_free_balance(payer, &other)?);
         let ordinary = ordinary
-            .filter(|_| quote.ordinary_attempts.is_some())
+            .filter(|_| quote.ordinary_attempts > 0)
             .map(|pf| {
                 let return_data = encode_return_data(&ReturnData {
                     d: self.domain,
@@ -2747,57 +2818,28 @@ impl NativeBridgeV2 {
                     amount: undec(&record.amount)?,
                     min_index: a,
                 });
-                let evidence = evidence_of(source).len() + burn_pair_bound(return_data.len());
-                let mut gas = pf.gas;
-                let mut need = pf.need;
-                if let Some(terms) = deployment_bound {
-                    need = need.max(
-                        observed
-                            .saturating_sub(a)
-                            .saturating_add(64)
-                            .saturating_add(terms.ordinary_progress_seals),
-                    );
-                    if need > 1024 {
-                        return Ok(None);
-                    }
-                    let token = decode_token(source)?;
-                    let Some(bounded) = self.gas.redeem_gas_limit(&RedeemShape {
-                        evidence_bytes: evidence,
-                        lineage: &lineage_of(&token),
-                        pending_transactions: 1,
-                        proofs: need,
-                        k: self.cfg.k,
-                    }) else {
-                        return Ok(None);
-                    };
-                    gas = gas.max(bounded);
-                }
-                let history = if need == 0 {
+                let history = if pf.need == 0 {
                     0
                 } else {
-                    32 + need as usize * super::segment::gap_proof_len(self.cfg.k)
+                    32 + pf.need as usize * super::segment::gap_proof_len(self.cfg.k)
                 };
-                let (attempts_before_fallback, inclusion_ms) =
-                    quote.ordinary_attempts.unwrap_or_default();
-                Ok::<_, Error>(Some(Erc20OrdinaryBound {
-                    gas,
-                    calldata_bytes: super::abi::redeem_calldata_length(evidence, history),
-                    attempts_before_fallback,
-                    inclusion_ms,
-                }))
+                Ok::<_, Error>(Erc20OrdinaryBound {
+                    gas: pf.gas,
+                    calldata_bytes: redeem_calldata_length(
+                        evidence_of(source).len() + burn_pair_bound(return_data.len()),
+                        history,
+                    ),
+                    attempts_before_fallback: quote.ordinary_attempts,
+                    inclusion_ms: *ordinary_inclusion_ms,
+                })
             })
             .transpose()?
             .filter(|call| quote_erc20_call(call.calldata_bytes, call.gas, &limits).is_some());
         let backlog = RecoveryBacklog {
             signed_start: a,
-            observed: *observed,
-            receipt_p99_ms: if observation.is_some() {
-                quote.signing_bounds.advance_window_ms
-            } else {
-                quote.backlog.receipt_p99_ms
-            },
-            progress_window_ms: quote.signing_bounds.progress_window_ms,
-            ..quote.backlog.clone()
+            observed,
+            progress_window_ms: signing_bounds.progress_window_ms,
+            ..backlog.clone()
         };
         let seal = record.seal_receipt.as_deref().map(unhex).transpose()?;
         let admission = self.retrying_trust(|trust| {
@@ -2813,7 +2855,7 @@ impl NativeBridgeV2 {
                 source,
                 &backlog,
                 seal.as_deref(),
-                Some(&quote.signing_bounds),
+                Some(signing_bounds),
                 ordinary.as_ref(),
             )
         })?;
@@ -2828,8 +2870,8 @@ impl NativeBridgeV2 {
             "totalFee": dec(&admission.total_fee),
             "runCuts": admission.run.iter().map(|call| call.shape.operations).collect::<Vec<_>>(),
             "advanceGaps": admission.settlement_max_gaps + 1,
-            "observed": dec(*observed),
-            "progressEnd": dec(*observed + backlog.during_progress + if observation.is_some() { 64 } else { 0 }),
+            "observed": dec(observed),
+            "progressEnd": dec(observed + backlog.during_progress),
             "envelope": { "gas": dec(limits.gas), "signedBytes": limits.signed_bytes, "calldataBytes": limits.calldata_bytes,
                 "maxNonce": dec(limits.max_nonce), "maxFeePerGas": dec(&limits.max_fee_per_gas),
                 "maxPriorityFeePerGas": dec(&limits.max_priority_fee_per_gas) },
@@ -2848,620 +2890,408 @@ impl NativeBridgeV2 {
         Ok(offered)
     }
 
-        let suffix = nonce.map_or_else(String::new, |nonce| format!("/drain/{nonce}"));
-        let read = |key: &str| -> Result<Option<serde_json::Value>> {
-            self.journal
-                .store
-                .get(key)?
-                .map(|raw| {
-                    serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))
-                })
-                .transpose()
-        };
-        let call_hash = hex(&he(&[calldata]));
-        if let Some(row) = read(&format!("{}{suffix}", scope.as_deref().unwrap_or(key)))? {
-            if let Some(saved) = row["callHash"].as_str() {
-                return Ok((saved == call_hash).then_some(row));
-            }
-        }
-        let legacy = scope.unwrap_or_else(|| format!("{key}/original"));
-        read(&format!("{legacy}/{}{suffix}", &call_hash[2..]))
-    }
-
-        }
-        if self.final_settlement_terms().is_none() {
-            return Ok(());
-        }
-        let record = self.return_record(return_id)?;
-        if record.status == "paid"
-            || record.burned.is_none()
-            || endpoint.domain != self.domain
-            || endpoint.release_binding != self.holder_release()?.binding
-            || packet.calldata.get(..4) != Some(&sel("redeemRecovered(bytes)"))
-            || packet.next != endpoint.segment()
-            || packet.head.unwrap_or(unhex_n(&record.start_head)?) != endpoint.head()
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "settlement packet does not match the certified endpoint used to prepare it",
-            );
-        }
-        self.retain_final_settlement(
-            &record,
-            &packet.calldata,
-            endpoint,
-            endpoint.segment(),
-            renewal,
-            None,
-        )
-    }
-
-        let rescue = Self::rescue_settlement(Some(renewal))?;
-        if renewal.drain.is_some_and(|drain| {
-            drain.nonce != request.nonce || !packets.contains_key(&drain.tx_hash)
-        }) {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "drain authorization requires its exact saved settlement and nonce",
-            );
-        }
-        if packets.is_empty() || packets.keys().any(|hash| !durable.contains_key(hash)) {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "same-nonce rescue requires a durable settlement for this return",
-            );
-        }
-        let hashes: Vec<_> = packets.keys().copied().collect();
-        for hash in &hashes {
-            if self.evm.receipt(hash)?.is_some() {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "reconcile outstanding settlement receipts before using fresh terms",
-                );
-            }
-        }
-        let call_hash = hex(&he(&[&request.data]));
-        let mut old = self.settlement_packet(&key, &request.data, None, None, None)?;
-        if old.is_none() {
-            for path in self.journal.store.list(&(key.clone() + "/"))? {
-                let Some(raw) = self.journal.store.get(&path)? else {
-                    continue;
-                };
-                let row: serde_json::Value =
-                    serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
-                if row["segment"].is_string()
-                    && (row["callHash"] == call_hash
-                        || (row["callHash"].is_null()
-                            && path.rsplit('/').next() == Some(&call_hash[2..])))
-                {
-                    old = Some(row);
-                    break;
-                }
-            }
-        }
-        let old = old.ok_or_else(|| {
-            Nb2Error::with_detail(
-                Rule::CapacityPreflight,
-                "settlement packet has no retained certified endpoint",
-            )
-        })?;
-        let segment = undec64(old["segment"].as_str().unwrap_or(""))?;
-        let endpoint = self
-            .certified_settlement_endpoint()?
-            .expect("paced settlement");
-        let draining = segment.saturating_add(1) < endpoint.segment();
-        if renewal.drain.is_some() && !draining {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "drain authorization requires a proven-stale settlement",
-            );
-        }
-        if !draining
-            && self
-                .settlement_packet(&key, &request.data, rescue, None, None)?
-                .is_some()
-        {
-            return Ok(false);
-        }
-        self.retain_final_settlement(
-            record,
-            &request.data,
-            &endpoint,
-            segment,
-            Some(renewal),
-            Some((request.nonce, &hashes)),
-        )?;
-        Ok(draining)
-    }
-
-    fn holder_recovery_payer(
-        record: &ReturnRecord,
-        renewal: Option<&B1PayerRenewal>,
-    ) -> Result<[u8; 20]> {
-        let holder = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
-        let payer = record.execution_payer()?.unwrap_or(holder);
-        if payer != holder && !renewal.is_some_and(|terms| terms.fresh_terms) {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "another settlement payer requires fresh payer terms",
-            );
-        }
-        Ok(payer)
-    }
-
-        let return_id = unhex_n::<32>(&record.return_id)?;
-        let height = endpoint.observation.header.number_u64();
-        let rescue = Self::rescue_settlement(renewal)?;
-        let key = self.settlement_key(&return_id);
-        let payer = Self::holder_recovery_payer(record, renewal)?;
-        let nonce = if let Some((nonce, _)) = replacing {
-            nonce
-        } else {
-            self.evm.nonce(&payer, "latest")?
-        };
-        if let Some(terms) = renewal {
-            terms.check_settlement_nonce(nonce, true)?;
-        }
-        let drain_scope = renewal.and_then(|terms| terms.drain);
-        // An explicitly authorized drain binds a separate, already-signed nonce.
-        let drain = replacing
-            .filter(|_| rescue.is_some() && segment.saturating_add(1) < endpoint.segment());
-        let mut scope = rescue.map_or_else(
-            || key.clone(),
-            |limits| settlement_scope(&key, limits, drain_scope),
-        );
-        if let Some((nonce, _)) = drain {
-            scope.push_str(&format!("/drain/{nonce}"));
-        }
-        let retained = self.settlement_packet(
-            &key,
-            calldata,
-            rescue,
-            drain_scope,
-            drain.map(|(nonce, _)| nonce),
-        )?;
-        if retained.is_none()
-            && (self.journal.store.get(&scope)?.is_some()
-                || (rescue.is_some()
-                    && drain.is_none()
-                    && self
-                        .journal
-                        .store
-                        .list(&(scope.clone() + "/"))?
-                        .iter()
-                        .any(|path| {
-                            let suffix = &path[scope.len() + 1..];
-                            suffix.len() == 64
-                                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })))
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "another settlement call requires fresh payer terms",
-            );
-        }
-        // Legacy packets keep the deadlines already bound to their exact calldata.
-        if rescue.is_none()
-            && retained
-                .as_ref()
-                .map_or(true, |packet| packet["callHash"].is_string())
-        {
-            self.require_idle_settlement_burn(record)?;
-        }
-        let (mut inclusion, mut paid) =
-            terms.packet_heights(height, endpoint.observation.last_seal)?;
-        if drain.is_none() && segment != endpoint.segment() {
-            if segment + 1 != endpoint.segment() {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "settlement packet no longer matches the certified endpoint",
-                );
-            }
-            let current = terms.heights(height, endpoint.observation.last_seal)?;
-            inclusion = current.0 - terms.landing_lag();
-            paid = current.1 - terms.landing_lag();
-        }
-        let mut expiry = u128::from(endpoint.observed_at)
-            + u128::from(paid - height) * u128::from(terms.max_interval_ms);
-        if drain.is_none() {
-            let committed = &record.extra["recovery"]["admission"]["feeWindow"];
-            let (through, expires) = if let Some(renewal) = renewal {
-                (renewal.through_block, renewal.expires_ms)
-            } else {
-                (
-                    undec64(committed["throughBlock"].as_str().unwrap_or(""))?,
-                    undec64(committed["expiresMs"].as_str().unwrap_or(""))?,
-                )
-            };
-            paid = paid.min(through);
-            inclusion = inclusion.min(paid.saturating_sub(1));
-            expiry = expiry.min(u128::from(expires));
-            let limit = if let Some(retained) = &retained {
-                undec64(retained["inclusionBlock"].as_str().unwrap_or(""))?
-            } else {
-                rescue.map_or(inclusion, |rescue| rescue.limits.inclusion_block)
-            };
-            self.check_closing_settlement(endpoint, terms, inclusion.min(limit))?;
-        }
-        if let Some(retained) = retained {
-            if retained["payer"]
-                .as_str()
-                .is_some_and(|saved| saved != hex(&payer))
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "another settlement payer requires fresh payer terms",
-                );
-            }
-            return Ok(());
-        }
-        let rescue_key = format!("{key}/rescue");
-        if let Some(rescue) = rescue {
-            let rescue = rescue.limits;
-            self.check_b1_payout_window_with_progress(record, renewal, true, None, None)?;
-            if drain.is_none() {
-                if rescue.inclusion_block > inclusion
-                    || rescue.paid_block > paid
-                    || u128::from(rescue.expires_ms) > expiry
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "rescue settlement limits exceed the certified packet window",
-                    );
-                }
-                if self.settlement_live_head(endpoint, terms)? + u128::from(terms.landing_lag())
-                    > u128::from(rescue.inclusion_block)
-                    || u128::from(self.now_ms())
-                        + u128::from(terms.landing_lag() + 1) * u128::from(terms.max_interval_ms)
-                        > u128::from(rescue.expires_ms)
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "the last qualified settlement inclusion block has closed",
-                    );
-                }
-            }
-            let eta = unhex(record.eta.as_deref().unwrap_or(""))?;
-            if self.find_paid_receipt(record, &eta)?.is_some() {
-                return refuse(
-                    WalletReason::NotPending,
-                    "reconcile the observed settlement before using fresh terms",
-                );
-            }
-            let latest = self.evm.nonce(&payer, "latest")?;
-            let pending = self.evm.nonce(&payer, "pending")?;
-            let known_pool = replacing.is_some_and(|(nonce, hashes)| {
-                nonce == latest
-                    && latest.checked_add(1) == Some(pending)
-                    && hashes
-                        .iter()
-                        .any(|hash| self.evm.has_pending_transaction(hash))
-            });
-            let replacing = replacing.map(|(nonce, _)| nonce);
-            if self.evm.nonce(&payer, "finalized")? != latest
-                || (pending != latest && !known_pool)
-                || replacing.is_some_and(|nonce| nonce != latest)
-                || self
-                    .journal
-                    .signed_fee_maxima(record, self.cfg.chain_id, &payer, self.cfg.erc20.is_some())?
-                    .keys()
-                    .any(|nonce| *nonce >= latest && Some(*nonce) != replacing)
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "reconcile outstanding payer nonces before using renewed B1 authorization",
-                );
-            }
-        } else {
-            // A payer claim can outlive the return it was written for, so only an unrestored journal keeps the original deadline.
-            if self
-                .journal
-                .restored_journal(self.cfg.chain_id, record)?
-                .is_some()
-            {
-                return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
-            }
-        }
-        let mut bound = if let Some(limits) = rescue {
-            limits.fields()
-        } else {
-            json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)})
-        };
-        bound["callHash"] = json!(hex(&he(&[calldata])));
-        bound["payer"] = json!(hex(&payer));
-        bound["nonce"] = json!(dec(nonce));
-        bound["segment"] = json!(dec(segment));
-        bound["height"] = json!(dec(height));
-        bound["blockHash"] = json!(hex(&endpoint.observation.hash));
-        bound["observedAtMs"] = json!(dec(endpoint.observed_at));
-        if segment == endpoint.segment() {
-            bound["vaultHead"] = json!(hex(&endpoint.head()));
-        }
-        if !self
-            .journal
-            .store
-            .put_if(&scope, None, &bound.to_string())?
-        {
-            return refuse(
-                WalletReason::JournalConflict,
-                "settlement window changed during preparation",
-            );
-        }
-        if let Some(limits) = rescue.filter(|_| drain.is_none()) {
-            let saved = self.journal.store.get(&rescue_key)?;
-            self.journal.store.put_if(
-                &rescue_key,
-                saved.as_deref(),
-                &limits.fields().to_string(),
-            )?;
-        }
-        Ok(())
-    }
-
-        }
-        Ok(())
-    }
-
-        };
-        let read = |key: &str| -> Result<serde_json::Value> {
-            let saved = self.journal.store.get(key)?.ok_or_else(|| {
+    fn holder_policy(&self) -> Result<&Erc20ReturnRecovery> {
+        self.erc20_return_recovery
+            .as_ref()
+            .filter(|policy| policy.release().is_some())
+            .ok_or_else(|| {
                 Nb2Error::with_detail(
                     Rule::CapacityPreflight,
-                    "settlement packet has no retained certified endpoint",
+                    "missing qualified holder release bounds",
                 )
-            })?;
-            serde_json::from_str(&saved).map_err(|error| Error::Other(error.to_string()))
-        };
-        let key = self.settlement_key(return_id);
-        let mut rescue = Self::rescue_settlement(renewal)?;
-        let drain_scope = renewal.and_then(|terms| terms.drain);
-        let lookup = |rescue| {
-            self.settlement_packet(
-                &key,
-                calldata,
-                rescue,
-                drain_scope,
-                drain.map(|(nonce, _)| nonce),
-            )
-        };
-        let mut packet = lookup(rescue)?;
-        if awaiting_paid && (rescue.is_none() || packet.is_none()) {
-            rescue = None;
-            let base = key.clone() + "/rescue";
-            if self.journal.store.get(&base)?.is_some() {
-                let limits = read(&base)?;
-                let saved = SettlementRescue {
-                    limits: B1SettlementLimits {
-                        inclusion_block: undec64(limits["inclusionBlock"].as_str().unwrap_or(""))?,
-                        paid_block: undec64(limits["paidBlock"].as_str().unwrap_or(""))?,
-                        expires_ms: undec64(limits["expiresMs"].as_str().unwrap_or(""))?,
-                    },
-                    nonce: limits["settlementNonce"]
-                        .as_str()
-                        .map(undec64)
-                        .transpose()?,
-                };
-                if let Some(retained) = lookup(Some(saved))? {
-                    rescue = Some(saved);
-                    packet = Some(retained);
-                }
-            }
-        }
-        let window = match rescue {
-            Some(limits) => limits.fields(),
-            None => read(&key)?,
-        };
-        let packet = packet.ok_or_else(|| {
-            Nb2Error::with_detail(
-                Rule::CapacityPreflight,
-                "settlement packet has no retained certified endpoint",
-            )
-        })?;
-        if !awaiting_paid && rescue.is_none() && packet["callHash"].is_string() {
-            self.require_idle_settlement_burn(&self.return_record(return_id)?)?;
-        }
-        if let Some((payer, nonce)) = payer_nonce {
-            if packet["payer"]
-                .as_str()
-                .is_some_and(|saved| saved != hex(payer))
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "another settlement payer requires fresh payer terms",
-                );
-            }
-            let retained_nonce = packet["nonce"].as_str().map(undec64).transpose()?;
-            if retained_nonce.is_none() && rescue.is_some() {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "settlement nonce is unknown; fresh payer terms are required",
-                );
-            }
-            if retained_nonce.is_some_and(|saved| saved != nonce) {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "another settlement nonce requires fresh payer terms",
-                );
-            }
-        }
-        let endpoint = self
-            .certified_settlement_endpoint()?
-            .expect("paced settlement");
-        let field =
-            |value: &serde_json::Value, name: &str| undec64(value[name].as_str().unwrap_or(""));
-        // A known failure has no paying endpoint deadline, including in older journal rows.
-        let bound = |name| {
-            let authorized = field(&window, name)?;
-            Ok::<_, Error>(if drain.is_some() {
-                authorized
-            } else {
-                authorized.min(field(&packet, name)?)
+                .into()
             })
-        };
-        let mut paid = bound("paidBlock")?;
-        let mut expires = bound("expiresMs")?;
-        if let Some(terms) = renewal {
-            paid = paid.min(terms.through_block);
-            expires = expires.min(terms.expires_ms);
-        }
-        let mut inclusion = bound("inclusionBlock")?.min(paid.saturating_sub(1));
-        if !awaiting_paid {
-            let segment = field(&packet, "segment")?;
-            let height = field(&packet, "height")?;
-            let current = endpoint.observation.header.number_u64();
-            let end = segment.saturating_add(1);
-            let matches = if drain.is_some() {
-                endpoint.segment() > end
-            } else {
-                (segment..=end).contains(&endpoint.segment())
-            };
-            if !matches || current < height {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "settlement packet no longer matches the certified endpoint",
-                );
-            }
-            if current > inclusion {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "the last qualified settlement inclusion block has closed",
-                );
-            }
-            let mut header = endpoint.observation.header.clone();
-            let mut hash = endpoint.observation.hash;
-            while header.number_u64() > height {
-                let number = header.number_u64() - 1;
-                hash = arr(&header.parent_hash);
-                (header, _) = self.evm.header_by_hash(&hash)?;
-                if header.number_u64() != number {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "settlement packet no longer matches the certified endpoint",
-                    );
-                }
-            }
-            if packet["blockHash"] != hex(&hash) {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "settlement packet no longer matches the certified endpoint",
-                );
-            }
-            if drain.is_none() && endpoint.segment() == end {
-                let next_seal = terms.heights(current, endpoint.observation.last_seal)?.0
-                    - terms.inclusion_after_eligibility;
-                inclusion = inclusion.min(next_seal - 1);
-                paid = paid.min(next_seal);
-            }
-        }
-        let live_head = (!awaiting_paid)
-            .then(|| self.settlement_live_head(&endpoint, terms))
-            .transpose()?;
-        let now = self.now_ms();
-        if now >= endpoint.valid_until {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "certified tip expired during settlement refresh",
-            );
-        }
-        let interval = u128::from(terms.max_interval_ms);
-        let landing = u128::from(terms.landing_lag());
-        let certify = u128::from(terms.paid_after_eligibility - terms.inclusion_after_eligibility);
-        let handoff = landing + certify;
-        if let (Some((_, route)), Some(head)) = (drain, live_head) {
-            if drain_scope.is_some() {
-                let duration = interval * handoff;
-                if head + handoff > u128::from(paid)
-                    || u128::from(now) + duration > u128::from(expires)
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "drain authorization does not cover certified failure",
-                    );
-                }
-                return Ok(Some((inclusion, paid, duration as u64)));
-            }
-            // The drain and payout each need inclusion and a certifying child. The
-            // intervening route also needs both blocks per call or its longer allowance.
-            let interim = u128::from(route.calls.saturating_sub(2)) * 2;
-            let allowance = if route.duration_ms == 0 {
-                0
-            } else {
-                self.holder_release()?
-                    .check_upper_horizon(0, route.duration_ms)?
-            };
-            let paid_at = head + 2 * handoff + interim.max(allowance);
-            let duration = 2 * handoff * interval + (interim * interval).max(route.duration_ms);
-            if paid_at - certify > u128::from(inclusion)
-                || paid_at > u128::from(paid)
-                || u128::from(now) + duration > u128::from(expires)
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "stale settlement leaves too little time or too few blocks for certified Paid",
-                );
-            }
-            return Ok(Some((inclusion, paid, duration as u64)));
-        }
-        if !awaiting_paid {
-            self.check_closing_settlement(&endpoint, terms, inclusion)?;
-        }
-        if match live_head {
-            Some(head) => {
-                head + landing > u128::from(inclusion)
-                    || head + handoff > u128::from(paid)
-                    || u128::from(now) + handoff * interval > u128::from(expires)
-            }
-            None => now >= expires || endpoint.tip >= paid,
-        } {
-            return fail_d(
-                Rule::CapacityPreflight,
-                if awaiting_paid {
-                    "certified Paid was not observable by the settlement deadline"
-                } else {
-                    "the last qualified settlement inclusion block has closed"
-                },
-            );
-        }
-        Ok(Some((
-            inclusion,
-            paid,
-            (expires - now).min((paid - endpoint.tip).saturating_mul(terms.max_interval_ms)),
-        )))
     }
 
-    fn check_holder_quote(
-        &self,
-        plan: &serde_json::Value,
-        deadline: u64,
-        max_age: u64,
-    ) -> Result<()> {
-        let (header, hash) = self.retrying_trust(|trust| {
-            if self.final_settlement_terms().is_some() {
-                let height = undec64(plan["block"].as_str().unwrap_or(""))?;
-                self.evm.certified_execution_at(&self.cfg, trust, height)
-            } else {
-                let (header, hash, _) = self.evm.certified_vault_segment(
-                    &self.cfg,
-                    trust,
-                    &self.pins.vault_runtime_code_hash,
-                    None,
-                )?;
-                Ok((header, hash))
+    fn holder_release(&self) -> Result<&HolderReleaseAdmission> {
+        Ok(self.holder_policy()?.release().expect("a qualified policy"))
+    }
+
+    /// Authenticate this RPC's newest certified block from the trust pin. A block behind the highest one this journal has
+    /// verified is a replay or a lagging node, so the caller waits.
+    fn certified_head(&self) -> Result<CertifiedBlock> {
+        let block =
+            self.retrying_trust(|trust| self.evm.certified_execution_head(&self.cfg, trust))?;
+        self.retain_certified_head(&block)?;
+        Ok(block)
+    }
+
+    /// Durably raise the highest verified head to `block`, which must match or extend it.
+    fn retain_certified_head(&self, block: &CertifiedBlock) -> Result<()> {
+        let height = block.header.number_u64();
+        loop {
+            let saved = self.journal.certified_head()?;
+            if let Some((_, number, saved_hash)) = &saved {
+                let Some(ahead) = height.checked_sub(*number) else {
+                    return refuse(
+                        WalletReason::EvidenceMissing,
+                        format!("certified execution head is behind the highest verified block {number}. Wait for this RPC to catch up or use another"),
+                    );
+                };
+                // Certified blocks are final. Over a short distance, the parent hashes also have to lead back to the saved block.
+                if ahead <= CERTIFIED_HEAD_WALK {
+                    let mut hash = block.hash.to_vec();
+                    let mut parent = block.header.parent_hash.clone();
+                    for at in (*number..height).rev() {
+                        hash = parent;
+                        if at == *number {
+                            break;
+                        }
+                        let (header, _) = self.evm.header_by_hash(&hash)?;
+                        if header.number_u64() != at {
+                            return refuse(
+                                WalletReason::ProviderFault,
+                                "certified execution ancestry is inconsistent",
+                            );
+                        }
+                        parent = header.parent_hash;
+                    }
+                    if hash != saved_hash {
+                        return refuse(
+                            WalletReason::ProviderFault,
+                            "conflicting certified execution heads: the new head does not extend the highest verified block",
+                        );
+                    }
+                }
+                if ahead == 0 {
+                    return Ok(());
+                }
             }
-        })?;
-        self.require_live_b1_tip(&header, &hash)?;
-        let now = self.now_ms();
-        self.check_holder_observation_age(header.timestamp, now, max_age)?;
-        if now >= deadline
-            || plan["block"].as_str() != Some(&dec(header.number_u64()))
-            || plan["blockHash"].as_str() != Some(&hex(&hash))
+            if self.journal.put_certified_head(
+                saved.as_ref().map(|(raw, _, _)| raw.as_str()),
+                height,
+                &block.hash,
+            )? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Vault state, payer nonce and payer balance at one certified block. Nodes keep recent proofs only, so every proof is read
+    /// before the slower sealed history.
+    fn certified_payer_state(&self, payer: &[u8; 20]) -> Result<CertifiedPayerState> {
+        let block = self.certified_head()?;
+        let vault = self.evm.vault_at(
+            &self.cfg,
+            &block,
+            &self.pins.vault_runtime_code_hash,
+            self.pins.seal_spacing_blocks.unwrap_or(0),
+        )?;
+        let live = self.evm.vault_ids_at(&self.cfg, &block, &vault)?;
+        let (nonce, balance) = self.evm.account_at(&block, payer)?;
+        Ok(CertifiedPayerState {
+            block,
+            vault,
+            live,
+            nonce,
+            balance,
+        })
+    }
+
+    fn market(&self, block: &CertifiedBlock) -> Result<Market> {
+        Ok(Market {
+            base_fee: block.header.base_fee_per_gas.clone(),
+            priority: self.evm.fees()?.1,
+        })
+    }
+
+    /// Prove that the return is unpaid at the block `state` was read from: every sealed segment from its signed start folds to
+    /// the proven vault head without its identifier, and so do the live slots. Missing logs mean wait.
+    fn prove_unpaid(&self, record: &ReturnRecord, state: &CertifiedPayerState) -> Result<()> {
+        let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
+        let paid = |place: String| {
+            refuse(
+                WalletReason::AlreadyPaid,
+                format!(
+                    "the return is already paid in {place} at certified block {}. Reconcile its Paid receipt",
+                    state.block.header.number_u64()
+                ),
+            )
+        };
+        let target = state.vault.segment;
+        let cached = self
+            .unpaid_history
+            .lock()
+            .expect("unpaid history")
+            .get(&record.return_id)
+            .copied()
+            .filter(|(segment, _)| *segment <= target);
+        let (start, mut head) = match cached {
+            Some(known) => known,
+            None => (undec64(&record.a)?, unhex_n(&record.start_head)?),
+        };
+        if start > target {
+            return refuse(
+                WalletReason::EvidenceMissing,
+                "the certified vault state precedes the signed start",
+            );
+        }
+        let logs = if start == target {
+            Vec::new()
+        } else {
+            self.evm
+                .segment_logs(&self.cfg.vault, undec64(&record.from_block)?, start, target)?
+        };
+        let mut segment = start;
+        for log in logs {
+            if topic_index(&log.topics[1]) != segment {
+                return refuse(
+                    WalletReason::EvidenceMissing,
+                    format!("the RPC omitted the seal of segment {segment}"),
+                );
+            }
+            let seal = check_segment_log(&self.domain, self.cfg.k, segment, &head, &log.data)?;
+            if seal.z.contains(&eta) {
+                return paid(format!("sealed segment {segment}"));
+            }
+            head = seal.after;
+            segment += 1;
+        }
+        if segment != target {
+            return refuse(
+                WalletReason::EvidenceMissing,
+                format!("the RPC returned seals up to segment {segment} of {target}"),
+            );
+        }
+        if head != state.vault.head {
+            return refuse(
+                WalletReason::ProviderFault,
+                "sealed vault history does not fold to the certified head",
+            );
+        }
+        self.unpaid_history
+            .lock()
+            .expect("unpaid history")
+            .insert(record.return_id.clone(), (target, head));
+        if state.live.contains(&eta) {
+            return paid("the open segment".into());
+        }
+        Ok(())
+    }
+
+    /// The caps the payer authorized at the burn, or the renewed ones.
+    fn payout_caps(
+        plan: &serde_json::Value,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<PayoutCaps> {
+        if let Some(terms) = renewal {
+            if terms.max_fee_per_gas == BigUint::default()
+                || terms.max_priority_fee_per_gas == BigUint::default()
+                || terms.max_priority_fee_per_gas > terms.max_fee_per_gas
+                || terms.max_fee_per_gas.bits() > 256
+                || terms.max_replacements_per_nonce > 64
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "invalid renewed B1 payer authorization",
+                );
+            }
+            return Ok(PayoutCaps {
+                fee: terms.max_fee_per_gas.clone(),
+                tip: terms.max_priority_fee_per_gas.clone(),
+                max_replacements: terms.max_replacements_per_nonce,
+            });
+        }
+        let envelope = &plan["envelope"];
+        Ok(PayoutCaps {
+            fee: undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?,
+            tip: undec(envelope["maxPriorityFeePerGas"].as_str().unwrap_or(""))?,
+            max_replacements: plan["admission"]["maxReplacementsPerNonce"]
+                .as_u64()
+                .unwrap_or(0) as usize,
+        })
+    }
+
+    /// The gate for every signature and broadcast of a qualified payout, on either route. It proves the payer's nonce and the
+    /// unpaid return at one certified block, which covers every earlier nonce this account used. The caller runs it again after
+    /// a slow signature. Reading a certified payment never needs it. Returns `None` for a return without a qualified admission.
+    fn check_b1_payout(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        call: PayoutCall<'_>,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<Option<PayoutState>> {
+        let plan = record
+            .extra
+            .get("recovery")
+            .filter(|plan| !plan["admission"].is_null());
+        let Some(plan) = plan else {
+            if self.holder_commitment || renewal.is_some() {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "payout requires the original authenticated B1 admission",
+                );
+            }
+            return Ok(None);
+        };
+        if !record.has_payer_budget() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "this qualified return predates the payer budget and can no longer be signed or broadcast. \
+                 Its certified payment can still be read",
+            );
+        }
+        self.check_restored_consent(record, renewal)?;
+        self.check_holder_burn_commitment(record, &plan["admission"], self.holder_release()?)?;
+        if renewal.is_some_and(|terms| record.return_id != hex(&terms.return_id)) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "the renewed payer authorization belongs to another return",
+            );
+        }
+        let caps = Self::payout_caps(plan, renewal)?;
+        let state = self.certified_payer_state(payer)?;
+        if state.nonce != call.nonce {
+            return refuse(
+                WalletReason::NotPending,
+                format!(
+                    "the payer's certified nonce is {}, not {}. Reconcile the earlier transaction and wait for its certified result",
+                    state.nonce, call.nonce
+                ),
+            );
+        }
+        self.check_payer_nonce(payer, call.nonce, call.replaceable)?;
+        self.prove_unpaid(record, &state)?;
+        let vault = &state.vault;
+        if call
+            .endpoint
+            .is_some_and(|endpoint| endpoint + 1 < vault.segment)
+        {
+            return fail_d(
+                Rule::StaleEndpoint,
+                "the vault sealed past this settlement. Retry to rebuild it for the same return",
+            );
+        }
+        if let Some(until) = vault
+            .last_seal
+            .map(|last| last + self.pins.seal_spacing_blocks.unwrap_or(0))
+            .filter(|until| {
+                *call.to == self.cfg.vault
+                    && vault.population + 1 == self.cfg.k
+                    && state.block.header.number_u64() < *until
+            })
+        {
+            return Err(super::errors::seal_too_soon(until));
+        }
+        let market = self.market(&state.block)?;
+        let bid = call
+            .bid
+            .unwrap_or_else(|| (caps.fee.clone(), market.priority.clone().max(1u8.into())));
+        caps.check(&bid, &market)?;
+        Ok(Some(PayoutState {
+            nonce: state.nonce,
+            segment: vault.segment,
+            balance: state.balance,
+            market,
+        }))
+    }
+
+    /// No other transaction of this account may be waiting. A known packet at the same nonce can be replaced.
+    fn check_payer_nonce(&self, payer: &[u8; 20], nonce: u64, replaceable: bool) -> Result<()> {
+        let latest = self.evm.nonce(payer, "latest")?;
+        if latest > nonce {
+            return refuse(
+                WalletReason::NotPending,
+                "the payer has a newer transaction that is not certified yet. Wait for its certified result",
+            );
+        }
+        let pending = self.evm.nonce(payer, "pending")?;
+        if latest < nonce
+            || pending > nonce + u64::from(replaceable)
+            || self
+                .payer_send_nonces(payer)?
+                .into_iter()
+                .any(|saved| saved > nonce || (saved == nonce && !replaceable))
         {
             return fail_d(
                 Rule::CapacityPreflight,
-                "the displayed admission quote expired",
+                "reconcile the payer's outstanding nonces before another payout",
             );
         }
         Ok(())
+    }
+
+    /// Every nonce at which this journal keeps a signed transaction of the payer.
+    fn payer_send_nonces(&self, payer: &[u8; 20]) -> Result<BTreeSet<u64>> {
+        self.journal.register_payer_chain(self.cfg.chain_id)?;
+        let prefix = format!(
+            "nb2/sends-by-payer/v1/{}/{}/",
+            self.cfg.chain_id,
+            super::util::to_hex(payer)
+        );
+        let mut nonces = self
+            .journal
+            .store
+            .list(&prefix)?
+            .iter()
+            .map(|key| undec64(&key[prefix.len()..]))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for key in self.journal.store.list("nb2/v1/")? {
+            let Some(raw) = self.journal.store.get(&key)? else {
+                continue;
+            };
+            let fields: Vec<_> = key.split('/').collect();
+            if fields.len() != 5 || !matches!(fields[3], "return" | "deposit") {
+                continue;
+            }
+            let row: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
+            for send in ["sends", "approvalSends"]
+                .into_iter()
+                .filter_map(|field| row[field].as_array())
+                .flatten()
+            {
+                let tx = decode_signed_tx(&unhex(send["raw"].as_str().unwrap_or(""))?)
+                    .map_err(Error::Other)?;
+                if tx.request.chain_id == self.cfg.chain_id && tx.from == *payer {
+                    nonces.insert(tx.request.nonce);
+                }
+            }
+        }
+        Ok(nonces)
+    }
+
+    /// The displayed quote still has to fit right before the burn is signed, however long the holder took to approve it.
+    fn check_holder_quote(&self, record: &ReturnRecord, payer: &[u8; 20]) -> Result<()> {
+        let release = self.holder_release()?;
+        let plan = &record.extra["recovery"];
+        let state = self.certified_payer_state(payer)?;
+        let other = self.check_holder_payer(record, payer, state.nonce)?;
+        if state.nonce != undec64(plan["admission"]["startingNonce"].as_str().unwrap_or(""))? {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "payer nonce changed before burn signing",
+            );
+        }
+        let calls = undec64(plan["calls"].as_str().unwrap_or(""))?;
+        let max_nonce = undec64(plan["envelope"]["maxNonce"].as_str().unwrap_or(""))?;
+        self.check_erc20_nonce(payer, u128::from(calls), max_nonce, &other)?;
+        if undec(plan["totalFee"].as_str().unwrap_or(""))?
+            > self.erc20_free_balance(payer, &other)?.min(state.balance)
+        {
+            return fail_d(Rule::CapacityPreflight, "insufficient free payer balance");
+        }
+        let attempts = undec64(
+            plan["ordinary"]["attemptsBeforeFallback"]
+                .as_str()
+                .unwrap_or("0"),
+        )?;
+        let runs = recovery_run_cuts(plan)?.len();
+        let start = undec64(&record.a)?;
+        if release
+            .forward_reserve(start, state.vault.segment, runs, attempts)?
+            .calls
+            > calls
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "new seals outgrew the displayed quote; request a fresh quote",
+            );
+        }
+        Self::payout_caps(plan, None)?
+            .bid(&self.market(&state.block)?, &PayerBids::new())
+            .map(|_| ())
     }
 
     fn claim_holder_signing(
@@ -3638,20 +3468,7 @@ impl NativeBridgeV2 {
 
     fn check_erc20_bid(&self, limits: &RecoveryLimits) -> Result<()> {
         let (base_fee, priority) = self.evm.fees()?;
-        if self.holder_commitment {
-            let release = self.holder_release()?;
-            let (last_fee, last_tip) = release.maximum_bid()?;
-            if base_fee > BigUint::from(release.base_fee_ceiling())
-                || priority > release.inclusion_tip
-                || last_fee > limits.max_fee_per_gas
-                || last_tip > limits.max_priority_fee_per_gas
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "current fees exceed the continuation bid limits",
-                );
-            }
-        } else if priority > limits.max_priority_fee_per_gas
+        if priority > limits.max_priority_fee_per_gas
             || BigUint::from(2u8) * base_fee + &priority > limits.max_fee_per_gas
         {
             return fail_d(
@@ -3667,19 +3484,8 @@ impl NativeBridgeV2 {
         release: &HolderReleaseAdmission,
         deployment: &RecoveryDeployment,
     ) -> Result<()> {
-        let Some(binding) = &release.deployment_binding else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "holder release lacks its deployment binding",
-            );
-        };
-        if release_json_digest(binding)? != release.binding {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "holder release deployment binding differs from the pinned digest",
-            );
-        }
-        release.deployment_bound.check_admission_policy(binding)?;
+        let binding = &release.deployment;
+        release.check_generation_profile()?;
         if !self
             .pins
             .seal_spacing_blocks
@@ -3742,123 +3548,56 @@ impl NativeBridgeV2 {
         record: &ReturnRecord,
         payer: &[u8],
     ) -> Result<PayerCommitments> {
-        let finalized = self
-            .holder_commitment
-            .then(|| self.check_holder_payer(record, payer))
-            .transpose()?;
-        let mut commitments = if self.cfg.erc20.is_some() {
-            self.check_erc20_payer(record, payer, false, None)?
+        if self.cfg.erc20.is_some() {
+            self.check_erc20_payer(record, payer, false, None)
         } else {
-            PayerCommitments::default()
-        };
-        if let Some(finalized) = finalized {
-            if commitments
-                .finalized_nonce
-                .is_some_and(|nonce| nonce != finalized)
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "payer nonce changed during admission",
-                );
-            }
-            commitments.finalized_nonce = Some(finalized);
+            Ok(PayerCommitments::default())
         }
     }
 
-    fn check_holder_payer(&self, record: &ReturnRecord, payer: &[u8]) -> Result<u64> {
-        self.check_holder_payer_except(record, payer, None)
-    }
-
-        if self.evm.nonce(payer, "latest")? != finalized {
-            return fail_d(Rule::CapacityPreflight, "payer has unfinalized nonces");
-        }
-        let pending = self.evm.nonce(payer, "pending")?;
-        let mut known_pool = false;
-        if replacing == Some(finalized) && finalized.checked_add(1) == Some(pending) {
-            for send in &record.sends {
-                let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
-                if tx.from == payer
-                    && tx.request.chain_id == self.cfg.chain_id
-                    && tx.request.nonce == finalized
-                    && self.evm.has_pending_transaction(&tx.hash)
-                {
-                    known_pool = true;
-                    break;
-                }
-            }
-        }
-        if pending != finalized && !known_pool {
-            return fail_d(Rule::CapacityPreflight, "payer has unfinalized nonces");
-        }
-        self.journal.register_payer_chain(self.cfg.chain_id)?;
-        let payer_hex = hex(payer);
-        let prefix = format!(
-            "nb2/sends-by-payer/v1/{}/{}/",
-            self.cfg.chain_id,
-            payer_hex.trim_start_matches("0x")
-        );
-        for key in self.journal.store.list(&prefix)? {
-            let nonce = undec64(&key[prefix.len()..])?;
-            if nonce >= finalized && Some(nonce) != replacing {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "payer has local signed nonces awaiting finalization",
-                );
-            }
-        }
+    /// A new qualified return needs the payer's certified nonce and no other outstanding local work.
+    fn check_holder_payer(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        nonce: u64,
+    ) -> Result<PayerCommitments> {
+        self.check_payer_nonce(payer, nonce, false)?;
         for key in self.journal.store.list("nb2/v1/")? {
+            let fields: Vec<_> = key.split('/').collect();
+            if fields.len() != 5 || fields[3] != "return" {
+                continue;
+            }
             let Some(raw) = self.journal.store.get(&key)? else {
                 continue;
             };
             let row: serde_json::Value =
                 serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
-            if fields[3] == "return"
-                && (row["returnId"].as_str() != Some(&record.return_id)
-                    || row["domain"].as_str() != Some(&record.base.domain))
-                && !matches!(row["status"].as_str(), Some("planned" | "paid"))
-                && row["executionPayer"]
+            if (row["returnId"].as_str() == Some(&record.return_id)
+                && row["domain"].as_str() == Some(&record.base.domain))
+                || matches!(row["status"].as_str(), Some("planned" | "paid"))
+                || row["executionPayer"]
                     .as_str()
                     .or(row["payer"].as_str())
                     .or(row["recipient"].as_str())
-                    == Some(&payer_hex)
+                    != Some(&hex(payer))
             {
-                let chain_key = format!("nb2/domain-chain/v1/{}", fields[2]);
-                if self
-                    .journal
-                    .store
-                    .get(&chain_key)?
-                    .map(|chain| undec64(&chain))
-                    .transpose()?
-                    == Some(self.cfg.chain_id)
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "payer has an outstanding local return",
-                    );
-                }
+                continue;
             }
-            for send in ["sends", "approvalSends"]
-                .into_iter()
-                .filter_map(|field| row[field].as_array())
-                .flatten()
-            {
-                let tx = decode_signed_tx(&unhex(send["raw"].as_str().unwrap_or(""))?)
-                    .map_err(Error::Other)?;
-                if tx.request.chain_id == self.cfg.chain_id
-                    && tx.from == payer
-                    && tx.request.nonce >= finalized
-                    && !(Some(tx.request.nonce) == replacing
-                        && row["returnId"].as_str() == Some(&record.return_id)
-                        && row["domain"].as_str() == Some(&record.base.domain))
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "payer has local signed nonces awaiting finalization",
-                    );
-                }
+            let chain = self
+                .journal
+                .store
+                .get(&format!("nb2/domain-chain/v1/{}", fields[2]))?;
+            if chain.map(|chain| undec64(&chain)).transpose()? == Some(self.cfg.chain_id) {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "payer has an outstanding local return",
+                );
             }
         }
-        Ok(finalized)
+        let mut commitments = self.check_admission_payer(record, payer)?;
+        commitments.finalized_nonce = Some(nonce);
+        Ok(commitments)
     }
 
     fn check_erc20_nonce(
@@ -3954,11 +3693,7 @@ impl NativeBridgeV2 {
                 Some(p) => unhex(p)?,
             };
             let source = unhex(&rec.source)?;
-            let holder_policy = self
-                .erc20_return_recovery
-                .as_ref()
-                .filter(|_| self.holder_commitment);
-            if holder_policy.is_some() {
+            if self.holder_commitment {
                 let seal = self.newest_seal_receipt()?;
                 let (latest, head) = burn_index(
                     &self.cfg,
@@ -3981,53 +3716,17 @@ impl NativeBridgeV2 {
                     }));
                 rec.seal_receipt = seal.map(|(_, encoded)| hex(&encoded));
             }
-            self.admit_return(&mut rec, &source, &amount, &recipient, a, &payer)?;
+            let (_, _, price) =
+                self.admit_return(&mut rec, &source, &amount, &recipient, a, &payer)?;
             self.preview_erc20_recipient(&recipient, &amount)?;
-            let mut deadline = None;
-            let mask = if let Some(policy) = holder_policy {
-                let plan = &rec.extra["recovery"];
-                let original = &plan["admission"];
-                let original_time = undec64(original["admittedAtMs"].as_str().unwrap_or(""))?;
-                let time_deadline_ms =
-                    original_time
-                        .checked_add(policy.backlog.holder_window_ms)
-                        .ok_or_else(|| Error::Other("holder deadline overflow".into()))?;
+            let mask = if let Some(price) = price {
                 let Some(show) = &self.show_holder_price else {
                     return fail_d(
                         Rule::CapacityPreflight,
                         "the wallet must display the final quote and market-fee terms before signing",
                     );
                 };
-                let blocks = original["feeWindow"]["blocks"].as_u64().ok_or_else(|| {
-                    Nb2Error::with_detail(Rule::CapacityPreflight, "missing quoted block horizon")
-                })?;
-                let ceiling = self.holder_release()?.base_fee_ceiling();
-                show(HolderAdmissionPrice {
-                    total_fee: undec(plan["totalFee"].as_str().unwrap_or(""))?,
-                    market_fee_disclosure: format!(
-                        "Your return competes with other EVM transactions at market fees. Higher fees can delay payout. \
-                         This quote reserves funds for {blocks} blocks at a base fee up to {ceiling} wei/gas. \
-                         Above that ceiling, the wallet pauses payout signing and rebroadcasting. \
-                         Wait for fees to fall or explicitly fund new terms after the quote expires."
-                    ),
-                    max_fee_per_gas: undec(
-                        plan["envelope"]["maxFeePerGas"].as_str().unwrap_or(""),
-                    )?,
-                    calls: undec64(plan["calls"].as_str().unwrap_or(""))?,
-                    time_deadline_ms,
-                    seal_deadline: undec64(plan["observed"].as_str().unwrap_or(""))? + 64,
-                    final_settlement: if original["finalSettlement"].is_null() {
-                        None
-                    } else {
-                        let heights = &original["finalSettlement"];
-                        Some((
-                            undec64(heights["inclusionBlock"].as_str().unwrap_or(""))?,
-                            undec64(heights["paidBlock"].as_str().unwrap_or(""))?,
-                        ))
-                    },
-                })?;
-                self.check_holder_quote(original, time_deadline_ms, policy.observation_age_ms)?;
-                deadline = Some((time_deadline_ms, policy.observation_age_ms));
+                show(price)?;
                 rec.extra
                     .insert("b1Opening".into(), json!(hex(&fresh_mask())));
                 b1_burn_mask(&rec)?
@@ -4053,7 +3752,7 @@ impl NativeBridgeV2 {
                 if let Some(policy) = self
                     .erc20_return_recovery
                     .as_ref()
-                    .filter(|_| self.cfg.erc20.is_some() || self.holder_commitment)
+                    .filter(|_| self.cfg.erc20.is_some() && !self.holder_commitment)
                 {
                     self.check_erc20_bid(&policy.limits)?;
                     let other = self.check_admission_payer(&rec, &payer)?;
@@ -4080,13 +3779,8 @@ impl NativeBridgeV2 {
                         deadline: None,
                     },
                     |message| {
-                        if let Some((deadline, age)) = deadline {
-                            let policy = self
-                                .erc20_return_recovery
-                                .as_ref()
-                                .expect("B1 holder policy");
-                            self.check_erc20_bid(&policy.limits)?;
-                            self.check_deployment_burn_window(&rec.extra["recovery"]["admission"])?;
+                        if self.holder_commitment {
+                            self.check_holder_quote(&rec, &arr(&payer))?;
                             holder_claim = Some(self.claim_holder_signing(&rec, &payer)?);
                         }
                         signing = true;
@@ -4383,7 +4077,7 @@ impl NativeBridgeV2 {
             .map(|journal| (journal, original)))
     }
 
-    /// Every signature and broadcast of a qualified payout passes here through `check_b1_payout_window`.
+    /// Every signature and broadcast of a qualified payout passes here through `check_b1_payout`.
     fn check_restored_consent(
         &self,
         record: &ReturnRecord,
@@ -4487,67 +4181,70 @@ impl NativeBridgeV2 {
                 other => other?,
             };
             let gas = (rtx.gas_limit.saturating_mul(gas_bump)).min(self.pins.user_gas_limit);
-            let replacement = if let Some((old, underpriced)) = &expired {
-                let expected = TxRequest {
-                    chain_id: self.cfg.chain_id,
-                    to: self.cfg.vault,
-                    value: BigUint::default(),
-                    data: rtx.calldata.clone(),
-                    gas,
-                    ..old.request.clone()
-                };
-                if !expected.same_call(&old.request) {
-                    return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
-                }
-                let mut bid = old.request.clone();
-                for (fee, tip) in self
-                    .ordinary_bid_history(&fresh, &signer.address(), &expected)?
-                    .into_values()
-                {
-                    bid.max_fee_per_gas = bid.max_fee_per_gas.max(fee);
-                    bid.max_priority_fee_per_gas = bid.max_priority_fee_per_gas.max(tip);
-                }
-                Some((bid, *underpriced))
-            } else {
-                None
-            };
-            if replacement.is_none() && fresh.has_deployment_fee_bound() {
-                let proposed = TxRequest {
-                    chain_id: self.cfg.chain_id,
-                    nonce: self.evm.nonce(&signer.address(), "pending")?,
-                    to: self.cfg.vault,
-                    value: BigUint::default(),
-                    data: rtx.calldata.clone(),
-                    gas,
-                    max_fee_per_gas: BigUint::default(),
-                    max_priority_fee_per_gas: BigUint::default(),
-                };
-                self.ordinary_bid_history(&fresh, &signer.address(), &proposed)?;
-            }
-            self.check_b1_payout_window(&fresh, renewal)?;
-            let mut request = self.transaction_request(
-                &signer.address(),
-                &self.cfg.vault,
-                &rtx.calldata,
-                BigUint::default(),
+            let payer = signer.address();
+            let mut proposed = TxRequest {
+                chain_id: self.cfg.chain_id,
+                nonce: match &expired {
+                    Some((old, _)) => old.request.nonce,
+                    None => self.evm.nonce(&payer, "pending")?,
+                },
+                to: self.cfg.vault,
+                value: BigUint::default(),
+                data: rtx.calldata.clone(),
                 gas,
-                replacement.as_ref(),
-            )?;
-            if self.holder_commitment {
-                self.apply_admitted_ordinary_bid_with_renewal(
-                    &fresh,
-                    &signer.address(),
-                    &mut request,
-                    renewal,
-                )?;
-            }
-            let tx = self.sign_redeem_tx(&fresh, signer, &request, renewal)?;
-            self.check_ordinary_import(&fresh, Some(&tx.raw))?;
-            if let Some((old, _)) = &expired {
-                if self.evm.nonce(&old.from, "latest")? != old.request.nonce {
-                    return Ok(ReconcileResult::Pending {
-                        tx_hash: old.hash.to_vec(),
-                    });
+                max_fee_per_gas: BigUint::default(),
+                max_priority_fee_per_gas: BigUint::default(),
+            };
+            let call = PayoutCall {
+                nonce: proposed.nonce,
+                to: &self.cfg.vault,
+                bid: None,
+                endpoint: None,
+                replaceable: signed_at(&fresh, proposed.nonce),
+            };
+            let state = self.check_b1_payout(&fresh, &payer, call, renewal)?;
+            let request = if let Some(state) = &state {
+                let prior = self.ordinary_bid_history(&fresh, &payer, &proposed)?;
+                let caps = Self::payout_caps(&fresh.extra["recovery"], renewal)?;
+                (proposed.max_fee_per_gas, proposed.max_priority_fee_per_gas) =
+                    caps.bid(&state.market, &prior)?;
+                proposed
+            } else {
+                let replacement = if let Some((old, underpriced)) = &expired {
+                    if !proposed.same_call(&old.request) {
+                        return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
+                    }
+                    let mut bid = old.request.clone();
+                    for (fee, tip) in self
+                        .ordinary_bid_history(&fresh, &payer, &proposed)?
+                        .into_values()
+                    {
+                        bid.max_fee_per_gas = bid.max_fee_per_gas.max(fee);
+                        bid.max_priority_fee_per_gas = bid.max_priority_fee_per_gas.max(tip);
+                    }
+                    Some((bid, *underpriced))
+                } else {
+                    None
+                };
+                self.transaction_request(
+                    &payer,
+                    &self.cfg.vault,
+                    &rtx.calldata,
+                    BigUint::default(),
+                    gas,
+                    replacement.as_ref(),
+                )?
+            };
+            let tx = self.sign_redeem_tx(&fresh, signer, &request, state.as_ref(), renewal)?;
+            // Signed qualified bytes may leave this process, so they are kept before any check can refuse them.
+            if state.is_none() {
+                self.check_ordinary_import(&fresh, Some(&tx.raw))?;
+                if let Some((old, _)) = &expired {
+                    if self.evm.nonce(&old.from, "latest")? != old.request.nonce {
+                        return Ok(ReconcileResult::Pending {
+                            tx_hash: old.hash.to_vec(),
+                        });
+                    }
                 }
             }
             if self.cfg.erc20.is_some() || self.holder_commitment {
@@ -4567,12 +4264,27 @@ impl NativeBridgeV2 {
                 fresh.first_send_block = Some(dec(self.evm.block_number()?));
             }
             self.journal.put_return(&fresh)?;
+            if state.is_some() {
+                self.journal.retain_payer_send(&fresh, &tx.raw)?;
+                self.check_ordinary_import(&fresh, Some(&tx.raw))?;
+            }
             expired = None;
             if self.cfg.erc20.is_some() {
                 self.journal
                     .prepare_payer_broadcast(&fresh, self.cfg.chain_id, &tx.raw)?;
             }
-            self.check_ordinary_handoff(&fresh, &signer.address(), &tx.request, renewal)?;
+            // The signer may have taken a while. The signed packet stays reserved whatever this finds.
+            let call = PayoutCall {
+                nonce: tx.request.nonce,
+                to: &self.cfg.vault,
+                bid: Some((
+                    tx.request.max_fee_per_gas.clone(),
+                    tx.request.max_priority_fee_per_gas.clone(),
+                )),
+                endpoint: None,
+                replaceable: true,
+            };
+            self.check_b1_payout(&fresh, &payer, call, renewal)?;
             let Some(r) = self.broadcast_and_wait(&tx)? else {
                 return Ok(ReconcileResult::Pending {
                     tx_hash: tx.hash.to_vec(),
@@ -4598,6 +4310,16 @@ impl NativeBridgeV2 {
                         (classify_redeem_error(e.as_ref()), e)
                     }
                 };
+            if let Some(DecodedError {
+                rule: Rule::SealTooSoon,
+                args,
+                ..
+            }) = &e
+            {
+                if let Some(ErrArg::Int(until)) = args.first() {
+                    return Err(super::errors::seal_too_soon(until));
+                }
+            }
             match action {
                 RedeemAction::Reconcile => {
                     return self.reconcile_inner_with_expiry(return_id, &mut None, None, renewal)
@@ -4860,9 +4582,28 @@ impl NativeBridgeV2 {
             .ok_or_else(|| Error::Other("missing restored holder quote".into()))
     }
 
-    /// Price a continuation packet from the journaled holder terms. After reconciling receipts,
-    /// supply every earlier signed recovery packet, including mined failures and packets from a prior
-    /// process. Bind a paced settlement with [Self::bind_final_settlement] before pricing it.
+    fn holder_recovery_payer(
+        record: &ReturnRecord,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<[u8; 20]> {
+        let holder = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
+        let payer = record.execution_payer()?.unwrap_or(holder);
+        if payer != holder && renewal.is_none() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "another settlement payer requires renewed payer terms",
+            );
+        }
+        Ok(payer)
+    }
+
+    /// Price a continuation packet under the payer's terms, after proving the payer's nonce and the unpaid return. After reconciling
+    /// receipts, supply every earlier signed recovery packet, including mined failures and packets from a prior process.
+    ///
+    /// A packet at a fresh nonce has to continue this return's session from its finalized progress. A Run or Advance already
+    /// signed at the nonce can only be replaced by a higher bid for the same call. A signed vault settlement can be replaced by
+    /// any next step, because one packet at most is mined at the nonce and the vault pays the return at most once.
+    ///
     /// A successful call reserves the packet's maximum fee in the payer journal, because an external signer can
     /// keep usable bytes that never reach it. Call this for the exact packet, immediately before signing. The
     /// reservation stays if the signature is refused or lost, and each nonce counts once at its highest fee.
@@ -4876,149 +4617,56 @@ impl NativeBridgeV2 {
         renewal: Option<&B1PayerRenewal>,
     ) -> Result<(BigUint, BigUint)> {
         let record = self.return_record(return_id)?;
-        let Some(plan) = record.extra.get("recovery") else {
+        let packet = self.price_holder_packet(&record, request, earlier_packets, renewal, None)?;
+        let payer = Self::holder_recovery_payer(&record, renewal)?;
+        self.journal.reserve_payer_fee(&record, &payer, &packet)?;
+        Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
+    }
+
+    /// The packet with the bid the payer's terms allow now. `replay` is the hash of signed bytes, whose bid cannot change.
+    fn price_holder_packet(
+        &self,
+        record: &ReturnRecord,
+        request: &TxRequest,
+        earlier_packets: &[&[u8]],
+        renewal: Option<&B1PayerRenewal>,
+        replay: Option<[u8; 32]>,
+    ) -> Result<TxRequest> {
+        let Some(plan) = record
+            .extra
+            .get("recovery")
+            .filter(|plan| !plan["admission"].is_null())
+        else {
             return fail_d(
                 Rule::CapacityPreflight,
                 "recovery requires an original holder admission",
             );
         };
-        if record.status == "paid" || record.burned.is_none() || plan["admission"].is_null() {
+        if record.status == "paid" || record.burned.is_none() {
             return fail_d(
                 Rule::CapacityPreflight,
                 "recovery requires an unpaid holder burn",
             );
         }
-        let payer = Self::holder_recovery_payer(&record, renewal)?;
-        if let Some(terms) = renewal {
-            terms.check_settlement_nonce(request.nonce, request.to == self.cfg.vault)?;
-        }
+        let payer = Self::holder_recovery_payer(record, renewal)?;
+        let recovery = self.holder_policy()?.deployment.recovery;
+        let method = request.data.get(..4);
+        let checkpoint = request.to == recovery
+            && (method == Some(&sel("run(bytes)")) || method == Some(&sel("advanceGaps(bytes)")));
+        let settlement =
+            request.to == self.cfg.vault && method == Some(&sel("redeemRecovered(bytes)"));
         if request.chain_id != self.cfg.chain_id
-            || self.evm.nonce(&payer, "latest")? != request.nonce
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "recovery packet does not use the payer's next nonce",
-            );
-        }
-        let policy = self.erc20_return_recovery.as_ref().ok_or_else(|| {
-            Nb2Error::with_detail(
-                Rule::CapacityPreflight,
-                "recovery requires a qualified deployment",
-            )
-        })?;
-        let ordinary = request.to == self.cfg.vault
-            && request.data.get(..4) != Some(&sel("redeemRecovered(bytes)"));
-        if request.value != BigUint::default()
-            || ordinary
-            || (request.to != policy.deployment.recovery && request.to != self.cfg.vault)
+            || request.value != BigUint::default()
+            || !(checkpoint || settlement)
         {
             return fail_d(
                 Rule::CapacityPreflight,
                 "recovery packet is outside the admitted route",
             );
         }
-        let paced_settlement =
-            request.to == self.cfg.vault && self.final_settlement_terms().is_some();
-        if paced_settlement {
-            let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
-            if self.find_paid_receipt(&record, &eta)?.is_some() {
-                return refuse(
-                    WalletReason::NotPending,
-                    "reconcile the observed settlement before using payer terms",
-                );
-            }
-        }
-        let drain_only = renewal.is_some_and(|terms| terms.drain.is_some());
-        if drain_only && request.to != self.cfg.vault {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "drain authorization requires its exact saved settlement and nonce",
-            );
-        }
-        if let Some(nonce) = renewal.and_then(|terms| terms.checkpoint_nonce) {
-            if request.to != policy.deployment.recovery
-                || request.nonce != nonce
-                || !(request.data.get(..4) == Some(&sel("run(bytes)"))
-                    || request.data.get(..4) == Some(&sel("advanceGaps(bytes)")))
-                || self.evm.nonce(&payer, "finalized")? != nonce
-            {
-                return fail_d(Rule::CapacityPreflight, "checkpoint authorization only covers a checkpoint at its specified finalized nonce");
-            }
-            // A fresh nonce has no signed bytes to compare. Bind the calldata to this return's
-            // session at its finalized checkpoint before pricing it.
-            let progress = self.journal.finalized_recovery_progress(
-                self.cfg.chain_id,
-                &record,
-                Some(&|number, hash| self.evm.is_finalized_block(number, hash)),
-            )?;
-            let completed = usize::try_from(progress.as_ref().map_or(0, |p| p.completed))
-                .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?;
-            let covered = progress.as_ref().and_then(|p| p.covered);
-            let cuts = recovery_run_cuts(plan)?;
-            let burned = unhex(record.burned.as_deref().unwrap_or(""))?;
-            let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
-            let start_head = unhex_n(&record.start_head)?;
-            let checkpoint = CheckpointPlan {
-                run_cuts: &cuts,
-                advance_gaps: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
-                completed,
-                covered,
-                start_head,
-            };
-            let from_block = undec64(&record.from_block)?;
-            // The archived seals from the Advance's start through the segment count read with the
-            // archive head from certified vault storage, never the last log a listing returned.
-            let archive = |start: u64, trust: &TrustInput| -> Result<ArchivedSeals> {
-                let observation = self.evm.certified_vault_observation(
-                    &self.cfg,
-                    trust,
-                    &self.pins.vault_runtime_code_hash,
-                    None,
-                    VaultProofSlots::Archive,
-                )?;
-                let Some(head) = observation.head.filter(|_| observation.segment > start) else {
-                    return refuse(
-                        WalletReason::EvidenceMissing,
-                        "the certified vault has no sealed segment beyond the checkpoint",
-                    );
-                };
-                self.check_vault_pacing(observation.segment, observation.last_seal)?;
-                let logs = self.evm.segment_logs(
-                    &self.cfg.vault,
-                    from_block,
-                    start,
-                    observation.segment,
-                )?;
-                Ok(ArchivedSeals {
-                    logs: logs
-                        .into_iter()
-                        .map(|log| (topic_index(&log.topics[1]), log.data))
-                        .collect(),
-                    segment: observation.segment,
-                    head,
-                })
-            };
-            self.retrying_trust(|trust| {
-                let session = RecoverySession::create(
-                    &self.pins.gamma,
-                    &evidence_of(&burned),
-                    RecoveryAuthority::new(trust.clone(), |_| Ok(())),
-                    &build_params(self.pins.build),
-                    policy.deployment.clone(),
-                )?;
-                if session.redemption_id() != eta {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "checkpoint session has the wrong redemption ID",
-                    );
-                }
-                session.check_checkpoint(trust, &request.data, &checkpoint, &archive)
-            })?;
-        }
-        let durable = self.holder_payer_bids(&record, &payer, request.nonce)?;
-        let mut bids = durable.clone();
+        let mut bids = self.holder_payer_bids(record, &payer, request.nonce)?;
         let mut exposure = self.journal.holder_fee_maxima(
-            &record,
+            record,
             self.cfg.chain_id,
             &payer,
             self.cfg.erc20.is_some(),
@@ -5026,7 +4674,7 @@ impl NativeBridgeV2 {
         let mut packets = BTreeMap::new();
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
-            if tx.request.nonce == request.nonce {
+            if tx.from == payer && tx.request.nonce == request.nonce {
                 packets.insert(tx.hash, tx.request);
             }
         }
@@ -5035,7 +4683,7 @@ impl NativeBridgeV2 {
             if tx.from != payer
                 || tx.request.chain_id != self.cfg.chain_id
                 || tx.request.nonce > request.nonce
-                || (tx.request.to != self.cfg.vault && tx.request.to != policy.deployment.recovery)
+                || (tx.request.to != self.cfg.vault && tx.request.to != recovery)
             {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -5064,154 +4712,132 @@ impl NativeBridgeV2 {
                 "recovery replacement requires the signed packet at the reserved nonce",
             );
         }
-        if packets.values().any(|old| !request.same_call(old)) {
+        if packets
+            .values()
+            .any(|old| old.to != self.cfg.vault && !request.same_call(old))
+        {
             return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
         }
-        if paced_settlement {
-            for hash in packets.keys() {
-                if self.evm.receipt(hash)?.is_some() {
-                    return refuse(
-                        WalletReason::NotPending,
-                        "reconcile outstanding settlement receipts before signing or broadcasting",
-                    );
-                }
+        for hash in packets.keys() {
+            if self.evm.receipt(hash)?.is_some() {
+                return refuse(
+                    WalletReason::NotPending,
+                    "reconcile outstanding payout receipts before signing or broadcasting",
+                );
             }
         }
-        let replay = if let Some(hash) = rebroadcast_hash {
-            let Some(saved) = packets.get(&hash) else {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "recovery replay requires the exact saved packet",
-                );
-            };
-            bids.remove(&hash);
-            Some(saved)
-        } else {
-            if bids.is_empty() && self.evm.nonce(&payer, "pending")? != request.nonce {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "recovery payer has an unknown pending nonce",
-                );
+        // Certified progress can overtake a signed Run or Advance. Its nonce still has to be used before the route goes on.
+        let signed = checkpoint && packets.values().any(|old| request.same_call(old));
+        let (endpoint, lower) = match self.check_holder_checkpoint(record, &request.data) {
+            Ok(endpoint) => (endpoint, false),
+            Err(error)
+                if signed
+                    && error
+                        .rule()
+                        .is_some_and(|rule| rule.rule == Rule::CapacityPreflight) =>
+            {
+                (None, true)
             }
-            None
+            Err(error) => return Err(error),
         };
         let mut packet = request.clone();
-        let envelope = &plan["envelope"];
-        if let (Some(terms), Some(saved)) = (fresh_settlement, replay) {
-            if saved.max_fee_per_gas > terms.fee_cap()?
-                || saved.max_priority_fee_per_gas > terms.max_priority_fee_per_gas
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "saved settlement bid exceeds fresh payer terms",
-                );
-            }
-            packet = saved.clone();
-        } else {
-            self.apply_holder_bid(plan, envelope, &mut packet, renewal, &bids)?;
-            if replay.is_some_and(|saved| *saved != packet) {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "recovery replay bid differs from the original signed packet",
-                );
-            }
-        }
-        let cost = BigUint::from(packet.gas) * &packet.max_fee_per_gas;
-        if packet.gas > undec64(envelope["gas"].as_str().unwrap_or(""))?
-            || packet.data.len() as u64 > envelope["calldataBytes"].as_u64().unwrap_or(0)
-            || packet.nonce
-                > renewal.map_or(
-                    undec64(envelope["maxNonce"].as_str().unwrap_or(""))?,
-                    |terms| terms.max_nonce,
-                )
-            || renewal
-                .and_then(|terms| terms.max_transaction_fee.as_ref())
-                .is_some_and(|cap| &cost > cap)
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "recovery payout exceeds the funded holder terms",
-            );
-        }
-        let mut remaining =
-            self.check_holder_fee_budget(&record, &payer, &packet, renewal, exposure, draining)?;
-        let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or("0"))?;
-        let before_final = remaining.duration_ms.saturating_sub(u128::from(final_ms));
-        let drain = draining.then_some((
-            packet.nonce,
-            HolderPayoutWindow {
-                duration_ms: before_final,
-                ..remaining
-            },
-        ));
-        let settlement = if packet.to == self.cfg.vault {
-            self.check_settlement_handoff(
-                return_id,
-                &packet.data,
-                renewal,
-                false,
-                drain,
-                Some((&payer, packet.nonce)),
-            )?
-        } else {
-            None
+        let bid = replay.map(|_| {
+            (
+                request.max_fee_per_gas.clone(),
+                request.max_priority_fee_per_gas.clone(),
+            )
+        });
+        let call = PayoutCall {
+            nonce: request.nonce,
+            to: &request.to,
+            bid,
+            endpoint,
+            replaceable: !packets.is_empty(),
         };
-        if let Some((_, _, duration)) = settlement {
-            remaining.duration_ms = u128::from(duration) + if draining { 0 } else { before_final };
-        }
-        self.check_b1_payout_window_with_progress(
-            &record,
-            renewal,
-            recovery_started || !earlier_packets.is_empty() || rebroadcast_hash.is_some(),
-            Some(&packet),
-            Some(remaining),
-        )?;
-        if draining && !drain_only {
-            // The saved bid can still be viable when the authorization's first
-            // bid at the next nonce falls below the market.
-            let mut next = packet.clone();
-            self.apply_holder_bid(plan, envelope, &mut next, renewal, &BTreeMap::new())?;
-        }
-        if settlement.is_some() {
-            if original_key.is_some() {
-                let retained = original_nonce.or_else(|| {
-                    history_nonces
-                        .first()
-                        .copied()
-                        .filter(|_| history_nonces.len() == 1)
-                });
-                match retained {
-                    None => {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "original settlement nonce is unknown; fresh payer terms are required",
-                        )
-                    }
-                    Some(nonce) if nonce != packet.nonce => {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "another settlement nonce requires fresh payer terms",
-                        )
-                    }
-                    Some(_) => (),
-                }
-            }
-            self.check_settlement_handoff(
-                return_id,
-                &packet.data,
-                renewal,
-                false,
-                drain,
-                Some((&payer, packet.nonce)),
-            )?;
-        }
+        let state = self
+            .check_b1_payout(record, &payer, call, renewal)?
+            .expect("a qualified admission");
         if replay.is_none() {
-            self.journal.reserve_payer_fee(&record, &payer, &packet)?;
+            (packet.max_fee_per_gas, packet.max_priority_fee_per_gas) =
+                Self::payout_caps(plan, renewal)?.bid(&state.market, &bids)?;
         }
-        Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
+        self.check_holder_fee_budget(record, &payer, &packet, renewal, exposure, &state, lower)?;
+        Ok(packet)
     }
 
-    /// Offer exact journaled recovery bytes after refreshing the market and settlement deadline.
+    /// Bind calldata to this return's session at its finalized checkpoint. Returns the segment a settlement proves through.
+    fn check_holder_checkpoint(
+        &self,
+        record: &ReturnRecord,
+        calldata: &[u8],
+    ) -> Result<Option<u64>> {
+        let policy = self.holder_policy()?;
+        let plan = &record.extra["recovery"];
+        let progress = self.journal.finalized_recovery_progress(
+            self.cfg.chain_id,
+            record,
+            Some(&|number, hash| self.evm.is_finalized_block(number, hash)),
+        )?;
+        let cuts = recovery_run_cuts(plan)?;
+        let checkpoint = CheckpointPlan {
+            run_cuts: &cuts,
+            advance_gaps: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
+            completed: usize::try_from(progress.as_ref().map_or(0, |p| p.completed))
+                .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?,
+            covered: progress.as_ref().and_then(|p| p.covered),
+            start_head: unhex_n(&record.start_head)?,
+        };
+        let burned = unhex(record.burned.as_deref().unwrap_or(""))?;
+        let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
+        let from_block = undec64(&record.from_block)?;
+        // The archived seals from the packet's start through the segment count read with the
+        // archive head from certified vault storage, never the last log a listing returned.
+        let archive = |start: u64, trust: &TrustInput| -> Result<ArchivedSeals> {
+            let block = self.evm.certified_execution_head(&self.cfg, trust)?;
+            self.retain_certified_head(&block)?;
+            let vault = self.evm.vault_at(
+                &self.cfg,
+                &block,
+                &self.pins.vault_runtime_code_hash,
+                self.pins.seal_spacing_blocks.unwrap_or(0),
+            )?;
+            if vault.segment <= start {
+                return refuse(
+                    WalletReason::EvidenceMissing,
+                    "the certified vault has no sealed segment beyond the checkpoint",
+                );
+            }
+            let logs = self
+                .evm
+                .segment_logs(&self.cfg.vault, from_block, start, vault.segment)?;
+            Ok(ArchivedSeals {
+                logs: logs
+                    .into_iter()
+                    .map(|log| (topic_index(&log.topics[1]), log.data))
+                    .collect(),
+                segment: vault.segment,
+                head: vault.head,
+            })
+        };
+        self.retrying_trust(|trust| {
+            let session = RecoverySession::create(
+                &self.pins.gamma,
+                &evidence_of(&burned),
+                RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+                &build_params(self.pins.build),
+                policy.deployment.clone(),
+            )?;
+            if session.redemption_id() != eta {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "checkpoint session has the wrong redemption ID",
+                );
+            }
+            session.check_checkpoint(trust, calldata, &checkpoint, &archive)
+        })
+    }
+
+    /// Offer exact journaled recovery bytes after repeating every check for them.
     /// A throttled send returns `false` so the caller can reconcile receipts before retrying.
     pub fn offer_holder_recovery(
         &self,
@@ -5234,31 +4860,18 @@ impl NativeBridgeV2 {
         }
         let mut history = earlier_packets.to_vec();
         history.push(raw);
-        let bid = self.holder_recovery_bid(
-            return_id,
-            &tx.request,
-            &history,
-            true,
-            renewal,
-            Some(tx.hash),
-        )?;
-        if bid
-            != (
-                tx.request.max_fee_per_gas,
-                tx.request.max_priority_fee_per_gas,
-            )
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "recovery broadcast bid differs from the signed packet",
-            );
+        self.price_holder_packet(&record, &tx.request, &history, renewal, Some(tx.hash))?;
+        if self.cfg.erc20.is_some() {
+            self.journal
+                .prepare_payer_broadcast(&record, self.cfg.chain_id, raw)?;
         }
         self.send_raw_tolerant(raw)
     }
 
-    /// Reprice the remaining admitted route at the authorized cap. A signed packet
-    /// shares its reserved slot only with bids at the same nonce. Certified
-    /// progress releases route gas, while mined failures still use payer budget.
+    /// The calls still needed, including `packet`, have to fit the payer's remaining budget, balance and nonces at the payer's fee cap.
+    /// Otherwise the return pauses until the payer raises them. Every attempt this journal knows keeps its maximum fee. `lower` is a
+    /// packet the route no longer needs, whose nonce has to be used first.
+    #[allow(clippy::too_many_arguments)]
     fn check_holder_fee_budget(
         &self,
         record: &ReturnRecord,
@@ -5266,44 +4879,30 @@ impl NativeBridgeV2 {
         packet: &TxRequest,
         renewal: Option<&B1PayerRenewal>,
         mut exposure: BTreeMap<u64, BigUint>,
-        draining: bool,
-    ) -> Result<HolderPayoutWindow> {
+        state: &PayoutState,
+        lower: bool,
+    ) -> Result<()> {
         let plan = &record.extra["recovery"];
         let envelope = &plan["envelope"];
-        let original_cap = undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?;
-        if original_cap == BigUint::default() {
-            return fail_d(Rule::CapacityPreflight, "missing admitted recovery fee cap");
-        }
-        let cap = match renewal {
-            Some(terms) if terms.fresh_terms => terms.fee_cap()?,
-            Some(terms) => original_cap.clone().min(terms.max_fee_per_gas.clone()),
-            None => original_cap.clone(),
+        let PayoutCaps { fee: cap, tip, .. } = Self::payout_caps(plan, renewal)?;
+        let (budget, max_nonce) = match renewal {
+            Some(terms) => (terms.fee_budget.clone(), terms.max_nonce),
+            None => (
+                undec(plan["totalFee"].as_str().unwrap_or(""))?,
+                undec64(envelope["maxNonce"].as_str().unwrap_or(""))?,
+            ),
         };
-        let maximum_nonce = renewal.map_or(
-            undec64(envelope["maxNonce"].as_str().unwrap_or(""))?,
-            |terms| terms.max_nonce,
-        );
-        let budget = match renewal {
-            Some(terms) => terms.fee_budget.clone(),
-            None => undec(plan["totalFee"].as_str().unwrap_or(""))?,
-        };
-        let holder = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
-        // The starting nonce in the signed quote belongs to the original payer.
-        // Another payer's budget uses their own durable fee index for this return. A copied journal
-        // lacks the nonces its consent already accounts for.
-        let restored = renewal.is_some_and(|terms| terms.restored.is_some());
-        if !restored && !(renewal.is_some_and(|terms| terms.fresh_terms) && *payer != holder) {
-            if let Some(start) = plan["admission"]["startingNonce"].as_str() {
-                let start = undec64(start)?;
-                if start > packet.nonce
-                    || exposure.range(start..packet.nonce).count() as u64 != packet.nonce - start
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "missing signed exposure for consumed holder nonce",
-                    );
-                }
-            }
+        let cost = BigUint::from(packet.gas) * &packet.max_fee_per_gas;
+        if packet.gas > undec64(envelope["gas"].as_str().unwrap_or(""))?
+            || packet.data.len() as u64 > envelope["calldataBytes"].as_u64().unwrap_or(0)
+            || renewal
+                .and_then(|terms| terms.max_transaction_fee.as_ref())
+                .is_some_and(|limit| &cost > limit)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "payout packet exceeds the authorized payer limits",
+            );
         }
         let progress = self.journal.finalized_recovery_progress(
             self.cfg.chain_id,
@@ -5311,204 +4910,115 @@ impl NativeBridgeV2 {
             Some(&|number, hash| self.evm.is_finalized_block(number, hash)),
         )?;
         let completed = progress.as_ref().map_or(0, |p| p.completed);
-        let attempts = undec64(
-            plan["ordinary"]["attemptsBeforeFallback"]
-                .as_str()
-                .unwrap_or("0"),
-        )?;
+        let ordinary = &plan["ordinary"];
+        let ordinary_gas = undec64(ordinary["gas"].as_str().unwrap_or("0"))?;
+        let attempts = undec64(ordinary["attemptsBeforeFallback"].as_str().unwrap_or("0"))?;
+        let mut used = BTreeSet::new();
+        for send in &record.sends {
+            let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
+            if tx.from == *payer && tx.request.nonce < packet.nonce {
+                used.insert(tx.request.nonce);
+            }
+        }
+        let used = used.len() as u64;
         let ordinary_left = attempts.saturating_sub(used);
-        let ordinary = packet.to == self.cfg.vault
-            && packet.data.get(..4) != Some(&sel("redeemRecovered(bytes)"));
-        let policy = self
-            .erc20_return_recovery
-            .as_ref()
-            .expect("holder recovery policy");
-        let release = policy
-            .holder_release
-            .as_ref()
-            .map(|release| &release.deployment_bound);
-        let ordinary_gas = undec64(plan["ordinary"]["gas"].as_str().unwrap_or("0"))?;
-        let (required_calls, reserved, slot_gas, certified_backlog_block) = if ordinary {
+        let method = packet.data.get(..4);
+        let recovered = method == Some(&sel("redeemRecovered(bytes)"));
+        let (mut calls, gas, slot) = if packet.to == self.cfg.vault && !recovered {
+            let original = undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?;
             (
                 remaining_recovery_calls(plan, completed, used)?,
-                remaining_recovery_fee(plan, progress.as_ref(), used)? / &original_cap,
+                remaining_recovery_fee(plan, progress.as_ref(), used)? / original,
                 ordinary_gas,
             )
         } else {
+            let policy = self.holder_policy()?;
             let cuts = recovery_run_cuts(plan)?;
-            let completed = usize::try_from(completed)
-                .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?;
-            let runs = completed.min(cuts.len());
+            let runs = usize::try_from(completed)
+                .unwrap_or(usize::MAX)
+                .min(cuts.len());
             let batch = plan["advanceGaps"].as_u64().unwrap_or(0) as usize;
-            let holder = self.restored_holder_backlog(record, policy)?;
-            let projected_arrivals = if draining {
-                holder
-                    .as_ref()
-                    .map(|holder| holder.backlog.final_peak_seals)
-            } else {
-                release
-                    .filter(|_| renewal.is_some() && runs < cuts.len())
-                    .map(|terms| {
-                        terms
-                            .arrivals
-                            .over(((cuts.len() - runs) as u64).saturating_mul(terms.run_ms))
-                    })
+            let covered = match progress.as_ref().and_then(|p| p.covered) {
+                Some(covered) => covered,
+                None => undec64(&record.a)?,
             };
-            let advances = if checkpoint {
-                u64::from(packet.data.get(..4) == Some(&sel("advanceGaps(bytes)")))
-            } else {
-                remaining_recovery_advances(
-                    batch,
-                    cuts.len(),
-                    recovery_advance_calls(plan, cuts.len(), attempts)?,
-                    completed,
-                    progress.as_ref().and_then(|progress| progress.covered),
-                    holder.as_ref(),
-                    projected_arrivals,
-                )?
+            let advances = b1_advances(state.segment.saturating_sub(covered), batch);
+            let limits = RecoveryLimits {
+                gas: undec64(envelope["gas"].as_str().unwrap_or(""))?,
+                calldata_bytes: envelope["calldataBytes"].as_u64().unwrap_or(0) as usize,
+                signed_bytes: envelope["signedBytes"].as_u64().unwrap_or(0) as usize,
+                chain_id: self.cfg.chain_id,
+                max_nonce,
+                max_fee_per_gas: cap.clone(),
+                max_priority_fee_per_gas: tip.min(cap.clone()),
+                max_transaction_fee: renewal.and_then(|terms| terms.max_transaction_fee.clone()),
+                balance: BigUint::default(),
+                fee_budget: BigUint::default(),
             };
-            let mut limits = policy.limits.clone();
-            limits.gas = undec64(envelope["gas"].as_str().unwrap_or(""))?;
-            limits.calldata_bytes = envelope["calldataBytes"].as_u64().unwrap_or(0) as usize;
-            limits.signed_bytes = envelope["signedBytes"].as_u64().unwrap_or(0) as usize;
-            limits.max_nonce = maximum_nonce;
-            limits.max_fee_per_gas = cap.clone();
-            let original_tip = undec(envelope["maxPriorityFeePerGas"].as_str().unwrap_or(""))?;
-            limits.max_priority_fee_per_gas = match renewal {
-                Some(terms) if terms.fresh_terms => {
-                    terms.max_priority_fee_per_gas.clone().min(cap.clone())
-                }
-                Some(terms) => original_tip.min(terms.max_priority_fee_per_gas.clone()),
-                None => original_tip,
-            };
-            if let Some(terms) = renewal {
-                limits.max_transaction_fee = terms.max_transaction_fee.clone();
-            }
-            let gas = admitted_recovery_gas(
+            let quote = admitted_recovery_gas(
                 &unhex(&record.source)?,
                 RecoverySuffix {
                     cuts: &cuts,
                     completed_runs: runs,
                     batch,
-                    advances,
-                    b1: self.holder_commitment,
+                    advances: advances.max(1),
+                    b1: true,
                     erc20: self.cfg.erc20.is_some(),
                 },
                 self.cfg.k,
                 &*policy.calibration,
                 &limits,
             )?;
-            let slot = match packet.data.get(..4) {
-                Some(method) if method == sel("run(bytes)") => {
-                    gas.run.first().copied().unwrap_or(0)
-                }
-                Some(method) if runs == cuts.len() && method == sel("advanceGaps(bytes)") => {
-                    gas.advance
-                }
-                Some(method) if runs == cuts.len() && method == sel("redeemRecovered(bytes)") => {
-                    gas.settle
-                }
-                _ => 0,
-            };
-            let continuation = gas.run.iter().fold(
-                BigUint::from(advances) * gas.advance + gas.settle,
-                |sum, call| sum + call,
-            );
-            let route = if self.cfg.erc20.is_some() && ordinary_left > 0 {
-                continuation.max(BigUint::from(ordinary_gas))
+            let slot = if method == Some(&sel("run(bytes)")) {
+                // A packet certified progress has overtaken is no longer one of the priced Runs.
+                quote.run.first().copied().unwrap_or(packet.gas)
+            } else if recovered {
+                quote.settle
             } else {
-                continuation
+                quote.advance
             };
+            let route = quote.run.iter().sum::<u64>();
             (
-                gas.run.len() as u64 + advances + 1 + ordinary_left,
-                route + BigUint::from(ordinary_left) * ordinary_gas,
+                quote.run.len() as u64 + advances + 1 + ordinary_left,
+                BigUint::from(route)
+                    + BigUint::from(advances) * quote.advance
+                    + quote.settle
+                    + BigUint::from(ordinary_left) * ordinary_gas,
                 slot,
             )
         };
-        if slot_gas == 0
-            || (!draining && packet.gas > slot_gas)
-            || BigUint::from(slot_gas) > reserved
+        if !lower && packet.gas > slot {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "payout packet exceeds the gas priced for this step",
+            );
+        }
+        let at_nonce = exposure.remove(&packet.nonce).unwrap_or_default().max(cost);
+        let mut fee = gas * &cap;
+        if lower {
+            calls += 1;
+            fee += at_nonce;
+        } else {
+            let slot = BigUint::from(slot) * &cap;
+            if at_nonce > slot {
+                fee += at_nonce - slot;
+            }
+        }
+        let reserved = |from: u64| exposure.range(from..).map(|(_, fee)| fee).sum::<BigUint>();
+        if &fee + reserved(0) > budget
+            || &fee + reserved(state.nonce) > state.balance
+            || u128::from(packet.nonce) + u128::from(calls) > u128::from(max_nonce) + 1
         {
             return fail_d(
                 Rule::CapacityPreflight,
-                "payout packet cannot preserve the admitted fallback reserve",
+                format!(
+                    "the remaining route needs up to {fee} wei and {calls} nonces, more than the {} payer authorization or balance leaves. \
+                     Fund the payer or approve a renewed authorization to continue",
+                    if renewal.is_some() { "renewed" } else { "original" }
+                ),
             );
         }
-        let packet_cost = BigUint::from(packet.gas) * &packet.max_fee_per_gas;
-        let at_nonce = exposure.remove(&packet.nonce).unwrap_or_default();
-        let slot_fee = BigUint::from(slot_gas) * &cap;
-        let mut route = HolderPayoutWindow {
-            calls: if checkpoint {
-                1
-            } else {
-                required_calls + u64::from(draining)
-            },
-            duration_ms: 0,
-            certified_backlog_block,
-        };
-        let advance_ms = undec64(plan["receiptP99Ms"].as_str().unwrap_or("0"))?;
-        let final_ms = undec64(plan["finalInclusionMs"].as_str().unwrap_or("0"))?;
-        let (ordinary_ms, run_ms) = release.map_or((0, 0), |terms| {
-            (
-                terms.ordinary_attempts.map_or(0, |(_, ms)| ms),
-                terms.run_ms,
-            )
-        });
-        let runs =
-            (plan["runCuts"].as_array().map_or(0, Vec::len) as u64).saturating_sub(completed);
-        let advances = required_calls.saturating_sub(ordinary_left + runs + 1);
-        route.duration_ms = if release.is_some() {
-            u128::from(runs) * u128::from(run_ms)
-                + u128::from(advances) * u128::from(advance_ms)
-                + u128::from(ordinary_left) * u128::from(ordinary_ms)
-                + u128::from(final_ms)
-        } else {
-            // Older burns commit to the total inclusion window rather than individual Run
-            // and ordinary timings. Retain that bound when pricing their remaining route.
-            u128::from(undec64(
-                plan["admission"]["feeWindow"]["durationMs"]
-                    .as_str()
-                    .unwrap_or("0"),
-            )?)
-        };
-        let at_nonce = at_nonce.max(packet_cost);
-        if checkpoint {
-            route.duration_ms = u128::from(
-                if packet.data.get(..4) == Some(&sel("advanceGaps(bytes)")) {
-                    advance_ms
-                } else {
-                    run_ms
-                },
-            );
-        }
-        let fallback = if checkpoint {
-            at_nonce
-        } else if draining {
-            reserved * &cap + at_nonce
-        } else {
-            (&reserved - slot_gas) * &cap + at_nonce.max(slot_fee)
-        };
-        if u128::from(packet.nonce) + u128::from(route.calls) > u128::from(maximum_nonce) + 1 {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "payout packet cannot preserve the admitted fallback nonce slots",
-            );
-        }
-        let finalized = self.evm.nonce(payer, "finalized")?;
-        if &fallback + exposure.values().sum::<BigUint>() > budget
-            || fallback
-                + exposure
-                    .range(finalized..)
-                    .map(|(_, fee)| fee)
-                    .sum::<BigUint>()
-                > self.evm.balance_at(payer, "finalized")?
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "payout exposure and fallback exceed the funded holder budget",
-            );
-        }
-        Ok(route)
+        Ok(())
     }
 
     fn replay_recovery_progress(
@@ -5628,8 +5138,27 @@ impl NativeBridgeV2 {
         let saved_bid = envelope["maxFeePerGas"]
             .as_str()
             .or_else(|| plan["ordinary"]["maxFeePerGas"].as_str());
+        let ordinary = undec64(
+            plan["ordinary"]["attemptsBeforeFallback"]
+                .as_str()
+                .unwrap_or("0"),
+        )?;
+        // New seals can outgrow the original call count, so a qualified return counts the Advances still needed from the certified head.
+        let segment = if self.holder_commitment && !index_progress {
+            let head = self.certified_head()?;
+            let vault = self.evm.vault_at(
+                &self.cfg,
+                &head,
+                &self.pins.vault_runtime_code_hash,
+                self.pins.seal_spacing_blocks.unwrap_or(0),
+            )?;
+            Some(vault.segment)
+        } else {
+            None
+        };
+        let start = undec64(&record.a)?;
         let prices =
-            if let Some(bid) = saved_bid.filter(|_| !receipts.is_empty() || holder.is_some()) {
+            if let Some(bid) = saved_bid.filter(|_| !receipts.is_empty() || segment.is_some()) {
                 let limits = RecoveryLimits {
                     signed_bytes: envelope["signedBytes"]
                         .as_u64()
@@ -5662,7 +5191,7 @@ impl NativeBridgeV2 {
                         cuts: &cuts,
                         completed_runs: 0,
                         batch: usize::try_from(batch).unwrap_or(0),
-                        advances: if holder.is_some() { 1 } else { advances },
+                        advances: advances.max(u64::from(segment.is_some())),
                         b1: self.holder_commitment,
                         erc20: self.cfg.erc20.is_some(),
                     },
@@ -5674,46 +5203,31 @@ impl NativeBridgeV2 {
             } else {
                 None
             };
-        let price = |completed: usize, covered: Option<u64>| -> Result<Option<(u64, BigUint)>> {
-            if let Some((quotes, advances)) = &prices {
-                let remaining = remaining_recovery_advances(
-                    batch as usize,
-                    quotes.run.len(),
-                    *advances,
-                    completed,
-                    covered,
-                    holder.as_ref(),
-                    None,
-                )?;
+        let price = |completed: usize, covered: Option<u64>| -> Option<(u64, BigUint)> {
+            prices.as_ref().map(|(quotes, admitted)| {
+                let remaining = match segment {
+                    Some(segment) => b1_advances(
+                        segment.saturating_sub(covered.unwrap_or(start)),
+                        batch as usize,
+                    ),
+                    None => {
+                        admitted.saturating_sub(completed.saturating_sub(quotes.run.len()) as u64)
+                    }
+                };
                 let gas = quotes.run.iter().skip(completed).fold(
                     BigUint::from(remaining) * quotes.advance + quotes.settle,
                     |gas, amount| gas + *amount,
                 );
-                Ok(Some((
+                (
                     remaining + quotes.run.len().saturating_sub(completed) as u64 + 1,
                     gas,
-                )))
-            } else {
-                Ok(None)
-            }
+                )
+            })
         };
         if index_progress {
             for (index, (receipt, covered)) in receipts.iter().enumerate() {
                 let completed = index + 1;
-                let gas = match price(completed, *covered) {
-                    Ok(price) => price.map(|(_, gas)| gas),
-                    // A certified checkpoint still advances the cursor when the
-                    // rest of the route cannot be quoted in one window.
-                    Err(error)
-                        if error.rule().is_some_and(|rule| {
-                            rule.rule == Rule::CapacityPreflight
-                                && rule.detail.as_deref() == Some("unqualified catch-up horizon")
-                        }) =>
-                    {
-                        None
-                    }
-                    Err(error) => return Err(error),
-                };
+                let gas = price(completed, *covered).map(|(_, gas)| gas);
                 self.journal.index_recovery_progress(
                     self.cfg.chain_id,
                     &record,
@@ -5728,7 +5242,7 @@ impl NativeBridgeV2 {
         if let Some((calls, gas)) = price(
             receipts.len(),
             receipts.last().and_then(|(_, covered)| *covered),
-        )? {
+        ) {
             return Ok(Some(RestoredHolderPrice {
                 calls,
                 total_fee: gas * undec(saved_bid.unwrap_or(""))?,
@@ -5737,21 +5251,40 @@ impl NativeBridgeV2 {
         Ok(None)
     }
 
-        let remaining = if self.holder_commitment
-            || plan
-                .is_some_and(|plan| plan["envelope"].is_object() && plan["admission"].is_object())
+    /// An ordinary attempt of a qualified return has to fit its priced attempt and leave the whole fallback funded.
+    fn check_ordinary_attempt(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        request: &TxRequest,
+        state: &PayoutState,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<()> {
+        let ordinary = &record.extra["recovery"]["ordinary"];
+        let nonces = record
+            .sends
+            .iter()
+            .map(|send| &send.nonce)
+            .collect::<BTreeSet<_>>();
+        if ordinary.is_null()
+            || request.gas > undec64(ordinary["gas"].as_str().unwrap_or(""))?
+            || request.data.len() as u64 > ordinary["calldataBytes"].as_u64().unwrap_or(0)
+            || (!nonces.contains(&dec(request.nonce))
+                && nonces.len() as u64
+                    >= undec64(ordinary["attemptsBeforeFallback"].as_str().unwrap_or(""))?)
         {
-            let fees = self.journal.holder_fee_maxima(
-                record,
-                self.cfg.chain_id,
-                payer,
-                self.cfg.erc20.is_some(),
-            )?;
-            Some(self.check_holder_fee_budget(record, payer, request, renewal, fees, false)?)
-        } else {
-            None
-        };
-        self.check_b1_payout_window_with_progress(record, renewal, false, Some(request), remaining)
+            return fail_d(
+                Rule::CapacityPreflight,
+                "ordinary attempt exceeds the qualified reserve",
+            );
+        }
+        let fees = self.journal.holder_fee_maxima(
+            record,
+            self.cfg.chain_id,
+            payer,
+            self.cfg.erc20.is_some(),
+        )?;
+        self.check_holder_fee_budget(record, payer, request, renewal, fees, state, false)
     }
 
     fn sign_redeem_tx(
@@ -5759,60 +5292,16 @@ impl NativeBridgeV2 {
         record: &ReturnRecord,
         signer: &dyn EvmSigner,
         request: &TxRequest,
+        state: Option<&PayoutState>,
         renewal: Option<&B1PayerRenewal>,
     ) -> Result<SignedTx> {
-        if let Some(terms) = renewal {
-            self.check_b1_renewed_request(record, &signer.address(), request, terms)?;
+        if let Some(state) = state {
+            let payer = signer.address();
+            self.check_ordinary_attempt(record, &payer, request, state, renewal)?;
+            self.journal.reserve_payer_fee(record, &payer, request)?;
         }
-        if self.cfg.erc20.is_none() {
-            if self.holder_commitment {
-                let Some(plan) = record.extra.get("recovery") else {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "ordinary return lacks a funded holder quote",
-                    );
-                };
-                let ordinary = &plan["ordinary"];
-                let count = record
-                    .sends
-                    .iter()
-                    .map(|send| &send.nonce)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let nonce = dec(request.nonce);
-                if ordinary.is_null()
-                    || request.gas > undec64(ordinary["gas"].as_str().unwrap_or(""))?
-                    || request.data.len() as u64 > ordinary["calldataBytes"].as_u64().unwrap_or(0)
-                    || (renewal.is_none()
-                        && (request.max_fee_per_gas
-                            > undec(ordinary["maxFeePerGas"].as_str().unwrap_or(""))?
-                            || request.max_priority_fee_per_gas
-                                > undec(
-                                    plan["envelope"]["maxPriorityFeePerGas"]
-                                        .as_str()
-                                        .unwrap_or(""),
-                                )?
-                            || request.nonce
-                                > undec64(plan["envelope"]["maxNonce"].as_str().unwrap_or(""))?))
-                    || (!count.contains(&nonce)
-                        && count.len() as u64
-                            >= undec64(ordinary["attemptsBeforeFallback"].as_str().unwrap_or(""))?)
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "ordinary attempt exceeds the qualified reserve",
-                    );
-                }
-            }
-            self.check_ordinary_handoff(record, &signer.address(), request, renewal)?;
-            if record.has_deployment_fee_bound() {
-                self.journal
-                    .reserve_payer_fee(record, &signer.address(), request)?;
-            }
-            let tx = sign_tx(signer, request)?;
-            if record.has_deployment_fee_bound() {
-                self.journal.retain_payer_send(record, &tx.raw)?;
-            }
-            return Ok(tx);
+        if state.is_some() || self.cfg.erc20.is_none() {
+            return sign_tx(signer, request);
         }
         let payer = signer.address();
         record.require_execution_payer(&payer)?;
@@ -6106,7 +5595,9 @@ impl NativeBridgeV2 {
         let nonce = dec(request.nonce);
         for send in record.sends.iter().filter(|send| send.nonce == nonce) {
             let old = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
-            if old.from != *payer || !request.same_call(&old.request) {
+            if old.from != *payer
+                || (!record.has_payer_budget() && !request.same_call(&old.request))
+            {
                 return fail_d(Rule::CapacityPreflight, FEE_ONLY_REPLACEMENT);
             }
             known.insert(old.hash);
@@ -6126,7 +5617,7 @@ impl NativeBridgeV2 {
         payer: &[u8; 20],
         nonce: u64,
     ) -> Result<PayerBids> {
-        let mut bids = if record.has_deployment_fee_bound() {
+        let mut bids = if record.has_payer_budget() {
             self.journal.qualified_payer_bids(
                 record,
                 self.cfg.chain_id,
@@ -6244,12 +5735,38 @@ impl NativeBridgeV2 {
                     {
                         return Ok(Landed::Pending);
                     }
+                    // A rebuilt payout takes this nonce instead of paying for the stale one to fail.
+                    if rec.has_payer_budget() {
+                        return Ok(Landed::Replace(Box::new(tx), true));
+                    }
                     stale = true;
                 }
                 self.ordinary_bid_history(rec, &tx.from, &tx.request)?;
-                self.check_b1_payout_window(rec, renewal)?;
-                if let Some(terms) = renewal {
-                    self.check_b1_renewed_request(rec, &tx.from, &tx.request, terms)?;
+                let call = PayoutCall {
+                    nonce: last_nonce,
+                    to: &tx.request.to,
+                    bid: None,
+                    endpoint: None,
+                    replaceable: true,
+                };
+                if let Some(state) = self.check_b1_payout(rec, &tx.from, call, renewal)? {
+                    let bid = &tx.request;
+                    if !seen
+                        && (bid.max_priority_fee_per_gas < state.market.priority
+                            || bid.max_fee_per_gas
+                                < &state.market.base_fee + &bid.max_priority_fee_per_gas)
+                    {
+                        return Ok(Landed::Replace(Box::new(tx), true));
+                    }
+                    Self::payout_caps(&rec.extra["recovery"], renewal)?.check(
+                        &(
+                            bid.max_fee_per_gas.clone(),
+                            bid.max_priority_fee_per_gas.clone(),
+                        ),
+                        &state.market,
+                    )?;
+                    self.check_ordinary_attempt(rec, &tx.from, bid, &state, renewal)?;
+                    self.journal.retain_payer_send(rec, &raw)?;
                 }
                 if let Some(terms) = renewal {
                     let id = json!(terms.journal_id());
