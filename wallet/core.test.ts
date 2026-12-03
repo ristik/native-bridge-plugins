@@ -398,8 +398,8 @@ test('native test admission requires an exact release pin and only provisional n
   assert.equal(parse().disposableTestnet, undefined);
   assert.throws(() => parse('bad-pin'), /64 lowercase hex characters/);
   writeFileSync(release, raw + '\n');
-  assert.ok(parse(pin).b1Admission, 'rewritten manifest bytes');
-  assert.equal(parse(pin).disposableTestnet, undefined);
+  const mismatch = /release manifest SHA-256 does not match the configured pin/;
+  assert.throws(() => parse(pin), mismatch);
 
   const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: `0x${'22'.repeat(32)}`,
     vaultInitcodeHash: `0x${'33'.repeat(32)}`, recoveryInitcodeHash: `0x${'44'.repeat(32)}`, activationTx: `0x${'55'.repeat(32)}` };
@@ -431,7 +431,17 @@ test('native test admission requires an exact release pin and only provisional n
     assert.ok(pins.b1Admission, label);
   }
   const legacy = { pins: base.pins, status: 'testnet-provisional', realValueAuthorized: false };
-  writeFileSync(release, JSON.stringify(legacy));
+  const legacyRaw = JSON.stringify(legacy);
+  const legacyPin = digest(legacyRaw);
+  writeFileSync(release, legacyRaw);
+  assert.equal(parse(legacyPin).disposableTestnet, true);
+  const saved = connectionOf({ release, releaseSha256: legacyPin, rpc: 'https://pos.example.net/rpc' });
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(saved));
+  writeFileSync(join(dir, 'secret.hex'), hex(key('test release gate')));
+  assert.equal(Wallet.load(dir).pins.disposableTestnet, true);
+  writeFileSync(release, legacyRaw + '\n');
+  assert.throws(() => parse(legacyPin), mismatch);
+  assert.throws(() => Wallet.load(dir), mismatch);
   assert.equal(parse().disposableTestnet, true, 'older provisional releases retain unpinned test admission');
   assert.equal(parse().b1Admission, undefined);
   writeFileSync(release, JSON.stringify({ ...legacy, status: 'unreviewed' }));

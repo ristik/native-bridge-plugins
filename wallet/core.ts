@@ -117,7 +117,10 @@ function nativeTestEnvelope(value: unknown): boolean {
 
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
 export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }, generationProfile?: Uint8Array,
-  manifestSha256?: string, releaseSha256 = ''): DeploymentPins {
+  manifestSha256?: string, releaseSha256?: string): DeploymentPins {
+  if (releaseSha256 !== undefined && (!/^[0-9a-f]{64}$/.test(releaseSha256) || manifestSha256 !== releaseSha256)) {
+    throw new WalletError('BadDeployment', 'release manifest SHA-256 does not match the configured pin');
+  }
   const p = release.pins as Record<string, string | boolean | number>;
   if (p?.build !== 'production' && p?.build !== 'test') {
     throw new Nb2Error('CapacityPreflight', 'release manifest build must be production or test');
@@ -132,7 +135,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   const needsAdmission = hasHolderCommitmentBinding(profile?.specification) || hasHolderCommitmentBinding(fee?.binding?.specification) ||
     hasHolderCommitmentBinding(peak?.binding?.specification) || fee?.schema === 'unicity-nb2-fee-v1' ||
     peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
-  const pinnedTest = /^[0-9a-f]{64}$/.test(releaseSha256) && manifestSha256 === releaseSha256 && provisional && testValueFlags(release) &&
+  const pinnedTest = releaseSha256 !== undefined && provisional && testValueFlags(release) &&
     release.admissionMode === undefined && release.erc20 === undefined && p.erc20 === undefined && deployment?.erc20 === undefined &&
     nativeTestEnvelope(release.feeEnvelope) && nativeTestEnvelope(release.peakWindowEnvelope);
   const qualifiedAdmission = needsAdmission && !pinnedTest;
