@@ -1,4 +1,5 @@
 import { HE } from './crypto.js';
+import type { IssuerAdmissionPolicy } from './issuer.js';
 
 /** A release pins the factory and templates. The locator can come from any activator. */
 export interface Erc20ActivationPins {
@@ -7,7 +8,7 @@ export interface Erc20ActivationPins {
   vaultInitcodeHash: Uint8Array;
   recoveryInitcodeHash: Uint8Array;
   activationTx: Uint8Array;
-  fundingQualified?: boolean;
+  issuer?: { policy: IssuerAdmissionPolicy; creationTx?: Uint8Array };
   /**
    * The release-bound log policy of the token's payout transfer (bft-core#1355): every log a payout's token call can emit, the
    * Transfer included. A qualified release must pin it; the wallet bounds the sealing payout receipt with it before a burn.

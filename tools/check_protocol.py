@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tarfile
 import tomllib
@@ -20,8 +19,6 @@ REQUIRED_ERC20_EVIDENCE = {
     'protocol/calibration/erc20-1349-native.json',
     'protocol/calibration/erc20-1349-live.json',
 }
-QUALIFIED_ERC20_EVIDENCE = 'protocol/calibration/erc20-qualified-release.json'
-QUALIFIED_ERC20_MANIFEST = 'protocol/calibration/erc20-qualified-wallet-manifest.json'
 B1_PREDECESSOR_RECEIPT_BYTES = 26_489
 
 
@@ -83,83 +80,21 @@ def check_erc20_release(digest, profile):
     }
     evidence = release['evidence']
     assert isinstance(evidence, dict) and REQUIRED_ERC20_EVIDENCE <= evidence.keys(), 'missing required ERC20 evidence pin'
-    manifest_bytes = None
+    assert release['fundingQualified'] is False, 'historical ERC20 calibration cannot enable funding'
+    assert not {'protocol/calibration/erc20-qualified-release.json',
+                'protocol/calibration/erc20-qualified-wallet-manifest.json'} & evidence.keys(), (
+                    'per-token ERC20 releases have been retired')
     for name, expected in evidence.items():
         path = Path(name)
         assert path.parent == Path('protocol/calibration') and path.suffix == '.json'
         data = (ROOT / path).read_bytes()
         assert hashlib.sha256(data).hexdigest() == expected, f'ERC20 calibration evidence digest mismatch: {name}'
-        if name == QUALIFIED_ERC20_MANIFEST:
-            manifest_bytes = data
-    qualified = release['fundingQualified']
-    assert type(qualified) is bool, 'invalid ERC20 funding qualification flag'
     bounds = release['qualifiedBounds']
     fields(bounds, {'calls', 'admission'}, 'qualifiedBounds')
-    complete = all(bound is not None for bound in bounds.values())
-    assert not qualified or complete, 'ERC20 funding qualification requires all release bounds'
-    assert manifest_bytes is None or complete, 'ERC20 wallet manifest requires complete release bounds'
-    caps = release['admissionCaps']
     if any(bound is not None for bound in bounds.values()):
         deployment = release.get('deployment')
         check_erc20_deployment(deployment)
-        check_erc20_bounds(bounds, caps, int(deployment['chainId']))
-    manifest = None
-    if manifest_bytes is not None:
-        manifest = read_erc20_wallet_manifest(manifest_bytes, bounds['admission']['maxObservedBacklog'])
-        check_erc20_wallet_manifest(manifest, release['deployment'], digest, bounds, caps)
-    wallet_enabled = manifest is not None and manifest['fundingQualified'] is True
-    if qualified or wallet_enabled or QUALIFIED_ERC20_EVIDENCE in evidence:
-        assert QUALIFIED_ERC20_EVIDENCE in evidence, 'missing deployment-specific ERC20 qualification evidence pin'
-        record = load(QUALIFIED_ERC20_EVIDENCE)
-        fields(record, {'deployment', 'semanticProfileSha256', 'qualifiedBoundsSha256', 'walletManifestSha256',
-                        'supportingEvidence', 'reviewer', 'signature'}, 'qualification evidence')
-        assert complete, 'qualification evidence requires complete release bounds'
-        assert record['deployment'] == release['deployment'], 'qualification evidence deployment mismatch'
-        assert record['semanticProfileSha256'] == digest, 'qualification evidence semantic profile mismatch'
-        assert record['qualifiedBoundsSha256'] == canonical_sha256(bounds), 'qualification evidence bounds mismatch'
-        hex_field(record['walletManifestSha256'], 64, 'walletManifestSha256')
-        assert evidence.get(QUALIFIED_ERC20_MANIFEST) == record['walletManifestSha256'], 'missing or mismatched qualified ERC20 wallet manifest pin'
-        assert not qualified or wallet_enabled, 'qualified ERC20 wallet manifest must enable funding'
-        support = record['supportingEvidence']
-        fields(support, set(bounds), 'qualification supporting evidence')
-        for item in support.values():
-            fields(item, {'path', 'sha256'}, 'supporting evidence pin')
-            assert isinstance(item['path'], str), 'invalid ERC20 qualification evidence path'
-        support_paths = {item['path'] for item in support.values()}
-        assert len(support_paths) == len(bounds), 'ERC20 qualification sections need distinct evidence'
-        if wallet_enabled:
-            assert manifest['admissionEnvelope']['bounds']['evidenceSha256'].removeprefix('0x') == support['admission']['sha256'], (
-                'wallet admission envelope is missing its verified evidence')
-        for section, item in support.items():
-            name = item['path']
-            assert (evidence.get(name) == item['sha256'] and name in evidence
-                    and name not in REQUIRED_ERC20_EVIDENCE | {QUALIFIED_ERC20_EVIDENCE, QUALIFIED_ERC20_MANIFEST}), (
-                        'missing deployment-specific qualification supporting evidence pin')
-            verified = load(name)
-            fields(verified, {'section', 'deployment', 'semanticProfileSha256', 'boundsSha256', 'verifiedInputs'}, 'supporting evidence')
-            assert verified['section'] == section and verified['deployment'] == release['deployment'], 'supporting evidence deployment or section mismatch'
-            assert verified['semanticProfileSha256'] == digest and verified['boundsSha256'] == canonical_sha256(bounds[section]), 'supporting evidence bounds mismatch'
-            inputs = verified['verifiedInputs']
-            assert isinstance(inputs, dict) and inputs, 'missing verified qualification inputs'
-            for path, digest_value in inputs.items():
-                assert path not in support_paths and path not in REQUIRED_ERC20_EVIDENCE | {QUALIFIED_ERC20_EVIDENCE, QUALIFIED_ERC20_MANIFEST}, 'invalid qualification input'
-                assert evidence.get(path) == digest_value and path in evidence, 'qualification input is not content-pinned'
-        verify_erc20_review(record)
-
-
-def canonical_bytes(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
-
-
-def canonical_sha256(value):
-    return hashlib.sha256(canonical_bytes(value)).hexdigest()
-
-
-def verify_erc20_review(record):
-    # The trust roots live outside the candidate's release and evidence. A reviewer's
-    # signature asserts independent verification of the section inputs and their claims.
-    payload = {'review': record, 'reviewers': load('protocol/erc20-qualification-reviewers.json')}
-    read_erc20_wallet_manifest(canonical_bytes(payload), '--review')
+        check_erc20_bounds(bounds, release['admissionCaps'], int(deployment['chainId']))
 
 
 def fields(value, expected, label):
@@ -191,77 +126,6 @@ def check_erc20_deployment(deployment):
         hex_field(deployment[name], 40 if name in addresses else 64, name, '0x')
     for name in ('authorityProfileSha256', 'gammaSha256'):
         hex_field(deployment[name], 64, name)
-
-
-def read_erc20_wallet_manifest(data, *arguments):
-    source = Path(__file__).resolve().parent
-    result = subprocess.run(['node', '--import', 'tsx', str(source / 'read_erc20_wallet_manifest.ts'), *map(str, arguments)],
-                            cwd=source.parent, input=data, capture_output=True)
-    assert result.returncode == 0, f'invalid qualified ERC20 wallet manifest: {result.stderr.decode().strip()}'
-    return json.loads(result.stdout)
-
-
-def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
-    assert manifest['semanticProfileSha256'] == digest, 'ERC20 wallet manifest gamma semantic profile mismatch'
-    for name, actual in manifest['deployment'].items():
-        assert actual == deployment[name], f'ERC20 wallet manifest {name} mismatch'
-    envelope, admission = manifest['admissionEnvelope'], bounds['admission']
-    policy = {key: value for key, value in admission.items() if key != 'maxObservedBacklog'}
-    policy.update(assetClass='erc20-exact', ordinaryAttempts=0, advanceBatch=bounds['calls']['advanceBatch'],
-                  evidenceSha256=envelope['bounds'].get('evidenceSha256'))
-    assert envelope['bounds'] == policy, 'ERC20 wallet admission envelope mismatch'
-    binding = envelope['binding']
-    for manifest_key, release_key in {'genesis': 'executionGenesis', 'vaultRuntime': 'vaultRuntimeHash', 'recoveryRuntime': 'recoveryRuntimeHash',
-                                      'recoveryPins': 'pins', 'token': 'token', 'tokenRuntime': 'tokenRuntimeHash',
-                                      'emitterDigest': 'emitterDigest'}.items():
-        assert binding.get(manifest_key) == deployment[release_key], f'B1 ERC20 wallet {manifest_key} mismatch'
-    assert binding.get('gammaSha256') == '0x' + deployment['gammaSha256'], 'B1 ERC20 wallet gamma mismatch'
-    assert binding.get('profileSha256') == '0x' + digest, 'B1 ERC20 wallet profile mismatch'
-
-    assert manifest['predecessorReceiptBytes'] == caps['predecessorReceiptBytes'], 'B1 predecessor receipt cap mismatch'
-    limits = {'userGasLimit': 'submittedGas', 'maxEncodedTxBytes': 'signedBytes'}
-    envelopes = bounds['calls']['envelopes']
-    for name, field in limits.items():
-        minimum = max(row[field] for rows in envelopes.values() for row in rows)
-        decimal(manifest[name], minimum, caps[field], f'manifest {name}')
-    assert manifest['returnReserveSegments'] == str(caps['reserveSegments']), 'ERC20 wallet manifest segment reserve mismatch'
-    check_erc20_manifest_ranges(manifest, envelopes, caps)
-
-
-def check_erc20_manifest_ranges(manifest, envelopes, caps):
-    expected = {(entry, i): row for entry, rows in envelopes.items() for i, row in enumerate(rows)}
-    covered = set()
-    for entry in manifest['ranges']:
-        fields(entry, {'minReceiptBytes', 'max', 'execution', 'maxGas', 'maxSignedBytes'} if 'maxGas' in entry else {'minReceiptBytes', 'max', 'execution'},
-               'manifest recovery range')
-        shape = entry['max']
-        fields(shape, {'entry', 'operations', 'gaps', 'receiptBytes', 'calldataBytes', 'pages', 'openingBytes'}, 'manifest recovery shape')
-        minimum_receipt = uint(entry['minReceiptBytes'], 0, caps['predecessorReceiptBytes'], 'manifest minimum receipt bytes')
-        receipt = uint(shape['receiptBytes'], minimum_receipt, caps['predecessorReceiptBytes'], 'manifest maximum receipt bytes')
-        operations = uint(shape['operations'], 0, caps['startOperations'], 'manifest operations')
-        gaps = uint(shape['gaps'], 0, caps['maxGapsPerCall'], 'manifest gaps')
-        pages = uint(shape['pages'], 0, caps['pages'], 'manifest pages')
-        opening = uint(shape['openingBytes'], 0, caps['calldataBytes'], 'manifest opening bytes')
-        calldata = uint(shape['calldataBytes'], 68, caps['calldataBytes'], 'manifest calldata bytes')
-        execution = decimal(entry['execution'], 1, caps['submittedGas'], 'manifest execution gas')
-        if shape['entry'] == 'run':
-            assert operations > 0 and gaps == 0 and pages > 0, 'invalid ERC20 manifest Run range'
-            keys = [('start', operations - 1)] if minimum_receipt == 0 else []
-            if receipt > 0:
-                keys.append(('resume', operations - 1))
-        else:
-            assert operations == pages == opening == 0 and receipt > 0, 'invalid ERC20 manifest gap range'
-            assert shape['entry'] in {'advanceGaps', 'redeemRecovered'}, 'invalid ERC20 manifest recovery entry'
-            keys = [(shape['entry'], gaps - int(shape['entry'] == 'advanceGaps'))]
-        for key in keys:
-            row = expected.get(key)
-            assert row and execution == row['executionGas'] and calldata == row['calldataBytes'], 'ERC20 wallet manifest recovery range mismatch'
-            if 'maxGas' in entry:
-                assert entry['maxGas'] == str(row['submittedGas']) and entry['maxSignedBytes'] == row['signedBytes'], 'ERC20 wallet manifest recovery cap mismatch'
-            # The wallet prices every future predecessor at the full receipt cap.
-            if key[0] == 'start' or (minimum_receipt <= 1 and receipt == caps['predecessorReceiptBytes']):
-                covered.add(key)
-    assert covered == expected.keys(), 'incomplete ERC20 wallet manifest recovery ranges'
 
 
 def erc20_envelope_bytes(chain_id, calldata, gas):

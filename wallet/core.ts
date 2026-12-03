@@ -45,7 +45,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
-import { verifyErc20Review } from './erc20-qualification.js';
+import { pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
@@ -129,7 +129,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   if (p?.build !== 'production' && p?.build !== 'test') {
     throw new Nb2Error('CapacityPreflight', 'release manifest build must be production or test');
   }
-  const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean;
+  const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string;
     payoutLogs?: unknown } | undefined;
   const envelope = release.admissionEnvelope as NonNullable<DeploymentPins['b1Admission']>['envelope'];
   // Releases before the payer budget carried two envelopes. Their returns can still be read, and never count as disposable.
@@ -170,7 +170,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     ...(erc20 ? { erc20: {
       factory: unhex(erc20.factory), factoryRuntimeHash: unhex(erc20.factoryRuntimeHash),
       vaultInitcodeHash: unhex(erc20.vaultInitcodeHash), recoveryInitcodeHash: unhex(erc20.recoveryInitcodeHash),
-      activationTx: unhex(erc20.activationTx), fundingQualified: erc20.fundingQualified === true,
+      activationTx: unhex(erc20.activationTx),
       // the release's payout log policy (bft-core#1355): the SDK validates its shape and bounds the payout receipt with it
       ...(erc20.payoutLogs === undefined ? {} : { payoutLogs: payoutLogsOf(erc20.payoutLogs) }),
     } } : {}),
@@ -189,6 +189,7 @@ export interface Connection {
   trustPin: string;
   rpc: string;
   aggregator: string;
+  issuerProfile?: IssuerProfilePin;
 }
 
 /** config.json of a wallet directory: the connection, and where the secret comes from. */
@@ -198,7 +199,7 @@ export interface WalletConfig extends Connection {
 }
 
 /** A connection with the manifest's neighbours as defaults: the bundle and pin the manifest names, the gateway's /aggregator route, a sibling of the RPC path (the release names no aggregator URL). */
-export function connectionOf(o: { release: string; releaseSha256?: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string }): Connection {
+export function connectionOf(o: { release: string; releaseSha256?: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string; issuerProfile?: IssuerProfilePin }): Connection {
   const invalidRpc = 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.';
   let rpcUrl: URL;
   try { rpcUrl = new URL(o.rpc); } catch { throw new Error(invalidRpc); }
@@ -212,6 +213,7 @@ export function connectionOf(o: { release: string; releaseSha256?: string; rpc: 
   return {
     release,
     ...(o.releaseSha256 !== undefined ? { releaseSha256: o.releaseSha256 } : {}),
+    ...(o.issuerProfile ? { issuerProfile: o.issuerProfile } : {}),
     trustBundle: resolve(o.trustBundle ?? join(here, m.trust?.bundle ?? 'trust-base.bundle.cbor')),
     trustPin: resolve(o.trustPin ?? join(here, 'trust-base.genesis.entryid')),
     rpc: o.rpc,
@@ -465,12 +467,18 @@ export class Wallet {
     const profilePath = join(dirname(conn.release), 'b1-profile.json');
     this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined,
       conn.releaseSha256 === undefined ? undefined : toHex(sha256(manifest)), conn.releaseSha256);
-    if (this.pins.erc20?.fundingQualified) {
-      const path = join(dirname(conn.release), 'erc20-qualified-release.json');
-      if (!existsSync(path)) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires an independent qualification review');
-      const reviewers = JSON.parse(readFileSync(new URL('../protocol/erc20-qualification-reviewers.json', import.meta.url), 'utf8'));
-      verifyErc20Review(JSON.parse(readFileSync(path, 'utf8')), reviewers, manifest);
-      if (!this.pins.b1Admission) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires bound B1 admission');
+    if (this.pins.erc20 && conn.issuerProfile) {
+      if (this.release.issuerProfileSha256 !== conn.issuerProfile.sha256 || this.release.realValueAuthorized !== false) {
+        throw new Nb2Error('CapacityPreflight', 'issuer wallet does not match its pinned private network profile');
+      }
+      const policy = readIssuerPolicy(conn.issuerProfile);
+      const { creationTx } = this.release.pins.erc20 as { creationTx: string };
+      this.pins.erc20.issuer = {policy, creationTx: pinnedBytes(creationTx, 32, 'creation transaction')};
+      const envelope = this.pins.b1Admission?.envelope;
+      if (!envelope) throw new Nb2Error('CapacityPreflight', 'issuer wallet lacks locally derived admission');
+      const { b1Admission } = this.pins;
+      Object.assign(b1Admission!, { walletRevision: policy.walletRevision, expectedBinding: this.release.issuerBinding,
+        generationProfile: policy.generationProfile });
     }
     const created = mkdirSync(join(dir, 'tokens'), { recursive: true, mode: 0o700 });
     if (created !== undefined) {
@@ -576,6 +584,9 @@ export class Wallet {
   }
 
   public async open(opts: OpenOptions = {}): Promise<this> {
+    if (this.pins.erc20 && !this.conn.issuerProfile && !opts.rpc) {
+      throw new Nb2Error('CapacityPreflight', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
+    }
     if (opts.lock ?? true) lockWallet(this.dir);
     fsyncDir(this.dir);
     fsyncDir(dirname(this.dir));

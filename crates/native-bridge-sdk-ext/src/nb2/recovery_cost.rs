@@ -34,7 +34,7 @@ pub enum RecoveryEntry {
     RedeemRecovered,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryShape {
     pub entry: RecoveryEntry,
     pub calldata_bytes: usize,
@@ -53,11 +53,14 @@ pub trait RecoveryCalibration {
         None
     }
     fn ranges(&self) -> &[RecoveryCalibrationRange];
+    fn row_limits(&self, _index: usize) -> Option<(u64, usize)> {
+        None
+    }
 }
 
 /// A qualified envelope for the same entry, operation count and gap count.
 /// Covers the inclusive receipt interval and all smaller calldata, page and opening sizes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryCalibrationRange {
     pub min_receipt_bytes: usize,
     pub max: RecoveryShape,
@@ -122,37 +125,67 @@ fn quote_range(
     {
         return None;
     }
-    let execution = calibration
-        .ranges()
-        .iter()
-        .filter(|range| {
-            let max = range.max;
-            max.entry == shape.entry
-                && max.operations == shape.operations
-                && max.gaps == shape.gaps
-                && range.min_receipt_bytes <= min_receipt_bytes
-                && max.receipt_bytes >= shape.receipt_bytes
-                && max.calldata_bytes >= n
-                && max.pages >= shape.pages
-                && max.opening_bytes >= shape.opening_bytes
-                && range.execution > 0
-        })
-        .map(|range| range.execution)
-        .min()?;
     let reserve = if shape.entry == RecoveryEntry::RedeemRecovered {
         SEAL_RESERVE
     } else {
         0
     };
-    let gas =
-        (21_000 + 16 * n as u64 + reserve).checked_add(execution.checked_mul(6)?.div_ceil(5))?;
-    let (signed_bytes, fee) = quote_erc20_call(n, gas, limits)?;
-    Some(RecoveryQuote {
-        shape,
-        gas,
-        signed_bytes,
-        fee,
-    })
+    calibration
+        .ranges()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, range)| {
+            let max = range.max;
+            if max.entry != shape.entry
+                || max.operations != shape.operations
+                || max.gaps != shape.gaps
+                || range.min_receipt_bytes > min_receipt_bytes
+                || max.receipt_bytes < shape.receipt_bytes
+                || max.calldata_bytes < n
+                || max.pages < shape.pages
+                || max.opening_bytes < shape.opening_bytes
+                || range.execution == 0
+            {
+                return None;
+            }
+            let gas = (21_000 + 16 * n as u64 + reserve)
+                .checked_add(range.execution.checked_mul(6)?.div_ceil(5))?;
+            let (signed_bytes, fee) = quote_erc20_call(n, gas, limits)?;
+            if calibration
+                .row_limits(index)
+                .is_some_and(|(gas_cap, bytes_cap)| gas > gas_cap || signed_bytes > bytes_cap)
+            {
+                return None;
+            }
+            Some(RecoveryQuote {
+                shape,
+                gas,
+                signed_bytes,
+                fee,
+            })
+        })
+        .min_by_key(|quote| quote.gas)
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn check_issuer_gap_ranges(
+    k: u64,
+    batch: usize,
+    calibration: &dyn RecoveryCalibration,
+    limits: &RecoveryLimits,
+) -> bool {
+    let width = gap_proof_len(k);
+    (1..=batch).all(|gaps| {
+        quote_range(
+            gap_shape(RecoveryEntry::AdvanceGaps, gaps, width, B1_RECEIPT_BYTES),
+            1,
+            calibration,
+            limits,
+            true,
+        )
+        .is_some()
+    }) && quote_settlement_suffixes(batch, width, calibration, limits, true, B1_RECEIPT_BYTES)
+        .is_some()
 }
 
 /// Bound a zero-value Type 2 call with an empty access list and full-width signature.

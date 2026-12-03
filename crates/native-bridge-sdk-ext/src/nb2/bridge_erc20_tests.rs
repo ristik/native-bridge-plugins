@@ -313,7 +313,7 @@ fn return_bridge(
             vault_initcode_hash: arr(&bytes(&doc["VaultTemplate"])),
             recovery_initcode_hash: arr(&bytes(&doc["RecoveryTemplate"])),
             activation_tx: [0; 32],
-            funding_qualified: true,
+            issuer: None,
         }),
     };
     let mut options = BridgeOptions::new(
@@ -464,24 +464,10 @@ fn continuation_only_refuses_an_unaffordable_or_unqualified_plan() {
         .is_none());
 
     bridge.unsafe_test_trust = false;
-    bridge.pins.erc20.as_mut().unwrap().funding_qualified = false;
-    let error = bridge
-        .plan_return(&held, &recipient, &payer, Some(0))
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("awaiting real-value qualification"),
-        "{error}"
-    );
-    bridge.pins.erc20.as_mut().unwrap().funding_qualified = true;
-    let error = bridge
-        .plan_return(&held, &recipient, &payer, Some(0))
-        .unwrap_err();
-    assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+    let error = bridge.authenticate_issuer().unwrap_err();
     assert!(error
         .to_string()
-        .contains("authenticated ERC20 B1 fee envelope"));
+        .contains("import by address with a pinned receipt-rule-v2 network profile"));
 }
 
 #[test]

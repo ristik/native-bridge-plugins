@@ -48,6 +48,7 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
+use super::issuer::{derive_issuer_admission, discover_issuer, IssuerActivation, IssuerLocators};
 use super::journal::*;
 use super::recovery::{
     ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
@@ -112,7 +113,7 @@ pub struct Erc20ActivationPins {
     pub vault_initcode_hash: [u8; 32],
     pub recovery_initcode_hash: [u8; 32],
     pub activation_tx: [u8; 32],
-    pub funding_qualified: bool,
+    pub issuer: Option<IssuerActivation>,
 }
 
 fn erc20_create2(factory: &[u8; 20], salt: &[u8; 32], initcode: &[u8; 32]) -> [u8; 20] {
@@ -252,7 +253,7 @@ pub struct HolderReleaseAdmission {
     generation_profile: Option<Vec<u8>>,
 }
 
-fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
+pub(crate) fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
     let mut sorted = value.clone();
     sorted.sort_all_objects();
     Ok(Sha256::digest(
@@ -334,7 +335,7 @@ impl HolderReleaseAdmission {
         self
     }
 
-    fn check_generation_profile(&self) -> Result<()> {
+    pub(crate) fn check_generation_profile(&self) -> Result<()> {
         let Some(profile) = self
             .generation_profile
             .as_deref()
@@ -954,8 +955,12 @@ impl NativeBridgeV2 {
     }
 
     pub fn open_checked(o: BridgeOptions, check: bool) -> Result<Self> {
-        let b = Self::construct(o)?;
-        if check || b.cfg.erc20.is_some() {
+        let mut b = Self::construct(o)?;
+        if if b.cfg.erc20.is_some() {
+            b.unsafe_test_trust
+        } else {
+            check
+        } {
             if b.evm.chain_id()? != b.cfg.chain_id {
                 return refuse(WalletReason::BadDeployment, "the RPC serves another chain");
             }
@@ -973,10 +978,79 @@ impl NativeBridgeV2 {
             }
         }
         if b.cfg.erc20.is_some() {
-            b.verify_erc20_activation()?;
+            if b.unsafe_test_trust
+                && b.pins
+                    .erc20
+                    .as_ref()
+                    .is_some_and(|pins| pins.issuer.is_none())
+            {
+                b.verify_erc20_activation()?;
+            } else {
+                b.authenticate_issuer()?;
+            }
             b.journal.open_erc20_payer_journal(b.cfg.chain_id)?;
         }
         Ok(b)
+    }
+
+    fn authenticate_issuer(&mut self) -> Result<()> {
+        let Some((pins, issuer)) = self
+            .pins
+            .erc20
+            .as_ref()
+            .and_then(|pins| pins.issuer.as_ref().map(|issuer| (pins, issuer)))
+        else {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: import by address with a pinned receipt-rule-v2 network profile",
+            );
+        };
+        let policy = &issuer.policy;
+        let network = &policy.network;
+        if pins.factory != network.factory
+            || pins.factory_runtime_hash != network.factory_runtime_hash
+            || pins.vault_initcode_hash != network.vault_initcode_hash
+            || pins.recovery_initcode_hash != network.recovery_initcode_hash
+        {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: wallet factory pins differ from the trusted network",
+            );
+        }
+        let token = self.erc20_token().expect("an ERC20 deployment");
+        let hints = IssuerLocators {
+            creation_tx: issuer.creation_tx,
+            activation_tx: Some(pins.activation_tx),
+        };
+        let identity =
+            self.retrying_trust(|trust| discover_issuer(&self.evm, trust, network, token, &hints))?;
+        let derived = derive_issuer_admission(&identity, policy)?;
+        if identity.gamma != self.pins.gamma
+            || identity.vault_runtime != self.pins.vault_runtime_code_hash
+            || identity.activation_block != self.pins.deployment_block
+            || self.pins.seal_spacing_blocks != Some(policy.seal_spacing_blocks)
+            || Some(self.pins.user_gas_limit) != policy.ingress["gas"].as_u64()
+            || Some(self.pins.max_encoded_tx_bytes) != policy.ingress["signedBytes"].as_u64()
+            || self.pins.return_reserve_segments != derived.reserve_segments
+            || self.pins.state_read_only
+        {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: wallet deployment differs from the certified template",
+            );
+        }
+        if let Some(return_policy) = self.erc20_return_recovery.take() {
+            if return_policy.release().map(|release| release.binding) != Some(derived.binding)
+                || return_policy.limits.chain_id != network.chain_id
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "issuer token: wallet admission differs from the certified template",
+                );
+            }
+            self.erc20_return_recovery = Some(derived.return_policy(return_policy.limits));
+        }
+        Ok(())
     }
 
     fn verify_erc20_activation(&self) -> Result<()> {
@@ -1276,6 +1350,20 @@ impl NativeBridgeV2 {
                 "ERC20 deposits require 0 < minCredit <= requested",
             );
         }
+        if self.cfg.erc20.is_some() && !self.unsafe_test_trust {
+            if min_credit != Some(amount) {
+                return refuse(
+                    WalletReason::BadInput,
+                    "issuer token deposits require exact credit",
+                );
+            }
+            if amount > &self.cfg.qmax {
+                return refuse(
+                    WalletReason::BadInput,
+                    "issuer token deposit exceeds the vault liability cap",
+                );
+            }
+        }
         parse_key(owner_key)?;
         self.locked("intents", || {
             let cur = self.journal.intents_for_update()?;
@@ -1456,7 +1544,10 @@ impl NativeBridgeV2 {
             }
             let data = self.deposit_data(&rec)?;
             let value = if let Some(erc20) = &self.cfg.erc20 {
-                self.require_erc20_qualification()?;
+                let requested = rec.requested.as_ref().unwrap_or(&rec.amount);
+                if !self.unsafe_test_trust && (rec.min_credit.as_ref() != Some(requested) || undec(requested)? > self.cfg.qmax) {
+                    return refuse(WalletReason::BadInput, "issuer token deposit requires exact credit within the vault liability cap");
+                }
                 self.approve_deposit(&mut rec, signer, &erc20.token)?;
                 BigUint::default()
             } else {
@@ -1494,28 +1585,6 @@ impl NativeBridgeV2 {
         } else {
             submit()
         }
-    }
-
-    fn require_erc20_qualification(&self) -> Result<()> {
-        if self.cfg.erc20.is_some() && !self.unsafe_test_trust {
-            if !self
-                .pins
-                .erc20
-                .as_ref()
-                .is_some_and(|e| e.funding_qualified)
-                || self.pins.return_reserve_segments < 64
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "the ERC20 deployment is awaiting real-value qualification",
-                );
-            }
-            return fail_d(
-                Rule::CapacityPreflight,
-                "use the reference wallet for the authenticated ERC20 B1 fee envelope",
-            );
-        }
-        Ok(())
     }
 
     fn erc20_token(&self) -> Option<&[u8; 20]> {
@@ -2563,7 +2632,6 @@ impl NativeBridgeV2 {
         a: u64,
         payer: &[u8],
     ) -> Result<(u64, Option<PreflightResult>, Option<HolderAdmissionPrice>)> {
-        self.require_erc20_qualification()?;
         let (mut observed, ordinary) = match self.preflight(source, amount, recipient, a, payer) {
             Ok((observed, preflight)) => (observed, Some(preflight)),
             Err(error)

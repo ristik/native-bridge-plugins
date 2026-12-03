@@ -1,5 +1,7 @@
 # Native bridge v2 wallet integration guide
 
+For address-based ERC20 import on a private receipt-rule-v2 network, see the [issuer guide](nb2-issuer-guide.md).
+
 The wallet verifies each certificate under the pinned Unicity Trust Base history. An epoch is valid from its start round through the round before the next installed epoch starts. The latest installed epoch has an open upper bound. Weighted quorum verification applies in every epoch.
 
 The wallet requires the paired imported-tip profile and defaults to a 7-day UTB freshness window. Set `trustFreshnessMs` (Rust: `trust_freshness_ms`) to 15 minutes on testnet, and configure a trusted live UTB source. The wallet synchronizes at the first acceptance after start or expiry, and when a seal needs a newer epoch. Successful synchronized history is authenticated and saved before the refresh returns. A partial fetch may save verified entries. A failed or partial sync suspends acceptance until the saved history is installed through a successful sync. The durable tip remains a lower bound across restart. A replayed certificate gives no freshness credit. The wallet requires a new sync after restart.

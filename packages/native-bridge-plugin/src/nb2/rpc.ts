@@ -769,6 +769,14 @@ export class EvmReader {
     return { nonce, balance, codeHash };
   }
 
+  /** Authenticate the pinned account and its storage together at one certified state root. */
+  public async storageAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, runtimeHash: Uint8Array,
+    slots: readonly bigint[]): Promise<bigint[]> {
+    const { codeHash, words } = await this.proofAt(block, address, slots);
+    if (!codeHash || !eq(codeHash, runtimeHash)) return refuse('BadDeployment', 'certified account runtime differs from its network pin');
+    return words;
+  }
+
   /** Open certified vault storage. With the deployment's seal spacing, also authenticate the last seal height. */
   public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, spacing?: number): Promise<CertifiedVaultHead & { population: bigint; lastSeal?: bigint }> {
     // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
@@ -860,7 +868,7 @@ export class EvmReader {
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */
   public async estimateGas(tx: { from: Uint8Array; to: Uint8Array; data: Uint8Array; value?: bigint }): Promise<{ gas: bigint } | { revert: Uint8Array | null; message: string }> {
     try {
-      const g = await this.rpc.call('eth_estimateGas', [{ from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value ?? 0n) }]);
+      const g = await this.rpc.call('eth_estimateGas', [{ from: hexOf(tx.from), ...(tx.to.length ? { to: hexOf(tx.to) } : {}), data: hexOf(tx.data), value: qty(tx.value ?? 0n) }]);
       return { gas: qtyOf(g, 'eth_estimateGas') };
     } catch (e) {
       if (e instanceof RpcError && e.code !== 0) return { revert: revertDataOf(e), message: e.message };

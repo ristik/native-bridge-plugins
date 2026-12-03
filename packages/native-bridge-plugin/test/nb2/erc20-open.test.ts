@@ -122,12 +122,12 @@ async function world() {
   };
   const options = () => {
     const opts = w.options('ERC20 deployment fixture');
-    return { ...opts, unsafeTestTrust: false, rpc, aggregator: agg, refreshTrust: async () => tip.trust, pins: { ...opts.pins,
+    return { ...opts, unsafeTestTrust: true, rpc, aggregator: agg, refreshTrust: async () => tip.trust, pins: { ...opts.pins,
       gamma, build: 'production' as const, disposableTestnet: true, deploymentBlock: activation.number,
       vaultRuntimeCodeHash: HE(bytes(deployment.code[a.vault.toLowerCase()])),
       erc20: { factory: bytes(factory), factoryRuntimeHash: HE(bytes(deployment.code[factory])),
         vaultInitcodeHash: bytes(deployment.vaultInitcodeHash), recoveryInitcodeHash: bytes(deployment.recoveryInitcodeHash),
-        activationTx: activation.tx, fundingQualified: true, payoutLogs: [{ topics: 3, dataLength: 32 }] },
+        activationTx: activation.tx, payoutLogs: [{ topics: 3, dataLength: 32 }] },
     } };
   };
   return { agg, a, cfg, call, chain: w.chain, payer, tip, activationRound, options, blockRecipient: () => { preview = 'blocked'; }, allowRecipient: () => { preview = 'exact'; }, probes: () => probes,

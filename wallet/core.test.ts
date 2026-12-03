@@ -480,16 +480,15 @@ test('native test admission requires an exact release pin and only provisional n
   assert.equal(parse().b1Admission, undefined);
 });
 
-test('the release loader keeps a qualified ERC20 release\'s payout log policy (bft-core#1355)', () => {
+test('the release loader keeps the issuer admission payout log policy (bft-core#1355)', () => {
   const h = (b: string) => `0x${b.repeat(32)}`;
   const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: h('22'), vaultInitcodeHash: h('33'), recoveryInitcodeHash: h('44'),
-    activationTx: h('55'), fundingQualified: true };
+    activationTx: h('55') };
   const base = { gamma: h('01'), build: 'production', vaultRuntimeCodeHash: h('02'), maxEncodedTxBytes: 524288, userGasLimit: '60000000',
     gasReserve: '500000', returnReserveSegments: 64, deploymentBlock: 1, stateReadOnly: false };
   const manifest = (extra: object) => JSON.parse(JSON.stringify({ pins: { ...base, erc20: { ...erc20, ...extra } } }));
   const policy = [{ topics: 3, dataLength: 32 }, { topics: 1, dataLength: 64, firstByte: 0 }];
   const parsed = pinsOf(manifest({ payoutLogs: policy }));
-  assert.equal(parsed.erc20?.fundingQualified, true);
   assert.deepEqual(parsed.erc20?.payoutLogs, policy);
   // the policy then bounds the sealing payout's receipt in the SDK's pre-burn check
   assert(payoutReceiptBound(64n, true, parsed.erc20!.payoutLogs) <= MAX_BRIDGE_RECEIPT_BYTES);
@@ -500,7 +499,7 @@ test('the release loader keeps a qualified ERC20 release\'s payout log policy (b
   }
 });
 
-test('ERC20 manifest build and detached review are checked before wallet creation or approval signing', async (t) => {
+test('ERC20 manifest build and issuer profile are checked before wallet creation or approval signing', async (t) => {
   const sign = t.mock.method(LocalKeySigner.prototype, 'signTransaction', async () => assert.fail('approval reached the signer'));
   const published = JSON.parse(readFileSync(new URL('../tests/interop/fixtures/erc20-b1-publisher.json', import.meta.url), 'utf8'));
   const secret = key('unreviewed ERC20 manifest');
@@ -511,19 +510,15 @@ test('ERC20 manifest build and detached review are checked before wallet creatio
     writeFileSync(release, JSON.stringify({ ...published, pins }));
     const config = connectionOf({ release, rpc: 'http://127.0.0.1:9/unused' });
     const reason = build === 'test' || build === 'production'
-      ? /requires an independent qualification review/ : /manifest build must be production or test/;
+      ? /import by address with a pinned receipt-rule-v2 network profile/ : /manifest build must be production or test/;
     const fresh = join(dir, 'new-wallet');
-    await assert.rejects(Wallet.create(fresh, config, () => secret, { rpc: { call: async () => assert.fail('wallet reached RPC') } }), reason);
-    assert(!existsSync(fresh));
+    await assert.rejects(Wallet.create(fresh, config, () => secret), reason);
+    assert(!existsSync(join(fresh, 'config.json')) && !existsSync(join(fresh, 'secret.hex')));
 
     writeFileSync(join(dir, 'config.json'), JSON.stringify(config));
     writeFileSync(join(dir, 'secret.hex'), hex(secret));
     const send = async () => sendDeposit(await Wallet.load(dir).open(), 'pending-approval');
     await assert.rejects(send, reason);
-    if (build === 'production' || build === 'test') {
-      writeFileSync(join(dir, 'erc20-qualified-release.json'), '{}');
-      await assert.rejects(send, /unknown independent ERC20 qualification reviewer/);
-    }
   }
   assert.equal(sign.mock.callCount(), 0);
 });
