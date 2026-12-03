@@ -694,7 +694,14 @@ async function recoveryReceiptPreflight(w: Wallet, rec: ReturnRecord, journal: R
       + `${journal.receiptLimit.limit} bytes); it is not retried unchanged: retry deliberately once conditions change`);
   }
   // the marker stays until the finalized check of this attempt also passes (recordReceiptRefusal(..., final)): an interrupted retry keeps it
-  await recordReceiptRefusal(w, rec, journal, from, request, () => w.bridge.preflightReceiptLimit(rec, from, request, true, false));
+  await recordReceiptRefusal(w, rec, journal, from, request,
+    () => w.bridge.preflightReceiptLimit(rec, from, request, true, false, isPacedSettlement(w, request)));
+}
+
+async function recoveryImportPreflight(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, from: Uint8Array,
+  request: TxRequest, epoch: bigint): Promise<void> {
+  await recordReceiptRefusal(w, rec, journal, from, request,
+    () => w.bridge.evm.checkReturnImport(w.bridge.cfg, epoch, { ...request, from }, isPacedSettlement(w, request)), true);
 }
 
 async function recordReceiptRefusal(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, from: Uint8Array, request: TxRequest,
@@ -1146,6 +1153,11 @@ const recoverySelector = (method: string) => HE(ascii(`${method}(bytes)`)).subar
 const checkpointSelectors = [recoverySelector('run'), recoverySelector('advanceGaps')];
 const settlementSelector = recoverySelector('redeemRecovered');
 
+function isPacedSettlement(w: Wallet, request: TxRequest): boolean {
+  return !!w.pins.b1Admission?.blockRate?.sealSpacingBlocks &&
+    eq(request.to, w.bridge.cfg.vault) && eq(request.data.subarray(0, 4), settlementSelector);
+}
+
 /** A certified event authenticates the cursor. Check nonce consumption independently. */
 async function lowerRecoverySend(w: Wallet, rec: ReturnRecord, journal?: RecoveryJournal) {
   const raw = [...(journal?.superseded ?? []), ...(journal?.attempts ?? [])];
@@ -1253,9 +1265,8 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       const schedule = await authorizeRecoveryReplay(w, active, release, journal, cursor, lower, attempts, policy, true);
       const latestStale = await savedSettlementIsStale(settlement,
         () => recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request));
-      const stale = await savedSettlementIsStale(settlement, () =>
-        recordReceiptRefusal(w, rec, journal, lower.from, lower.request,
-          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, uint(epoch), { ...lower.request, from: lower.from }), true));
+      const stale = await savedSettlementIsStale(settlement,
+        () => recoveryImportPreflight(w, rec, journal, lower.from, lower.request, uint(epoch)));
       if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
       await offerRecoveryBytes(w, rec, lower.raw, policy, schedule);
     }
@@ -1336,8 +1347,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   if (renewal) (journal.renewals ??= {})[hx(tx.hash)] = [b1PayerRenewalId(renewal, policy)];
   await w.bridge.journal.stageB1Payout(rec.returnId, { route: 'recovery', raw: hx(tx.raw), continuation: journal });
   await finishStagedRecovery(w, rec);
-  await savedSettlementIsStale(!!renewal?.drain, () => recordReceiptRefusal(w, rec, journal, from, request,
-    () => evm.checkReturnImport(cfg, epoch, { ...request, from }), true));
+  await savedSettlementIsStale(!!renewal?.drain, () => recoveryImportPreflight(w, rec, journal, from, request, epoch));
   if (await evm.nonce(from, 'latest') === nonce) await offerRecoveryBytes(w, rec, tx.raw, policy, schedule);
   return tx.hash;
 }
@@ -1602,9 +1612,8 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       await w.bridge.journal.stageB1Payout(rec.returnId, { route: 'recovery', raw: hx(tx.raw), continuation: journal });
       await finishStagedRecovery(w, rec);
     } else if (w.bridge.cfg.erc20) await w.bridge.journal.retainPayerSend(current, tx.raw);
-    await savedSettlementIsStale(stale, () =>
-      recordReceiptRefusal(w, rec, journal, w.signer.address, tx.request,
-        () => w.bridge.evm.checkReturnImport(w.bridge.cfg, requiredSignerEpoch, { ...tx.request, from: w.signer.address }), true));
+    await savedSettlementIsStale(stale,
+      () => recoveryImportPreflight(w, rec, journal, w.signer.address, tx.request, requiredSignerEpoch));
     if (expired && await w.bridge.evm.nonce(w.signer.address, 'latest') !== nonce) {
       return { state: 'pending', txHash: expired.hash };
     }
@@ -1836,9 +1845,8 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         await checkCheckpointArchive(w, rec, s, archive, cursor.gap?.cursor, expected);
       }
       // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
-      const finalizedStale = await savedSettlementIsStale(settlement, () =>
-        recordReceiptRefusal(w, rec, journal, from, request,
-          () => w.bridge.evm.checkReturnImport(w.bridge.cfg, packet.requiredSignerEpoch, { ...request, from }), true));
+      const finalizedStale = await savedSettlementIsStale(settlement,
+        () => recoveryImportPreflight(w, rec, journal, from, request, packet.requiredSignerEpoch));
       stale ||= finalizedStale;
       if (!stale && (latestStale || latestBeyondEndpoint)) {
         throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
