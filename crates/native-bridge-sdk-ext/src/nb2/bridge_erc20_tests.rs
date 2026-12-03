@@ -3044,6 +3044,8 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         through_block: n("throughBlock"),
         first_tip: amount("firstTip"),
         base_fee_ceiling_wei: None,
+        inclusion_tip_wei: None,
+        replacement_fee_cap_wei: None,
         fresh_terms: false,
         settlement: None,
         checkpoint_nonce: None,

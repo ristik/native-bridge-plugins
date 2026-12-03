@@ -725,8 +725,11 @@ test({
     // One Advance can cover the current 63 seals. An arrival during replay
     // requires two Advances, as well as a slot each for the replay and payout.
     const renewedMaxNonce = saved.request.nonce + 3n;
-    terms = { ...policy, maxNonce: renewedMaxNonce, maxFeePerGas: MAX_BASE_FEE + marketTip, renewal: {
-      ...inWindow.renewal, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, firstTip: marketTip,
+    const ceiling = 2_000_000n;
+    const replacementFeeCapWei = replacementBid(ceiling + marketTip);
+    terms = { ...policy, maxNonce: renewedMaxNonce, maxFeePerGas: replacementFeeCapWei, renewal: {
+      ...inWindow.renewal, freshTerms: true, baseFeeCeilingWei: ceiling, firstTip: undefined,
+      inclusionTipWei: marketTip, replacementFeeCapWei,
       throughBlock: head + 50n, expiresMs: BigInt(clock()) + 50_000n,
     } };
     await assert.rejects(resumePayout(relay, restored, { ...terms, maxNonce: renewedMaxNonce - 1n }),
@@ -736,8 +739,8 @@ test({
     sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'leave fee-only replacement pending'); });
     assert.equal((await resumePayout(relay, restored, terms)).state, 'pending');
     const replacement = decodeSignedTx(sent.mock.calls[1].arguments[0]);
-    assert.deepEqual(replacement.request, { ...saved.request, maxFeePerGas: terms.maxFeePerGas, maxPriorityFeePerGas: replacementBid(tip) });
-    await assert.rejects(resumePayout(relay, restored, { ...terms, renewal: { ...terms.renewal!, firstTip: tip } }), /cannot cover inclusion/);
+    assert.deepEqual(replacement.request, { ...saved.request, maxFeePerGas: replacementBid(saved.request.maxFeePerGas), maxPriorityFeePerGas: replacementBid(tip) });
+    await assert.rejects(resumePayout(relay, restored, { ...terms, renewal: { ...terms.renewal!, inclusionTipWei: tip } }), /cannot cover inclusion/);
     assert.equal(sent.mock.callCount(), 2);
     assert.equal(sign.mock.callCount(), 1);
     assert.equal((await resumePayout(relay, restored, terms)).state, 'retry');
@@ -1208,9 +1211,12 @@ test({
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
     const blocks = stale ? 40n : 3n;
-    return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
-      returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 125_000n,
-      throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
+    const ceiling = 2_000_000n;
+    const inclusionTipWei = scenario === 'portable' ? 100_000n : 1n;
+    const replacementFeeCapWei = replacementBid(ceiling + inclusionTipWei);
+    return { ...policy, maxFeePerGas: replacementFeeCapWei, maxPriorityFeePerGas: replacementBid(inclusionTipWei), renewal: {
+      returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: ceiling, inclusionTipWei, replacementFeeCapWei,
+      expiresMs: BigInt(now()) + 125_000n, throughBlock: height + 200n, maxReplacementsPerNonce: 1,
       settlement: { inclusionBlock: height + blocks, paidBlock: height + blocks + 1n, expiresMs: BigInt(now()) + (stale ? 120_000n : 15_000n) },
     } };
   };
@@ -1361,7 +1367,7 @@ test({
     assert.equal(signed.mock.callCount(), 1);
     assert.equal(sent.mock.callCount(), 1);
     const replacement = decodeSignedTx(sent.mock.calls[0].arguments[0]).request;
-    assert.deepEqual(replacement, { ...saved.request, maxFeePerGas: MAX_BASE_FEE + 1n, maxPriorityFeePerGas: 2n });
+    assert.deepEqual(replacement, { ...saved.request, maxFeePerGas: 2_200_002n, maxPriorityFeePerGas: 2n });
     return;
   }
   const sign = t.mock.method(holder.signer, 'signTransaction');
@@ -1383,16 +1389,19 @@ test({
   await assert.rejects(recoverStep(holder, rec, inWindow), /last qualified settlement inclusion block has closed/);
   assert.equal(sign.mock.callCount(), 0);
 
-
   const completeFile = join(dir, 'paced-complete.json');
   await publishReturnBackup(holder, (await holder.bridge.journal.ret(rec.returnId))!, completeFile);
   assert.ok(JSON.parse(readFileSync(completeFile, 'utf8')).complete);
   const relay = await open('portable paced relay', rpc, tip);
-  chain.fund(relay.signer.address, 10n ** 29n);
+  const relayBalance = 1_000_000_000_000_000n;
+  chain.fund(relay.signer.address, relayBalance);
   const restored = await restoreReturn(relay, completeFile, policy);
   const relaySign = t.mock.method(relay.signer, 'signTransaction');
-  await assert.rejects(recoverStep(relay, restored, policy), /renewed payer authorization is required/);
+  const sent = t.mock.method(relay.bridge.evm, 'sendRaw');
+  await assert.rejects(recoverStep(relay, restored, inWindow), /another settlement payer requires fresh payer terms/);
+  await assert.rejects(recoverStep(relay, restored, rescue()), /require an expired deployment-bound authorization/);
   assert.equal(relaySign.mock.callCount(), 0);
+  assert.equal(sent.mock.callCount(), 0);
 
   await assert.rejects(recoverStep(holder, rec, rescue()), /require an expired deployment-bound authorization/);
   clockOffset = 120_000;
@@ -1430,8 +1439,30 @@ test({
   const secondSign = t.mock.method(second.signer, 'signTransaction');
   await assert.rejects(recoverStep(second, returned, carried), /last qualified settlement inclusion block has closed/);
   assert.equal(secondSign.mock.callCount(), 0);
-  assert.equal((await recoverStep(relay, restored, rescue())).state, 'paid');
+  const nonce = await relay.bridge.evm.nonce(relay.signer.address);
+  const terms = { ...rescue(), feeBudget: relayBalance, maxNonce: nonce };
+  const path = join(dir, 'h1-market-policy.json');
+  writeFileSync(path, JSON.stringify(terms, (_key, value) => typeof value === 'bigint' ? String(value) : value));
+  const funded = readPayerPolicy(path);
+  const live = relay.bridge.evm.fees.bind(relay.bridge.evm);
+  const breach = t.mock.method(relay.bridge.evm, 'fees', async () => ({ ...await live(), baseFee: 2_000_001n }));
+  await assert.rejects(recoverStep(relay, restored, funded), /base fee exceeds the authorized B1 ceiling/);
+  breach.mock.restore();
+  assert.equal(relaySign.mock.callCount(), 0);
+  assert.equal(sent.mock.callCount(), 0);
+
+  const paid = await recoverStep(relay, restored, funded);
+  assert.equal(paid.state, 'paid');
   assert.equal(sign.mock.callCount(), 0);
+  assert.equal(relaySign.mock.callCount(), 1);
+  assert.equal(sent.mock.callCount(), 1);
+  const signed = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+  assert.deepEqual(signed.from, relay.signer.address);
+  assert.equal(signed.request.nonce, nonce);
+  assert.equal(signed.request.maxFeePerGas, 2_100_000n);
+  assert.equal(signed.request.maxPriorityFeePerGas, 100_000n);
+  assert.equal(await relay.bridge.evm.nonce(relay.signer.address, 'finalized'), nonce + 1n);
+  assert.equal((await recoverStep(relay, restored, funded)).state, 'paid');
   assert.equal(relaySign.mock.callCount(), 1);
   assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' &&
     eq(event.eta, verdict.eta) && eq(event.recipient, verdict.recipient)).length, 1);

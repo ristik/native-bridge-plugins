@@ -192,11 +192,14 @@ The optional `recovery` record carries the signing schedule. `progressEnd` store
 A payout send's `renewals` array names the payer authorizations under which its
 signed bytes were offered. Both SDKs write the lowercase `0x`-prefixed SHA-256
 digest of compact UTF-8 JSON with keys sorted lexicographically. The object contains
-`returnId`, `expiresMs`, `throughBlock`, `firstTip`, `maxFeePerGas`,
+`returnId`, `expiresMs`, `throughBlock`, `maxFeePerGas`,
 `maxPriorityFeePerGas`, `maxNonce`, `feeBudget`, `maxTransactionFee` and
 `maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
 Numbers are unsigned decimal strings, with the replacement count as a JSON
-integer and an absent transaction cap as an empty string. A checkpoint
+integer and an absent transaction cap as an empty string. In-window and legacy
+terms include `firstTip`. Fresh market terms include `freshTerms: true`,
+`baseFeeCeilingWei`, `inclusionTipWei` and `replacementFeeCapWei`.
+A paced paying renewal includes the absolute deadlines in `settlement`. A checkpoint
 authorization also contains its `checkpointNonce` as a decimal string. A drain
 authorization includes the `drain` object with its decimal `nonce` and signed
 `txHash`.

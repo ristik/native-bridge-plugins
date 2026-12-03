@@ -2188,7 +2188,9 @@ export class NativeBridgeV2 {
       fail('CapacityPreflight', 'return lacks its authenticated deployment fee rule');
     }
     if (renewal && (renewal.returnId !== record.returnId || typeof renewal.expiresMs !== 'bigint' ||
-      typeof renewal.throughBlock !== 'bigint' || (renewal.freshTerms !== undefined && renewal.freshTerms !== true) || typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
+      typeof renewal.throughBlock !== 'bigint' || (renewal.freshTerms !== undefined && renewal.freshTerms !== true) ||
+      (!renewal.freshTerms && (typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
+        renewal.inclusionTipWei !== undefined || renewal.replacementFeeCapWei !== undefined)) ||
       (renewal.baseFeeCeilingWei !== undefined && (typeof renewal.baseFeeCeilingWei !== 'bigint' || renewal.baseFeeCeilingWei < 1n || renewal.baseFeeCeilingWei > MAX_BASE_FEE)) ||
       (renewal.checkpointNonce !== undefined && (typeof renewal.checkpointNonce !== 'bigint' || renewal.checkpointNonce < 0n)) ||
       !boundedInt(renewal.maxReplacementsPerNonce, 0, 64))) {
@@ -2219,9 +2221,8 @@ export class NativeBridgeV2 {
         fee.baseFeeRule !== admission.baseFeeRule ||
         undec(admission.firstTip) !== boundedWei(fee.inclusionTipWei, 1n) ||
         undec(admission.firstFee) - undec(admission.firstTip) !== b1BaseFeeCeiling(fee) ||
-        (renewal && (renewal.freshTerms
-          ? (!renewal.drain && renewal.baseFeeCeilingWei !== MAX_BASE_FEE) || renewal.firstTip <= 0n
-          : ceiling > b1BaseFeeCeiling(fee) || renewal.firstTip !== undec(admission.firstTip) ||
+        (renewal && !renewal.freshTerms &&
+          (ceiling > b1BaseFeeCeiling(fee) || renewal.firstTip !== undec(admission.firstTip) ||
             renewal.maxReplacementsPerNonce > admission.maxReplacementsPerNonce ||
             renewal.throughBlock > originalThrough || renewal.expiresMs > originalExpiry))) {
         fail('CapacityPreflight', 'B1 payer terms are outside the authenticated deployment fee policy');
