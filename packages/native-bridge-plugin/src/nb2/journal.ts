@@ -177,6 +177,9 @@ export interface ReturnRecord extends Base {
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
       baseFeeRule?: 'd2-deployment-bound';
+      mode?: 'paced-native-test-v1';
+      feeBudget?: Dec;
+      maxTransactionFee?: Dec;
       startingNonce?: Dec;
       settlementWindowVersion?: 1;
       finalSettlement?: { inclusionBlock: Dec; paidBlock: Dec };

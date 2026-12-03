@@ -218,6 +218,31 @@ when moving between routes. It records this payer's signed attempts and their fe
 When authorizing a new settlement nonce, set a budget that accounts for any fees the payer
 already spent.
 
+### Paced admission for native test UCT
+
+A release with `admissionMode: "paced-native-test-v1"` must be pinned by its exact
+SHA-256 and wallet revision. For the reference wallet, set
+`NB2_TEST_ADMISSION_MANIFEST_SHA256` to the independently pinned digest in
+lowercase hex with a `0x` prefix. The wallet verifies its clean Git revision and
+defaults to the pinned release's certified-tip URL and key.
+Supply the payer policy and a private backup path when burning.
+
+Wallet integrations pass the original manifest bytes, their build's trusted
+SHA-256 and their vendored wallet revision to
+`NativeBridgeV2.openPacedNativeTest`. The constructor checks the installation.
+`requirePacedNativeTestRelease` is available for pre-validating the manifest.
+`bridge.admissionMode`, `bridge.pacedSettlement` and
+`PACED_NATIVE_TEST_DISCLOSURE` let the wallet select the continuation path and
+show the test-value disclosure. Use the existing B1 continuation checks before
+signing and broadcasting. Pass zero ordinary attempts and a durable backup and
+quote callback at burn. The original signed payer and limits apply on restore.
+
+The wallet uses current market bids within the payer's limits. The quote is a
+payer reserve. The certified inclusion and Paid deadlines apply to each prepared
+settlement packet. Keep the original journal to reconcile a packet whose
+deadline has passed. Qualified releases still use the independently reviewed
+terms and their validity window.
+
 ### Return journal reconciliation
 
 Use one active payer per burn. Hand the initial signed backup to the selected payer before any

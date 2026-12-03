@@ -247,7 +247,7 @@ async function main(): Promise<void> {
       if (p.record.recovery) {
         const q = p.record.recovery;
         say(`  recovery reserves ${q.calls} calls and at most ${q.totalFee} wei through settlement`);
-        say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
+        if (!w.bridge.admissionMode) say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
         if (p.price?.finalSettlement) {
           const { inclusionBlock, paidBlock } = p.price.finalSettlement;
           say(`  at this endpoint, the quoted deadlines are block ${inclusionBlock} for inclusion and block ${paidBlock} for observing certified Paid`);
@@ -263,10 +263,11 @@ async function main(): Promise<void> {
     case 'burn': {
       need(rest, 1, 'burn NAME [--recipient ADDR]');
       if (erc20) say(ERC20_RETURN_RISKS);
-      if (!w.pins.b1Admission) say(RETURN_MARKET_FEES);
+      if (!w.pins.b1Admission && !w.bridge.admissionMode) say(RETURN_MARKET_FEES);
       const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
         say(`Before signing, reserve at most ${price.totalFee} wei for ${price.calls} payable nonces over ${price.durationMs} ms`);
-        say(`The bid cap is ${price.maxFeePerGas} wei/gas. Resume by ${new Date(price.timeDeadlineMs).toISOString()} or certified segment ${price.sealDeadline}, whichever comes first.`);
+        if (w.bridge.admissionMode) say(`Payer bid cap ${price.maxFeePerGas} wei/gas.`);
+        else say(`The bid cap is ${price.maxFeePerGas} wei/gas. Resume by ${new Date(price.timeDeadlineMs).toISOString()} or certified segment ${price.sealDeadline}, whichever comes first.`);
         say(price.marketFeeDisclosure);
       });
       if (b.plan === null) say(`${rest[0]} was already burned: resumed`);

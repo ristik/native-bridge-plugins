@@ -61,6 +61,7 @@ test('deployment-bound pricing covers the D2 gas boundary and a scheduled child 
   assert.throws(() => price([early, { ...late, floorWei: String(ceiling + 1n) }]), refusal);
   assert.throws(() => price([early, { ...late, denominator: 1_000_000_000 }]), /D2 denominator must be 8/);
   assert.throws(() => price([early]), refusal);
+  assert.throws(() => price([early, late], { number: 1580n, baseFeePerGas: 1_000_000n }), refusal);
   assert.doesNotThrow(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_000n }));
   assert.throws(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_001n }), /certified parent exceeds the D2 projection/);
   assert.throws(() => b1RecoveryBid(first, maximum, 1, { baseFee: ceiling + 1n, priority: tip }, [first]), refusal);

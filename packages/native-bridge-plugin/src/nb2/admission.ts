@@ -14,6 +14,8 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const IDLE_SETTLEMENT_WINDOW_VERSION = 1;
+export const PACED_NATIVE_TEST = 'paced-native-test-v1';
+export const PACED_NATIVE_TEST_DISCLOSURE = 'Test value only. Higher fees can delay payout. You may need to add test UCT or wait.';
 export const MAX_BASE_FEE = 1n << 62n;
 export const RETURN_MARKET_FEES = 'Your return competes with other EVM transactions at market fees. Higher fees can delay payout.';
 const D2_BASE_FEE_CEILING = 2_000_000n;
@@ -23,7 +25,8 @@ const D2_ORDINARY_CAPACITY = 60_000_000;
 /** The private journal commitment is shared with the Rust SDK. */
 export function b1BurnMask(record: ReturnRecord): Uint8Array {
   const context = { returnId: record.returnId, domain: record.domain, recipient: record.recipient, a: record.a,
-    anchor: record.startHead, recovery: record.recovery };
+    anchor: record.startHead, recovery: record.recovery,
+    ...(record.recovery?.admission?.mode === PACED_NATIVE_TEST && { payer: record.payer ?? record.recipient }) };
   if (typeof record.b1Opening !== 'string' || !/^0x[0-9a-f]{64}$/.test(record.b1Opening)) {
     fail('CapacityPreflight', 'missing or malformed B1 burn opening');
   }
@@ -340,7 +343,7 @@ export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal
     const maxFeePerGas = renewedCaps && renewedCaps.maxFeePerGas < maxFee ? renewedCaps.maxFeePerGas : maxFee;
     const maxPriorityFeePerGas = renewedCaps && renewedCaps.maxPriorityFeePerGas < maxFeePerGas
       ? renewedCaps.maxPriorityFeePerGas : maxFeePerGas;
-    return { ceiling, first, replacementLimit, caps: { maxFeePerGas, maxPriorityFeePerGas } };
+    return { ceiling, first, replacementLimit, market: false, caps: { maxFeePerGas, maxPriorityFeePerGas } };
   }
   if (renewal && (typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
       renewal.inclusionTipWei !== undefined || renewal.replacementFeeCapWei !== undefined)) {
@@ -356,8 +359,13 @@ export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal
     maxPriorityFeePerGas: renewedCaps && renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas
       ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
   };
-  return { ceiling, first: { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip },
-    caps, replacementLimit: renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce };
+  if (admission.mode === PACED_NATIVE_TEST && renewal) fail('CapacityPreflight', 'test admission uses the original payer limits');
+  const effectiveCaps = admission.mode === PACED_NATIVE_TEST && renewedCaps ? {
+    maxFeePerGas: renewedCaps.maxFeePerGas < originalCaps.maxFeePerGas ? renewedCaps.maxFeePerGas : originalCaps.maxFeePerGas,
+    maxPriorityFeePerGas: renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
+  } : caps;
+  return { ceiling, first: { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip }, market: admission.mode === PACED_NATIVE_TEST,
+    caps: effectiveCaps, replacementLimit: renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce };
 }
 
 /** The shared TS and Rust authorization encoding in the private payout journal. */
@@ -407,8 +415,12 @@ export function checkB1RenewedPayout(request: TxRequest, signedBytes: number, ca
 
 /** One policy for quoting a full horizon, signing and rechecking the exact packet. */
 export function b1RecoveryBid(first: B1Bid, caps: B1Bid, replacementLimit: number,
-  live: { baseFee: bigint; priority: bigint }, previous: readonly B1Bid[] = []): B1Bid {
+  live: { baseFee: bigint; priority: bigint }, previous: readonly B1Bid[] = [], market = false): B1Bid {
   if (!boundedInt(replacementLimit, 0, 64) || previous.length > replacementLimit) fail('CapacityPreflight', 'replacement count exceeds the admitted limit');
+  if (market) {
+    const bid = 2n * live.baseFee + live.priority;
+    first = { maxFeePerGas: bid < caps.maxFeePerGas ? bid : caps.maxFeePerGas, maxPriorityFeePerGas: live.priority };
+  }
   let { maxFeePerGas, maxPriorityFeePerGas } = first;
   for (const prior of previous) {
     const fee = replacementBid(prior.maxFeePerGas);
@@ -491,33 +503,87 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   if (!rate?.sealSpacingBlocks && !fee.binding.blockRateSha256 && !peak.binding.blockRateSha256) {
     return { fee: f, peak: { ...p, finalSettlement: undefined } };
   }
+  const finalSettlement = pacedSettlementPolicy(rate, fee.binding.walletRevision);
+  if (f.baseFeeRule !== 'd2-deployment-bound' ||
+      fee.binding.blockRateSha256 !== b1CalibrationDigest(rate) || peak.binding.blockRateSha256 !== fee.binding.blockRateSha256 ||
+      !boundedInt(p.arrivals?.burst, 0) || !boundedInt(p.arrivals?.perPeriod, 1) || !boundedInt(p.arrivals?.periodMs, 1, rate!.sealArrivals!.periodMs) ||
+      !boundedInt(f.maxBlocksInWindow?.burst, 1) || !boundedInt(f.maxBlocksInWindow?.periodMs, 1, rate!.certifiedBlockInterval!.minimumMs) ||
+      !boundedInt(f.maxBlocksInWindow?.perPeriod, 1)) {
+    fail('CapacityPreflight', 'invalid paced settlement or certified tip policy');
+  }
+  return { fee: f, peak: { ...p, finalSettlement } };
+}
+
+function pacedSettlementPolicy(rate: BlockRate | undefined, walletRevision: string): FinalSettlement {
   const spacing = rate?.sealSpacingBlocks;
   const interval = rate?.certifiedBlockInterval;
   const final = rate?.finalSettlement;
   const source = rate?.observationFreshness;
   const implied = rate?.sealArrivals;
-  if (!rate || f.baseFeeRule !== 'd2-deployment-bound' ||
-      fee.binding.blockRateSha256 !== b1CalibrationDigest(rate) || peak.binding.blockRateSha256 !== fee.binding.blockRateSha256 ||
-      !boundedInt(spacing, 2) || interval?.policy !== 'v1' || !boundedInt(interval.minimumMs, 1) ||
+  if (!rate || !boundedInt(spacing, 2) || interval?.policy !== 'v1' || !boundedInt(interval.minimumMs, 1) ||
       rate.observationLagBlocks !== 1 || !source || source.walletCheck !== 'certified-tip-ancestry-v1' ||
-      typeof source.walletRevision !== 'string' || !/^[0-9a-f]{40}$/.test(source.walletRevision) ||
-      source.walletRevision !== fee.binding.walletRevision || !digest(source.tipSourcePolicySha256) ||
-      !source.tipSourcePolicySha256.startsWith('0x') ||
+      !/^[0-9a-f]{40}$/.test(walletRevision) || source.walletRevision !== walletRevision ||
+      !digest(source.tipSourcePolicySha256) || !source.tipSourcePolicySha256.startsWith('0x') ||
       !boundedInt(source.maxTipLagBlocks, 0, 1) ||
       !final || final.inclusionBlocksAfterEligibility !== 1 || final.paidBlocksAfterEligibility !== 2 ||
       !boundedInt(final.maxCertifiedBlockIntervalMs, interval.minimumMs) ||
       !boundedInt((spacing + 2) * final.maxCertifiedBlockIntervalMs, 1) ||
-      implied?.burst !== 0 || implied?.perPeriod !== 1 || implied?.periodMs !== (spacing - 1) * interval.minimumMs ||
-      !boundedInt(p.arrivals?.burst, 0) || !boundedInt(p.arrivals?.perPeriod, 1) || !boundedInt(p.arrivals?.periodMs, 1, implied.periodMs) ||
-      !boundedInt(f.maxBlocksInWindow?.burst, 1) || !boundedInt(f.maxBlocksInWindow?.periodMs, 1, interval.minimumMs) ||
-      !boundedInt(f.maxBlocksInWindow?.perPeriod, 1)) {
+      implied?.burst !== 0 || implied?.perPeriod !== 1 || implied?.periodMs !== (spacing - 1) * interval.minimumMs) {
     fail('CapacityPreflight', 'invalid paced settlement or certified tip policy');
   }
-  const finalSettlement = { sealSpacingBlocks: spacing, ...final,
-    tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
-  // Older releases may be reopened at their minimum spacing.
-  requireSettlementSlack(finalSettlement, 0n);
-  return { fee: f, peak: { ...p, finalSettlement } };
+  const terms = { sealSpacingBlocks: spacing, ...final, tipSourcePolicySha256: source.tipSourcePolicySha256,
+    tipMaxLagBlocks: source.maxTipLagBlocks };
+  requireSettlementSlack(terms, 0n);
+  return terms;
+}
+
+/** Validate the exact pinned release before reading any test admission inputs. */
+export function requirePacedNativeTestRelease(manifest: Uint8Array, expectedSha256: string, walletRevision: string) {
+  const binding = '0x' + toHex(sha256(manifest));
+  if (binding !== expectedSha256) fail('CapacityPreflight', 'paced native test manifest does not match the wallet pin');
+  const release = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifest));
+  const testFlags = (value: unknown): boolean => value === null || typeof value !== 'object' ||
+    Object.entries(value).every(([key, item]) =>
+      key === 'realValueAuthorized' || key === 'fundingQualified' ? item === false : testFlags(item));
+  const unqualified = (envelope: { qualification?: unknown; bounds?: unknown; status?: unknown;
+      binding?: { token?: unknown; tokenRuntime?: unknown } } | undefined) => envelope &&
+    (envelope.status === undefined || envelope.status === 'testnet-provisional') &&
+    envelope.binding?.token == null && envelope.binding?.tokenRuntime == null &&
+    (envelope.qualification === 'unqualified' && envelope.bounds === null ||
+      envelope.qualification === undefined && envelope.status === 'testnet-provisional' && envelope.bounds === undefined);
+  const { pins, deployment, package: network, blockRate, recovery, certifiedTip } = release ?? {};
+  const vault = deployment?.contracts?.vault;
+  const args = vault?.constructorArgs;
+  const spacing = pins?.sealSpacingBlocks;
+  if (release?.schema !== 'unicity-nb2-release' || release.version !== '1.1' ||
+      release.admissionMode !== PACED_NATIVE_TEST || release.status !== 'testnet-provisional' ||
+      release.realValueAuthorized !== false || !testFlags(release) ||
+      pins?.erc20 !== undefined || deployment?.erc20 !== undefined || release.erc20 !== undefined ||
+      !unqualified(release.feeEnvelope) || !unqualified(release.peakWindowEnvelope) ||
+      !Array.isArray(recovery?.ranges) || recovery.ranges.length === 0 || !digest(recovery.pins) ||
+      !digest(recovery.runtimeHash) || !digest(recovery.salt) || !/^0x[0-9a-f]{40}$/.test(recovery.address) ||
+      !boundedInt(network?.chainId, 1) || !digest(pins?.executionGenesis) || pins.executionGenesis !== network.genesisHash ||
+      pins.executionGenesis !== deployment?.executionGenesis || deployment.walletRevision !== walletRevision ||
+      !/^0x[0-9a-f]{40}$/.test(pins.vaultAddress) || pins.vaultAddress !== vault?.address ||
+      !digest(pins.vaultRuntimeCodeHash) || pins.vaultRuntimeCodeHash !== vault.runtimeCodeHash || pins.deploymentBlock !== vault.block ||
+      pins.gamma !== deployment.gamma || pins.build !== deployment.build ||
+      !boundedInt(spacing, 2) || deployment.sealSpacing !== spacing || blockRate?.sealSpacingBlocks !== spacing ||
+      typeof args !== 'string' || !/^0x(?:[\da-f]{2}){384,}$/i.test(args) ||
+      BigInt('0x' + args.slice(2, 66)) !== 160n || BigInt('0x' + args.slice(258, 322)) !== BigInt(spacing)) {
+    fail('CapacityPreflight', 'release is not an authenticated native test deployment');
+  }
+  const terms = pacedSettlementPolicy(blockRate, walletRevision);
+  requireSettlementSlack(terms, 1n);
+  let tipUrl: URL | undefined;
+  try { tipUrl = new URL(certifiedTip?.url); } catch { /* missing published tip route */ }
+  if (!tipUrl || tipUrl.protocol !== 'https:' || tipUrl.username || tipUrl.password || tipUrl.hash ||
+      !/^0x0[23][0-9a-f]{64}$/.test(certifiedTip.publicKey) ||
+      b1CalibrationDigest({ publicKey: certifiedTip.publicKey }) !== terms.tipSourcePolicySha256) {
+    fail('CapacityPreflight', 'missing or mismatched certified tip identity');
+  }
+  return { binding, certifiedTip: { url: tipUrl.href, publicKey: certifiedTip.publicKey as string }, pins, chainId: BigInt(network.chainId), terms, blockRate: blockRate as BlockRate,
+    recoveryDigest: b1CalibrationDigest({ ranges: recovery.ranges, pins: recovery.pins, runtimeHash: recovery.runtimeHash,
+      salt: recovery.salt, address: recovery.address }) };
 }
 
 type ArrivalBound = NonNullable<PeakWindowEnvelope['bounds']>['arrivals'];

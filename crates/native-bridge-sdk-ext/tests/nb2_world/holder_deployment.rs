@@ -2183,6 +2183,25 @@ fn certify_legacy_paced_burn(
 }
 
 #[test]
+fn rust_rejects_the_paced_native_test_manifest() {
+    let release = json!({
+        "admissionMode": "paced-native-test-v1",
+        "status": "testnet-provisional",
+        "realValueAuthorized": false,
+        "pins": { "sealSpacingBlocks": 11 },
+        "blockRate": { "sealSpacingBlocks": 11 },
+        "feeEnvelope": { "qualification": "unqualified" },
+        "peakWindowEnvelope": { "qualification": "unqualified" }
+    });
+    let error = HolderReleaseAdmission::from_deployment_release(&release, [0; 32])
+        .err()
+        .expect("Rust refuses paced test admission");
+    assert!(error
+        .to_string()
+        .contains("requires qualified release admission"));
+}
+
+#[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
     exercise_paced_settlement_cases(None);
 }

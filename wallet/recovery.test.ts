@@ -1,4 +1,5 @@
-import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, type AdmissionPrice } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { execFileSync } from 'node:child_process';
+import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, PACED_NATIVE_TEST, PACED_NATIVE_TEST_DISCLOSURE, requirePacedNativeTestRelease, settlementPacketHeights, type AdmissionPrice } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import type { ReturnAdmission } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
@@ -169,6 +170,197 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   await mint(w, 'coin');
   return { w, open, root, cfg, chain, deployment, aggregator, dir, rpc, rpcOn, views, manifest };
 }
+
+test('paced native test manifest gates, live windows and payment after backup restore', async (t) => {
+  const { open, chain, cfg, deployment, manifest, dir, rpc, rpcOn } = await setup(t, false, true);
+  const old = JSON.parse(readFileSync(manifest, 'utf8'));
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const tipKey = key('paced test tip');
+  const publicKey = secp256k1.getPublicKey(tipKey);
+  const pinned: Record<string, any> = { ...old, schema: 'unicity-nb2-release', version: '1.1', admissionMode: PACED_NATIVE_TEST, status: 'testnet-provisional', realValueAuthorized: false,
+    package: { chainId: Number(cfg.chainId), genesisHash: hx(cfg.executionGenesis) },
+    certifiedTip: { url: 'https://tip.invalid/rpc', publicKey: hx(publicKey) },
+    pins: { ...old.pins, executionGenesis: hx(cfg.executionGenesis), vaultAddress: hx(cfg.vault), sealSpacingBlocks: 11 },
+    deployment: { executionGenesis: hx(cfg.executionGenesis), walletRevision: revision, gamma: hx(chain.gamma), build: 'production',
+      sealSpacing: 11, fundingQualified: false, contracts: { vault: { address: hx(cfg.vault),
+        runtimeCodeHash: hx(deployment.vaultRuntimeHash), block: old.pins.deploymentBlock,
+        constructorArgs: hx(concat(u256(160n), new Uint8Array(96), u256(11n), new Uint8Array(224))) } } },
+    feeEnvelope: { qualification: 'unqualified', bounds: null },
+    peakWindowEnvelope: { qualification: 'unqualified', bounds: null },
+    blockRate: { sealSpacingBlocks: 11, certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 }, observationLagBlocks: 1,
+      observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hx(publicKey) }), maxTipLagBlocks: 0,
+        walletCheck: 'certified-tip-ancestry-v1', walletRevision: revision },
+      finalSettlement: { inclusionBlocksAfterEligibility: 1, paidBlocksAfterEligibility: 2, maxCertifiedBlockIntervalMs: 5000 },
+      sealArrivals: { burst: 0, periodMs: 10000, perPeriod: 1 } },
+  };
+  const manifestBytes = (doc: typeof pinned) => Buffer.from(JSON.stringify(doc));
+  const requireRelease = (doc: typeof pinned) => {
+    const bytes = manifestBytes(doc);
+    return requirePacedNativeTestRelease(bytes, hx(sha256(bytes)), revision);
+  };
+  assert.throws(() => requirePacedNativeTestRelease(manifestBytes(pinned), hx(sha256(manifestBytes(old))), revision), /manifest does not match/);
+  const refusals: [string, (doc: typeof pinned) => void][] = [
+    ['mode absent', (doc) => { delete doc.admissionMode; }], ['mode unknown', (doc) => { doc.admissionMode = 'unpaced'; }],
+    ['status', (doc) => { doc.status = 'production'; }], ['real value', (doc) => { doc.realValueAuthorized = true; }],
+    ['real value absent', (doc) => { delete doc.realValueAuthorized; }], ['funding', (doc) => { doc.deployment.fundingQualified = true; }],
+    ['funding with unknown type', (doc) => { doc.fundingQualified = 'false'; }], ['ERC20', (doc) => { doc.pins.erc20 = {}; }],
+    ['fee qualification', (doc) => { doc.feeEnvelope.qualification = 'qualified'; }],
+    ['peak qualification', (doc) => { doc.peakWindowEnvelope.qualification = 'qualified'; }],
+    ['genesis', (doc) => { doc.package.genesisHash = hx(key('other genesis')); }],
+    ['chain ID absent', (doc) => { delete doc.package.chainId; }],
+    ['wallet revision', (doc) => { doc.deployment.walletRevision = 'f'.repeat(40); }],
+    ['vault', (doc) => { doc.pins.vaultAddress = hx(key('other vault').slice(0, 20)); }],
+    ['runtime', (doc) => { doc.pins.vaultRuntimeCodeHash = hx(key('other runtime')); }],
+    ['deployed spacing', (doc) => { doc.deployment.sealSpacing = 10; }],
+    ['constructor spacing', (doc) => { doc.deployment.contracts.vault.constructorArgs = pinned.deployment.contracts.vault.constructorArgs.replace('b', 'a'); }],
+    ['block rate absent', (doc) => { delete doc.blockRate; }],
+    ['reported spacing', (doc) => { doc.blockRate.sealSpacingBlocks = 10; }],
+    ['interval missing', (doc) => { delete doc.blockRate.certifiedBlockInterval; }],
+    ['interval unknown', (doc) => { doc.blockRate.certifiedBlockInterval.policy = 'v9'; }],
+    ['settlement offsets', (doc) => { doc.blockRate.finalSettlement.paidBlocksAfterEligibility = 3; }],
+    ['tip key digest', (doc) => { doc.blockRate.observationFreshness.tipSourcePolicySha256 = 'bad'; }],
+    ['tip route', (doc) => { delete doc.certifiedTip.url; }],
+    ['tip signer pin', (doc) => { doc.certifiedTip.publicKey = hx(secp256k1.getPublicKey(key('different tip'))); }],
+    ['tip lag limit', (doc) => { doc.blockRate.observationFreshness.maxTipLagBlocks = 2; }],
+    ['arrival mismatch', (doc) => { doc.blockRate.sealArrivals.periodMs = 9999; }],
+  ];
+  for (const [label, mutate] of refusals) {
+    const candidate = structuredClone(pinned);
+    mutate(candidate);
+    assert.throws(() => requireRelease(candidate), { rule: 'CapacityPreflight' }, label);
+  }
+  assert.equal(requireRelease(pinned).terms.sealSpacingBlocks, 11);
+  const expiredQualified = structuredClone(pinned);
+  delete expiredQualified.admissionMode;
+  expiredQualified.feeEnvelope = { qualification: 'qualified', bounds: { erc20Reference: { throughBlock: 1 } } };
+  expiredQualified.peakWindowEnvelope = { qualification: 'qualified', bounds: {} };
+  assert.throws(() => requireRelease(expiredQualified), { rule: 'CapacityPreflight' });
+
+
+  const setPinned = (doc: typeof pinned) => {
+    const bytes = manifestBytes(doc);
+    writeFileSync(manifest, bytes);
+    process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 = hx(sha256(bytes));
+  };
+  const oldPin = process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256;
+  t.after(() => {
+    if (oldPin === undefined) delete process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256;
+    else process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 = oldPin;
+  });
+  setPinned(pinned);
+  let tipFault: 'stale' | 'expired' | 'bad-signature' | 'lagging' | undefined;
+  let served = chain;
+  const now = () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000;
+  const tipRpc: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
+    if (method !== 'unicity_getCertifiedTipV1') return rpcOn(served).call<T>(method, params);
+    served = chain.fork();
+    if (tipFault === 'stale') { await served.mine([]); await served.mine([]); }
+    const tip = served.blocks.at(tipFault === 'lagging' ? -3 : -2)!;
+    const validUntilMs = BigInt(now() + (tipFault === 'expired' ? 0 : 500));
+    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(tip.header.number), tip.hash, u64(0n), u64(validUntilMs));
+    const signature = secp256k1.sign(digest, tipFault === 'bad-signature' ? key('wrong signer') : tipKey, { prehash: false, format: 'recovered' });
+    return { number: '0x' + tip.header.number.toString(16), hash: hx(tip.hash), validUntilMs: '0x' + validUntilMs.toString(16),
+      signature: hx(concat(signature.subarray(1), signature.subarray(0, 1))) } as T;
+  } };
+  const opts = { certifiedTipRpc: tipRpc, certifiedTipPublicKey: publicKey, now };
+  const wrongChain = structuredClone(pinned);
+  wrongChain.package.chainId++;
+  setPinned(wrongChain);
+  await assert.rejects(open('holder', rpc, opts), /wallet pins differ/);
+  setPinned(pinned);
+  const wrongGenesis: JsonRpc = { call: async <T>(method: string, params: unknown[]) =>
+    method === 'eth_getBlockByNumber' && params[0] === '0x0' ? null as T : rpc.call<T>(method, params) };
+  await assert.rejects(open('holder', wrongGenesis, opts), /execution genesis differs/);
+  const holder = await open('holder', rpc, opts);
+  assert.equal(holder.bridge.admissionMode, PACED_NATIVE_TEST);
+  const policy = { ...caps, maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 10n, feeBudget: 10n ** 12n };
+  const plan = () => planReturn(holder, 'coin', undefined, undefined, policy);
+  for (const fault of ['stale', 'expired', 'bad-signature', 'lagging'] as const) {
+    tipFault = fault;
+    await assert.rejects(plan(), { rule: 'CapacityPreflight' }, fault);
+  }
+  tipFault = undefined;
+  const proposed = await plan();
+  const height = chain.blocks.at(-2)!.header.number;
+  assert.deepEqual(proposed.price?.finalSettlement, { inclusionBlock: height + 10n, paidBlock: height + 11n });
+  assert.equal(proposed.price?.marketFeeDisclosure, PACED_NATIVE_TEST_DISCLOSURE);
+
+  const backup = join(dir, 'paced-test-return.json');
+  const displayed: string[] = [];
+  await burn(holder, 'coin', undefined, undefined, policy, backup, (price) => { displayed.push(price.marketFeeDisclosure); });
+  assert.deepEqual(displayed, [PACED_NATIVE_TEST_DISCLOSURE]);
+  const rec = await holder.returnRecord('coin');
+  assert.equal(rec.recovery?.admission?.mode, PACED_NATIVE_TEST);
+  assert.equal(rec.recovery?.admission?.settlementWindowVersion, 1);
+  assert.equal(rec.recovery?.admission?.feeWindow, undefined);
+
+  const resumedDir = 'test-restore';
+  let restoredWallet = await open(resumedDir, rpc, { ...opts, seed: key('holder') });
+  const tampered = JSON.parse(readFileSync(backup, 'utf8'));
+  tampered.pending.recovery.admission.settlementWindowVersion = 2;
+  await assert.rejects(importReturn(restoredWallet, tampered, policy), /committed original B1 admission/);
+  let restored = await restoreReturn(restoredWallet, backup, policy);
+  assert.equal(restored.recovery?.admission?.mode, PACED_NATIVE_TEST);
+
+  const evidence = evidenceOf(unhex(restored.burned!));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(restoredWallet.trust, async () => {}),
+    PRODUCTION_PARAMS, deployment);
+  const verdict = await verifyReturn(chain.gamma, evidence, restoredWallet.trust, PRODUCTION_PARAMS);
+  const run = await session.run(0, session.operationCount, restoredWallet.trust);
+  const packet = () => JSON.parse(readFileSync(join(restoredWallet.dir, `recovery-${restored.returnId.slice(2)}.json`), 'utf8')).pending;
+  let completion: Uint8Array | undefined;
+  chain.coldCall = async (vault, to, data) => {
+    if (eq(to, deployment.recovery)) {
+      assert.deepEqual(data, run.calldata);
+      completion = unhex(packet().txHash);
+      return [{ address: to, topics: run.event.topics, data: run.event.data }];
+    }
+    if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
+      assert.ok(completion);
+      const proof = await recoveryRpcSource(new EvmReader(rpc), completion)(deployment.recovery, run.event);
+      const settle = await session.gaps('redeemRecovered', restoredWallet.trust, proof, { seq: 1n }, []);
+      assert.deepEqual(data, settle.calldata);
+      vault.redeem(verdict.eta, verdict.minSegment, new Uint8Array(), { ret: verdictAbi(verdict) });
+      return [];
+    }
+  };
+
+  let interrupted = true;
+  const transport: JsonRpc = { call: async <T>(method: string, params: unknown[]) => {
+    if (method === 'eth_sendRawTransaction' && interrupted) {
+      interrupted = false;
+      assert.ok(packet().raw);
+      throw new Error('dropped before delivery');
+    }
+    return rpc.call<T>(method, params);
+  } };
+  restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+  await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery/);
+  const durable = packet().raw;
+  const tx = decodeSignedTx(unhex(durable));
+  assert.equal(tx.request.maxFeePerGas, 15n);
+  restoredWallet = await open(resumedDir, rpc, { ...opts, seed: key('holder') });
+  tipFault = 'expired';
+  await assert.rejects(recoverStep(restoredWallet, restored, policy), { rule: 'CapacityPreflight' });
+  assert.equal(packet().raw, durable);
+  tipFault = undefined;
+  assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'checkpoint');
+  assert.deepEqual(completion, tx.hash);
+  assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'paid');
+  assert.ok((await restoredWallet.bridge.journal.ret(restored.returnId))?.paid?.receipt);
+
+  // The busy vault must retain the full eleven-block spacing rather than the idle packet deadline.
+  chain.lastSealHeight = BigInt(chain.blocks.length);
+  const state = chain.vault.state();
+  chain.vault.setState(state.deposits, 1n, 63n, state.outstanding, state.head, state.previousHead, [], []);
+  await chain.mine([]);
+  await chain.mine([]);
+  const busy = (await restoredWallet.bridge.certifiedSettlementEndpoint())!;
+  assert.equal(busy.population, 63n);
+  assert.deepEqual(settlementPacketHeights(busy.block.header.number, busy.lastSeal, pinned.blockRate), {
+    inclusionBlock: chain.lastSealHeight + 12n, paidBlock: chain.lastSealHeight + 13n,
+  });
+});
 
 async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, ...oversizedIndices: bigint[]) {
   const cfg = payer.bridge.cfg;

@@ -36,7 +36,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
   HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
-  DEFAULT_KEY_SCHEME, freshMask, hasHolderCommitmentBinding, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
+  DEFAULT_KEY_SCHEME, PACED_NATIVE_TEST, freshMask, hasHolderCommitmentBinding, requirePacedNativeTestRelease, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -87,16 +87,17 @@ function payoutLogsOf(v: unknown): { topics: number; dataLength: number; firstBy
 }
 
 /** The wallet binary and an independently approved envelope binding. */
-function localB1Identity(): { walletRevision?: string; expectedBinding?: string } {
-  const expectedBinding = process.env.NB2_ADMISSION_BINDING;
-  if (!expectedBinding) return {};
+function localWalletRevision(): string | undefined {
   try {
     const cwd = fileURLToPath(new URL('..', import.meta.url));
     const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-    if (git('status', '--porcelain', '--untracked-files=no')) return {};
-    const walletRevision = git('rev-parse', 'HEAD');
-    return { walletRevision, expectedBinding };
-  } catch { return {}; }
+    if (!git('status', '--porcelain', '--untracked-files=no')) return git('rev-parse', 'HEAD');
+  } catch { /* a wallet without a revision cannot select pinned admission */ }
+}
+
+function localB1Identity(): { walletRevision?: string; expectedBinding?: string } {
+  const expectedBinding = process.env.NB2_ADMISSION_BINDING;
+  return expectedBinding ? { walletRevision: localWalletRevision(), expectedBinding } : {};
 }
 
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
@@ -110,8 +111,12 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
   const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
   const profile = release.profile as { specification?: unknown } | undefined;
-  const qualifiedAdmission = hasHolderCommitmentBinding(profile?.specification) || fee?.schema === 'unicity-nb2-fee-v1'
-    || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  if (release.admissionMode !== undefined && release.admissionMode !== PACED_NATIVE_TEST) {
+    throw new Nb2Error('CapacityPreflight', 'unknown release admission mode');
+  }
+  const pacedTest = release.admissionMode === PACED_NATIVE_TEST;
+  const qualifiedAdmission = !pacedTest && (hasHolderCommitmentBinding(profile?.specification) || fee?.schema === 'unicity-nb2-fee-v1'
+    || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true);
   if (qualifiedAdmission && (!hasHolderCommitmentBinding(profile?.specification) ||
       !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
     throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
@@ -127,7 +132,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     throw new Nb2Error('CapacityPreflight', 'paced deployment and qualified settlement spacing differ');
   }
   return {
-    ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, generationProfile, ...localB1Identity() } }
+    ...(pacedTest ? {} : qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, generationProfile, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
@@ -432,10 +437,12 @@ export class Wallet {
    */
   public retryReceiptLimit = false;
 
+  private readonly manifest: Uint8Array;
+
   /** A wallet in DIR with SECRET (32 bytes) on CONNECTION. Nothing is written until a step runs. */
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {
     if (secret.length !== 32) throw new Error('the wallet secret is 32 bytes');
-    const manifest = readFileSync(conn.release);
+    const manifest = this.manifest = readFileSync(conn.release);
     this.release = JSON.parse(manifest.toString('utf8'));
     const profilePath = join(dirname(conn.release), 'b1-profile.json');
     this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined);
@@ -569,12 +576,16 @@ export class Wallet {
     this.source = opts.trustSource ?? new AggregatorClient(this.conn.aggregator);
     const http = new HttpJsonRpc(this.conn.rpc, { timeoutMs: 120_000 });
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
-    this.bridge = await NativeBridgeV2.open({
+    const testRevision = this.release.admissionMode === PACED_NATIVE_TEST ? localWalletRevision() ?? '' : undefined;
+    const testDigest = process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 ?? '';
+    const testRelease = testRevision === undefined ? undefined : requirePacedNativeTestRelease(this.manifest, testDigest, testRevision);
+    const tipUrl = this.conn.certifiedTipRpc ?? testRelease?.certifiedTip.url;
+    const tipKey = this.conn.certifiedTipPublicKey ?? testRelease?.certifiedTip.publicKey;
+    if (tipUrl && new URL(tipUrl).href === new URL(this.conn.rpc).href) throw new Error('Use an independent certified tip RPC');
+    const options: Parameters<typeof NativeBridgeV2.open>[0] = {
       pins: this.pins, trust: this.trust, rpc: opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http), aggregator: this.aggregator,
-      certifiedTipRpc: opts.certifiedTipRpc ?? (this.conn.certifiedTipRpc
-        ? new HttpJsonRpc(this.conn.certifiedTipRpc, { retries: 0, timeoutMs: 5000 }) : undefined),
-      certifiedTipPublicKey: opts.certifiedTipPublicKey ??
-        (this.conn.certifiedTipPublicKey ? unhex(this.conn.certifiedTipPublicKey) : undefined),
+      certifiedTipRpc: opts.certifiedTipRpc ?? (tipUrl ? new HttpJsonRpc(tipUrl, { retries: 0, timeoutMs: 5000 }) : undefined),
+      certifiedTipPublicKey: opts.certifiedTipPublicKey ?? (tipKey ? unhex(tipKey) : undefined),
       journal: new FileJournalStore(join(this.dir, 'journal.json')),
       bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
       // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal
@@ -584,8 +595,11 @@ export class Wallet {
       trustFreshnessMs: opts.trustFreshnessMs ?? (opts.rpc ? undefined :
         this.release.status === 'testnet-provisional' ? TESTNET_TRUST_FRESHNESS_MS : PRODUCTION_TRUST_FRESHNESS_MS),
       receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
-    }, opts.check ?? true);
-    if (this.bridge.cfg.erc20 || this.pins.b1Admission) await checkLocalRecoverySends(this);
+    };
+    this.bridge = testRevision !== undefined
+      ? await NativeBridgeV2.openPacedNativeTest(options, this.manifest, testDigest, testRevision)
+      : await NativeBridgeV2.open(options, opts.check ?? true);
+    if (this.bridge.cfg.erc20 || this.pins.b1Admission || this.bridge.admissionMode) await checkLocalRecoverySends(this);
     const legacyFile = join(this.dir, 'backup.json');
     const legacy = readIntentsBackup(legacyFile);
     if (legacy) {

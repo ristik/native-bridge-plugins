@@ -14,7 +14,7 @@
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
 import { arrivals, B1_RECEIPT_BYTES, b1BaseFeeCeiling, b1BurnMask, b1CalibrationDigest, b1SettlementFields, b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, checkD2GenerationProfile, decodeB1Held, forwardReserve, settlementHeights, MAX_BASE_FEE, ordinaryProofs, qualifiedB1Fees, quoteB1BidCeiling, type B1Bid, type B1PayerRenewal,
-  requireB1Envelopes, requireSettlementSlack, IDLE_SETTLEMENT_WINDOW_VERSION, RETURN_MARKET_FEES, settlementLandingLag, settlementPacketHeights, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
+  requireB1Envelopes, requirePacedNativeTestRelease, PACED_NATIVE_TEST, PACED_NATIVE_TEST_DISCLOSURE, requireSettlementSlack, IDLE_SETTLEMENT_WINDOW_VERSION, RETURN_MARKET_FEES, settlementLandingLag, settlementPacketHeights, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
 import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
@@ -35,7 +35,7 @@ import {
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type GapPacket, type RecoveryDeployment } from './recovery.js';
 import { checkRecoveryCalibration, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
-  validRecoveryLimits, type Erc20SigningBounds, type OrdinaryCalibrationRange,
+  validRecoveryLimits, recoveryCatchUpCalls, type Erc20SigningBounds, type OrdinaryCalibrationRange,
   type RecoveryBacklog, type RecoveryCalibration, type RecoveryLimits } from './recovery-cost.js';
 import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRead, verifySealReceipt, type SealReceipt } from './rules.js';
 import { AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, ProofUnavailable, RpcError, revertDataOf, type JsonRpc, type ReceiptJson } from './rpc.js';
@@ -424,7 +424,7 @@ export class NativeBridgeV2 {
   private refreshingTrust?: Promise<void>;
   private readonly settlementObservations = new WeakMap<SettlementObservation, SettlementObservation>();
 
-  private constructor(options: BridgeOptions) {
+  private constructor(options: BridgeOptions, private readonly pacedTest?: ReturnType<typeof requirePacedNativeTestRelease>) {
     const { bridgeKey, ...opts } = options;
     if (opts.pins.b1Admission) opts.pins = { ...opts.pins, b1Admission: structuredClone(opts.pins.b1Admission) };
     opts.certifiedTipPublicKey = opts.certifiedTipPublicKey?.slice();
@@ -454,18 +454,50 @@ export class NativeBridgeV2 {
    */
   public static async open(opts: BridgeOptions, check = true): Promise<NativeBridgeV2> {
     const b = new NativeBridgeV2({ ...opts, trust: await opts.trust.snapshot() });
-    if (check || b.cfg.erc20) {
-      if ((await b.evm.chainId()) !== b.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
-      if (!eq(await b.evm.vaultConfig(b.cfg.vault), opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
-      if (!eq(HE(await b.evm.code(b.cfg.vault)), opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
-      if (b.cfg.erc20) {
-        if (!opts.pins.erc20) return refuse('BadDeployment', 'the ERC20 activation pins are missing');
-        await checkErc20Activation(b.evm, b.cfg, opts.pins.gamma, opts.pins.erc20,
-          opts.pins.vaultRuntimeCodeHash, opts.pins.deploymentBlock, (verify) => b.retryingTrust(verify));
-        await b.journal.openErc20PayerJournal(b.cfg.chainId);
-      }
-    }
+    if (check || b.cfg.erc20) await b.checkInstallation();
     return b;
+  }
+
+  /** Test admission is explicit and always checks the installation against the exact pinned release. */
+  public static async openPacedNativeTest(opts: BridgeOptions, manifest: Uint8Array, expectedSha256: string, walletRevision: string): Promise<NativeBridgeV2> {
+    const release = requirePacedNativeTestRelease(manifest, expectedSha256, walletRevision);
+    const pins = structuredClone(opts.pins);
+    const key = unhex(release.certifiedTip.publicKey);
+    if (!opts.certifiedTipRpc || opts.certifiedTipRpc === opts.rpc ||
+        (opts.certifiedTipPublicKey && !eq(opts.certifiedTipPublicKey, key))) {
+      fail('CapacityPreflight', 'the release-bound independent certified tip source is required');
+    }
+    const b = new NativeBridgeV2({ ...opts, pins, certifiedTipPublicKey: key, trust: await opts.trust.snapshot() }, release);
+    const published = release.pins;
+    if (b.cfg.erc20 || pins.erc20 || pins.stateReadOnly !== false || published.stateReadOnly !== false ||
+        b.cfg.chainId !== release.chainId || hex(b.cfg.executionGenesis) !== published.executionGenesis ||
+        hex(b.cfg.vault) !== published.vaultAddress || hex(pins.gamma) !== published.gamma ||
+        pins.build !== published.build || hex(pins.vaultRuntimeCodeHash) !== published.vaultRuntimeCodeHash ||
+        pins.sealSpacingBlocks !== published.sealSpacingBlocks || pins.deploymentBlock !== BigInt(published.deploymentBlock) ||
+        pins.maxEncodedTxBytes !== BigInt(published.maxEncodedTxBytes) || pins.userGasLimit !== BigInt(published.userGasLimit) ||
+        pins.gasReserve !== BigInt(published.gasReserve) || pins.returnReserveSegments !== BigInt(published.returnReserveSegments)) {
+      fail('CapacityPreflight', 'wallet pins differ from the paced native test deployment');
+    }
+    await b.checkInstallation();
+    const genesis = await b.evm.headerByNumber(0n);
+    if (!genesis || !eq(genesis.hash, b.cfg.executionGenesis)) fail('CapacityPreflight', 'RPC execution genesis differs from the release');
+    return b;
+  }
+
+  public get admissionMode() { return this.pacedTest && PACED_NATIVE_TEST; }
+  public get pacedSettlement(): boolean { return !!(this.pacedTest || this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks); }
+
+  private async checkInstallation(): Promise<void> {
+    const { opts, cfg, evm } = this;
+    if ((await evm.chainId()) !== cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
+    if (!eq(await evm.vaultConfig(cfg.vault), opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
+    if (!eq(HE(await evm.code(cfg.vault)), opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
+    if (cfg.erc20) {
+      if (!opts.pins.erc20) return refuse('BadDeployment', 'the ERC20 activation pins are missing');
+      await checkErc20Activation(evm, cfg, opts.pins.gamma, opts.pins.erc20,
+        opts.pins.vaultRuntimeCodeHash, opts.pins.deploymentBlock, (verify) => this.retryingTrust(verify));
+      await this.journal.openErc20PayerJournal(cfg.chainId);
+    }
   }
 
   private sleep(ms: number): Promise<void> {
@@ -555,7 +587,7 @@ export class NativeBridgeV2 {
   }
 
   private requiresB1Admission(): boolean {
-    return this.opts.pins.b1Admission !== undefined || (!this.opts.unsafeTestTrust && !this.opts.pins.disposableTestnet);
+    return this.pacedTest !== undefined || this.opts.pins.b1Admission !== undefined || (!this.opts.unsafeTestTrust && !this.opts.pins.disposableTestnet);
   }
 
   private requireErc20Qualification(): void {
@@ -1327,7 +1359,7 @@ export class NativeBridgeV2 {
     return this.locked(`return/${toHex(returnId)}`, async () => {
       const strict = this.requiresB1Admission();
       if (strict) {
-        this.b1Envelopes();
+        if (!this.pacedTest) this.b1Envelopes();
         if (opts.useStateRead) fail('CapacityPreflight', 'B1 requires a verified seal receipt');
       }
       const part = strict ? decodeB1Held(token) : decodeToken(token);
@@ -1447,7 +1479,7 @@ export class NativeBridgeV2 {
     this.requireErc20Qualification();
     delete record.recovery;
     if (this.requiresB1Admission()) {
-      try { return await this.admitB1Return(record, amount, admission); }
+      try { return this.pacedTest ? await this.admitPacedNativeTest(record, admission) : await this.admitB1Return(record, amount, admission); }
       catch (error) {
         if (error instanceof Nb2Error && error.rule === 'CapacityPreflight') throw error;
         fail('CapacityPreflight', `could not verify the pre-burn bounds: ${(error as Error).message}`);
@@ -1474,7 +1506,8 @@ export class NativeBridgeV2 {
   private async verifyB1Context(record: ReturnRecord, archives: readonly EvmReader[]): Promise<void> {
     const plan = record.recovery;
     if (!plan?.admission || !plan.envelope || !record.b1Opening || !record.burnTx ||
-      plan.admission.binding !== this.opts.pins.b1Admission?.expectedBinding ||
+      plan.admission.mode !== this.admissionMode ||
+      plan.admission.binding !== (this.pacedTest?.binding ?? this.opts.pins.b1Admission?.expectedBinding) ||
       !eq(parseTransfer(unhex(record.burnTx)).mask, b1BurnMask(record))) {
       fail('CapacityPreflight', 'backup lacks the committed original B1 admission');
     }
@@ -1487,7 +1520,7 @@ export class NativeBridgeV2 {
           fail('CapacityPreflight', 'original admission observation does not match certified state');
         }
         this.requireFreshB1Observation(block.header.timestamp, Number(plan.admission.admittedAtMs),
-          this.opts.pins.b1Admission!.peak!.bounds!.observationAgeMs);
+          this.b1ObservationAge());
         return;
       } catch (error) { last = error; }
     }
@@ -1497,6 +1530,92 @@ export class NativeBridgeV2 {
   public async qualifyB1Continuation(record: ReturnRecord, _payer: Uint8Array, _input: NonNullable<ReturnAdmission['b1']>, _checkpointStart?: bigint) {
     await this.verifyB1Context(record, [this.evm]);
     return structuredClone(record.recovery!);
+  }
+
+  private async admitPacedNativeTest(record: ReturnRecord, admission?: ReturnAdmission) {
+    const { pins } = this.opts;
+    const test = this.pacedTest!;
+    const input = admission?.b1 && structuredClone(admission.b1);
+    if (!input || input.ordinaryAttempts !== 0n) fail('CapacityPreflight', 'paced native test returns require a continuation payer policy');
+    const { deployment, calibration, limits: configured } = input;
+    checkRecoveryCalibration(this.cfg, deployment, calibration, this.cfg.chainId);
+    if (b1CalibrationDigest({ ranges: calibration.ranges, pins: hex(deployment.pins), runtimeHash: hex(deployment.runtimeHash),
+        salt: hex(deployment.salt), address: hex(deployment.recovery) }) !== test.recoveryDigest) {
+      fail('CapacityPreflight', 'recovery calibration differs from the paced test manifest');
+    }
+    await this.checkNativeRecoveryGraph(deployment, unhex(record.recipient));
+    await this.checkPayoutReceipt(unhex(record.recipient), admission);
+
+    const source = unhex(record.source);
+    const token = decodeB1Held(source);
+    checkB1Lineage(token, false);
+    if (record.sealReceipt) checkB1Receipt(decodeDepositProof(unhex(record.sealReceipt)));
+    const a = undec(record.a);
+    const observed = (await this.certifiedSettlementEndpoint())!;
+    const { block, segment: c, head, lastSeal } = observed;
+    if (a > c || (a === 0n && c !== 0n) || (a === c && !eq(head, unhex(record.startHead)))) {
+      fail('CapacityPreflight', 'signed start differs from the certified vault head');
+    }
+    const limits = { ...this.erc20Limits(configured), worstCaseEnvelope: true,
+      calldataBytes: Math.min(configured.calldataBytes, 393_216) };
+    if (!validRecoveryLimits(limits) || limits.maxFeePerGas <= 0n || typeof configured.maxTransactionFee !== 'bigint' ||
+        configured.maxTransactionFee <= 0n || limits.maxNonce >= (1n << 64n) - 1n) {
+      fail('CapacityPreflight', 'invalid paced test payer limits');
+    }
+    const market = await this.evm.fees();
+    const first = b1RecoveryBid(limits, limits, 0, market, [], true);
+    const payer = unhex(record.payer ?? record.recipient);
+    const funds = await this.b1PayerFunds(record, payer);
+    // Reserve room for additional seals as a local budget, without making a holder service or fee guarantee.
+    const advanceGaps = 3;
+    const schedule = quoteB1Recovery(source, token, this.cfg.K, advanceGaps, calibration, limits, false, 1024);
+    const interval = BigInt(test.terms.maxCertifiedBlockIntervalMs);
+    const packetMs = 2n * interval;
+    const finalMs = BigInt(test.terms.sealSpacingBlocks + 2) * interval;
+    const progressEnd = c + 64n;
+    const advances = recoveryCatchUpCalls(advanceGaps, { signedStart: a, observed: c, duringProgress: 64n,
+      receiptP99Ms: packetMs, advancePeakSeals: 1n, finalInclusionMs: finalMs, finalPeakSeals: 1n,
+      qualifiedForMs: BigInt(Number.MAX_SAFE_INTEGER) }, { covered: a, observed: c, progressEnd });
+    const calls = BigInt(schedule.run.length) + advances + 1n;
+    const totalFee = schedule.run.reduce((sum, quote) => sum + quote.fee, 0n) + advances * schedule.advance.fee + schedule.settle.fee;
+    if (funds.nonce + calls - 1n > limits.maxNonce || totalFee > funds.balance || totalFee > limits.balance || totalFee > limits.feeBudget) {
+      fail('CapacityPreflight', 'paced test return exceeds payer balance, fee budget or nonce limit');
+    }
+    const admittedAt = Number(observed.observedAtMs);
+    const durationMs = (calls - 1n) * packetMs + finalMs;
+    const finalSettlement = settlementPacketHeights(block.header.number, lastSeal, test.terms);
+    const price = { totalFee, calls, durationMs, blocks: Number(durationMs / interval),
+      maxFeePerGas: limits.maxFeePerGas, maxPriorityFeePerGas: limits.maxPriorityFeePerGas,
+      marketFeeDisclosure: PACED_NATIVE_TEST_DISCLOSURE,
+      holderWindowMs: 0, timeDeadlineMs: admittedAt + this.b1ObservationAge(), sealDeadline: progressEnd, finalSettlement };
+    record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(calls), totalFee: dec(totalFee),
+      runCuts: schedule.run.map(({ shape }) => shape.operations), advanceGaps, observed: dec(c), progressEnd: dec(progressEnd),
+      receiptP99Ms: dec(packetMs), finalInclusionMs: dec(finalMs), qualifiedForMs: String(Number.MAX_SAFE_INTEGER),
+      admission: { mode: PACED_NATIVE_TEST, receiptBytes: B1_RECEIPT_BYTES, maxReplacementsPerNonce: 64,
+        firstFee: dec(first.maxFeePerGas), firstTip: dec(first.maxPriorityFeePerGas), startingNonce: dec(funds.nonce),
+        admittedAtMs: dec(admittedAt), block: dec(block.header.number), blockHash: hex(block.hash), binding: test.binding,
+        holderWindowMs: 0, advanceArrivals: '1', finalArrivals: '1', feeBudget: dec(limits.feeBudget),
+        maxTransactionFee: dec(configured.maxTransactionFee), settlementWindowVersion: IDLE_SETTLEMENT_WINDOW_VERSION,
+        finalSettlement: { inclusionBlock: dec(finalSettlement.inclusionBlock), paidBlock: dec(finalSettlement.paidBlock) } },
+      envelope: { gas: dec(limits.gas), signedBytes: limits.signedBytes, calldataBytes: limits.calldataBytes, maxNonce: dec(limits.maxNonce),
+        maxFeePerGas: dec(limits.maxFeePerGas), maxPriorityFeePerGas: dec(limits.maxPriorityFeePerGas) } };
+    return { cObs: c, pNow: c - a, need: 0n, pMax: 0n, gas: 0n, price };
+  }
+
+  private async checkNativeRecoveryGraph(deployment: RecoveryDeployment, recipient: Uint8Array): Promise<void> {
+    const [address, runtime, graphPins, generation, code, nonce] = await Promise.all([
+      this.evm.call(this.cfg.vault, assetSelector('RECOVERY()')),
+      this.evm.call(this.cfg.vault, assetSelector('RECOVERY_RUNTIME()')),
+      this.evm.call(this.cfg.vault, assetSelector('RECOVERY_PINS()')),
+      this.evm.call(this.cfg.vault, assetSelector('RECOVERY_GENERATION()')),
+      this.evm.code(deployment.recovery), this.evm.nonce(recipient, 'finalized'),
+    ]);
+    if (!eq(address, addressWord(deployment.recovery)) || !eq(runtime, deployment.runtimeHash) || !eq(graphPins, deployment.pins) ||
+        !eq(generation, recoveryGeneration(deployment.salt, this.domain)) || !eq(HE(code), deployment.runtimeHash) ||
+        nonce === 0n || (await this.evm.code(recipient)).length !== 0) {
+      fail('CapacityPreflight', 'recovery graph or recipient is outside the native admission class');
+    }
+    await verifyRecoveryDependencies(this.evm, deployment.recovery);
   }
 
   private async admitB1Return(record: ReturnRecord, amount: bigint, admission?: ReturnAdmission) {
@@ -1544,18 +1663,7 @@ export class NativeBridgeV2 {
       catch { fail('CapacityPreflight', 'token payout is outside the exact transfer class'); }
     } else {
       checkRecoveryCalibration(this.cfg, deployment, calibration, this.cfg.chainId);
-      const [address, runtime, graphPins, generation, code, nonce] = await Promise.all([
-        this.evm.call(this.cfg.vault, assetSelector('RECOVERY()')),
-        this.evm.call(this.cfg.vault, assetSelector('RECOVERY_RUNTIME()')),
-        this.evm.call(this.cfg.vault, assetSelector('RECOVERY_PINS()')),
-        this.evm.call(this.cfg.vault, assetSelector('RECOVERY_GENERATION()')),
-        this.evm.code(deployment.recovery), this.evm.nonce(recipient, 'finalized'),
-      ]);
-      if (!eq(address, addressWord(deployment.recovery)) || !eq(runtime, deployment.runtimeHash) || !eq(graphPins, deployment.pins) ||
-        !eq(generation, recoveryGeneration(deployment.salt, this.domain)) || !eq(HE(code), deployment.runtimeHash) || nonce === 0n || (await this.evm.code(recipient)).length !== 0) {
-        fail('CapacityPreflight', 'recovery graph or recipient is outside the qualified native class');
-      }
-      await verifyRecoveryDependencies(this.evm, deployment.recovery);
+      await this.checkNativeRecoveryGraph(deployment, recipient);
     }
     try { await this.checkPayoutReceipt(recipient, admission); }
     catch (error) {
@@ -1690,6 +1798,12 @@ export class NativeBridgeV2 {
   public async checkErc20FeeWindow(record: ReturnRecord, beforeBurn = false,
     request?: B1Bid, renewal?: B1PayerRenewal, renewedCaps?: B1Bid): Promise<void> {
     const admission = record.recovery?.admission;
+    if (admission?.mode === PACED_NATIVE_TEST && beforeBurn) {
+      const plan = record.recovery!;
+      const { first, caps } = b1PayoutBid(plan);
+      b1RecoveryBid(first, caps, 0, await this.evm.fees(), [], true);
+      return;
+    }
     if (!admission?.baseFeeRule && (!this.cfg.erc20 || !this.requiresB1Admission())) return;
     const window = admission?.feeWindow;
     const caps = record.recovery?.envelope;
@@ -1750,8 +1864,16 @@ export class NativeBridgeV2 {
     if (age < 0n || age > BigInt(maxAgeMs)) fail('CapacityPreflight', 'certified admission observation is stale');
   }
 
+  private b1SettlementTerms() {
+    return this.pacedTest?.terms ?? this.b1Envelopes().peak.finalSettlement;
+  }
+
+  private b1ObservationAge(): number {
+    return this.pacedTest ? 2 * this.pacedTest.terms.maxCertifiedBlockIntervalMs + 999 : this.b1Envelopes().peak.observationAgeMs;
+  }
+
   private async requireLiveB1Tip(block: { header: Header; hash: Uint8Array }) {
-    const terms = this.b1Envelopes().peak.finalSettlement;
+    const terms = this.b1SettlementTerms();
     if (!terms) return;
     const { certifiedTipRpc: source, certifiedTipPublicKey: key } = this.opts;
     if (!source || source === this.opts.rpc || !key || key.length !== 33 || b1CalibrationDigest({ publicKey: hex(key) }) !== terms.tipSourcePolicySha256) {
@@ -1775,13 +1897,12 @@ export class NativeBridgeV2 {
 
   private async recheckB1Observation(plan: NonNullable<ReturnRecord['recovery']>, price: AdmissionPrice): Promise<void> {
     const observation = plan.admission!;
-    const { peak } = this.b1Envelopes();
-    const block = await this.retryingTrust((trust) => peak.finalSettlement
+    const block = await this.retryingTrust((trust) => this.b1SettlementTerms()
       ? this.evm.certifiedExecutionAt(this.cfg, trust, undec(observation.block))
       : this.evm.certifiedExecutionHead(this.cfg, trust));
     await this.requireLiveB1Tip(block);
     const now = this.now();
-    this.requireFreshB1Observation(block.header.timestamp, now, peak.observationAgeMs);
+    this.requireFreshB1Observation(block.header.timestamp, now, this.b1ObservationAge());
     if (now >= price.timeDeadlineMs || block.header.number !== undec(observation.block) || hex(block.hash) !== observation.blockHash) {
       fail('CapacityPreflight', 'the displayed admission quote expired; request a fresh quote');
     }
@@ -1789,13 +1910,12 @@ export class NativeBridgeV2 {
 
   /** Refresh the endpoint before preparing the settlement witnesses. */
   public async certifiedSettlementEndpoint() {
-    if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
+    if (!this.pacedSettlement) return;
     const observedAtMs = BigInt(this.now());
-    const { peak } = this.b1Envelopes();
     const block = await this.retryingTrust((trust) => this.evm.certifiedExecutionHead(this.cfg, trust));
     const state = await this.evm.vaultHeadAt(this.cfg, block, this.opts.pins.vaultRuntimeCodeHash, true);
     const tip = (await this.requireLiveB1Tip(block))!;
-    this.requireFreshB1Observation(block.header.timestamp, this.now(), peak.observationAgeMs);
+    this.requireFreshB1Observation(block.header.timestamp, this.now(), this.b1ObservationAge());
     const snapshot = { ...state, block, tip, observedAtMs };
     this.settlementObservations.set(snapshot, structuredClone(snapshot));
     return snapshot;
@@ -1818,7 +1938,7 @@ export class NativeBridgeV2 {
 
   /** Reconstruct the same prepared call from its retained vault anchor after a restart. */
   public async preparedFinalSettlement(returnId: string, renewal?: B1PayerRenewal): Promise<CertifiedVaultHead | undefined> {
-    if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks || renewal?.drain || renewal?.checkpointNonce !== undefined) return;
+    if (!this.pacedSettlement || renewal?.drain || renewal?.checkpointNonce !== undefined) return;
     const rescue = this.rescueSettlement(renewal);
     const raw = await this.journal.store.get(settlementScope(this.settlementKey(returnId), rescue && settlementRescueFields(rescue)));
     if (raw === null) return;
@@ -1884,7 +2004,7 @@ export class NativeBridgeV2 {
   public async bindFinalSettlement(record: ReturnRecord, packet: GapPacket,
     snapshot: SettlementObservation | undefined, renewal?: B1PayerRenewal, payer = unhex(record.payer ?? record.recipient)) {
     if (renewal?.drain || renewal?.checkpointNonce !== undefined) fail('CapacityPreflight', 'scoped renewal cannot authorize payment');
-    if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
+    if (!this.pacedSettlement) return;
     const endpoint = snapshot && this.settlementObservations.get(snapshot);
     if (record.status === 'paid' || !record.burned || !endpoint || !eq(packet.calldata.subarray(0, 4), assetSelector('redeemRecovered(bytes)')) ||
         packet.next !== endpoint.segment || !eq(packet.head ?? unhex(record.startHead), endpoint.head)) {
@@ -1895,7 +2015,7 @@ export class NativeBridgeV2 {
 
   /** Reconcile an exact durable settlement into an explicitly authorized rescue at its existing nonce. */
   public async resumeFinalSettlement(record: ReturnRecord, raw: Uint8Array, earlier: readonly Uint8Array[], renewal?: B1PayerRenewal) {
-    if (!renewal?.freshTerms || !this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
+    if (!renewal?.freshTerms || !this.pacedSettlement) return;
     // The first signed relayer packet already bound its payer in the journal.
     record = await this.journal.ret(record.returnId) ?? record;
     const { request, from } = decodeSignedTx(raw);
@@ -1950,7 +2070,8 @@ export class NativeBridgeV2 {
   private checkB1BurnCommitment(record: ReturnRecord): void {
     const terminal = record.burned && decodeToken(unhex(record.burned)).transfersRaw.at(-1);
     if (!terminal || hex(terminal) !== record.burnTx || !eq(parseTransfer(terminal).mask, b1BurnMask(record)) ||
-        record.recovery?.admission?.binding !== this.opts.pins.b1Admission?.expectedBinding) {
+        record.recovery?.admission?.mode !== this.admissionMode ||
+        record.recovery?.admission?.binding !== (this.pacedTest?.binding ?? this.opts.pins.b1Admission?.expectedBinding)) {
       fail('CapacityPreflight', 'B1 payer terms are outside the authenticated deployment fee policy');
     }
   }
@@ -1964,7 +2085,7 @@ export class NativeBridgeV2 {
 
   private async retainFinalSettlement(record: ReturnRecord, calldata: Uint8Array, endpoint: SettlementObservation, segment: bigint,
     payer: Uint8Array, renewal?: B1PayerRenewal, replacing?: { nonce: bigint; hashes: Uint8Array[] }) {
-    const terms = this.b1Envelopes().peak.finalSettlement!;
+    const terms = this.b1SettlementTerms()!;
     const height = endpoint.block.header.number;
     const rescue = this.rescueSettlement(renewal);
     const key = this.settlementKey(record.returnId);
@@ -2033,7 +2154,7 @@ export class NativeBridgeV2 {
         refuse('NotPending', 'reconcile the observed settlement before using fresh terms');
       }
       await this.checkB1RenewalNonces(payer, replacing?.nonce, replacing?.hashes.map((hash) => ({ to: this.cfg.vault, hash })));
-    } else {
+    } else if (!this.pacedTest) {
       const claim = await this.journal.store.get(`nb2/b1-payer/v1/${this.cfg.chainId}/${toHex(originalPayer)}`);
       if (!claim?.startsWith(`nb2/v1/${toHex(this.domain)}/return/${record.returnId.slice(2)}#sign:`)) {
         fail('CapacityPreflight', 'settlement deadline is unavailable on this journal; fresh payer consent is required after expiry');
@@ -2064,9 +2185,8 @@ export class NativeBridgeV2 {
   /** Check the window and endpoint bound to this packet. A base-version window can use exact original bids from durable history. */
   public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false,
     nonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>, earlier?: () => Iterable<Uint8Array>, payer?: Uint8Array) {
-    if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
-    const { fee, peak } = this.b1Envelopes();
-    const terms = peak.finalSettlement!;
+    if (!this.pacedSettlement) return;
+    const terms = this.b1SettlementTerms()!;
     const key = this.settlementKey(returnId);
     const rescue = this.rescueSettlement(renewal);
     let authorized = rescue && settlementRescueFields(rescue);
@@ -2151,7 +2271,7 @@ export class NativeBridgeV2 {
       // The drain and payout each need inclusion and a certifying child. The
       // intervening route also needs both blocks per call or its longer allowance.
       const interim = 2n * (route.calls - 2n);
-      const paidAt = liveHead + 2n * handoffBlocks + max(interim, arrivals(fee.maxBlocksInWindow, route.drainBeforeFinalMs));
+      const paidAt = liveHead + 2n * handoffBlocks + max(interim, arrivals(this.b1Envelopes().fee.maxBlocksInWindow, route.drainBeforeFinalMs));
       const durationMs = 2n * handoffBlocks * interval + max(interim * interval, route.drainBeforeFinalMs);
       if (paidAt - certify > inclusionBlock || paidAt > paidBlock || durationMs > timeLeft) {
         fail('CapacityPreflight', 'stale settlement leaves too little time or too few blocks for certified Paid');
@@ -2177,14 +2297,13 @@ export class NativeBridgeV2 {
     const plan = record.recovery;
     if (!plan?.admission) return;
     if (!plan.envelope) fail('CapacityPreflight', 'payout requires the admitted B1 route envelope');
-    const { peak } = this.b1Envelopes();
     const used = new Set(record.sends.map(({ raw }) => decodeSignedTx(unhex(raw)))
       .filter(({ from, request }) => eq(from, payer) && request.chainId === this.cfg.chainId && request.nonce < nonce)
       .map(({ request }) => request.nonce));
     const ordinary = remainingOrdinaryAttempts(plan, BigInt(used.size));
     const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
     const ordinaryFee = undec(plan.ordinary?.gas ?? '0') * bid;
-    const ordinaryTime = ordinary * BigInt(peak.ordinaryMs);
+    const ordinaryTime = this.pacedTest ? 0n : ordinary * BigInt(this.b1Envelopes().peak.ordinaryMs);
     if (continuation) {
       return { calls: continuation.calls + ordinary, durationMs: continuation.durationMs + ordinaryTime,
         fee: this.cfg.erc20 ? continuationReserve(continuation.fee, ordinaryFee, ordinary)
@@ -2197,7 +2316,7 @@ export class NativeBridgeV2 {
     const runsLeft = completed < runs ? runs - completed : 0n;
     const calls = remainingRecoveryCalls(plan, completed, BigInt(used.size));
     const advances = calls - ordinary - runsLeft - 1n;
-    return { calls, durationMs: runsLeft * BigInt(peak.runMs) + advances * undec(plan.receiptP99Ms) +
+    return { calls, durationMs: this.b1RemainingRunWindow(Number(runsLeft)).durationMs + advances * undec(plan.receiptP99Ms) +
       undec(plan.finalInclusionMs) + ordinaryTime,
       fee: remainingRecoveryFee(plan, progress, BigInt(used.size)) / undec(plan.envelope.maxFeePerGas) * bid };
   }
@@ -2206,6 +2325,26 @@ export class NativeBridgeV2 {
   public async checkB1PayoutWindow(record: ReturnRecord, started: boolean, renewal?: B1PayerRenewal,
     remaining?: { calls: bigint; durationMs: bigint }, packet?: { request: TxRequest; caps?: B1Bid; checkNextBid?: boolean }): Promise<void> {
     const admission = record.recovery?.admission;
+    if (this.pacedTest || admission?.mode !== undefined) {
+      this.requireIdleSettlementBurn(record);
+      if (!this.pacedTest || renewal) fail('CapacityPreflight', 'paced test payout requires its original wallet mode and payer terms');
+      if (packet) {
+        const { request } = packet;
+        if (eq(request.to, this.cfg.vault) && !eq(request.data.subarray(0, 4), assetSelector('redeemRecovered(bytes)'))) {
+          fail('CapacityPreflight', 'paced test payout requires a continuation settlement');
+        }
+        const { caps } = b1PayoutBid(record.recovery!, undefined, packet.caps);
+        const envelope = record.recovery!.envelope!;
+        const fee = request.gas * request.maxFeePerGas;
+        if (request.nonce < undec(admission!.startingNonce!) || request.nonce > undec(envelope.maxNonce) || request.gas > undec(envelope.gas) ||
+            request.data.length > envelope.calldataBytes || fee > undec(admission!.maxTransactionFee!) ||
+            fee > undec(admission!.feeBudget!)) fail('CapacityPreflight', 'paced test payout exceeds the signed payer limits');
+        const live = await this.evm.fees();
+        b1RecoveryBid(request, caps, 0, live);
+      }
+      await this.certifiedSettlementEndpoint();
+      return;
+    }
     if (!admission) {
       if (renewal || this.opts.pins.b1Admission?.fee?.bounds?.baseFeeRule === 'd2-deployment-bound') {
         fail('CapacityPreflight', 'payout requires the original authenticated B1 admission');
@@ -2314,6 +2453,10 @@ export class NativeBridgeV2 {
   }
 
   public b1RemainingRunWindow(runs: number): { durationMs: bigint; arrivals: bigint } {
+    if (this.pacedTest) {
+      const durationMs = BigInt(runs) * 2n * BigInt(this.pacedTest.terms.maxCertifiedBlockIntervalMs);
+      return { durationMs, arrivals: arrivals(this.pacedTest.blockRate.sealArrivals!, durationMs) };
+    }
     const { peak } = this.b1Envelopes();
     const durationMs = BigInt(runs) * BigInt(peak.runMs);
     return { durationMs, arrivals: arrivals(peak.arrivals, durationMs) };
@@ -2474,11 +2617,12 @@ export class NativeBridgeV2 {
     if (rec.domain !== hex(this.domain)) refuse('BadInput', 'return backup belongs to another deployment');
     if (!rec.burnRequest || !rec.burnTx || !rec.certificationLocator) refuse('BadInput', 'backup lacks an exact signed burn');
     const eta = hex(await this.validatePendingReturn(rec));
-    if (rec.b1Opening || rec.recovery?.admission || this.opts.pins.b1Admission?.fee?.qualification === 'qualified') await this.verifyB1Context(rec, archives);
+    if (this.pacedTest || rec.b1Opening || rec.recovery?.admission || this.opts.pins.b1Admission?.fee?.qualification === 'qualified') await this.verifyB1Context(rec, archives);
     const { source, amount, returnId, recipient, a, startHead, fromBlock, sealReceipt, burnTx, burnRequest, certificationLocator } = rec;
     const verified: ReturnRecord = { ...this.journal.base(), kind: 'return', status: 'burn-requested', sends: [],
       source, amount, returnId, recipient, a, startHead, fromBlock, sealReceipt, burnTx, burnRequest, certificationLocator,
-      ...(rec.b1Opening ? { b1Opening: rec.b1Opening, recovery: rec.recovery } : {}) };
+      ...(rec.b1Opening ? { b1Opening: rec.b1Opening, recovery: rec.recovery } : {}),
+      ...(rec.recovery?.admission?.mode && { payer: rec.payer }) };
     if (this.cfg.erc20) verified.erc20PayerState = 1;
     if (burned) {
       const part = decodeEvidence(evidenceOf(burned));
@@ -2599,7 +2743,7 @@ export class NativeBridgeV2 {
       if (owner === undefined) return refuse('BadInput', 'only the holder can sign a new burn');
       const strict = this.requiresB1Admission();
       if (strict) {
-        this.b1Envelopes();
+        if (!this.pacedTest) this.b1Envelopes();
         const newest = await this.b1SealReceipt();
         const { a, startHead } = burnIndex(this.cfg, this.domain, newest?.receipt ?? null);
         if (a < undec(rec.a)) fail('CapacityPreflight', 'the latest verified anchor is unavailable');
@@ -2625,6 +2769,7 @@ export class NativeBridgeV2 {
         await this.checkPayoutReceipt(recipient, admissionSnapshot);
       }
       const payer = unhex(rec.payer ?? rec.recipient);
+      if (this.pacedTest && !admissionSnapshot?.beforeCertification) fail('CapacityPreflight', 'paced test return requires a durable burn backup');
       if (price && !admissionSnapshot?.showPrice) fail('CapacityPreflight', 'the wallet must display the final quote and market-fee terms before signing');
       const R = encodeReturnData({ d: this.domain, asset: this.cfg.asset, recipient, amount: held.amount, minIndex: undec(rec.a) });
       let cancel: (() => Promise<void>) | undefined;
@@ -3613,12 +3758,12 @@ export class NativeBridgeV2 {
   // ==== EVM plumbing ====================================================================================================
 
   private async signed(signer: EvmSigner, to: Uint8Array, data: Uint8Array, value: bigint, gas: bigint, admit?: (request: TxRequest) => Promise<void>, replace?: { nonce: bigint; pooled: boolean; candidates: readonly B1Bid[] },
-    bid?: { first: B1Bid; caps: B1Bid; replacementLimit: number; nonce?: bigint }): Promise<SignedTx> {
+    bid?: { first: B1Bid; caps: B1Bid; replacementLimit: number; nonce?: bigint; market?: boolean }): Promise<SignedTx> {
     const nonce = await this.evm.nonce(signer.address);
     if (!replace && bid?.nonce !== undefined && nonce !== bid.nonce) refuse('NotPending', 'payout nonce changed before pricing');
     const fees = await this.evm.fees();
     const fee = bid
-      ? b1RecoveryBid(bid.first, bid.caps, bid.replacementLimit, fees, replace?.candidates)
+      ? b1RecoveryBid(bid.first, bid.caps, bid.replacementLimit, fees, replace?.candidates, bid.market)
       : { maxPriorityFeePerGas: fees.priority, maxFeePerGas: 2n * fees.baseFee + fees.priority };
     const request = { chainId: this.cfg.chainId, nonce, ...fee,
       gas, to: Uint8Array.from(to), value, data: Uint8Array.from(data) };

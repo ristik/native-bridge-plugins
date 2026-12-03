@@ -654,6 +654,12 @@ impl HolderReleaseAdmission {
         release: &serde_json::Value,
         expected_binding: [u8; 32],
     ) -> Result<Self> {
+        if release.get("admissionMode").is_some() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "the Rust SDK requires qualified release admission",
+            );
+        }
         let rate = release.get("blockRate");
         let spacing = release["pins"]["sealSpacingBlocks"].as_u64().unwrap_or(0);
         if rate
