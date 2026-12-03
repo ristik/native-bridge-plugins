@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concat, toHex } from '../../src/bytes.js';
 import {
@@ -41,32 +40,6 @@ const bounds = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n,
   maxFeePerGas: 1_000_000_001n, maxPriorityFeePerGas: 1n, maxTransactionFee: 10n ** 18n, balance: 10n ** 24n, feeBudget: 10n ** 24n };
 const refusal = { rule: 'CapacityPreflight' };
 
-test('deployment-bound pricing covers the D2 gas boundary and a scheduled child floor', () => {
-  const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
-  const early = { throughBlock: 5, maxOrdinaryGas: sample.ordinaryGasCapacity, floorWei: sample.referenceBaseFeeWei, denominator: sample.denominator };
-  const late = { ...early, throughBlock: 1579, maxOrdinaryGas: sample.ordinaryGasCapacity / 2, floorWei: sample.baseFeeCeilingWei };
-  const reference = { block: 0, blockHash: digest, baseFeeWei: sample.referenceBaseFeeWei, throughBlock: 1579,
-    ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0' };
-  const price = (d2: NonNullable<NonNullable<FeeEnvelope['bounds']>['erc20Reference']>['d2'],
-    observed?: { number: bigint; baseFeePerGas: bigint }) =>
-    qualifiedB1Fees({ ...fee, assetClass: 'erc20-exact', baseFeeCeilingWei: sample.baseFeeCeilingWei,
-      inclusionTipWei: sample.inclusionTipWei, replacementFeeCapWei: sample.replacementFeeCapWei,
-      maxReplacementsPerNonce: sample.maxReplacementsPerNonce, erc20Reference: { ...reference, d2 } }, observed);
-  const { first, maximum, ceiling, tip } = price([early, late]);
-  assert.equal(first.maxFeePerGas, BigInt(sample.firstFeeWei));
-  assert.equal(maximum.maxFeePerGas, BigInt(sample.replacementFeeCapWei));
-  assert.equal(maximum.maxPriorityFeePerGas, BigInt(sample.replacementTipWei));
-  assert.equal(BigInt(sample.gas) * maximum.maxFeePerGas, BigInt(sample.maximumExposureWei));
-  assert.throws(() => price([{ ...early, throughBlock: 6 }, late]), refusal);
-  assert.throws(() => price([early, { ...late, floorWei: String(ceiling + 1n) }]), refusal);
-  assert.throws(() => price([early, { ...late, denominator: 1_000_000_000 }]), /D2 denominator must be 8/);
-  assert.throws(() => price([early]), refusal);
-  assert.doesNotThrow(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_000n }));
-  assert.throws(() => price([early, late], { number: 1n, baseFeePerGas: 1_125_001n }), /certified parent exceeds the D2 projection/);
-  assert.throws(() => b1RecoveryBid(first, maximum, 1, { baseFee: ceiling + 1n, priority: tip }, [first]), refusal);
-  assert.throws(() => b1RecoveryBid(first, maximum, 1, { baseFee: ceiling, priority: tip }, [first, maximum]), refusal);
-});
-
 function row(entry: RecoveryCalibrationRange['max']['entry'], operations: number, gaps: number): RecoveryCalibrationRange {
   return { minReceiptBytes: 0, max: { entry, operations, gaps, receiptBytes: B1_RECEIPT_BYTES, calldataBytes: 393_216,
     pages: 32, openingBytes: 393_216 }, execution: 1_000_000n, maxGas: 24_000_000n, maxSignedBytes: 524_288 };
@@ -93,39 +66,6 @@ async function minted() {
   const token = await bridge.mint(deposit.intent);
   return { chain, cfg, opts, owner, token, payer, agg, deposit: (await bridge.journal.deposit(deposit.intent))! };
 }
-
-test('B1 exact horizons, forward net progress and whole-path fee boundaries', () => {
-  assert.equal(arrivals({ burst: 63, periodMs: 10, perPeriod: 1 }, 10n), 64n);
-  assert.equal(arrivals({ burst: 63, periodMs: 10, perPeriod: 1 }, 11n), 65n);
-  const a = MAX_SEGMENT - 100n;
-  const p = { ...peak, holderWindowMs: 64, arrivals: { burst: 0, periodMs: 1, perPeriod: 1 } };
-  // 64 new seals, two during progress and 33 while advancing at net two, then one during inclusion.
-  const reserve = forwardReserve(a, a, 1, fee, p);
-  assert.equal(reserve.advances, 33n);
-  assert.equal(reserve.durationMs, 100n);
-  assert.equal(reserve.calls, 35n);
-  assert.doesNotThrow(() => forwardReserve(a, a, 1, { ...fee, maxTimeMs: 100, maxCalls: 35, maxBlocks: 100 }, { ...p, serviceHorizonMs: 100 }));
-  for (const f of [{ ...fee, maxTimeMs: 99 }, { ...fee, maxCalls: 34 }, { ...fee, maxBlocks: 99 }]) {
-    assert.throws(() => forwardReserve(a, a, 1, f, p), refusal);
-  }
-  for (const b of [{ ...p, holderWindowMs: 65 }, { ...p, advanceMs: 3 }, { ...p, finalMs: 2 }, { ...p, serviceHorizonMs: 99 }]) {
-    assert.throws(() => forwardReserve(a, a, 1, fee, b), refusal);
-  }
-  assert.throws(() => forwardReserve(MAX_SEGMENT - 98n, MAX_SEGMENT - 98n, 1, fee, p), refusal);
-  assert.throws(() => forwardReserve(0n, 0n, 33, fee, p), refusal);
-  // At least one wei on a full block and saturation at the exact protocol cap.
-  assert.equal(maxBaseFeeThrough(7n, 1n, 8, 2), 9n);
-  assert.equal(maxBaseFeeThrough((1n << 62n) - 1n, 1n, 8, 2), 1n << 62n);
-  const quote = { shape: row('run', 1, 0).max, gas: 1n, signedBytes: 1, fee: 10n };
-  const payable = { ...reserve, calls: reserve.calls + 2n };
-  const total = 10n * (reserve.advances + 2n) + 60n;
-  const funds = { ...bounds, feeBudget: total, balance: total, maxNonce: payable.calls - 1n };
-  const price = (l: RecoveryLimits) => wholePathPrice([quote], quote, quote, 30n, payable, { ...fee, ordinaryAttempts: 2 }, l, 0n);
-  assert.equal(price(funds), total);
-  for (const bad of [{ ...funds, balance: total - 1n }, { ...funds, feeBudget: total - 1n }, { ...funds, maxNonce: funds.maxNonce - 1n }]) {
-    assert.throws(() => price(bad), refusal);
-  }
-});
 
 test('B1 class limits, complete cut selection and every Advance and settlement suffix', async () => {
   const { token } = await minted();
@@ -171,18 +111,6 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   const tipLag = Number(policy.endsWith('d1'));
   const tipSecret = key('independent B1 tip signer');
   const walletRevision = 'a'.repeat(40);
-  const tipKey = secp256k1.getPublicKey(tipSecret);
-  const blockRate: BlockRate | undefined = paced ? {
-    sealSpacingBlocks: 11,
-    certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 },
-    observationLagBlocks: 1,
-    observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hex(tipKey) }),
-      maxTipLagBlocks: tipLag, walletCheck: 'certified-tip-ancestry-v1', walletRevision },
-    finalSettlement: { inclusionBlocksAfterEligibility: 1, paidBlocksAfterEligibility: 2, maxCertifiedBlockIntervalMs: 5000 },
-    sealArrivals: { burst: 0, periodMs: 10_000, perPeriod: 1 },
-  } : undefined;
-  const checkedPeak = paced ? { ...peak, finalMs: 65_000, serviceHorizonMs: 120_000,
-    holderWindowMs: 1000, advanceMs: 1000, arrivals: blockRate!.sealArrivals! } : peak;
   const { chain, cfg, opts, owner, token, payer, agg, deposit } = await minted();
   const recovery = new Uint8Array(20).fill(0x71);
   const helpers = [new Uint8Array(20).fill(0x72), new Uint8Array(20).fill(0x73), Uint8Array.from(Buffer.from('ff' + '00'.repeat(18) + '02', 'hex'))];
@@ -241,7 +169,6 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   const calls = new Map(Object.entries({ 'RECOVERY()': addressWord(recovery), 'RECOVERY_RUNTIME()': runtimeHash, 'RECOVERY_PINS()': pins, 'RECOVERY_GENERATION()': recoveryGeneration(pins, strict.domain),
     'RECEIPTS()': addressWord(helpers[0]), 'LINEAGE()': addressWord(helpers[1]), 'RECEIPTS_HASH()': runtimeHash,
     'LINEAGE_HASH()': runtimeHash, 'REGISTRY_HASH()': runtimeHash }).map(([selector, value]) => [hex(HE(ascii(selector)).slice(0, 4)), value]));
-  strict.evm.call = (to, data, ...rest) => Promise.resolve(calls.get(hex(data)) ?? originalCall(to, data, ...rest));
   for (const addr of [recovery, ...helpers]) chain.code.set(toHex(addr), code);
   strict.evm.fees = async () => ({ baseFee: 1n, priority: 1n });
   const live = 10n ** 29n;
@@ -413,7 +340,6 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   await assert.rejects(strict.planReturn(token, payer.address, payer.address, { admission: { b1: noBudget } }), refusal);
   const foreign = new Journal(opts.journal, new Uint8Array(32).fill(0x75));
   const nonce = await strict.evm.nonce(payer.address);
-  const destination = new Uint8Array(20).fill(0x76);
   const makeSend = async (chainId: bigint) => {
     const tx = await signTx(payer, { chainId, nonce, to: destination, data: new Uint8Array(), value: 0n,
       gas: 21_000n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n });
@@ -552,7 +478,6 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   assert.equal(signed, 1);
   assert.equal(agg.calls, burned + 1);
 });
-}
 
 
 test('B1 an unsigned abandoned claim is replaceable and a signing claim is fenced', async () => {

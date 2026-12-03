@@ -158,10 +158,6 @@ function vaultStorage(slots: bigint[]): [Uint8Array, Uint8Array][] {
   return slots.flatMap((value, i) => value === 0n ? [] : [[HE(u256(i)), rlpUintEnc(value)]]);
 }
 
-function vaultAccount(address: Uint8Array, storageRoot: Uint8Array, code: Uint8Array): [Uint8Array, Uint8Array][] {
-  return [[HE(address), rlpList([rlpUintEnc(0), rlpUintEnc(0), rlpBytes(storageRoot), rlpBytes(HE(code))])]];
-}
-
 export interface Faults {
   /** The next N sends are included but answered with HTTP 503 (partial broadcast, #1121). */
   ambiguousSends: number;

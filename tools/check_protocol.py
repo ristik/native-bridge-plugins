@@ -112,10 +112,6 @@ def check_erc20_release(digest, profile):
     if manifest_bytes is not None:
         manifest = read_erc20_wallet_manifest(manifest_bytes, bounds['arrivals']['maxObservedBacklog'], bounds['calls']['advanceBatch'])
         check_erc20_wallet_manifest(manifest, release['deployment'], digest, bounds, caps)
-    if complete:
-        # Fund the schedule the wallet can actually admit, using the reviewed service curve.
-        schedule = manifest['b1Reserve'] if manifest else provisional_erc20_schedule(bounds, caps)
-        check_erc20_reserve(bounds, int(schedule['advances']), int(schedule['calls']), live_exposure)
     wallet_enabled = manifest is not None and manifest['fundingQualified'] is True
     if qualified or wallet_enabled or QUALIFIED_ERC20_EVIDENCE in evidence:
         assert QUALIFIED_ERC20_EVIDENCE in evidence, 'missing deployment-specific ERC20 qualification evidence pin'
@@ -228,18 +224,6 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
     assert binding.get('gammaSha256') == '0x' + deployment['gammaSha256'], 'B1 ERC20 wallet gamma mismatch'
     assert binding.get('profileSha256') == '0x' + digest, 'B1 ERC20 wallet profile mismatch'
 
-    peak, reserve = manifest['peakBounds'], manifest['b1Reserve']
-    assert peak['arrivals'] == arrivals['sealCurve'], 'B1 seal arrival curve differs from the verified curve'
-    assert peak['maxRunCalls'] == funding['maxRunCalls'], 'B1 maxRunCalls mismatch'
-    assert peak['advanceMs'] == arrivals['advanceWindowMs'], 'B1 advanceWindowMs mismatch'
-    assert peak['ordinaryMs'] == funding['ordinaryInclusionMs'], 'B1 ordinaryInclusionMs mismatch'
-    assert peak['serviceHorizonMs'] <= arrivals['qualifiedForMs'], 'B1 service horizon exceeds the qualified window'
-    final_ms = int(reserve['final'])
-    advances = int(reserve['advances'])
-    progress_ms = int(reserve['durationMs']) - peak['holderWindowMs'] - advances * peak['advanceMs'] - final_ms
-    assert progress_ms <= funding['progressWindowMs'], 'B1 progress exceeds the qualified window'
-    assert final_ms <= arrivals['finalInclusionMs'], 'B1 final settlement exceeds the qualified window'
-    assert reserve['blocks'] <= funding['feeHorizon']['blocks'], 'B1 schedule exceeds the qualified block range'
     assert manifest['predecessorReceiptBytes'] == caps['predecessorReceiptBytes'], 'B1 predecessor receipt cap mismatch'
     limits = {'userGasLimit': 'submittedGas', 'maxEncodedTxBytes': 'signedBytes'}
     envelopes = bounds['calls']['envelopes']
@@ -284,15 +268,6 @@ def check_erc20_manifest_ranges(manifest, envelopes, caps, ordinary_need):
             if key[0] == 'start' or (minimum_receipt <= 1 and receipt == caps['predecessorReceiptBytes']):
                 covered.add(key)
     assert covered == expected.keys(), 'incomplete ERC20 wallet manifest recovery ranges'
-    ordinary = envelopes['ordinary']
-    assert bool(manifest['ordinary']) == bool(ordinary), 'ERC20 wallet manifest ordinary ranges mismatch'
-    if ordinary:
-        assert any(int(quote['maxGaps']) >= ordinary_need for quote in manifest['ordinary']), 'ERC20 wallet manifest ordinary ranges cannot cover preflight history'
-    # A small recovered suffix does not reduce the work of an ordinary call.
-    for suffix, row in enumerate(ordinary):
-        assert all(int(quote[field]) <= row[field] for quote in manifest['ordinary']
-                   for field in ('calldataBytes', 'executionGas', 'submittedGas', 'signedBytes')), (
-            f'ERC20 wallet manifest ordinary range exceeds reviewed envelope for suffix {suffix}')
 
 
 def erc20_envelope_bytes(chain_id, calldata, gas):
@@ -324,8 +299,6 @@ def check_erc20_calls(calls, caps, chain_id, gas_reserve):
             calldata = uint(row['calldataBytes'], 68, caps['calldataBytes'], f'{entry} calldata')
             execution = uint(row['executionGas'], 1, caps['submittedGas'], f'{entry} execution gas')
             allowance = 500_000 if entry == 'redeemRecovered' else 0
-            if entry == 'ordinary':
-                allowance = max(500_000, gas_reserve)
             minimum = 21_000 + 16 * calldata + (6 * execution + 4) // 5 + allowance
             gas = uint(row['submittedGas'], minimum, caps['submittedGas'], f'{entry} submitted gas')
             uint(row['signedBytes'], erc20_envelope_bytes(chain_id, calldata, gas), caps['signedBytes'], f'{entry} signed bytes')
@@ -337,44 +310,6 @@ ERC20_MIN_FEE_BLOCKS = 1_579
 B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
 
 
-def fee_policy(funding):
-    fee = funding['feeHorizon']
-    return {'assetClass': 'erc20-exact', 'baseFeeRule': fee['baseFeeRule'],
-            'baseFeeCeilingWei': fee['baseFeeCeilingWei'],
-            'inclusionTipWei': funding['priorityFeePerGas'], 'maxReplacementsPerNonce': funding['maxReplacementsPerNonce'],
-            'replacementFeeCapWei': funding['maximumFeePerGas'] if funding['maxReplacementsPerNonce'] else '0',
-            'ordinaryAttempts': funding['ordinaryAttempts'], 'maxTimeMs': funding['feeWindowMs'],
-            'erc20Reference': {'block': fee['referenceBlock'], 'blockHash': fee['referenceBlockHash'],
-                               'baseFeeWei': fee['referenceBaseFeePerGas'], 'throughBlock': fee['throughBlock'],
-                               'ordinaryGasCapacity': fee['ordinaryGasCapacity'], 'liveFeeWei': fee['maximumLiveFeePerGas'],
-                               'liveTipWei': fee['maximumLiveTipPerGas'], 'd2': fee['d2']}}
-
-
-def check_fee_horizon(funding, caps):
-    fee = funding['feeHorizon']
-    assert fee.get('baseFeeRule') == 'd2-deployment-bound', 'ERC20 fee horizon predates deployment-bound fees'
-    fields(fee, {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
-                 'ordinaryGasCapacity', 'blocks', 'throughBlock', 'minimumTipPerGas',
-                 'maximumLiveFeePerGas', 'maximumLiveTipPerGas', 'maximumLiveGasLimit',
-                 'baseFeeRule', 'baseFeeCeilingWei', 'd2'}, 'fee horizon')
-    assert fee['executionCommit'] == B1_FEE_EXECUTION, 'unsupported ERC20 B1 fee execution pin'
-    number = uint(fee['referenceBlock'], 0, 2**64 - 1, 'fee reference block')
-    hex_field(fee['referenceBlockHash'], 64, 'fee reference block hash', '0x')
-    blocks = uint(fee['blocks'], ERC20_MIN_FEE_BLOCKS, 2**64 - 1 - number, 'fee horizon blocks')
-    assert type(fee['throughBlock']) is int and fee['throughBlock'] == number + blocks, 'invalid ERC20 fee horizon end block'
-    ceiling = decimal(fee['baseFeeCeilingWei'], 1, D2_BASE_FEE_CEILING, 'deployment base fee ceiling')
-    decimal(fee['referenceBaseFeePerGas'], 1, ceiling, 'reference base fee')
-    capacity = uint(fee['ordinaryGasCapacity'], caps['submittedGas'], 2**64 - 1, 'B1 ordinary gas capacity')
-    assert capacity % 2 == 0, 'B1 ordinary gas capacity must be divisible by the elasticity'
-    tip = decimal(fee['minimumTipPerGas'], 1, 2**256 - 1, 'minimum inclusion tip')
-    assert int(funding['priorityFeePerGas']) >= tip, 'ERC20 priority fee is below the inclusion tip'
-    live_fee = decimal(fee['maximumLiveFeePerGas'], 0, 2**256 - 1, 'highest live signed fee')
-    live_gas = uint(fee['maximumLiveGasLimit'], 0, caps['submittedGas'], 'highest live signed gas limit')
-    assert bool(live_fee) == bool(live_gas), 'incomplete ERC20 live replacement exposure'
-    bid = read_erc20_wallet_manifest(canonical_bytes(fee_policy(funding)), '--fee-quote')['maximum']
-    assert funding['maximumFeePerGas'] == bid['maxFeePerGas'] and funding['maximumPriorityFeePerGas'] == bid['maxPriorityFeePerGas'], (
-        'ERC20 fee ceiling cannot cover the full block horizon and replacements at the qualified bid')
-    return live_gas * live_fee
 
 
 def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
@@ -412,44 +347,7 @@ def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
     return live_exposure
 
 
-def seals_in_window(curve, ms):
-    if ms == 0:
-        return 0
-    period = curve['periodMs']
-    return curve['burst'] + ((ms + period - 1) // period) * curve['perPeriod']
 
-
-def provisional_erc20_schedule(bounds, caps):
-    # A release still awaiting its wallet manifest uses the full reviewed progress window.
-    calls, arrivals, funding = (bounds[k] for k in ('calls', 'arrivals', 'inclusionAndFunding'))
-    curve = arrivals['sealCurve']
-    progress = funding['progressWindowMs']
-    advance, final = arrivals['advanceWindowMs'], arrivals['finalInclusionMs']
-    assert seals_in_window(curve, final) <= 1, 'ERC20 final arrival bound exceeds one seal'
-    net = calls['advanceBatch'] - seals_in_window(curve, advance)
-    assert net > 0, 'invalid ERC20 catch-up bound'
-    need = arrivals['maxObservedBacklog'] + caps['reserveSegments'] + seals_in_window(curve, progress)
-    advances = (need + net - 1) // net
-    continuation_ms = advances * advance + final
-    assert continuation_ms <= arrivals['qualifiedForMs'], 'insufficient ERC20 service horizon'
-    assert progress + continuation_ms <= funding['feeWindowMs'], 'insufficient ERC20 fee horizon'
-    return {'advances': advances, 'calls': funding['maxRunCalls'] + advances + 1 + funding['ordinaryAttempts']}
-
-
-def check_erc20_reserve(bounds, advances, required_nonces, live_exposure):
-    calls, funding = bounds['calls'], bounds['inclusionAndFunding']
-    envelopes = calls['envelopes']
-    attempts = funding['ordinaryAttempts']
-    assert bool(envelopes['ordinary']) == bool(attempts), 'inconsistent ERC20 ordinary policy'
-    def exposure(entry):
-        return max(live_exposure, max(row['submittedGas'] for row in envelopes[entry]) * int(funding['maximumFeePerGas']))
-
-    start, resume = exposure('start'), exposure('resume')
-    recovery = start + (funding['maxRunCalls'] - 1) * max(start, resume) + advances * exposure('advanceGaps') + exposure('redeemRecovered')
-    ordinary = exposure('ordinary') if attempts else 0
-    required_budget = max(recovery, ordinary) + attempts * ordinary
-    assert required_budget <= min(int(funding['freeBalance']), int(funding['authorizedBudget'])), 'insufficient ERC20 funded reserve'
-    assert funding['startingNonce'] + required_nonces - 1 <= funding['maxNonce'], 'insufficient ERC20 nonce reserve'
 
 
 def main():

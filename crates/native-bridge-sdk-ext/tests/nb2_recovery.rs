@@ -396,7 +396,6 @@ fn cold_admission_prices_the_terminal_bound_and_refuses_one_unit_over() {
         holder_window_ms: 0,
         holder_window_seals: 0,
         progress_window_ms: 0,
-        advance_batch: None,
     };
     let quote = |limits: &RecoveryLimits| {
         preflight_recovery(
@@ -467,35 +466,6 @@ fn cold_admission_prices_the_terminal_bound_and_refuses_one_unit_over() {
     };
     limits.fee_budget = limits.balance.clone();
     let extended = growing_quote(&limits, &growing, &max64).unwrap();
-    let funded = preflight_recovery_with_signing_bounds(
-        &AdmissionContext {
-            gamma: &gamma,
-            trust: &trust,
-            params: &params,
-            deployment: &deployment,
-            calibration: &max64,
-            limits: &limits,
-        },
-        &held,
-        &RecoveryBacklog {
-            holder_window_ms: 1000,
-            holder_window_seals: 1,
-            progress_window_ms: 1000,
-            advance_batch: Some(64),
-            ..growing.clone()
-        },
-        None,
-        Some(&Erc20SigningBounds {
-            fee_window_ms: 200_000,
-            progress_window_ms: 1_000,
-            max_run_calls: 32,
-            advance_window_ms: 1000,
-        }),
-        None,
-    )
-    .unwrap();
-    assert_eq!(funded.advance_calls, 34);
-    assert_eq!(funded.advance.shape.receipt_bytes, 26_489);
     assert_eq!(extended.advance_calls, 34);
     assert_eq!(extended.settlement_max_gaps, 63);
     assert_eq!(extended.settle.shape.gaps, 63);

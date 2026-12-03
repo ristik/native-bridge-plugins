@@ -721,21 +721,6 @@ export class EvmReader {
     return block;
   }
 
-  /** Verify the release service's live-tip attestation and the execution certificate it names. */
-  public async attestedCertifiedTip(cfg: Config, trust: TrustInput, key: Uint8Array, maxLag: number) {
-    const reply = await this.rpc.call<{ number: unknown; hash: unknown; validUntilMs: unknown; signature: unknown }>(
-      'unicity_getCertifiedTipV1', [hexOf(cfg.executionGenesis)]);
-    const number = qtyOf(reply.number, 'tip number');
-    const hash = fixedOf(reply.hash, 32, 'tip hash');
-    const validUntilMs = qtyOf(reply.validUntilMs, 'tip expiry');
-    const signature = fixedOf(reply.signature, 65, 'tip signature');
-    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(number), hash, u64(maxLag), u64(validUntilMs));
-    verifyUnlockDigest(key, digest, signature);
-    const block = await this.certifiedExecutionAt(cfg, trust, number);
-    if (!eq(block.hash, hash)) fail('CapacityPreflight', 'attested tip differs from the certified block');
-    return { ...block, validUntilMs };
-  }
-
   /** Open certified vault storage. 'observe' authenticates slot 5 even when it is absent. */
   public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, pacing: boolean | 'observe' = false): Promise<CertifiedVaultHead & { population: bigint; lastSeal?: bigint }> {
     // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;

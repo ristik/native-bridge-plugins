@@ -498,8 +498,6 @@ pub struct RecoveryBacklog {
     pub holder_window_ms: u64,
     pub holder_window_seals: u64,
     pub progress_window_ms: u64,
-    /// Full Advance batch qualified for the holder window, when one is bound.
-    pub advance_batch: Option<usize>,
 }
 
 /// Price the initial backlog or only the remaining work from an authenticated checkpoint.
@@ -701,56 +699,6 @@ pub fn preflight_recovery_with_signing_bounds(
         return fail_d(Rule::CapacityPreflight, "unauthenticated signed start");
     }
     let (spans, n) = prospective_run_spans(held, &token);
-    let b1 = backlog.holder_window_ms > 0;
-    if b1 {
-        let splits = token.ancestors.len();
-        let transfers = token.part.transfers.len()
-            + token
-                .ancestors
-                .iter()
-                .map(|level| level.transfers.len())
-                .sum::<usize>();
-        if (erc20 && spans.len() > 32)
-            || (!erc20
-                && (transfers.saturating_sub(splits) > 600 || splits > 20 || spans.len() > 604))
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "lineage exceeds the qualified asset class",
-            );
-        }
-        let root = token.ancestors.first().unwrap_or(&token.part);
-        let reason = root
-            .mint
-            .justification
-            .as_deref()
-            .filter(|reason| reason.len() <= 26_571);
-        let Some(reason) = reason else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "root receipt reason exceeds the qualified class",
-            );
-        };
-        let proof = decode_receipt_backing(reason)?.proof;
-        if encode_deposit_proof(&proof).len() > B1_RECEIPT_BYTES
-            || proof.header.len() > 637
-            || proof.uc.len() > 16_384
-            || proof.nodes.is_empty()
-            || proof.nodes.len() > 11
-            || proof.nodes.last().is_some_and(|node| node.len() > 4096)
-            || proof
-                .nodes
-                .iter()
-                .take(proof.nodes.len() - 1)
-                .any(|node| node.len() > 532)
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "receipt proof exceeds the qualified class",
-            );
-        }
-    }
-    let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
     let quoted = |from, end| {
         quote_run_cut(
             &spans,
@@ -767,7 +715,6 @@ pub fn preflight_recovery_with_signing_bounds(
     }
     let mut run = Vec::new();
     let mut from = 0;
-    let max_cut = if b1 && erc20 { 1 } else { 16 };
     while from < spans.len() {
         let (end, quote) = ((from + 1)..=(from + max_cut).min(spans.len()))
             .rev()
@@ -824,19 +771,6 @@ pub fn preflight_recovery_with_signing_bounds(
             "insufficient certified catch-up rate",
         );
     };
-    if b1 {
-        if q != max_batch || (erc20 && q != 3) {
-            return fail_d(Rule::CapacityPreflight, "unqualified full Advance");
-        }
-        for count in 1..q {
-            let Some(short) = gap(count) else {
-                return fail_d(Rule::CapacityPreflight, "unqualified short Advance");
-            };
-            if short.fee > advance.fee {
-                advance = short;
-            }
-        }
-    }
     let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
     let Some(settle) =

@@ -396,8 +396,6 @@ type PreHook =
     Box<dyn Fn(&str, &Value) -> Option<core::result::Result<Value, RpcError>> + Send + Sync>;
 type PostHook = Box<dyn Fn(&str, &Value, Value) -> Value + Send + Sync>;
 
-type HolderVaultState = (u64, u64, u64, [u8; 32]);
-
 pub struct FakeChain {
     pub root: Arc<Root>,
     pub gamma: Vec<u8>,

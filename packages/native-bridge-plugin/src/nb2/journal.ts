@@ -632,12 +632,6 @@ export class Journal {
     return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
   }
 
-  /** Retain the first fee breach independently of the signed admission and payout state. */
-  public async recordB1FeeBreach(id: Hex, baseFee: bigint, nowMs: number): Promise<void> {
-    const key = `nb2/b1-fee-breach/v1/${toHex(this.domain)}/${id.slice(2)}`;
-    await this.store.putIf(key, null, JSON.stringify({ baseFeeWei: dec(baseFee), observedAtMs: dec(nowMs) }));
-  }
-
   public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {
     const raw = await this.store.get(this.b1PayoutKey(id));
     return raw ? JSON.parse(raw) as StagedB1Payout : undefined;

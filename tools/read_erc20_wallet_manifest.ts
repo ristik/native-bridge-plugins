@@ -12,8 +12,6 @@ import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js'
 import { quoteB1RunSchedule, quoteErc20Call, quoteOrdinaryExecution, quoteRecovery, quoteRecoveryGap, quoteRunCut,
   type RecoveryCalibration, type RecoveryLimits } from '../packages/native-bridge-plugin/src/nb2/recovery-cost.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
-import { capacityPreflight } from '../packages/native-bridge-plugin/src/nb2/rules.js';
-import { gapProofLen } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { hx, pinsOf, type Wallet } from '../wallet/core.js';
 import { verifyErc20Review } from '../wallet/erc20-qualification.js';

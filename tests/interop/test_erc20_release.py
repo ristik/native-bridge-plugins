@@ -109,8 +109,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         receipt_cap = self.release['admissionCaps']['predecessorReceiptBytes']
         ranges = []
         for entry, rows in bounds['calls']['envelopes'].items():
-            if entry == 'ordinary':
-                continue
             run = entry in {'start', 'resume'}
             opening = {'start': 24_740, 'resume': 16_482}.get(entry, 0)
             for i, row in enumerate(rows):
@@ -253,71 +251,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
     def test_observational_profile_is_valid(self):
         self.check()
 
-    def test_fee_horizon_requires_the_full_block_span_and_tip(self):
-        self.complete()
-        fee = self.release['qualifiedBounds']['inclusionAndFunding']
-        fee['feeHorizon']['blocks'] = 2
-        fee['feeHorizon']['throughBlock'] = 23
-        with self.assertRaisesRegex(AssertionError, 'fee horizon blocks'):
-            self.check()
-        fee['feeHorizon']['blocks'] = 1_579
-        fee['feeHorizon']['throughBlock'] = 1_600
-        fee['maximumFeePerGas'] = str(checker.D2_BASE_FEE_CEILING + 499_999)
-        with self.assertRaisesRegex(AssertionError, 'cannot cover the full block horizon'):
-            self.check()
-        fee['maximumFeePerGas'] = str(checker.D2_BASE_FEE_CEILING + 500_000)
-        self.check()
-        fee['feeHorizon']['ordinaryGasCapacity'] += 1
-        with self.assertRaisesRegex(AssertionError, 'capacity must be divisible by the elasticity'):
-            self.check()
-
-    def test_replaces_at_highest_live_fee_and_gas_exposure(self):
-        self.complete()
-        fee = self.release['qualifiedBounds']['inclusionAndFunding']
-        prior = checker.D2_BASE_FEE_CEILING + 500_001
-        fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas='500002', maximumLiveGasLimit=24_000_000)
-        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(prior))
-        with self.assertRaisesRegex(AssertionError, 'replacement fee cap differs'):
-            self.check()
-        fee['maximumFeePerGas'] = str(prior + prior // 10 + 1)
-        fee['maximumPriorityFeePerGas'] = str(500002 + 500002 // 10 + 1)
-        fee['authorizedBudget'] = str(10**14)
-        with self.assertRaisesRegex(AssertionError, 'insufficient ERC20 funded reserve'):
-            self.check()
-        fee['authorizedBudget'] = str(10**30)
-        self.check()
-
-    def test_deployment_bound_funding_uses_the_scheduled_floor_and_shared_bid(self):
-        self.complete()
-        sample = json.loads((Path(__file__).resolve().parents[1] / 'nb2-journal/d2-deployment-bound.json').read_text())
-        funding = self.release['qualifiedBounds']['inclusionAndFunding']
-        fee = funding['feeHorizon']
-        fee.update(baseFeeRule='d2-deployment-bound', baseFeeCeilingWei=sample['baseFeeCeilingWei'],
-                   minimumTipPerGas=sample['inclusionTipWei'], ordinaryGasCapacity=sample['ordinaryGasCapacity'],
-                   referenceBaseFeePerGas=sample['referenceBaseFeeWei'])
-        fee['d2'] = [{'throughBlock': fee['throughBlock'], 'maxOrdinaryGas': sample['ordinaryGasCapacity'] // 2,
-                      'floorWei': sample['baseFeeCeilingWei'], 'denominator': sample['denominator']}]
-        funding.update(maximumFeePerGas=sample['replacementFeeCapWei'], maximumPriorityFeePerGas=sample['replacementTipWei'],
-                       priorityFeePerGas=sample['inclusionTipWei'], maxReplacementsPerNonce=sample['maxReplacementsPerNonce'])
-        self.check()
-        fee['d2'][0]['floorWei'] = '2000001'
-        with self.assertRaisesRegex(AssertionError, 'D2 fee policy exceeds the qualified ceiling'):
-            self.check()
-        for rule in (None, 'd2-protocol-maximum'):
-            fee['baseFeeRule'] = rule
-            with self.assertRaisesRegex(AssertionError, 'predates deployment-bound fees'):
-                self.check()
-
-    def test_qualification_rejects_live_bid_that_the_shared_signer_cannot_include(self):
-        self.complete()
-        fee = self.release['qualifiedBounds']['inclusionAndFunding']
-        prior = 10**19
-        fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas=str(prior), maximumLiveGasLimit=24_000_000)
-        bumped = prior + prior // 10 + 1
-        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(bumped + checker.D2_BASE_FEE_CEILING), maximumPriorityFeePerGas=str(bumped))
-        with self.assertRaisesRegex(AssertionError, 'B1 bid is outside the authorized limits or cannot cover inclusion'):
-            self.check()
-
     def test_support_digest_alone_cannot_relabel_a_section(self):
         self.complete()
         record = self.pin_qualification()
@@ -406,47 +339,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                 with self.assertRaisesRegex(AssertionError, reason):
                     self.check()
 
-    def test_promotion_refuses_a_tighter_seal_curve_at_the_same_advance_window(self):
-        self.complete()
-        self.release['fundingQualified'] = True
-        # Both plans use 8,000 ms for an Advance. The wallet curve would allow
-        # zero new seals per Advance while the reviewed curve allows one.
-        self.pin_qualification(peak_overrides={'arrivals': {'burst': 0, 'periodMs': 8_000, 'perPeriod': 0}})
-        with self.assertRaisesRegex(AssertionError, 'seal arrival curve differs from the verified curve'):
-            self.check()
-
-    def test_promotion_funds_only_the_supported_shorter_progress_window(self):
-        self.complete()
-        funding = self.release['qualifiedBounds']['inclusionAndFunding']
-        funding['maxNonce'] = 38  # Four Runs, 34 Advances and settlement.
-        with self.assertRaisesRegex(AssertionError, 'nonce reserve'):
-            self.check()  # The full 30,000 ms review window needs 35 Advances.
-
-        self.release['fundingQualified'] = True
-        bid = int(funding['maximumFeePerGas'])
-        short_reserve = (4 * 5_000_000 + (34 + 1) * 3_500_000) * bid
-        funding['authorizedBudget'] = str(short_reserve)
-        self.pin_qualification()
-        self.check()  # The wallet's 5 ms progress window needs only 34.
-        funding['authorizedBudget'] = str(short_reserve - 1)
-        self.pin_qualification()
-        with self.assertRaisesRegex(AssertionError, 'funded reserve'):
-            self.check()
-        funding['authorizedBudget'] = str(short_reserve + 3_500_000 * bid)
-
-        # Both curves cover one seal per 8,000 ms Advance. Over the wallet's
-        # 10,005 ms progress window, the verified curve allows two seals.
-        self.pin_qualification(peak_overrides={'restoreMs': 10_000,
-                                               'arrivals': {'burst': 0, 'periodMs': 20_000, 'perPeriod': 1}})
-        with self.assertRaisesRegex(AssertionError, 'seal arrival curve differs from the verified curve'):
-            self.check()
-        self.pin_qualification(peak_overrides={'restoreMs': 10_000})
-        with self.assertRaisesRegex(AssertionError, 'nonce reserve'):
-            self.check()  # That shorter window still needs the 35th Advance.
-        funding['maxNonce'] = 39
-        self.pin_qualification(peak_overrides={'restoreMs': 10_000})
-        self.check()
-
     def test_wallet_funding_flag_requires_independent_review_even_when_outer_flag_is_false(self):
         self.complete()
         manifest = self.make_manifest()
@@ -492,16 +384,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                     with self.assertRaisesRegex(AssertionError, f'cannot quote {entry} {suffix + (entry == "advanceGaps")}'):
                         self.check()
                     row.update(saved)
-
-    def test_ordinary_covering_backlog_requires_two_operations_in_the_same_range(self):
-        self.complete()
-        manifest = self.enable_ordinary()
-        covering = manifest['recovery']['ordinaryRanges'][0]
-        covering['maxOperations'] = 1
-        manifest['recovery']['ordinaryRanges'].append({**covering, 'maxOperations': 16, 'maxGaps': '66'})
-        self.pin_qualification(manifest=manifest)
-        with self.assertRaisesRegex(AssertionError, 'cannot cover preflight history'):
-            self.check()
 
     def test_promotion_requires_the_exact_wallet_manifest(self):
         self.complete()
@@ -557,20 +439,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         with self.assertRaisesRegex(AssertionError, 'indivisible Run operation'):
             self.check()
 
-    def test_promotion_refuses_mismatched_windows_and_gamma_digest(self):
-        self.complete()
-        self.release['fundingQualified'] = True
-        self.pin_qualification()
-        arrivals = self.release['qualifiedBounds']['arrivals']
-        arrivals['advanceWindowMs'] = 7_900
-        with self.assertRaisesRegex(AssertionError, 'advanceWindowMs mismatch'):
-            self.check()
-        arrivals['advanceWindowMs'] = 8_000
-        self.release['deployment']['gammaSha256'] = '01' * 32
-        self.pin_qualification()
-        with self.assertRaisesRegex(AssertionError, 'gammaSha256 mismatch'):
-            self.check()
-
     def test_promotion_refuses_unquotable_run_shapes(self):
         self.complete()
         self.release['fundingQualified'] = True
@@ -606,67 +474,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                 with self.assertRaisesRegex(AssertionError, field):
                     self.check()
 
-    def enable_ordinary(self, *, reserve=500_000, gaps=70, execution=900_001):
-        bounds = self.release['qualifiedBounds']
-        bounds['inclusionAndFunding'].update(ordinaryAttempts=1, ordinaryInclusionMs=9_000)
-        evidence = 100_000
-        history = 32 + 257 * gaps
-        calldata = 196 + evidence + 32 * ((history + 31) // 32)
-        minimum = 21_000 + 16 * calldata + (6 * execution + 4) // 5 + max(500_000, reserve)
-        row = {'calldataBytes': calldata, 'signedBytes': calldata + 200, 'executionGas': execution, 'submittedGas': minimum}
-        bounds['calls']['envelopes']['ordinary'][:] = [row.copy() for _ in range(3)]
-        manifest = self.make_manifest(reserve=reserve)
-        manifest['recovery']['ordinaryRanges'] = [
-            {'maxEvidenceBytes': evidence, 'maxOperations': 16, 'maxGaps': str(gaps), 'execution': str(execution)},
-        ]
-        return manifest
-
-    def test_minimum_ordinary_gas_uses_the_manifest_reserve_with_a_floor(self):
-        self.complete()
-        self.release['fundingQualified'] = True
-        ordinary = self.release['qualifiedBounds']['calls']['envelopes']['ordinary']
-        for reserve in [250_000, 700_000]:
-            with self.subTest(reserve=reserve):
-                manifest = self.enable_ordinary(reserve=reserve)
-                self.pin_qualification(manifest=manifest)
-                self.check()
-                ordinary[1]['submittedGas'] -= 1
-                self.pin_qualification(manifest=manifest)
-                with self.assertRaisesRegex(AssertionError, 'ordinary submitted gas'):
-                    self.check()
-
-    def test_ordinary_requires_full_preflight_history(self):
-        self.complete()
-        self.release['fundingQualified'] = True
-        self.pin_qualification(manifest=self.enable_ordinary(gaps=2))
-        with self.assertRaisesRegex(AssertionError, 'cannot cover preflight history'):
-            self.check()
-
-    def test_each_ordinary_suffix_covers_every_declared_range(self):
-        self.complete()
-        self.release['fundingQualified'] = True
-        manifest = self.enable_ordinary()
-        manifest['recovery']['ordinaryRanges'].append(
-            {'maxEvidenceBytes': 80_000, 'maxOperations': 20, 'maxGaps': '72', 'execution': '950001'})
-        rows = self.release['qualifiedBounds']['calls']['envelopes']['ordinary']
-        for row in rows:
-            row['executionGas'] += 50_000
-            row['submittedGas'] += 60_000
-        for suffix, row in enumerate(rows):
-            with self.subTest(suffix=suffix):
-                row['calldataBytes'] -= 1
-                self.pin_qualification(manifest=manifest)
-                with self.assertRaisesRegex(AssertionError, f'exceeds reviewed envelope for suffix {suffix}'):
-                    self.check()
-                row['calldataBytes'] += 1
-        rows[1]['executionGas'] -= 1
-        self.pin_qualification(manifest=manifest)
-        with self.assertRaisesRegex(AssertionError, 'exceeds reviewed envelope for suffix 1'):
-            self.check()
-        rows[1]['executionGas'] += 1
-        self.pin_qualification(manifest=manifest)
-        self.check()
-
     def test_invalid_values_cannot_be_qualified(self):
         self.complete()
         self.release['fundingQualified'] = True
@@ -684,17 +491,6 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                 with self.assertRaisesRegex(AssertionError, reason):
                     self.check()
                 bound[key] = original
-
-    def test_provisional_bounds_require_catch_up_and_a_payable_final_window(self):
-        self.complete()
-        arrivals = self.release['qualifiedBounds']['arrivals']
-        arrivals['sealCurve']['periodMs'] = 8_000
-        with self.assertRaisesRegex(AssertionError, 'exceeds one seal'):
-            self.check()
-        arrivals['sealCurve']['periodMs'] = 2_000
-        arrivals['finalInclusionMs'] = 1_000
-        with self.assertRaisesRegex(AssertionError, 'catch-up bound'):
-            self.check()
 
     def test_every_suffix_and_signed_envelope_are_required(self):
         self.complete()

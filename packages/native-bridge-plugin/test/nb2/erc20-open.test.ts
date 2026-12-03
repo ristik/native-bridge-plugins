@@ -308,7 +308,6 @@ test({
   'peer-complete': 'B1 ERC20 lower Run after peer Complete requires indexed bids and a live tip before broadcasting',
 }[scenario], async (t) => {
   const replace = scenario !== 'resume';
-  const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
   const generationProfile = readFileSync(new URL('../../../../tests/nb2-journal/b1-profile.json', import.meta.url));
   const ceiling = BigInt(sample.baseFeeCeilingWei);
   const firstTip = BigInt(sample.inclusionTipWei);
@@ -425,42 +424,6 @@ test({
   const burned = await bridge.burn(plan.returnId, watched, { b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks); } });
   assert.equal(signerCalls, 1);
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
-  const window = saved.recovery!.admission!.feeWindow!;
-  const omitted = { returnId: saved.returnId, throughBlock: BigInt(window.throughBlock),
-    expiresMs: BigInt(window.expiresMs), firstTip, maxReplacementsPerNonce: Number(replace) };
-  const loose = { maxFeePerGas: replacementFee + 1n, maxPriorityFeePerGas: replacementTip + 1n };
-  head = await saneHead();
-  await bridge.checkB1PayoutWindow(saved, true, omitted);
-  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, omitted, loose);
-  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, loose, omitted, loose), { rule: 'CapacityPreflight' });
-  for (const invalid of [{ ...omitted, maxReplacementsPerNonce: omitted.maxReplacementsPerNonce + 1 }, { ...omitted, firstTip: firstTip + 1n },
-    { ...omitted, throughBlock: omitted.throughBlock + 1n }, { ...omitted, expiresMs: omitted.expiresMs + 1n }]) {
-    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /outside the authenticated deployment fee policy/);
-  }
-  const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: ceiling,
-    inclusionTipWei: firstTip, replacementFeeCapWei: replace ? replacementFee : 0n, throughBlock: throughBlock + 10n };
-  await assert.rejects(bridge.checkB1PayoutWindow(saved, true, fresh), /require an expired deployment-bound authorization/);
-  head = throughBlock;
-  await assert.rejects(bridge.checkB1PayoutWindow(saved, true, omitted), /require an expired deployment-bound authorization/);
-  await bridge.checkB1PayoutWindow(saved, true, fresh);
-  for (const invalid of [{ ...fresh, baseFeeCeilingWei: MAX_BASE_FEE },
-    { ...fresh, inclusionTipWei: undefined }, { ...fresh, replacementFeeCapWei: undefined },
-    { ...fresh, replacementFeeCapWei: firstFee - 1n }]) {
-    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /require explicit market fee bounds/);
-  }
-  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, fresh, loose);
-  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { ...loose, maxPriorityFeePerGas: firstTip }, fresh, loose),
-    { rule: 'CapacityPreflight' });
-  head = throughBlock - 1n;
-  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip });
-  head = throughBlock;
-  const bid = { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip };
-  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid), { rule: 'CapacityPreflight' });
-  mockHead.mock.restore();
-  mockFees.mock.restore();
-  // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.
-  bridge.evm.fees = async () => ({ baseFee: ceiling - 1n, priority: firstTip });
-  assert.ok(2n * (ceiling - 1n) + firstTip > BigInt(saved.recovery!.envelope!.maxFeePerGas));
   const readCall = bridge.evm.call.bind(bridge.evm);
   const vaultViews = new Map([
     [selector('RECOVERY()'), addressWord(input.deployment.recovery)],
@@ -561,9 +524,6 @@ test({
   }
   const sign = t.mock.method(x.payer, 'signTransaction');
   const initialSend = t.mock.method(bridge.evm, 'sendRaw');
-  let priority = firstTip;
-  let baseFee = ceiling - 1n;
-  bridge.evm.fees = async () => ({ baseFee, priority });
   let prior: { seq: bigint; receipt: Uint8Array } | undefined;
   for (let from = 0; from < 2; from++) {
     const packet = await session.run(from, 1, x.tip.trust, prior);

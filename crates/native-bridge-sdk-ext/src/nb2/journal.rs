@@ -393,11 +393,6 @@ pub struct ReturnRecord {
 }
 
 impl ReturnRecord {
-    pub(crate) fn has_deployment_fee_bound(&self) -> bool {
-        self.extra
-            .get("recovery")
-            .is_some_and(|plan| plan["admission"]["baseFeeRule"] == "d2-deployment-bound")
-    }
 
     pub(crate) fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
         let first = self
@@ -1039,13 +1034,6 @@ impl Journal {
         )
     }
 
-    pub(crate) fn record_b1_fee_breach(
-        &self,
-        id: &str,
-        base_fee: &BigUint,
-        now_ms: u64,
-    ) -> Result<()> {
-        let key = format!("nb2/b1-fee-breach/v1/{}/{}", to_hex(&self.domain), &id[2..]);
         let value = format!(r#"{{"baseFeeWei":"{base_fee}","observedAtMs":"{now_ms}"}}"#);
         self.store.put_if(&key, None, &value)?;
         Ok(())

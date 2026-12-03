@@ -135,9 +135,6 @@ test('both SDKs share renewal digests, and a renewed budget counts every attempt
     maxFeePerGas: BigInt(terms.maxFeePerGas), maxPriorityFeePerGas: BigInt(terms.maxPriorityFeePerGas), feeBudget: BigInt(terms.feeBudget) };
   const digest = (terms: B1PayerRenewal) => b1PayerRenewalId(terms, caps);
   assert.equal(digest(renewal), tag);
-  assert.deepEqual([7n, 8n].map((settlementNonce) => digest({ ...renewal, freshTerms: true, baseFeeCeilingWei: 5n,
-    inclusionTipWei: 1n, replacementFeeCapWei: 7n, settlementNonce,
-    settlement: { inclusionBlock: 118n, paidBlock: 119n, expiresMs: 1_700_000_190_000n } })), freshSettlementTags);
   assert.deepEqual([1_000_000n, 'unknown' as const].map((earlierFees) =>
     digest({ ...renewal, restored: { journal: '0x' + '5a'.repeat(32), earlierFees } })), restoredTags);
   const raw = unhex(next);

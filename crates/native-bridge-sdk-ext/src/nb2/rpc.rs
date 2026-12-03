@@ -28,21 +28,6 @@ use super::rules::check_companion;
 use super::trust::{verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
 
-pub(super) enum VaultProofSlots {
-    Segment,
-    Archive,
-    Paced,
-}
-
-pub(super) struct CertifiedVaultObservation {
-    pub header: Header,
-    pub hash: [u8; 32],
-    pub segment: u64,
-    pub population: u64,
-    pub last_seal: Option<u64>,
-    pub head: Option<[u8; 32]>,
-}
-
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
 
 /// A JSON-RPC error object (`code != 0`), a gateway refusal (an HTTP status and its error text, `code == 0`), or a transport
@@ -476,18 +461,6 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         qty64(&call(&*self.rpc, "eth_chainId", json!([]))?, "eth_chainId")
     }
 
-    pub(super) fn has_pending_transaction(&self, hash: &[u8]) -> bool {
-        let expected = hex0x(hash);
-        self.rpc
-            .call("eth_getTransactionByHash", json!([expected]))
-            .is_ok_and(|tx| {
-                tx.get("blockNumber").is_some_and(Value::is_null)
-                    && tx["hash"]
-                        .as_str()
-                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&expected))
-            })
-    }
-
     pub fn receipt(&self, tx_hash: &[u8]) -> Result<Option<ReceiptJson>> {
         let v = call(
             &*self.rpc,
@@ -577,18 +550,6 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok((header, hash))
     }
 
-    pub(super) fn attested_certified_tip(
-        &self,
-        cfg: &Config,
-        trust: &TrustInput,
-        key: &[u8; 33],
-        max_lag: u64,
-    ) -> Result<(Header, [u8; 32], u64)> {
-        let reply = call(
-            &*self.rpc,
-            "unicity_getCertifiedTipV1",
-            json!([hex0x(&cfg.execution_genesis)]),
-        )?;
         let number = qty64(&reply["number"], "tip number")?;
         let hash: [u8; 32] = fixed_of(&reply["hash"], 32, "tip hash")?
             .try_into()
@@ -614,41 +575,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok((header, hash, valid_until))
     }
 
-    /// Authenticate the segment counter at the certified head or at a retained height.
-    pub fn certified_vault_segment(
-        &self,
-        cfg: &Config,
-        trust: &TrustInput,
-        runtime: &[u8; 32],
-        height: Option<u64>,
-    ) -> Result<(Header, [u8; 32], u64)> {
-        let observation = self.certified_vault_observation(
-            cfg,
-            trust,
-            runtime,
-            height,
-            VaultProofSlots::Segment,
-        )?;
         Ok((observation.header, observation.hash, observation.segment))
     }
 
-    pub(super) fn certified_vault_observation(
-        &self,
-        cfg: &Config,
-        trust: &TrustInput,
-        runtime: &[u8; 32],
-        height: Option<u64>,
-        proof_slots: VaultProofSlots,
-    ) -> Result<CertifiedVaultObservation> {
-        let height = match height {
-            Some(height) => height,
-            None => self.block_number()?.checked_sub(1).ok_or_else(|| {
-                super::errors::wallet_err(
-                    WalletReason::EvidenceMissing,
-                    "no certified execution block",
-                )
-            })?,
-        };
         let invalid = || {
             super::errors::wallet_err(
                 WalletReason::ProviderFault,
@@ -661,8 +590,6 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             VaultProofSlots::Segment => &[0, 1, 2],
             VaultProofSlots::Archive | VaultProofSlots::Paced => &[0, 1, 2, 5],
         };
-        let paced = matches!(proof_slots, VaultProofSlots::Paced);
-        let read_head = !matches!(proof_slots, VaultProofSlots::Segment);
         let keys: Vec<_> = slots
             .iter()
             .map(|slot| hex0x(&super::util::u256_64(*slot)))
@@ -724,7 +651,6 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                 &he(&[&super::util::u256_64(slot)]),
                 &nodes(&row["proof"])?,
             )
-            .map_err(|_| invalid())
         };
         let read_slot = |slot, row: &Value| {
             let value = lookup_slot(slot, row)?.ok_or_else(invalid)?;
