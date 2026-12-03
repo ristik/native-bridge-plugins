@@ -90,9 +90,9 @@ function address(s: string): Uint8Array {
 async function init(dir: string, args: string[]): Promise<void> {
   const release = option(args, '--release');
   const rpc = option(args, '--rpc');
-  if (!release || !rpc) throw new Error('usage: init --release FILE --rpc URL [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]');
+  if (!release || !rpc) throw new Error('usage: init --release FILE --rpc URL [--release-sha256 HEX] [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]');
   const keyEnv = option(args, '--key-env');
-  const cfg: WalletConfig = { ...connectionOf({ release, rpc, certifiedTipRpc: option(args, '--certified-tip-rpc'),
+  const cfg: WalletConfig = { ...connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'), certifiedTipRpc: option(args, '--certified-tip-rpc'),
     certifiedTipPublicKey: option(args, '--certified-tip-key'), aggregator: option(args, '--aggregator'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin') }), ...(keyEnv ? { keyEnv } : {}) };
   // the installation check (the chain ID, config() against the pinned Γ, the vault's runtime code hash) passes before anything is written
   const w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
@@ -134,9 +134,9 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
   const payerEnv = option(args, '--payer-env');
   const key = payerEnv && process.env[payerEnv];
   if (!release || !rpc || !key) throw new Error('resume requires --release FILE --rpc URL --payer-env NAME with the relayer payer key');
-  const conn = connectionOf({ release, rpc, trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin'),
+  const conn = connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin'),
     aggregator: option(args, '--aggregator'), certifiedTipRpc: option(args, '--certified-tip-rpc'), certifiedTipPublicKey: option(args, '--certified-tip-key') });
-  need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE');
+  need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE [--release-sha256 HEX]');
   const w = await new Wallet(dir, unhex(key), conn).open();
   w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);

@@ -1197,6 +1197,14 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
   const first = await reconcileReturn(w, rec, policy, undefined, false);
   if (first.result.state === 'paid' || first.result.state === 'needs-archive' || first.result.state === 'vanished') return first;
   rec = first.record;
+  if (route === 'recovery' && !w.bridge.cfg.erc20 && !w.pins.disposableTestnet) {
+    const b1 = w.pins.b1Admission;
+    if (b1?.fee?.qualification !== 'qualified' || b1.peak?.qualification !== 'qualified' ||
+        !b1.expectedBinding || b1.expectedBinding !== rec.recovery?.admission?.binding) {
+      if (first.result.state === 'pending') return first;
+      throw new Nb2Error('CapacityPreflight', 'native cold recovery requires disposable test admission or the authenticated original B1 admission');
+    }
+  }
   const journal = loadRecovery(w, rec);
   const payer = boundPayer(rec, journal);
   if (payer && !eq(payer.address, w.signer.address)) {

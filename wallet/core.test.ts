@@ -3,6 +3,7 @@
  * journal, the durable store under a power loss, the wallet lock and the installation check at init (the review of nbp#79).
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/t
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
+import { HOLDER_COMMITMENT_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
@@ -369,6 +371,82 @@ test('connectionOf gives a friendly error for invalid RPC URLs even with an expl
     assert.throws(() => connectionOf({ release: 'unused.json', rpc, aggregator: 'https://agg.example.net' }),
       { message: 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.' });
   }
+});
+
+test('native test admission requires an exact release pin and only provisional native test value', () => {
+  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const base = {
+    status: 'testnet-provisional', realValueAuthorized: false, deployment: { fundingQualified: false },
+    profile: { specification },
+    feeEnvelope: { qualification: 'unqualified', bounds: null, binding: { specification } },
+    peakWindowEnvelope: { status: 'testnet-provisional', binding: { specification } },
+    pins: { gamma: `0x${'01'.repeat(32)}`, build: 'production', vaultRuntimeCodeHash: `0x${'02'.repeat(32)}`,
+      maxEncodedTxBytes: 524288, userGasLimit: '60000000', gasReserve: '500000', returnReserveSegments: 64,
+      deploymentBlock: 1, stateReadOnly: false },
+  };
+  const dir = tmp();
+  const release = join(dir, 'nb2-release.json');
+  const digest = (raw: string) => createHash('sha256').update(raw).digest('hex');
+  const parse = (releaseSha256?: string) => new Wallet(dir, key('test release gate'),
+    connectionOf({ release, releaseSha256, rpc: 'https://pos.example.net/rpc' })).pins;
+  const raw = JSON.stringify(base);
+  const pin = digest(raw);
+  writeFileSync(release, raw);
+  assert.equal(parse(pin).disposableTestnet, true);
+  assert.equal(parse(pin).b1Admission, undefined);
+  assert.ok(parse().b1Admission, 'no independent pin');
+  assert.equal(parse().disposableTestnet, undefined);
+  assert.throws(() => parse('bad-pin'), /64 lowercase hex characters/);
+  writeFileSync(release, raw + '\n');
+  const mismatch = /release manifest SHA-256 does not match the configured pin/;
+  assert.throws(() => parse(pin), mismatch);
+
+  const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: `0x${'22'.repeat(32)}`,
+    vaultInitcodeHash: `0x${'33'.repeat(32)}`, recoveryInitcodeHash: `0x${'44'.repeat(32)}`, activationTx: `0x${'55'.repeat(32)}` };
+  const refusals = {
+    'nonprovisional release': { status: 'qualified' },
+    'unmarked real value': { realValueAuthorized: undefined },
+    'authorized real value': { realValueAuthorized: true },
+    'nested real value': { deployment: { realValueAuthorized: true } },
+    'top-level funding': { fundingQualified: true },
+    'nested funding': { deployment: { native: { fundingQualified: true } } },
+    'nonboolean funding': { deployment: { fundingQualified: 'false' } },
+    'top-level ERC20': { erc20 },
+    'ERC20 pins': { pins: { ...base.pins, erc20 } },
+    'ERC20 deployment': { deployment: { erc20 } },
+    'qualified fee envelope': { feeEnvelope: { ...base.feeEnvelope, qualification: 'qualified' } },
+    'qualified peak envelope': { peakWindowEnvelope: { ...base.peakWindowEnvelope, status: 'qualified' } },
+    'token-bound fee envelope': { feeEnvelope: { ...base.feeEnvelope, binding: { specification, token: erc20.factory } } },
+    'runtime-only ERC20 binding': { peakWindowEnvelope: { ...base.peakWindowEnvelope,
+      binding: { specification, tokenRuntime: erc20.factoryRuntimeHash } } },
+    'qualified fee bounds': { feeEnvelope: { ...base.feeEnvelope, bounds: {} } },
+    'other admission mode': { admissionMode: 'paced-native-test-v1' },
+  };
+  for (const [label, change] of Object.entries(refusals)) {
+    // Pin each changed manifest independently so the digest check cannot account for this refusal.
+    const changed = JSON.stringify({ ...base, ...change });
+    writeFileSync(release, changed);
+    const pins = parse(digest(changed));
+    assert.equal(pins.disposableTestnet, undefined, label);
+    assert.ok(pins.b1Admission, label);
+  }
+  const legacy = { pins: base.pins, status: 'testnet-provisional', realValueAuthorized: false };
+  const legacyRaw = JSON.stringify(legacy);
+  const legacyPin = digest(legacyRaw);
+  writeFileSync(release, legacyRaw);
+  assert.equal(parse(legacyPin).disposableTestnet, true);
+  const saved = connectionOf({ release, releaseSha256: legacyPin, rpc: 'https://pos.example.net/rpc' });
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(saved));
+  writeFileSync(join(dir, 'secret.hex'), hex(key('test release gate')));
+  assert.equal(Wallet.load(dir).pins.disposableTestnet, true);
+  writeFileSync(release, legacyRaw + '\n');
+  assert.throws(() => parse(legacyPin), mismatch);
+  assert.throws(() => Wallet.load(dir), mismatch);
+  assert.equal(parse().disposableTestnet, true, 'older provisional releases retain unpinned test admission');
+  assert.equal(parse().b1Admission, undefined);
+  writeFileSync(release, JSON.stringify({ ...legacy, status: 'unreviewed' }));
+  assert.equal(parse().disposableTestnet, undefined);
+  assert.equal(parse().b1Admission, undefined);
 });
 
 test('the release loader keeps a qualified ERC20 release\'s payout log policy (bft-core#1355)', () => {

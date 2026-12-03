@@ -6,16 +6,19 @@ import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js'
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import type { ITrustBaseSource } from '@unicitylabs/state-transition-sdk/lib/api/ITrustBaseSource.js';
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  CERTIFICATION_DEPTH, EvmReader, GapTree, Journal, NativeBridgeV2, Nb2Error, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf, foldHistory,
+  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf, foldHistory,
   evidenceOf, firstOwnerOf, nextHead, quoteRecovery, quoteRecoveryGapBatch, quoteScheduledRecoveryFee, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryCalibration, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -35,12 +38,13 @@ const gas: GasModel = { name: 'fixture without ordinary admission', depositGasLi
 const selector = (name: string) => hx(HE(ascii(name)).subarray(0, 4));
 const generationProfile = readFileSync(new URL('../tests/nb2-journal/b1-profile.json', import.meta.url));
 
-async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false) {
+async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false, importedTip = false) {
   const dir = mkdtempSync(join(tmpdir(), 'nb2-recovery-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = await makeRoot(1);
   const code = ascii('simulated ordinary');
   const cfg: Config = { ...makeConfig(root, production ? 64n : 4n, production ? 16n : 2n), verifierCodeHash: HE(code) };
+  if (importedTip) cfg.semanticProfileHash = unhex(IMPORTED_TIP_PROFILE_HASH);
   const factory = key('WUCT factory').slice(0, 20);
   const token = key('WUCT token').slice(0, 20);
   const vaultInitcodeHash = key('WUCT vault template');
@@ -131,6 +135,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   const rpc = rpcOn(chain);
   const manifest = join(dir, 'release.json');
   writeFileSync(manifest, JSON.stringify({
+    status: 'testnet-provisional', realValueAuthorized: false,
     pins: { gamma: hx(chain.gamma), build: production ? 'production' : 'test', vaultRuntimeCodeHash: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 0,
       maxEncodedTxBytes: 524288, userGasLimit: '24000000', gasReserve: '500000', returnReserveSegments: 64,
       deploymentBlock: activation?.block ?? 1, stateReadOnly: false,
@@ -2374,6 +2379,134 @@ test('ordinary signing re-prices the reserve against the newest bid inside the p
   const exact = { ...policy, feeBudget: policy.feeBudget + 1n };
   await w.bridge.burn(p.returnId, w.owner(0), { ...walletAdmission(w, exact), recover: undefined });
   assert.equal(aggregator.calls, before + 1);
+});
+
+test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a cold backup', async (t) => {
+  const { chain, cfg, dir, deployment, manifest, rpc, aggregator } = await setup(t, false, true, false, true);
+  const release = JSON.parse(readFileSync(manifest, 'utf8'));
+  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const envelope = { qualification: 'unqualified', bounds: null, binding: { specification } };
+  const raw = Buffer.from(JSON.stringify({ ...release, status: 'testnet-provisional', realValueAuthorized: false,
+    bridge: { sources: { 'native-bridge-plugins': 'f153a9914c12d12382bef8de5a6da62908b86a3c' } },
+    deployment: { fundingQualified: false }, profile: { specification }, feeEnvelope: envelope, peakWindowEnvelope: envelope,
+    pins: { ...release.pins, sealSpacingBlocks: 11 } }));
+  writeFileSync(manifest, raw);
+  const connection = { release: manifest, rpc: 'http://127.0.0.1:9' };
+  const conn = connectionOf({ ...connection, releaseSha256: hx(sha256(raw)).slice(2) });
+  const trustPage = (fromEpoch: bigint) => encodeTrustBaseResponse({ effectiveEnd: 1n, endEntryId: null, entries: [], fromEpoch,
+    network: cfg.network, nextEpoch: null, status: BigInt(TrustBaseStatus.NOT_YET_AVAILABLE) });
+  const trustSource: ITrustBaseSource = { async getTrustBasePage({ fromEpoch }) { return trustPage(fromEpoch); } };
+  const open = (name: string, c = conn) => new Wallet(join(dir, name), key(name), c).open({ lock: false,
+    wrapRpc: () => rpc, aggregator, trustSource, gas, now: () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 });
+  const holder = await open('holder');
+  const backup = join(dir, 'browser-return.private.json');
+  await burn(holder, 'coin', undefined, undefined, caps, backup);
+  const exported = JSON.parse(readFileSync(backup, 'utf8'));
+  assert.equal(exported.recover, true);
+  assert.equal(exported.pending.status, 'burn-requested');
+  assert.equal(exported.pending.b1Opening, undefined);
+  assert.equal(exported.terminal, undefined);
+  assert.deepEqual(exported.pending.sends, []);
+
+  const relay = await open('backup fixture device');
+  assert.equal(relay.pins.disposableTestnet, true);
+  assert.equal(relay.pins.b1Admission, undefined);
+  chain.fund(relay.signer.address, 10n ** 18n);
+  const restored = await restoreReturn(relay, backup, caps);
+  assert.equal(restored.burnRequest, exported.pending.burnRequest);
+  assert.ok(restored.recovery && restored.burned);
+  assert.notEqual(hx(relay.signer.address), restored.recipient);
+
+  const unmarked = join(dir, 'unmarked-release.json');
+  writeFileSync(unmarked, JSON.stringify({ ...release, status: undefined }));
+  const readOnly = await open('read-only device', connectionOf({ ...connection, release: unmarked }));
+  chain.fund(readOnly.signer.address, 10n ** 18n);
+  assert.equal(readOnly.pins.disposableTestnet, undefined);
+  assert.equal(readOnly.pins.b1Admission, undefined);
+  const readOnlyReturn = await restoreReturn(readOnly, backup, caps);
+  const sign = t.mock.method(readOnly.signer, 'signTransaction');
+  const send = t.mock.method(readOnly.bridge.evm, 'sendRaw');
+  await assert.rejects(recoverStep(readOnly, readOnlyReturn, caps), /native cold recovery requires disposable test admission/);
+
+  const evidence = evidenceOf(unhex(restored.burned));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(relay.trust, async () => {}), PRODUCTION_PARAMS, deployment);
+  const verdict = await verifyReturn(chain.gamma, evidence, relay.trust, PRODUCTION_PARAMS);
+  const run = await session.run(0, session.operationCount, relay.trust);
+  let runHash: Uint8Array | undefined;
+  chain.coldCall = async (vault, to, data) => {
+    if (eq(to, deployment.recovery)) {
+      assert.deepEqual(data, run.calldata);
+      return [{ address: to, topics: run.event.topics, data: run.event.data }];
+    }
+    if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
+      const prior = await recoveryRpcSource(new EvmReader(rpc), runHash!)(deployment.recovery, run.event);
+      const settle = await session.gaps('redeemRecovered', relay.trust, prior, { seq: 1n }, []);
+      assert.deepEqual(data, settle.calldata);
+      vault.redeem(verdict.eta, verdict.minSegment, new Uint8Array(), { ret: verdictAbi(verdict) });
+      return [];
+    }
+  };
+  // Use a certified burn export at the HTTP command boundary. The pending browser
+  // backup above has already exercised certification with the fixture aggregator.
+  const certified = join(dir, 'certified-return.private.json');
+  await publishReturnBackup(relay, restored, certified);
+  const pin = conn.releaseSha256!;
+  writeFileSync(join(dir, 'SHA256SUMS'), `${pin}  release.json\n`);
+  const policyFile = join(dir, 'payer.json');
+  writeFileSync(policyFile, JSON.stringify(caps, (_key, value) => typeof value === 'bigint' ? String(value) : value));
+  const { createServer } = await import('node:http');
+  let submissions = 0;
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url!, 'http://localhost');
+    if (url.pathname === '/api/v1/trustbases') {
+      res.setHeader('content-type', 'application/cbor');
+      res.end(trustPage(BigInt(url.searchParams.get('from')!)));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+    try {
+      if (method === 'eth_sendRawTransaction') {
+        submissions++;
+        const tx = decodeSignedTx(unhex(params[0]));
+        if (eq(tx.request.to, deployment.recovery)) runHash = tx.hash;
+      }
+      const result = await rpc.call(method, params);
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    } catch (e) {
+      const data = e instanceof RpcError ? e.data : undefined;
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: e instanceof RpcError ? e.code : -32000, message: String(e), data } }));
+    }
+  });
+  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const rpcUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const payer = key('fresh CLI payer');
+  const cli = (device: string, args: string[]) => promisify(execFile)(process.execPath, ['--import', 'tsx',
+    fileURLToPath(new URL('./nb2-wallet.ts', import.meta.url)), '--wallet', join(dir, device), ...args, '--release', manifest, '--rpc', rpcUrl],
+  { env: { ...process.env, FIXTURE_RELAY_PAYER: hx(payer) }, timeout: 45_000 });
+  const command = (device: string, flags: string[]) => cli(device, ['resume', certified,
+    '--payer-env', 'FIXTURE_RELAY_PAYER', '--return-policy', policyFile, '--recover', ...flags]);
+  const fresh = new Wallet(join(dir, 'CLI payer address'), payer, conn);
+  chain.fund(fresh.signer.address, 10n ** 18n);
+  await assert.rejects(command('CLI without pin', []), { stderr: /qualified recovery and payer bounds are required|native cold recovery requires/ });
+  assert.equal(submissions, 0, 'a neighboring checksum must not authorize recovery');
+  const result = await command('fresh CLI wallet', ['--release-sha256', pin]);
+  assert.match(result.stdout, /certified recovery checkpoint/);
+  assert.match(result.stdout, /paid .* in block .* tx 0x/);
+  assert.equal(submissions, 2);
+  const paid = chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta));
+  assert.equal(paid.length, 1);
+  assert.equal((await recoverStep(readOnly, readOnlyReturn, caps)).state, 'paid');
+  assert.ok((await readOnly.bridge.journal.ret(restored.returnId))?.paid?.receipt);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+  for (const [device, sha256] of [['init with pin', pin], ['init without pin', undefined]] as const) {
+    await cli(device, ['init', '--key-env', 'FIXTURE_RELAY_PAYER', ...(sha256 ? ['--release-sha256', sha256] : [])]);
+    const config = JSON.parse(readFileSync(join(dir, device, 'config.json'), 'utf8'));
+    assert.equal(config.releaseSha256, sha256);
+  }
 });
 
 test('a private backup made before submission restores the exact signed burn without the holder key', async (t) => {

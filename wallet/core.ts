@@ -99,8 +99,28 @@ function localB1Identity(): { walletRevision?: string; expectedBinding?: string 
   } catch { return {}; }
 }
 
+/** Funding flags can appear at any depth in the release. */
+function testValueFlags(value: unknown): boolean {
+  return value === null || typeof value !== 'object' || Object.entries(value).every(([key, item]) =>
+    key === 'fundingQualified' || key === 'realValueAuthorized' ? item === false : testValueFlags(item));
+}
+
+function nativeTestEnvelope(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { qualification, status, binding, bounds } = value as Record<string, unknown>;
+  return (qualification === undefined || qualification === 'unqualified') &&
+    (status === undefined || status === 'testnet-provisional') && bounds == null &&
+    (binding == null || typeof binding === 'object' && !Array.isArray(binding) &&
+      (binding as Record<string, unknown>).token == null && (binding as Record<string, unknown>).tokenRuntime == null);
+}
+
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
-export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }, generationProfile?: Uint8Array): DeploymentPins {
+export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }, generationProfile?: Uint8Array,
+  manifestSha256?: string, releaseSha256?: string): DeploymentPins {
+  if (releaseSha256 !== undefined && (!/^[0-9a-f]{64}$/.test(releaseSha256) || manifestSha256 !== releaseSha256)) {
+    throw new WalletError('BadDeployment', 'release manifest SHA-256 does not match the configured pin');
+  }
   const p = release.pins as Record<string, string | boolean | number>;
   if (p?.build !== 'production' && p?.build !== 'test') {
     throw new Nb2Error('CapacityPreflight', 'release manifest build must be production or test');
@@ -110,8 +130,16 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
   const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
   const profile = release.profile as { specification?: unknown } | undefined;
-  const qualifiedAdmission = hasHolderCommitmentBinding(profile?.specification) || fee?.schema === 'unicity-nb2-fee-v1'
-    || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  const deployment = release.deployment as { erc20?: unknown } | undefined;
+  const provisional = release.status === 'testnet-provisional' && release.realValueAuthorized === false;
+  const needsAdmission = hasHolderCommitmentBinding(profile?.specification) || hasHolderCommitmentBinding(fee?.binding?.specification) ||
+    hasHolderCommitmentBinding(peak?.binding?.specification) || fee?.schema === 'unicity-nb2-fee-v1' ||
+    peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  const pinnedTest = releaseSha256 !== undefined && provisional && testValueFlags(release) &&
+    release.admissionMode === undefined && release.erc20 === undefined && p.erc20 === undefined && deployment?.erc20 === undefined &&
+    nativeTestEnvelope(release.feeEnvelope) && nativeTestEnvelope(release.peakWindowEnvelope);
+  const qualifiedAdmission = needsAdmission && !pinnedTest;
+  const disposableTestnet = pinnedTest || (!needsAdmission && provisional && release.admissionMode === undefined);
   if (qualifiedAdmission && (!hasHolderCommitmentBinding(profile?.specification) ||
       !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
     throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
@@ -128,7 +156,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   }
   return {
     ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, generationProfile, ...localB1Identity() } }
-      : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
+      : disposableTestnet ? { disposableTestnet: true } : {}),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
@@ -148,6 +176,8 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
 export interface Connection {
   /** nb2-release.json, as the operator publishes it */
   release: string;
+  /** Independently pinned SHA-256 of the exact release bytes for native test admission. */
+  releaseSha256?: string;
   /** the trust-base bundle and its genesis EntryID pin, published beside the manifest */
   trustBundle: string;
   trustPin: string;
@@ -164,7 +194,7 @@ export interface WalletConfig extends Connection {
 }
 
 /** A connection with the manifest's neighbours as defaults: the bundle and pin the manifest names, the gateway's /aggregator route, a sibling of the RPC path (the release names no aggregator URL). */
-export function connectionOf(o: { release: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string; certifiedTipRpc?: string; certifiedTipPublicKey?: string }): Connection {
+export function connectionOf(o: { release: string; releaseSha256?: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string; certifiedTipRpc?: string; certifiedTipPublicKey?: string }): Connection {
   const invalidRpc = 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.';
   let rpcUrl: URL;
   try { rpcUrl = new URL(o.rpc); } catch { throw new Error(invalidRpc); }
@@ -179,10 +209,14 @@ export function connectionOf(o: { release: string; rpc: string; trustBundle?: st
     throw new Error('Use a lowercase hex compressed secp256k1 key for --certified-tip-key');
   }
   const release = resolve(o.release);
+  if (o.releaseSha256 !== undefined && !/^[0-9a-f]{64}$/.test(o.releaseSha256)) {
+    throw new Error('Use 64 lowercase hex characters for --release-sha256');
+  }
   const m = JSON.parse(readFileSync(release, 'utf8')) as { trust?: { bundle?: string } };
   const here = dirname(release);
   return {
     release,
+    ...(o.releaseSha256 !== undefined ? { releaseSha256: o.releaseSha256 } : {}),
     trustBundle: resolve(o.trustBundle ?? join(here, m.trust?.bundle ?? 'trust-base.bundle.cbor')),
     trustPin: resolve(o.trustPin ?? join(here, 'trust-base.genesis.entryid')),
     rpc: o.rpc,
@@ -438,7 +472,8 @@ export class Wallet {
     const manifest = readFileSync(conn.release);
     this.release = JSON.parse(manifest.toString('utf8'));
     const profilePath = join(dirname(conn.release), 'b1-profile.json');
-    this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined);
+    this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined,
+      conn.releaseSha256 === undefined ? undefined : toHex(sha256(manifest)), conn.releaseSha256);
     if (this.pins.erc20?.fundingQualified) {
       const path = join(dirname(conn.release), 'erc20-qualified-release.json');
       if (!existsSync(path)) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires an independent qualification review');
