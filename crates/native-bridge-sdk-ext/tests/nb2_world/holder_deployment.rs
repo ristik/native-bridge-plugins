@@ -1809,6 +1809,152 @@ fn check_fresh_recovery_backlog(per_period: u64) {
     assert_eq!(bid(&terms).unwrap().0, cap);
 }
 
+/// A portable backup carries no signed fees, so a second copy of the journal starts with an empty fee index.
+#[test]
+fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("copied owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("copied holder");
+    let relay = world.evm_account("copied relay");
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+    });
+    world
+        .chain
+        .set_balance(&payer.address(), BigUint::from(10u8).pow(30));
+    // Mine a certified parent before opening the bridge for the synthetic deposit.
+    world.chain.mine_empty();
+    world.chain.mine_empty();
+    let bridge = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &bridge, &owner);
+    let reference = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+    let policy = || release(&world, &deployment, 90, Some(reference));
+    let bridge = open(&world, store, policy(), &deployment, 0, &clock_offset);
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let mut record = bridge.journal.ret(&hex(&plan.return_id)).unwrap().unwrap();
+    record.payer = None;
+    record
+        .extra
+        .insert("executionPayer".into(), json!(hex(&relay.address())));
+    let copy = || {
+        let device = open(
+            &world,
+            World::store(),
+            policy(),
+            &deployment,
+            0,
+            &clock_offset,
+        );
+        device.journal.put_return(&record).unwrap();
+        device
+    };
+    let first = copy();
+    for _ in 0..16 {
+        world.chain.mine_empty();
+    }
+    let (head, now) = world.chain.with(|state| {
+        (
+            state.blocks.last().unwrap().header.number_u64(),
+            state.blocks[state.blocks.len() - 2].header.timestamp * 1000,
+        )
+    });
+    let ceiling = 2_000_000u64;
+    let cap = BigUint::from(ceiling) + 100_000u64;
+    let quote = first
+        .quote_restored_holder_work(&plan.return_id, &[])
+        .unwrap();
+    let reader = &first.evm;
+    let nonce = reader.nonce(&relay.address(), "latest").unwrap();
+    let mut terms = B1PayerRenewal {
+        return_id: plan.return_id,
+        expires_ms: now + 30_000,
+        through_block: head + 85,
+        first_tip: 100_000u64.into(),
+        base_fee_ceiling_wei: Some(ceiling),
+        inclusion_tip_wei: Some(100_000u64.into()),
+        replacement_fee_cap_wei: Some(0u8.into()),
+        fresh_terms: true,
+        settlement: None,
+        settlement_nonce: None,
+        checkpoint_nonce: None,
+        drain: None,
+        max_fee_per_gas: cap.clone(),
+        max_priority_fee_per_gas: 100_000u64.into(),
+        max_nonce: nonce + quote.calls,
+        fee_budget: quote.total_fee.clone(),
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 0,
+    };
+    world
+        .chain
+        .set_balance(&relay.address(), &quote.total_fee * 2u8);
+    let mut request = TxRequest {
+        chain_id: world.cfg.chain_id,
+        nonce,
+        gas: 100_000,
+        to: deployment.recovery,
+        value: 0u8.into(),
+        data: sel("run(bytes)").to_vec(),
+        max_fee_per_gas: 0u8.into(),
+        max_priority_fee_per_gas: 0u8.into(),
+    };
+    let bid = |device: &NativeBridgeV2, request: &TxRequest, terms: &B1PayerRenewal| {
+        device.holder_recovery_bid(&plan.return_id, request, &[], false, Some(terms), None)
+    };
+    // Approve exactly the fees of the remaining route.
+    let mut low = BigUint::default();
+    while low < terms.fee_budget {
+        let high = terms.fee_budget.clone();
+        terms.fee_budget = (&low + &high) / 2u8;
+        if bid(&first, &request, &terms).is_err() {
+            low = &terms.fee_budget + 1u8;
+            terms.fee_budget = high;
+        }
+    }
+    let budget = terms.fee_budget.clone();
+    (request.max_fee_per_gas, request.max_priority_fee_per_gas) =
+        bid(&first, &request, &terms).unwrap();
+    let spent = &request.max_fee_per_gas * request.gas;
+    let signed = sign_tx(&relay, &request).unwrap();
+    first
+        .journal
+        .retain_payer_send(&record, &signed.raw)
+        .unwrap();
+    // The Run fails on chain and consumes its nonce. The first journal has to count its fee.
+    world.chain.with(|state| {
+        state.nonces.insert(relay.address(), nonce + 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    request.nonce += 1;
+    let error = bid(&first, &request, &terms).unwrap_err();
+    assert!(
+        error.to_string().contains("funded holder budget"),
+        "{error}"
+    );
+
+    let second = copy();
+    let repeated = bid(&second, &request, &terms);
+    assert!(
+        repeated.is_err(),
+        "the copy authorized {budget} wei again after {spent} wei of the same budget was spent"
+    );
+}
+
 fn mine_holder_runs(
     world: &World,
     bridge: &NativeBridgeV2,
