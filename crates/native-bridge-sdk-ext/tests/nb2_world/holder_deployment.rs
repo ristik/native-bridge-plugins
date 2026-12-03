@@ -2206,6 +2206,15 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         let move_tip = move_on_price.clone();
         opts.show_holder_price = Some(Box::new(move |price| {
             assert_eq!(price.final_settlement, Some((height + 2, height + 3)));
+            assert!(price
+                .market_fee_disclosure
+                .contains("competes with other EVM transactions at market fees"));
+            assert!(price
+                .market_fee_disclosure
+                .contains("blocks at a base fee up to 2000000 wei/gas"));
+            assert!(price.market_fee_disclosure.contains(
+                "Wait for fees to fall or explicitly fund new terms after the quote expires."
+            ));
             after_one_read.store(move_tip.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
         }));

@@ -922,6 +922,8 @@ fn replacement_bid(bid: &BigUint) -> BigUint {
 
 pub struct HolderAdmissionPrice {
     pub total_fee: BigUint,
+    /// Show these market terms alongside the priced limits before owner signing.
+    pub market_fee_disclosure: String,
     pub max_fee_per_gas: BigUint,
     pub calls: u64,
     pub time_deadline_ms: u64,
@@ -1073,6 +1075,7 @@ pub struct BridgeOptions {
     pub erc20_return_recovery: Option<Erc20ReturnRecovery>,
     /// The two specification entries from the independently pinned release build profile.
     pub release_specification: Option<BTreeMap<String, String>>,
+    /// Present the final quote, including the market-fee disclosure, before owner signing.
     pub show_holder_price: Option<Callback<HolderAdmissionPrice, Result<()>>>,
     /// Persist the exact signed burn and private provenance before submitting its certification.
     pub backup_holder_return: Option<Callback<ReturnRecord, Result<()>>>,
@@ -4764,11 +4767,21 @@ impl NativeBridgeV2 {
                 let Some(show) = &self.show_holder_price else {
                     return fail_d(
                         Rule::CapacityPreflight,
-                        "the wallet must display both holder deadlines before signing",
+                        "the wallet must display the final quote and market-fee terms before signing",
                     );
                 };
+                let blocks = original["feeWindow"]["blocks"].as_u64().ok_or_else(|| {
+                    Nb2Error::with_detail(Rule::CapacityPreflight, "missing quoted block horizon")
+                })?;
+                let ceiling = self.holder_release()?.base_fee_ceiling();
                 show(HolderAdmissionPrice {
                     total_fee: undec(plan["totalFee"].as_str().unwrap_or(""))?,
+                    market_fee_disclosure: format!(
+                        "Your return competes with other EVM transactions at market fees. Higher fees can delay payout. \
+                         This quote reserves funds for {blocks} blocks at a base fee up to {ceiling} wei/gas. \
+                         Above that ceiling, the wallet pauses payout signing and rebroadcasting. \
+                         Wait for fees to fall or explicitly fund new terms after the quote expires."
+                    ),
                     max_fee_per_gas: undec(
                         plan["envelope"]["maxFeePerGas"].as_str().unwrap_or(""),
                     )?,

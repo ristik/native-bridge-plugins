@@ -14,7 +14,7 @@
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
 import { arrivals, B1_RECEIPT_BYTES, b1BaseFeeCeiling, b1BurnMask, b1CalibrationDigest, b1SettlementFields, b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, checkD2GenerationProfile, decodeB1Held, forwardReserve, settlementHeights, MAX_BASE_FEE, ordinaryProofs, qualifiedB1Fees, quoteB1BidCeiling, type B1Bid, type B1PayerRenewal,
-  requireB1Envelopes, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
+  requireB1Envelopes, RETURN_MARKET_FEES, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
 import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
@@ -282,6 +282,7 @@ export interface ReturnAdmission {
     ordinaryAttempts: bigint;
   };
   /** Called with the final whole-path quote before the burn signer is invoked. */
+  /** Present the final quote, including the market-fee disclosure, before owner signing. */
   showPrice?(price: AdmissionPrice): void | Promise<void>;
   beforeCertification?(record: ReturnRecord): Promise<void>;
 }
@@ -1644,6 +1645,8 @@ export class NativeBridgeV2 {
     limits.balance = min(limits.balance, funds.balance);
     const totalFee = wholePathPrice(schedule.run, schedule.advance, schedule.settle, ordinaryFee, reserve, effectiveFee, limits, funds.nonce);
     const price = { totalFee, maxFeePerGas: limits.maxFeePerGas, maxPriorityFeePerGas: limits.maxPriorityFeePerGas, calls: reserve.calls, blocks: reserve.blocks,
+      marketFeeDisclosure: `${RETURN_MARKET_FEES} This quote reserves funds for ${reserve.blocks} blocks at a base fee up to ${ceiling} wei/gas. `
+        + 'Above that ceiling, the wallet pauses payout signing and rebroadcasting. Wait for fees to fall or explicitly fund new terms after the quote expires.',
       durationMs: reserve.durationMs, holderWindowMs: peak.holderWindowMs, timeDeadlineMs: admittedAt + peak.holderWindowMs, sealDeadline: c + 64n,
       ...(peak.finalSettlement && { finalSettlement: settlementHeights(certified.header.number, lastSeal, peak.finalSettlement) }) };
     record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(price.calls), totalFee: dec(totalFee),
@@ -2446,7 +2449,7 @@ export class NativeBridgeV2 {
         await this.checkPayoutReceipt(recipient, admissionSnapshot);
       }
       const payer = unhex(rec.payer ?? rec.recipient);
-      if (price && !admissionSnapshot?.showPrice) fail('CapacityPreflight', 'the wallet must display the final price before signing');
+      if (price && !admissionSnapshot?.showPrice) fail('CapacityPreflight', 'the wallet must display the final quote and market-fee terms before signing');
       const R = encodeReturnData({ d: this.domain, asset: this.cfg.asset, recipient, amount: held.amount, minIndex: undec(rec.a) });
       let cancel: (() => Promise<void>) | undefined;
       let retain: (() => Promise<void>) | undefined;

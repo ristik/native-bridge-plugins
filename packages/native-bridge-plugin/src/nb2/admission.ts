@@ -14,6 +14,7 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const MAX_BASE_FEE = 1n << 62n;
+export const RETURN_MARKET_FEES = 'Your return competes with other EVM transactions at market fees. Higher fees can delay payout.';
 const D2_BASE_FEE_CEILING = 2_000_000n;
 const D2_DENOMINATOR = 8;
 const D2_ORDINARY_CAPACITY = 60_000_000;
@@ -383,6 +384,8 @@ export function b1RecoveryBid(first: B1Bid, caps: B1Bid, replacementLimit: numbe
 
 export interface AdmissionPrice {
   totalFee: bigint;
+  /** Show the market terms alongside the priced limits before owner signing. */
+  marketFeeDisclosure: string;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
   calls: bigint;

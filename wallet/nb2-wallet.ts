@@ -26,7 +26,7 @@ import { resolve } from 'node:path';
 
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
-import { ERC20_DEPOSIT_RISKS, ERC20_RETURN_RISKS, Nb2Error, readErc20Metadata, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { ERC20_DEPOSIT_RISKS, ERC20_RETURN_RISKS, Nb2Error, readErc20Metadata, RETURN_MARKET_FEES, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import {
   RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
@@ -250,11 +250,12 @@ async function main(): Promise<void> {
         say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
         if (p.price?.finalSettlement) {
           const { inclusionBlock, paidBlock } = p.price.finalSettlement;
-          say(`  at this endpoint, settlement is due in block ${inclusionBlock} with certified Paid observable by block ${paidBlock}`);
+          say(`  at this endpoint, the quoted deadlines are block ${inclusionBlock} for inclusion and block ${paidBlock} for observing certified Paid`);
         }
       } else {
         say(`  ordinary gas limit ${p.gasLimit} of ${w.pins.userGasLimit}; room for ${p.pMax} historical proofs, ${p.marginSegments} beyond the reserve`);
       }
+      say(`  ${p.price?.marketFeeDisclosure ?? RETURN_MARKET_FEES}`);
       for (const x of p.warnings) say(`  warning: ${x}`);
       say(`nothing is burned. Run burn ${rest[0]} to return it: the preflight runs again on fresh state first`);
       return;
@@ -262,9 +263,11 @@ async function main(): Promise<void> {
     case 'burn': {
       need(rest, 1, 'burn NAME [--recipient ADDR]');
       if (erc20) say(ERC20_RETURN_RISKS);
+      if (!w.pins.b1Admission) say(RETURN_MARKET_FEES);
       const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
-        say(`Before signing, reserve at most ${price.totalFee} wei for ${price.calls} payable nonces over ${price.blocks} blocks and ${price.durationMs} ms`);
+        say(`Before signing, reserve at most ${price.totalFee} wei for ${price.calls} payable nonces over ${price.durationMs} ms`);
         say(`The bid cap is ${price.maxFeePerGas} wei/gas. Resume by ${new Date(price.timeDeadlineMs).toISOString()} or certified segment ${price.sealDeadline}, whichever comes first.`);
+        say(price.marketFeeDisclosure);
       });
       if (b.plan === null) say(`${rest[0]} was already burned: resumed`);
       else say(`the preflight passes again at index a = ${b.plan.a}`);
