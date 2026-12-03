@@ -725,9 +725,11 @@ export class EvmReader {
   }
 
   /** Open an account and its storage slots at a certified block. */
-  private async proofAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, slots: readonly bigint[]) {
-    const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>(
-      'eth_getProof', [hexOf(address), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
+  private async proofAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, slots: readonly bigint[],
+    issuerChildren?: readonly Uint8Array[]) {
+    const params = [hexOf(address), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true },
+      ...(issuerChildren ? [issuerChildren.map(hexOf)] : [])];
+    const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>('eth_getProof', params);
     if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified state');
     const nodesOf = (nodes: unknown): Uint8Array[] => {
       if (!Array.isArray(nodes) || nodes.length > 65 || nodes.some((n) => typeof n !== 'string' || n.length > 2050)) {
@@ -771,8 +773,8 @@ export class EvmReader {
 
   /** Authenticate the pinned account and its storage together at one certified state root. */
   public async storageAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, runtimeHash: Uint8Array,
-    slots: readonly bigint[]): Promise<bigint[]> {
-    const { codeHash, words } = await this.proofAt(block, address, slots);
+    slots: readonly bigint[], issuerChildren?: readonly Uint8Array[]): Promise<bigint[]> {
+    const { codeHash, words } = await this.proofAt(block, address, slots, issuerChildren);
     if (!codeHash || !eq(codeHash, runtimeHash)) return refuse('BadDeployment', 'certified account runtime differs from its network pin');
     return words;
   }

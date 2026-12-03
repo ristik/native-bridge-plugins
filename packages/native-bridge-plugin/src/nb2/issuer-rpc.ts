@@ -87,7 +87,7 @@ export async function discoverIssuer(evm: EvmReader, trust: TrustInput, network:
     await inspectIssuerCreation(evm, trust, network, token, hints.creationTx);
   token = cfg.erc20!.token;
   const [roles, vaultAccount, recoveryAccount] = await Promise.all([
-    evm.storageAt(head, network.factory, network.factoryRuntimeHash, [roleSlot(vault), roleSlot(recovery)]),
+    evm.storageAt(head, network.factory, network.factoryRuntimeHash, [roleSlot(vault), roleSlot(recovery)], [vault, recovery]),
     evm.accountAt(head, vault), evm.accountAt(head, recovery),
   ]);
   const vaultRuntime = vaultAccount.codeHash;

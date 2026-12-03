@@ -186,6 +186,7 @@ pub fn discover_issuer<R: JsonRpc + ?Sized>(
         &network.factory,
         &network.factory_runtime_hash,
         &[role_slot(&vault), role_slot(&recovery)],
+        &[vault, recovery],
     )? != [BigUint::from(3u8), BigUint::from(4u8)]
         || runtime(&cfg.verifier)? != cfg.verifier_code_hash
     {

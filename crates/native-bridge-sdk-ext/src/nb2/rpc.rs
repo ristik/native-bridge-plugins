@@ -609,7 +609,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             .iter()
             .map(|slot| super::util::u256_64(*slot))
             .collect();
-        self.proof_at_keys(block, address, &keys)
+        self.proof_at_keys(block, address, &keys, None)
     }
 
     fn proof_at_keys(
@@ -617,6 +617,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         block: &CertifiedBlock,
         address: &[u8; 20],
         slots: &[[u8; 32]],
+        issuer_children: Option<&[[u8; 20]]>,
     ) -> Result<AccountProof> {
         let invalid = || {
             super::errors::wallet_err(
@@ -625,13 +626,18 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             )
         };
         let keys: Vec<_> = slots.iter().map(|slot| hex0x(slot)).collect();
-        let proof = call(
-            &*self.rpc,
-            "eth_getProof",
-            json!([
-                hex0x(address), keys, {"blockHash": hex0x(&block.hash), "requireCanonical": true}
-            ]),
-        )?;
+        let mut params = vec![
+            json!(hex0x(address)),
+            json!(keys),
+            json!({"blockHash": hex0x(&block.hash), "requireCanonical": true}),
+        ];
+        if let Some(children) = issuer_children {
+            params.push(json!(children
+                .iter()
+                .map(|child| hex0x(child))
+                .collect::<Vec<_>>()));
+        }
+        let proof = call(&*self.rpc, "eth_getProof", json!(params))?;
         if proof.is_null() {
             return refuse(
                 WalletReason::EvidenceMissing,
@@ -739,8 +745,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         address: &[u8; 20],
         runtime: &[u8; 32],
         slots: &[[u8; 32]],
+        issuer_children: &[[u8; 20]],
     ) -> Result<Vec<BigUint>> {
-        let proof = self.proof_at_keys(block, address, slots)?;
+        let proof = self.proof_at_keys(block, address, slots, Some(issuer_children))?;
         if proof.code_hash.as_deref() != Some(runtime.as_slice()) {
             return refuse(
                 WalletReason::BadDeployment,
