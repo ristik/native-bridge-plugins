@@ -236,16 +236,24 @@ SHA-256 and their vendored wallet revision to
 show the test-value disclosure. Use the existing B1 continuation checks before
 signing and broadcasting. Pass the `market` flag from `b1PayoutBid` to
 `b1RecoveryBid` when pricing a continuation packet. Pass zero ordinary attempts and a durable backup and
-quote callback at burn. The original signed payer and limits apply on restore.
+quote callback at burn.
 
 The wallet uses current market bids within the payer's limits. The quote is a
 payer reserve. The certified inclusion and Paid deadlines apply to each prepared
 settlement packet. A pacing refusal before eligibility surfaces as
 `SettlementWaiting.result`, with state `waiting` and `nextEligibleBlock` when
-available. The reference wallet returns that result to its caller. An expired
-packet window still refuses. Keep the original journal to reconcile a packet whose
-deadline has passed. Qualified releases still use the independently reviewed
-terms and their validity window.
+available. The reference wallet returns that result to its caller. It can discard
+a closed draft if the journal proves that signing never started. Once signing has
+started, a closed window requires fresh terms at the original payer and nonce.
+A different nonce requires certified failure of the prior attempt. Its fee is
+charged against the renewed budget. A certified Paid receipt ends recovery even
+after the wallet's deadline.
+
+Keep the original journal and the private `.payout-attempts.json` file beside the
+burn backup. The wallet records Run, Advance and settlement requests in both
+places before signing. An incomplete-history restore can reconcile a certified
+payment. To continue paying fees, reopen the original wallet with its journal.
+Qualified releases use their independently reviewed terms and validity window.
 
 ### Return journal reconciliation
 

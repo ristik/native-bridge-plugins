@@ -336,7 +336,7 @@ function freshB1Fees(renewal: B1PayerRenewal) {
 export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
   const admission = plan.admission!;
   if (renewal?.freshTerms) {
-    if (admission.baseFeeRule !== 'd2-deployment-bound') {
+    if (admission.baseFeeRule !== 'd2-deployment-bound' && admission.mode !== PACED_NATIVE_TEST) {
       fail('CapacityPreflight', 'fresh market terms require a deployment-bound admission');
     }
     const { ceiling, first, maxFee, replacementLimit } = freshB1Fees(renewal);

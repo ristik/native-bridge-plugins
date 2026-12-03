@@ -27,7 +27,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { FakeChain, FakeAggregator, evmAccount, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex, type OpenOptions } from './core.js';
-import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
+import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, redeemOrdinary, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -171,7 +171,8 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   return { w, open, root, cfg, chain, deployment, aggregator, dir, rpc, rpcOn, views, manifest };
 }
 
-test('paced native test manifest gates, live windows and payment after backup restore', async (t) => {
+for (const renewalCase of ['restore', 'draft', 'late payment', 'lost signer reply', 'certified failure', 'stale endpoint', 'advance'] as const) {
+test(`paced native test ${renewalCase === 'restore' ? 'manifest gates, live windows and incomplete-history restore' : `payout attempt recovery for ${renewalCase}`}`, async (t) => {
   const { open, chain, cfg, deployment, manifest, dir, rpc, rpcOn, root, aggregator } = await setup(t, false, true, false, true);
   const sealer = await open('paced test sealer');
   const old = JSON.parse(readFileSync(manifest, 'utf8'));
@@ -327,15 +328,25 @@ test('paced native test manifest gates, live windows and payment after backup re
   assert.equal(rec.recovery?.admission?.settlementWindowVersion, 1);
   assert.equal(rec.recovery?.admission?.feeWindow, undefined);
 
-  const resumedDir = 'test-restore';
+  const resumedDir = 'holder';
   let restoredWallet = await open(resumedDir, rpc, { ...opts, seed: key('holder') });
-  const tampered = JSON.parse(readFileSync(backup, 'utf8'));
-  const wrongMode = structuredClone(tampered);
-  delete wrongMode.pending.recovery.admission.mode;
-  await assert.rejects(importReturn(restoredWallet, wrongMode, policy), /committed original B1 admission/);
-  tampered.pending.recovery.admission.settlementWindowVersion = 2;
-  await assert.rejects(importReturn(restoredWallet, tampered, policy), /committed original B1 admission/);
-  let restored = await restoreReturn(restoredWallet, backup, policy);
+  let peer: Wallet | undefined;
+  let peerReturn: ReturnRecord | undefined;
+  if (renewalCase === 'restore') {
+    peer = await open('test-restore', rpc, { ...opts, seed: key('holder') });
+    const tampered = JSON.parse(readFileSync(backup, 'utf8'));
+    const wrongMode = structuredClone(tampered);
+    delete wrongMode.pending.recovery.admission.mode;
+    await assert.rejects(importReturn(peer, wrongMode, policy), /committed original B1 admission/);
+    tampered.pending.recovery.admission.settlementWindowVersion = 2;
+    await assert.rejects(importReturn(peer, tampered, policy), /committed original B1 admission/);
+    peerReturn = await restoreReturn(peer, backup, policy);
+    const sign = t.mock.method(peer.signer, 'signTransaction');
+    await assert.rejects(recoverStep(peer, peerReturn, policy), /attempt history is incomplete/);
+    await assert.rejects(redeemOrdinary(peer, peerReturn, policy), /attempt history is incomplete/);
+    assert.equal(sign.mock.callCount(), 0);
+  }
+  const restored = rec;
   assert.equal(restored.recovery?.admission?.mode, PACED_NATIVE_TEST);
 
   const evidence = evidenceOf(unhex(restored.burned!));
@@ -345,6 +356,8 @@ test('paced native test manifest gates, live windows and payment after backup re
   const run = await session.run(0, session.operationCount, restoredWallet.trust);
   const packet = () => JSON.parse(readFileSync(join(restoredWallet.dir, `recovery-${restored.returnId.slice(2)}.json`), 'utf8')).pending;
   let completion: Uint8Array | undefined;
+  let failSettlement = false;
+  let payments = 0;
   let gapProofs: Uint8Array[] = [];
   let paymentHistory = new Uint8Array();
   chain.coldCall = async (vault, to, data) => {
@@ -354,12 +367,14 @@ test('paced native test manifest gates, live windows and payment after backup re
       return [{ address: to, topics: run.event.topics, data: run.event.data }];
     }
     if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
+      if (failSettlement && !chain.simulating) throw new Nb2Error('PayoutFailed');
       assert.ok(completion);
       const proof = await recoveryRpcSource(new EvmReader(rpc), completion)(deployment.recovery, run.event);
       const settle = await session.gaps('redeemRecovered', restoredWallet.trust, proof, { seq: 1n }, gapProofs,
         gapProofs.length ? unhex(restored.startHead) : undefined);
       assert.deepEqual(data, settle.calldata);
       vault.redeem(verdict.eta, verdict.minSegment, paymentHistory, { ret: verdictAbi(verdict) });
+      if (!chain.simulating) payments++;
       return [];
     }
   };
@@ -378,9 +393,28 @@ test('paced native test manifest gates, live windows and payment after backup re
       assert.ok(packet().raw);
       throw new Error('dropped before delivery');
     }
+    if (method === 'eth_sendRawTransaction' && failSettlement) {
+      const request = unhex(String(params[0]));
+      const unrelated = await signTx(sealer.signer, { chainId: cfg.chainId, nonce: await sealer.bridge.evm.nonce(sealer.signer.address),
+        maxFeePerGas: 15n, maxPriorityFeePerGas: 1n, gas: 150_000n, to: new Uint8Array(20).fill(0x43), value: 0n, data: new Uint8Array() });
+      await chain.mine([unrelated.raw, request]);
+      await chain.mine([]);
+      return hx(decodeSignedTx(request).hash) as T;
+    }
     return rpc.call<T>(method, params);
   } };
   restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+  const ledger = () => JSON.parse(readFileSync(`${backup}.payout-attempts.json`, 'utf8'));
+  if (renewalCase === 'draft') {
+    const stop = t.mock.method(restoredWallet.signer, 'signTransaction', async () => {
+      assert.equal(ledger().attempts[0].cut.kind, 'run');
+      assert.equal(ledger().attempts[0].txHash, undefined);
+      throw new Error('lost checkpoint signer reply');
+    });
+    await assert.rejects(recoverStep(restoredWallet, restored, policy), /lost checkpoint signer reply/);
+    stop.mock.restore();
+    restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+  }
   await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery/);
   const durable = packet().raw;
   const tx = decodeSignedTx(unhex(durable));
@@ -392,6 +426,37 @@ test('paced native test manifest gates, live windows and payment after backup re
   tipFault = undefined;
   assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'checkpoint');
   assert.deepEqual(completion, tx.hash);
+  assert.equal(ledger().attempts[0].txHash, hx(tx.hash));
+  if (renewalCase === 'advance') {
+    for (let segment = 0; segment < 3; segment++) {
+      for (let block = 0; block < 11; block++) await chain.mine([]);
+      chain.lastSealHeight = BigInt(chain.blocks.length);
+      await sealTestSegments(chain, sealer, 1);
+    }
+    const completeBackup = join(dir, 'advance-return.json');
+    await publishReturnBackup(restoredWallet, restored, completeBackup);
+    const incomplete = await open('incomplete advance', rpc, { ...opts, seed: key('holder') });
+    const incompleteReturn = await restoreReturn(incomplete, completeBackup, policy);
+    const sign = t.mock.method(incomplete.signer, 'signTransaction');
+    await assert.rejects(recoverStep(incomplete, incompleteReturn, policy), /attempt history is incomplete/);
+    assert.equal(sign.mock.callCount(), 0);
+    const sender = t.mock.method(restoredWallet.signer, 'signTransaction', async () => {
+      assert.equal(ledger().attempts.at(-1).cut.kind, 'advance');
+      assert.equal(ledger().attempts.at(-1).txHash, undefined);
+      throw new Error('interrupted advance after backup');
+    });
+    await assert.rejects(recoverStep(restoredWallet, restored, policy), /interrupted advance after backup/);
+    assert.equal(sender.mock.callCount(), 1);
+    return;
+  }
+  if (peer && peerReturn) {
+    const completeBackup = join(dir, 'completed-return.json');
+    await publishReturnBackup(restoredWallet, restored, completeBackup);
+    peerReturn = await restoreReturn(peer, completeBackup, policy);
+    const certified = t.mock.method(peer.signer, 'signTransaction');
+    await assert.rejects(recoverStep(peer, peerReturn, policy), /attempt history is incomplete/);
+    assert.equal(certified.mock.callCount(), 0);
+  }
 
   const seal = chain.lastSealHeight = BigInt(chain.blocks.length);
   await sealTestSegments(chain, sealer, 1);
@@ -432,6 +497,116 @@ test('paced native test manifest gates, live windows and payment after backup re
   assert.equal(sign.mock.callCount(), 0);
   assert.equal(forwarded, sentBeforeWaiting);
   sealRefusal = undefined;
+  if (renewalCase === 'draft') {
+    const stop = t.mock.method(restoredWallet.bridge, 'preflightReceiptLimit', async () => { throw new Error('interrupted before signing'); });
+    await assert.rejects(recoverStep(restoredWallet, restored, policy), /interrupted before signing/);
+    assert.equal(sign.mock.callCount(), 0);
+    stop.mock.restore();
+    const expired = chain.blocks.at(-1)!.header.number;
+    for (let i = 0; i < 15; i++) await chain.mine([]);
+    restoredWallet = await open(resumedDir, rpc, { ...opts, seed: key('holder') });
+    assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'paid');
+    assert.ok(BigInt(ledger().attempts[1].window.inclusionBlock) > expired + 15n);
+    assert.equal(ledger().attempts.length, 2);
+    assert.equal(payments, 1);
+    return;
+  }
+  if (renewalCase !== 'restore') {
+    const signing = restoredWallet.signer.signTransaction.bind(restoredWallet.signer);
+    let firstRaw!: Uint8Array;
+    const signer = t.mock.method(restoredWallet.signer, 'signTransaction', async (request: Parameters<typeof signing>[0]) => {
+      const saved = ledger().attempts.at(-1);
+      assert.equal(saved.payer, hx(restoredWallet.signer.address));
+      assert.equal(saved.request.nonce, String(request.nonce));
+      assert.equal(saved.request.data, hx(request.data));
+      assert.equal(saved.txHash, undefined);
+      firstRaw = await signing(request);
+      if (renewalCase === 'lost signer reply') throw new Error('lost signer reply');
+      return firstRaw;
+    });
+    interrupted = renewalCase === 'late payment' || renewalCase === 'stale endpoint';
+    failSettlement = renewalCase === 'certified failure';
+    if (failSettlement) assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'retry');
+    else await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery|lost signer reply/);
+    signer.mock.restore();
+    failSettlement = false;
+    const first = decodeSignedTx(firstRaw);
+    for (let i = 0; i < 15; i++) await chain.mine([]);
+    if (renewalCase === 'stale endpoint') {
+      for (let segment = 0; segment < 2; segment++) {
+        chain.lastSealHeight = BigInt(chain.blocks.length);
+        await sealTestSegments(chain, sealer, 1);
+        for (let block = 0; block < 11; block++) await chain.mine([]);
+      }
+    }
+    restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+    const nextNonce = first.request.nonce + (renewalCase === 'certified failure' ? 1n : 0n);
+    const renewal = (nonce: bigint): PayerPolicy => {
+      const head = chain.blocks.at(-2)!.header;
+      const { inclusionBlock, paidBlock } = settlementPacketHeights(head.number, chain.lastSealHeight, pinned.blockRate);
+      const expiresMs = head.timestamp * 1000n + (paidBlock - head.number) * 5000n;
+      return { ...policy, renewal: { returnId: restored.returnId, throughBlock: paidBlock, expiresMs,
+        freshTerms: true, baseFeeCeilingWei: 12n, inclusionTipWei: 1n, replacementFeeCapWei: 30n,
+        maxReplacementsPerNonce: 4, settlementNonce: nonce, settlement: { inclusionBlock, paidBlock, expiresMs } } };
+    };
+    const signAfter = t.mock.method(restoredWallet.signer, 'signTransaction');
+    await assert.rejects(recoverStep(restoredWallet, restored, policy), /closed|explicit fresh terms|no longer matches/);
+    await assert.rejects(recoverStep(restoredWallet, restored, renewal(nextNonce + 1n)), /original payer and nonce|next certified unused nonce/);
+    assert.equal(signAfter.mock.callCount(), 0);
+    if (renewalCase === 'stale endpoint') {
+      failSettlement = true;
+      assert.equal((await recoverStep(restoredWallet, restored, renewal(nextNonce))).state, 'retry');
+      const backed = ledger().attempts.at(-1);
+      assert.equal(backed.request.nonce, String(first.request.nonce));
+      assert.equal(backed.request.data, hx(first.request.data));
+      assert.equal(ledger().failed[String(nextNonce)].hash, backed.txHash);
+      assert.equal(payments, 0);
+      return;
+    }
+    let feeBudget = policy.feeBudget;
+    if (renewalCase === 'certified failure') {
+      const failed = ledger().failed[String(first.request.nonce)];
+      assert.equal(failed.hash, hx(first.hash));
+      const failedReceipt = (await restoredWallet.bridge.evm.receipt(first.hash))!;
+      assert.equal(failedReceipt.transactionIndex, '0x1');
+      const failedBlock = await restoredWallet.bridge.evm.headerByHash(unhex(failedReceipt.blockHash));
+      assert.equal(BigInt(failed.fee), first.request.gas * (failedBlock.header.baseFeePerGas + first.request.maxPriorityFeePerGas));
+      feeBudget = tx.request.gas * tx.request.maxFeePerGas + BigInt(failed.fee) + first.request.gas * 13n;
+      await assert.rejects(recoverStep(restoredWallet, restored, { ...renewal(nextNonce), feeBudget: feeBudget - 1n }),
+        /remaining payer limits|remaining recovery|remaining budget/);
+      assert.equal(signAfter.mock.callCount(), 0);
+    }
+    if (renewalCase === 'late payment') {
+      interrupted = true;
+      await assert.rejects(recoverStep(restoredWallet, restored, renewal(nextNonce)), /dropped before delivery/);
+      const replacement = decodeSignedTx(unhex(packet().raw));
+      assert.equal(replacement.request.nonce, first.request.nonce);
+      assert.deepEqual(replacement.request.data, first.request.data);
+      assert.notDeepEqual(replacement.hash, first.hash);
+      await chain.mine([firstRaw]);
+      restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+      const resumedSigner = t.mock.method(restoredWallet.signer, 'signTransaction');
+      const sent = forwarded;
+      const observed = await recoverStep(restoredWallet, restored, renewal(nextNonce));
+      assert.equal(observed.state, 'pending');
+      assert.deepEqual(observed.state === 'pending' && observed.txHash, first.hash);
+      await chain.mine([]);
+      const result = await recoverStep(restoredWallet, restored, renewal(nextNonce));
+      assert.equal(result.state, 'paid');
+      assert.deepEqual(result.state === 'paid' && result.txHash, first.hash);
+      assert.equal(resumedSigner.mock.callCount(), 0);
+      assert.equal(forwarded, sent);
+    } else {
+      const result = await recoverStep(restoredWallet, restored, { ...renewal(nextNonce), feeBudget });
+      assert.equal(result.state, 'paid');
+      const firstRenewal = ledger().attempts.at(-1);
+      assert.equal(firstRenewal.request.nonce, String(nextNonce));
+      if (renewalCase === 'lost signer reply') assert.equal(firstRenewal.request.data, hx(first.request.data));
+    }
+    assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'paid');
+    assert.equal(payments, 1);
+    return;
+  }
   interrupted = true;
   await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery/);
   const firstSettlement = decodeSignedTx(unhex(packet().raw));
@@ -451,7 +626,13 @@ test('paced native test manifest gates, live windows and payment after backup re
   for (let i = 0; i < 13; i++) await chain.mine([]);
   await assert.rejects(restoredWallet.bridge.checkFinalSettlement(restored.returnId, firstSettlement.request.data, undefined, true),
     /certified Paid was not observable by the settlement deadline/);
+  if (peer && peerReturn) {
+    const sign = t.mock.method(peer.signer, 'signTransaction');
+    assert.equal((await recoverStep(peer, peerReturn, policy)).state, 'paid');
+    assert.equal(sign.mock.callCount(), 0);
+  }
 });
+}
 
 async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, ...oversizedIndices: bigint[]) {
   const cfg = payer.bridge.cfg;

@@ -947,7 +947,7 @@ export async function burn(w: Wallet, label: string, recipient?: Uint8Array, not
     throw err;
   }
   const confirmed = (await w.bridge.journal.ret(id))!;
-  if (confirmed.status !== 'paid') await retainTerminal(w, confirmed);
+  if (confirmed.status !== 'paid') await retainTerminal(w, confirmed, true);
   w.update(label, { note: confirmed.status === 'paid' ? 'paid' : 'burned', spent: BURNED });
   return { plan, burned: b.burned, eta: b.eta, evidenceBytes: evidenceOf(b.burned).length };
 }

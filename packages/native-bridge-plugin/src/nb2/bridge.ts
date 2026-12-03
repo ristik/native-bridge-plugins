@@ -67,6 +67,7 @@ function settlementRescueFields(limits: B1SettlementLimits & { settlementNonce?:
 type SettlementPacketWindow = SettlementWindow & {
   segment: string; height: string; blockHash: string; observedAtMs?: string;
   callHash?: string; payer?: string; nonce?: string; vaultHead?: string;
+  draft?: true;
 };
 
 function settlementScope(key: string, rescue?: SettlementRescue, drainHash?: string): string {
@@ -1930,7 +1931,7 @@ export class NativeBridgeV2 {
   private async settlementPacket(key: string, calldata: Uint8Array, rescue?: SettlementRescue, drainHash?: string, drain?: bigint) {
     const suffix = drain === undefined ? '' : `/drain/${drain}`;
     const bound = await this.journal.store.get(settlementScope(key, rescue, drainHash) + suffix);
-    if (bound !== null) {
+    if (bound) {
       const row = JSON.parse(bound) as SettlementPacketWindow;
       if (row.callHash !== undefined) return row.callHash === hex(HE(calldata)) ? row : undefined;
     }
@@ -1943,9 +1944,51 @@ export class NativeBridgeV2 {
     if (!this.pacedSettlement || renewal?.drain || renewal?.checkpointNonce !== undefined) return;
     const rescue = this.rescueSettlement(renewal);
     const raw = await this.journal.store.get(settlementScope(this.settlementKey(returnId), rescue && settlementRescueFields(rescue)));
-    if (raw === null) return;
+    if (!raw) return;
     const packet = JSON.parse(raw) as SettlementPacketWindow;
     if (packet.vaultHead !== undefined) return { segment: undec(packet.segment), head: unhex(packet.vaultHead) };
+  }
+
+  /** Read the exact local window that the wallet will back up before calling its signer. */
+  public async pacedTestSettlementWindow(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal) {
+    if (!this.pacedTest) return;
+    const limits = this.rescueSettlement(renewal);
+    const rescue = limits && settlementRescueFields(limits);
+    const key = this.settlementKey(returnId);
+    return (rescue && await this.settlementPacket(key, calldata, rescue, undefined, limits.settlementNonce)) ??
+      this.settlementPacket(key, calldata, rescue);
+  }
+
+  public async pacedTestWindowClosed(window: SettlementWindow): Promise<boolean> {
+    if (!this.pacedTest) return false;
+    const endpoint = (await this.certifiedSettlementEndpoint())!;
+    const terms = this.pacedTest.terms;
+    const live = await this.evm.saneHead();
+    const head = live > endpoint.tip.height ? live : endpoint.tip.height;
+    const landing = settlementLandingLag(terms);
+    return head + BigInt(terms.tipMaxLagBlocks) + landing > undec(window.inclusionBlock) ||
+      BigInt(this.now()) + (landing + 1n) * BigInt(terms.maxCertifiedBlockIntervalMs) > undec(window.expiresMs);
+  }
+
+  /** Only a draft created by this implementation can be dropped, with a compare-and-set on the exact row. */
+  public async discardClosedPacedTestDraft(returnId: string): Promise<void> {
+    if (!this.pacedTest) return;
+    const key = this.settlementKey(returnId);
+    const raw = await this.journal.store.get(key);
+    if (!raw) return;
+    const row = JSON.parse(raw) as SettlementPacketWindow;
+    if (row.draft && await this.pacedTestWindowClosed(row) && !await this.journal.store.putIf(key, raw, '')) {
+      refuse('JournalConflict', 'settlement draft changed during refresh');
+    }
+  }
+
+  /** Make the original window ineligible for draft refresh before calling the signer. */
+  public async startPacedTestSettlement(returnId: string, window: SettlementPacketWindow): Promise<void> {
+    if (!this.pacedTest || !window.draft) return;
+    const { draft, ...started } = window;
+    if (!await this.journal.store.putIf(this.settlementKey(returnId), JSON.stringify(window), JSON.stringify(started))) {
+      refuse('JournalConflict', 'settlement draft changed before signing');
+    }
   }
 
   private async originalSettlementNonce(returnId: string, earlier: Iterable<Uint8Array>): Promise<string | undefined> {
@@ -2004,20 +2047,34 @@ export class NativeBridgeV2 {
 
   /** Retain the certified observation for these exact settlement bytes before simulation or signing. */
   public async bindFinalSettlement(record: ReturnRecord, packet: GapPacket,
-    snapshot: SettlementObservation | undefined, renewal?: B1PayerRenewal, payer = unhex(record.payer ?? record.recipient)) {
+    snapshot: SettlementObservation | undefined, renewal?: B1PayerRenewal, payer = unhex(record.payer ?? record.recipient),
+    replacing?: { nonce: bigint; hashes: Uint8Array[]; window: SettlementWindow }) {
     if (renewal?.drain || renewal?.checkpointNonce !== undefined) fail('CapacityPreflight', 'scoped renewal cannot authorize payment');
     if (!this.pacedSettlement) return;
     const endpoint = snapshot && this.settlementObservations.get(snapshot);
     if (record.status === 'paid' || !record.burned || !endpoint || !eq(packet.calldata.subarray(0, 4), assetSelector('redeemRecovered(bytes)')) ||
-        packet.next !== endpoint.segment || !eq(packet.head ?? unhex(record.startHead), endpoint.head)) {
+        (replacing === undefined && (packet.next !== endpoint.segment || !eq(packet.head ?? unhex(record.startHead), endpoint.head)))) {
       fail('CapacityPreflight', 'settlement packet does not match the certified endpoint used to prepare it');
     }
-    await this.retainFinalSettlement(record, packet.calldata, endpoint, endpoint.segment, payer, renewal);
+    if (replacing) {
+      const key = this.settlementKey(record.returnId);
+      const rescue = { ...replacing.window, settlementNonce: dec(replacing.nonce) };
+      const call = (row: SettlementPacketWindow | undefined) => row?.nonce === rescue.settlementNonce &&
+        row.payer === hex(payer) && row.segment === dec(packet.next) && row.inclusionBlock === rescue.inclusionBlock &&
+        row.paidBlock === rescue.paidBlock && row.expiresMs === rescue.expiresMs;
+      if (!this.pacedTest || !renewal?.freshTerms ||
+          (!call(await this.settlementPacket(key, packet.calldata)) && !call(await this.settlementPacket(key, packet.calldata, rescue)) &&
+            !call(await this.settlementPacket(key, packet.calldata, rescue, undefined, replacing.nonce))) ||
+          !await this.pacedTestWindowClosed(replacing.window)) {
+        fail('CapacityPreflight', 'replacement requires the exact closed settlement window');
+      }
+    }
+    await this.retainFinalSettlement(record, packet.calldata, endpoint, packet.next, payer, renewal, replacing);
   }
 
   /** Reconcile an exact durable settlement into an explicitly authorized rescue at its existing nonce. */
   public async resumeFinalSettlement(record: ReturnRecord, raw: Uint8Array, earlier: readonly Uint8Array[], renewal?: B1PayerRenewal) {
-    if (!renewal?.freshTerms || !this.pacedSettlement) return;
+    if (!renewal?.freshTerms || !this.pacedSettlement || this.pacedTest) return;
     // The first signed relayer packet already bound its payer in the journal.
     record = await this.journal.ret(record.returnId) ?? record;
     const { request, from } = decodeSignedTx(raw);
@@ -2092,7 +2149,7 @@ export class NativeBridgeV2 {
     const rescue = this.rescueSettlement(renewal);
     const key = this.settlementKey(record.returnId);
     const originalPayer = unhex(record.payer ?? record.recipient);
-    if (!rescue && !eq(payer, originalPayer)) fail('CapacityPreflight', 'another settlement payer requires fresh payer terms');
+    if ((!rescue || this.pacedTest) && !eq(payer, originalPayer)) fail('CapacityPreflight', 'another settlement payer requires fresh payer terms');
     // An explicitly authorized drain binds a separate, already-signed nonce.
     const drain = rescue && replacing && segment + 1n < endpoint.segment ? replacing.nonce : undefined;
     const authorized = rescue && settlementRescueFields(rescue);
@@ -2101,7 +2158,7 @@ export class NativeBridgeV2 {
     const scope = settlementScope(key, authorized, renewal?.drain?.txHash) + (drain === undefined ? '' : `/drain/${drain}`);
     const scopeRaw = await this.journal.store.get(scope);
     const retained = await this.settlementPacket(key, calldata, authorized, renewal?.drain?.txHash, drain);
-    if (!retained && (scopeRaw !== null || (rescue && drain === undefined &&
+    if (!retained && (scopeRaw || (rescue && drain === undefined &&
         (await this.journal.store.list(scope + '/')).some((path) => /^[0-9a-f]{64}$/.test(path.slice(scope.length + 1)))))) {
       fail('CapacityPreflight', 'another settlement call requires fresh payer terms');
     }
@@ -2167,8 +2224,9 @@ export class NativeBridgeV2 {
       ...deadline, callHash: hex(HE(calldata)), payer: hex(payer), nonce: dec(nonce),
       segment: dec(segment), height: dec(height), blockHash: hex(endpoint.block.hash), observedAtMs: dec(endpoint.observedAtMs),
       ...(segment === endpoint.segment && { vaultHead: hex(endpoint.head) }),
+      ...(this.pacedTest && !rescue && { draft: true as const }),
     };
-    if (!await this.journal.store.putIf(scope, null, JSON.stringify(bound))) {
+    if (!await this.journal.store.putIf(scope, scopeRaw, JSON.stringify(bound))) {
       refuse('JournalConflict', 'settlement window changed during preparation');
     }
     if (authorized && drain === undefined) {
@@ -2205,7 +2263,7 @@ export class NativeBridgeV2 {
       }
     }
     const raw = authorized ? JSON.stringify(authorized) : await this.journal.store.get(key);
-    if (raw === null || !packet) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
+    if (!raw || !packet) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
     const window = JSON.parse(raw) as SettlementWindow & { nonce?: string };
     if (!awaitingPaid && !authorized && packet.callHash !== undefined) {
       const record = await this.journal.ret(returnId);
@@ -2261,7 +2319,7 @@ export class NativeBridgeV2 {
     const certify = BigInt(terms.paidBlocksAfterEligibility - terms.inclusionBlocksAfterEligibility);
     const handoffBlocks = landingLag + certify;
     if (liveHead !== undefined && drain) {
-      if (renewal?.drain) {
+      if (renewal?.drain || this.pacedTest) {
         const durationMs = handoffBlocks * interval;
         if (liveHead + handoffBlocks > paidBlock || durationMs > timeLeft) {
           fail('CapacityPreflight', 'drain authorization does not cover certified failure');
@@ -2335,19 +2393,30 @@ export class NativeBridgeV2 {
     const admission = record.recovery?.admission;
     if (this.pacedTest || admission?.mode !== undefined) {
       this.requireIdleSettlementBurn(record);
-      if (!this.pacedTest || renewal) fail('CapacityPreflight', 'paced test payout requires its original wallet mode and payer terms');
+      if (!this.pacedTest) fail('CapacityPreflight', 'paced test payout requires its original wallet mode');
+      if (renewal) {
+        if (renewal.returnId !== record.returnId || !renewal.freshTerms || renewal.drain || renewal.checkpointNonce !== undefined ||
+            typeof renewal.throughBlock !== 'bigint' || typeof renewal.expiresMs !== 'bigint') {
+          fail('CapacityPreflight', 'paced test renewal requires fresh terms for this settlement');
+        }
+        this.rescueSettlement(renewal);
+        b1PayoutBid(record.recovery!, renewal, packet?.caps);
+      }
       if (packet) {
         const { request } = packet;
-        if (eq(request.to, this.cfg.vault) && !eq(request.data.subarray(0, 4), assetSelector('redeemRecovered(bytes)'))) {
+        const settlement = eq(request.to, this.cfg.vault) && eq(request.data.subarray(0, 4), assetSelector('redeemRecovered(bytes)'));
+        if ((renewal && !settlement) || (eq(request.to, this.cfg.vault) && !settlement)) {
           fail('CapacityPreflight', 'paced test payout requires a continuation settlement');
         }
-        const { caps } = b1PayoutBid(record.recovery!, undefined, packet.caps);
+        this.checkB1SettlementNonce(renewal, request.nonce, settlement);
+        const { caps } = b1PayoutBid(record.recovery!, renewal, packet.caps);
         const envelope = record.recovery!.envelope!;
         const fee = request.gas * request.maxFeePerGas;
-        if (request.nonce < undec(admission!.startingNonce!) || request.nonce > undec(envelope.maxNonce) || request.gas > undec(envelope.gas) ||
-            request.data.length > envelope.calldataBytes || fee > undec(admission!.maxTransactionFee!) ||
-            fee > undec(admission!.feeBudget!)) fail('CapacityPreflight', 'paced test payout exceeds the signed payer limits');
+        if (request.nonce < undec(admission!.startingNonce!) || request.gas > undec(envelope.gas) || request.data.length > envelope.calldataBytes ||
+            (!renewal && (request.nonce > undec(envelope.maxNonce) || fee > undec(admission!.maxTransactionFee!) ||
+              fee > undec(admission!.feeBudget!)))) fail('CapacityPreflight', 'paced test payout exceeds the signed payer limits');
         const live = await this.evm.fees();
+        if (renewal && live.baseFee > renewal.baseFeeCeilingWei!) fail('CapacityPreflight', 'base fee exceeds the authorized B1 ceiling');
         b1RecoveryBid(request, caps, 0, live);
       }
       await this.certifiedSettlementEndpoint();

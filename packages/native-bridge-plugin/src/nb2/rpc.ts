@@ -14,6 +14,7 @@ import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
 import { Nb2Error, SettlementWaiting, WalletError, fail, refuse } from './errors.js';
 import { bindHeader, decodeHeader, encodeHeader, type Header } from './header.js';
 import { HE, HU, verifyUnlockDigest } from './crypto.js';
+import { decodeSignedTx } from './evm.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
@@ -487,6 +488,11 @@ export class EvmReader {
   /** Verify a failed receipt against its certified block before abandoning a pending send. */
   public async verifyFailedReceipt(txHash: Uint8Array, cfg: Config, trust: TrustInput, receipt: ReceiptJson,
     archives: readonly EvmReader[] = []): Promise<void> {
+    await this.certifiedFailedReceipt(txHash, cfg, trust, receipt, archives);
+  }
+
+  private async certifiedFailedReceipt(txHash: Uint8Array, cfg: Config, trust: TrustInput, receipt: ReceiptJson,
+    archives: readonly EvmReader[]) {
     if (qtyOf(receipt.status, 'status') !== 0n) return refuse('ProviderFault', 'expected a failed receipt');
     const hash = fixedOf(receipt.blockHash, 32, 'blockHash');
     const sources = [...new Set([this, ...archives])];
@@ -501,7 +507,30 @@ export class EvmReader {
     if (!eq(mptVerify(header.receiptsRoot, rlpIndexKey(idx), path), encodeReceiptJson(receipt))) {
       refuse('ProviderFault', 'failed receipt is not committed in the certified block');
     }
-    await this.transactionIn(header, hash, idx, txHash, sources);
+    const rawTx = await this.transactionIn(header, hash, idx, txHash, sources);
+    return { header, hash, idx, rawTx, sources };
+  }
+
+  /** Charge the proven receipt gas delta and the price derived from the certified header and transaction. */
+  public async certifiedFailedFee(txHash: Uint8Array, cfg: Config, trust: TrustInput, receipt: ReceiptJson,
+    archives: readonly EvmReader[]): Promise<bigint> {
+    const { header, hash, idx, rawTx, sources } = await this.certifiedFailedReceipt(txHash, cfg, trust, receipt, archives);
+    let before = 0n;
+    if (idx > 0n) {
+      const prior = await proofFrom(sources, 'the preceding certified receipt', (r) => r.receiptPath(header, hash, idx - 1n));
+      const encoded = mptVerify(header.receiptsRoot, rlpIndexKey(idx - 1n), prior);
+      const fields = rlpDecode(encoded[0] < 0x80 ? encoded.subarray(1) : encoded);
+      const cumulative = fields.list && fields.kids.length === 4 && rlpUint(fields.kids[1]);
+      if (typeof cumulative !== 'bigint') return refuse('ProviderFault', 'invalid preceding receipt gas usage');
+      before = cumulative;
+    }
+    const gas = qtyOf(receipt.cumulativeGasUsed, 'cumulativeGasUsed') - before;
+    const { request } = decodeSignedTx(rawTx);
+    if (gas < 0n || gas > request.gas || header.baseFeePerGas > request.maxFeePerGas) {
+      return refuse('ProviderFault', 'failed receipt lies outside the committed transaction gas terms');
+    }
+    const tipPlusBase = header.baseFeePerGas + request.maxPriorityFeePerGas;
+    return gas * (tipPlusBase < request.maxFeePerGas ? tipPlusBase : request.maxFeePerGas);
   }
 
   /** Read the exact signed transaction committed at an independently certified block and receipt index. */
