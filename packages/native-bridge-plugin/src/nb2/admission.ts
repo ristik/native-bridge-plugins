@@ -9,12 +9,12 @@ import type { ReturnRecord } from './journal.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
-import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
+import { B1_RECEIPT_BYTES, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
 
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
-export const IDLE_SETTLEMENT_WINDOW_VERSION = 1;
-export const MAX_BASE_FEE = 1n << 62n;
+/** Marks a release and a return whose only fee limit is the payer's durable budget. */
+export const B1_ADMISSION_SCHEMA = 'unicity-nb2-admission-v2';
 export const RETURN_MARKET_FEES = 'Your return competes with other EVM transactions at market fees. Higher fees can delay payout.';
 const D2_ORDINARY_CAPACITY = 60_000_000;
 
@@ -44,15 +44,15 @@ export interface AdmissionBinding {
   genesis: string;
   gammaSha256: string;
   vaultRuntime: string;
-  sealSpacingBlocks?: number;
+  sealSpacingBlocks: number;
   verifierRuntime: string;
   recoveryRuntime: string;
   recoveryPins: string;
   profileSha256: string;
   specification: Readonly<Record<string, string>>;
   calibrationSha256: string;
-  admissionBoundsSha256?: string;
-  blockRateSha256?: string;
+  /** Digest of the envelope's `bounds`. */
+  admissionBoundsSha256: string;
   blockPolicySha256: string;
   receiptRule: string;
   emitterDigest: string;
@@ -78,9 +78,57 @@ export function b1CalibrationDigest(value: unknown): string {
   return '0x' + toHex(sha256(new TextEncoder().encode(JSON.stringify(canonical(value)))));
 }
 
+/** Execution bounds of a qualified release. Fee amounts are the payer's choice and are not part of it. */
+export interface AdmissionEnvelope {
+  schema: typeof B1_ADMISSION_SCHEMA;
+  qualification: 'unqualified' | 'qualified';
+  binding: AdmissionBinding;
+  bounds: null | {
+    /** Digest of pinned successful execution/forwarding bounds and token behavior evidence. */
+    evidenceSha256: string;
+    /** The token and recipient policies are qualified through inclusion, including logs and exact ERC20 balance deltas. */
+    assetClass: 'native-eoa' | 'erc20-exact';
+    /** Ordinary settlements priced before the recovered route. ERC20 returns use the recovered route only. */
+    ordinaryAttempts: number;
+    maxRunCalls: number;
+    advanceBatch: number;
+    /** Seals priced beyond those certified at the quote. */
+    reserveSegments: number;
+    /** Recovered settlements that can be mined without paying and still be covered by the reserve. */
+    settlementRetries: number;
+    maxCalls: number;
+    maxReplacementsPerNonce: number;
+  };
+}
+
+export type AdmissionBounds = NonNullable<AdmissionEnvelope['bounds']>;
+
+/** Only these returns keep every fee in the payer index that bounds their budget. */
+export function requirePayerBudget(schema: unknown): void {
+  if (schema !== B1_ADMISSION_SCHEMA) {
+    fail('CapacityPreflight', 'this qualified release or return predates the payer budget and can no longer be signed or broadcast. Its certified payment can still be read');
+  }
+}
+
+/** Authenticate the exact generation profile bytes named by the approved release binding. */
+export function checkGenerationProfile(binding: AdmissionBinding, profile?: Uint8Array): void {
+  if (!profile || binding.blockPolicySha256 !== '0x' + toHex(sha256(profile))) {
+    fail('CapacityPreflight', 'missing or mismatched B1 generation profile');
+  }
+  let generation: { ordinaryCapacity?: unknown; maxGas?: unknown; systemGas?: unknown; forcedGas?: unknown } | null;
+  try { generation = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(profile)); }
+  catch { fail('CapacityPreflight', 'invalid B1 generation profile'); }
+  if (generation?.ordinaryCapacity !== D2_ORDINARY_CAPACITY ||
+    !boundedInt(generation.maxGas, 1) || !boundedInt(generation.systemGas, 1, generation.maxGas) ||
+    !boundedInt(generation.forcedGas, 0, generation.maxGas - generation.systemGas) ||
+    generation.maxGas - generation.systemGas - generation.forcedGas !== generation.ordinaryCapacity) {
+    fail('CapacityPreflight', 'D2 ordinary gas capacity differs from the required generation capacity');
+  }
+}
+
 export interface B1Bid { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
 
-/** An explicit payer authorization for the remaining work of one existing return. */
+/** Replace the payer's terms for the remaining work of one existing return. Nothing in them expires. */
 export interface B1PayerRenewal {
   returnId: string;
   /** Required on a journal that lacks the return's earlier attempts. `feeBudget` then bounds every attempt in this journal. */
@@ -97,40 +145,24 @@ export interface RestoredConsent {
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
 
-/** Use the burn's fee rule for ordinary and recovery packets, including renewed authorizations. */
-export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
-  const admission = plan.admission!;
-  if (renewal?.freshTerms) {
-    const { ceiling, first, maxFee, replacementLimit } = freshB1Fees(renewal);
-    const maxFeePerGas = renewedCaps && renewedCaps.maxFeePerGas < maxFee ? renewedCaps.maxFeePerGas : maxFee;
-    const maxPriorityFeePerGas = renewedCaps && renewedCaps.maxPriorityFeePerGas < maxFeePerGas
-      ? renewedCaps.maxPriorityFeePerGas : maxFeePerGas;
-    return { ceiling, first, replacementLimit, caps: { maxFeePerGas, maxPriorityFeePerGas } };
+/** The caps the payer authorized at the burn, or the renewed ones. */
+export function b1PayerCaps(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
+  if (renewal) {
+    if (!renewedCaps || renewedCaps.maxFeePerGas < 1n || renewedCaps.maxPriorityFeePerGas < 1n ||
+        renewedCaps.maxPriorityFeePerGas > renewedCaps.maxFeePerGas || !boundedInt(renewal.maxReplacementsPerNonce, 0, 64)) {
+      fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
+    }
+    return { caps: { maxFeePerGas: renewedCaps.maxFeePerGas, maxPriorityFeePerGas: renewedCaps.maxPriorityFeePerGas },
+      replacementLimit: renewal.maxReplacementsPerNonce };
   }
-  if (renewal && (typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
-      renewal.inclusionTipWei !== undefined || renewal.replacementFeeCapWei !== undefined)) {
-    fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
-  }
-  const original = { maxFeePerGas: BigInt(admission.firstFee), maxPriorityFeePerGas: BigInt(admission.firstTip) };
-  const originalCaps = { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) };
-  const ceiling = renewal?.baseFeeCeilingWei ?? original.maxFeePerGas - original.maxPriorityFeePerGas;
-  const tip = renewal?.firstTip ?? original.maxPriorityFeePerGas;
-  const caps = {
-    maxFeePerGas: renewedCaps && renewedCaps.maxFeePerGas < originalCaps.maxFeePerGas ? renewedCaps.maxFeePerGas : originalCaps.maxFeePerGas,
-    maxPriorityFeePerGas: renewedCaps && renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas
-      ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
-  };
-  return { ceiling, first: { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip },
-    caps, replacementLimit: renewal?.maxReplacementsPerNonce ?? admission.maxReplacementsPerNonce };
+  return { caps: { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) },
+    replacementLimit: plan.admission!.maxReplacementsPerNonce };
 }
 
 /** The shared TS and Rust authorization encoding in the private payout journal. */
 export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
   return b1CalibrationDigest({
-    returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
-    firstTip: renewal.firstTip?.toString(), checkpointNonce: renewal.checkpointNonce?.toString(),
-    inclusionTipWei: renewal.inclusionTipWei?.toString(), replacementFeeCapWei: renewal.replacementFeeCapWei?.toString(),
-    drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
+    returnId: renewal.returnId,
     restored: renewal.restored && { journal: renewal.restored.journal, earlierFees: String(renewal.restored.earlierFees) },
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
@@ -148,29 +180,50 @@ export function checkB1RenewedPayout(request: TxRequest, signedBytes: number, ca
   }
 }
 
+/**
+ * Bid twice the certified base fee plus the tip, or the replacement minimum, and never more than the payer's caps.
+ * When the caps cannot cover the next block, the payer waits for fees to fall or raises them.
+ */
+export function b1PayoutBid(caps: B1Bid, replacementLimit: number, live: { baseFee: bigint; priority: bigint }, previous: readonly B1Bid[] = []): B1Bid {
+  if (!boundedInt(replacementLimit, 0, 64) || previous.length > replacementLimit) fail('CapacityPreflight', 'replacement count exceeds the admitted limit');
+  let maxPriorityFeePerGas = live.priority > 0n ? live.priority : 1n;
+  const market = 2n * live.baseFee + maxPriorityFeePerGas;
+  let maxFeePerGas = market < caps.maxFeePerGas ? market : caps.maxFeePerGas;
+  for (const prior of previous) {
+    const fee = replacementBid(prior.maxFeePerGas);
+    const tip = replacementBid(prior.maxPriorityFeePerGas);
+    if (fee > maxFeePerGas) maxFeePerGas = fee;
+    if (tip > maxPriorityFeePerGas) maxPriorityFeePerGas = tip;
+  }
+  checkB1Market({ maxFeePerGas, maxPriorityFeePerGas }, caps, live);
+  return { maxFeePerGas, maxPriorityFeePerGas };
+}
+
+/** A bid must stay within the payer's caps and be able to pay for the next block. */
+export function checkB1Market(bid: B1Bid, caps: B1Bid, live: { baseFee: bigint; priority: bigint }): void {
+  if (bid.maxFeePerGas > caps.maxFeePerGas || bid.maxPriorityFeePerGas > caps.maxPriorityFeePerGas ||
+      bid.maxPriorityFeePerGas < live.priority || bid.maxFeePerGas < live.baseFee + bid.maxPriorityFeePerGas) {
+    fail('CapacityPreflight', `the payer's fee caps cannot cover current fees (base ${live.baseFee}, tip ${live.priority} wei per gas). Wait for fees to fall or raise the caps`);
+  }
+}
+
 export interface AdmissionPrice {
+  /** The reserve: every priced call at its gas limit and the payer's fee cap. */
   totalFee: bigint;
+  /** The same calls at the certified base fee and the current tip. */
+  estimatedFee: bigint;
+  baseFeePerGas: bigint;
   /** Show the market terms alongside the priced limits before owner signing. */
   marketFeeDisclosure: string;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
   calls: bigint;
-  blocks: number;
-  durationMs: bigint;
-  holderWindowMs: number;
-  timeDeadlineMs: number;
-  sealDeadline: bigint;
-  /** Height deadlines if settlement starts at the quoted endpoint. */
-  finalSettlement?: { inclusionBlock: bigint; paidBlock: bigint };
+  /** Seals after the quote that the reserve still covers. */
+  reserveSegments: number;
+  settlementRetries: number;
 }
 
-export interface B1PayoutSchedule {
-  calls: bigint;
-  durationMs: bigint;
-  fee: bigint;
-  /** Qualified time for the calls between a known failed settlement and the paying call. */
-  drainBeforeFinalMs?: bigint;
-}
+export interface B1PayoutSchedule { calls: bigint; fee: bigint }
 
 export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGER): x is number {
   return typeof x === 'number' && Number.isSafeInteger(x) && x >= min && x <= max;
@@ -178,7 +231,32 @@ export function boundedInt(x: unknown, min: number, max = Number.MAX_SAFE_INTEGE
 
 const digest = (x: unknown): boolean => typeof x === 'string' && /^(0x)?[0-9a-f]{64}$/.test(x) && !/^(0x)?0+$/.test(x);
 
-const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+export function requireB1Envelope(envelope: AdmissionEnvelope | undefined): AdmissionBounds {
+  if (envelope?.schema !== B1_ADMISSION_SCHEMA || envelope.qualification !== 'qualified' || !envelope.bounds) {
+    fail('CapacityPreflight', 'the release has no qualified B1 admission bounds');
+  }
+  const { binding, bounds } = envelope;
+  if (!hasHolderCommitmentBinding(binding?.specification)) {
+    fail('CapacityPreflight', 'the release does not bind the approved holder commitment and base v1.1 specification');
+  }
+  const erc20 = bounds.assetClass === 'erc20-exact';
+  if ((!erc20 && bounds.assetClass !== 'native-eoa') || !digest(bounds.evidenceSha256) ||
+    !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 0 : 64) || !boundedInt(bounds.maxRunCalls, 1, erc20 ? 32 : 604) ||
+    !boundedInt(bounds.advanceBatch, erc20 ? 3 : 1, erc20 ? 3 : 1024) || !boundedInt(bounds.reserveSegments, 1, 1024) ||
+    !boundedInt(bounds.settlementRetries, 0, 64) ||
+    !boundedInt(bounds.maxCalls, 1) || !boundedInt(bounds.maxReplacementsPerNonce, 0, 64)) {
+    fail('CapacityPreflight', 'invalid B1 admission bounds');
+  }
+  if (binding.admissionBoundsSha256 !== b1CalibrationDigest(bounds)) {
+    fail('CapacityPreflight', 'B1 admission bounds differ from the release binding');
+  }
+  return bounds;
+}
+
+/** Count the Advances a settlement carrying up to `batch - 1` gaps still needs for `owed` sealed segments. */
+export function b1Advances(owed: bigint, batch: number): bigint {
+  return owed <= 0n ? 0n : owed / BigInt(batch);
+}
 
 export function decodeB1Held(source: Uint8Array): Token {
   try { return decodeToken(source); }
@@ -227,37 +305,23 @@ export function checkB1Receipt(proof: DepositProof): void {
   checkAuthorityWidth(proof.uc);
 }
 
-/** Price the signed anchor through observable certified payment. */
-export function forwardReserve(a: bigint, c: bigint, runCalls: number, fee: NonNullable<FeeEnvelope['bounds']>, peak: B1PeakBounds) {
-  if (a < 0n || c < a || c > MAX_SEGMENT || !boundedInt(runCalls, 0, peak.maxRunCalls)) fail('CapacityPreflight', 'unqualified head or Run schedule');
-  const W = BigInt(peak.holderWindowMs);
-  const P = BigInt(peak.restoreMs) + BigInt(peak.burnMs) + BigInt(peak.importMs) + BigInt(peak.ordinaryMs) * BigInt(fee.ordinaryAttempts)
-    + BigInt(runCalls) * BigInt(peak.runMs);
-  const tau = BigInt(peak.advanceMs);
-  const { final, finalArrivals } = finalSettlementReserve(peak);
-  const b = arrivals(peak.arrivals, tau);
-  const progressArrivals = arrivals(peak.arrivals, P);
-  const advances = recoveryCatchUpCalls(peak.advanceBatch, {
-    signedStart: a, observed: c, duringProgress: progressArrivals, holderWindowMs: W,
-    holderWindowSeals: arrivals(peak.arrivals, W), progressWindowMs: P, receiptP99Ms: tau, advancePeakSeals: b,
-    finalInclusionMs: final, finalPeakSeals: finalArrivals, qualifiedForMs: BigInt(Math.min(fee.maxTimeMs, peak.serviceHorizonMs)),
-  });
-  const durationMs = W + P + advances * tau + final;
-  const calls = BigInt(runCalls) + advances + 1n + BigInt(fee.ordinaryAttempts);
-  const blocks = arrivals(fee.maxBlocksInWindow, durationMs);
-  if (calls > BigInt(fee.maxCalls) || blocks < calls || blocks > BigInt(fee.maxBlocks)) {
-    fail('CapacityPreflight', 'recovery exceeds segment, call, time or block horizon');
+/** Count the calls from the signed anchor through payment, with the release's reserve of later seals. */
+export function forwardReserve(a: bigint, c: bigint, runCalls: number, bounds: AdmissionBounds) {
+  if (a < 0n || c < a || c + BigInt(bounds.reserveSegments) > MAX_SEGMENT || !boundedInt(runCalls, 0, bounds.maxRunCalls)) {
+    fail('CapacityPreflight', 'unqualified head or Run schedule');
   }
-  return { advances, durationMs, calls, final, finalArrivals, blocks: Number(blocks), progressEnd: c + 64n + progressArrivals };
+  const advances = b1Advances(c - a + BigInt(bounds.reserveSegments), bounds.advanceBatch);
+  const settlements = 1n + BigInt(bounds.settlementRetries);
+  const calls = BigInt(runCalls) + advances + settlements + BigInt(bounds.ordinaryAttempts);
+  if (calls > BigInt(bounds.maxCalls)) fail('CapacityPreflight', 'recovery exceeds the release call bound');
+  return { advances, settlements, calls };
 }
 
 /** Per-nonce bids already contain the maximum exposure of any same-nonce replacement. */
 export function wholePathPrice(run: readonly RecoveryQuote[], advance: RecoveryQuote, settle: RecoveryQuote, ordinaryFee: bigint,
-  reserve: ReturnType<typeof forwardReserve>, fee: NonNullable<FeeEnvelope['bounds']>, limits: RecoveryLimits,
-  nonce: bigint): bigint {
-  const continuation = run.reduce((sum, quote) => sum + quote.fee, 0n) + reserve.advances * advance.fee + settle.fee;
-  const route = fee.assetClass === 'erc20-exact' && ordinaryFee > continuation ? ordinaryFee : continuation;
-  const total = route + BigInt(fee.ordinaryAttempts) * ordinaryFee;
+  reserve: ReturnType<typeof forwardReserve>, bounds: AdmissionBounds, limits: RecoveryLimits, nonce: bigint): bigint {
+  const continuation = run.reduce((sum, quote) => sum + quote.fee, 0n) + reserve.advances * advance.fee + reserve.settlements * settle.fee;
+  const total = continuation + BigInt(bounds.ordinaryAttempts) * ordinaryFee;
   if (nonce < 0n || nonce + reserve.calls - 1n > limits.maxNonce || total > limits.feeBudget || total > limits.balance) {
     fail('CapacityPreflight', 'insufficient payer balance, fee authorization or usable nonces');
   }

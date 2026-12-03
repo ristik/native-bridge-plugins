@@ -11,14 +11,14 @@ import { concat, eq, fromHex, toHex } from '../bytes.js';
 import { receiptLimitOf } from './receipt-limit.js';
 import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawLog, type VaultState } from './abi.js';
 import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
-import { Nb2Error, WalletError, fail, refuse } from './errors.js';
+import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { bindHeader, decodeHeader, encodeHeader, type Header } from './header.js';
-import { HE, HU, verifyUnlockDigest } from './crypto.js';
+import { HE, HU } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
 import { checkCompanion } from './rules.js';
-import { array, isBytes, isUint, scanNative, ascii, u64, u256 } from './cbor.js';
+import { array, isBytes, isUint, scanNative, u256 } from './cbor.js';
 
 import type { CertifiedVaultHead, RecoveryEvent, RecoveryReceiptSource } from './recovery.js';
 import { decodeUc, verifyEvmUc, type TrustInput } from './trust.js';
@@ -41,7 +41,7 @@ const READ_METHODS = new Set([
   'eth_getBlockByHash', 'eth_getBlockByNumber', 'eth_getBlockReceipts', 'eth_getCode', 'eth_getLogs', 'eth_getProof',
   'eth_getRawTransactionByBlockHashAndIndex', 'eth_getStorageAt', 'eth_getTransactionByHash',
   'eth_getTransactionCount', 'eth_getTransactionReceipt', 'eth_maxPriorityFeePerGas', 'eth_syncing',
-  'net_version', 'unicity_getCertifiedTipV1', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
+  'net_version', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
 ]);
 
 /** Methods the wallet can safely repeat on a transport error. */
@@ -695,7 +695,10 @@ export class EvmReader {
       }
       if (error instanceof RpcError) {
         const raw = revertDataOf(error);
-        if (raw && decodeRevert(raw)?.rule === 'StaleEndpoint') fail('StaleEndpoint', 'payout history expired at the finalized head');
+        const revert = raw && decodeRevert(raw);
+        if (revert?.rule === 'StaleEndpoint') fail('StaleEndpoint', 'payout history expired at the finalized head');
+        if (revert?.rule === 'AlreadyPaid') refuse('AlreadyPaid', 'the vault reports the return as paid at the finalized head. Reconcile its Paid receipt');
+        if (revert?.rule === 'SealTooSoon' && typeof revert.args[0] === 'bigint') throw new SealTooSoonError(revert.args[0]);
       }
       throw error;
     }
@@ -721,27 +724,24 @@ export class EvmReader {
     return block;
   }
 
-  /** Open certified vault storage. 'observe' authenticates slot 5 even when it is absent. */
-  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, pacing: boolean | 'observe' = false): Promise<CertifiedVaultHead & { population: bigint; lastSeal?: bigint }> {
-    // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
-    // slots 1 and 2 hold the alternating heads. Pin every proof read to the same block.
-    const slots = [0n, 1n, 2n, ...(pacing ? [5n] : [])];
+  /** Open an account and its storage slots at a certified block. */
+  private async proofAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, slots: readonly bigint[]) {
     const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>(
-      'eth_getProof', [hexOf(cfg.vault), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
-    if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified vault state');
+      'eth_getProof', [hexOf(address), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
+    if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified state');
     const nodesOf = (nodes: unknown): Uint8Array[] => {
       if (!Array.isArray(nodes) || nodes.length > 65 || nodes.some((n) => typeof n !== 'string' || n.length > 2050)) {
-        return refuse('ProviderFault', 'invalid vault state proof path');
+        return refuse('ProviderFault', 'invalid state proof path');
       }
-      return nodes.map((n) => bytesOf(n, 'vault state proof node'));
+      return nodes.map((n) => bytesOf(n, 'state proof node'));
     };
     try {
-      const account = rlpDecode(mptVerify(block.header.stateRoot, HE(cfg.vault), nodesOf(proof.accountProof)));
-      if (!account.list || account.kids.length !== 4) throw new Error('account framing');
-      const [, , storageRoot, codeHash] = account.kids;
-      if (storageRoot.list || storageRoot.str.length !== 32 || codeHash.list || !eq(codeHash.str, vaultCodeHash)) {
-        throw new Error('vault account does not match the pinned runtime');
-      }
+      const leaf = mptLookup(block.header.stateRoot, HE(address), nodesOf(proof.accountProof));
+      const account = leaf === null ? null : rlpDecode(leaf);
+      if (account !== null && (!account.list || account.kids.length !== 4)) throw new Error('account framing');
+      const [nonce, balance, storageRoot, codeHash] = account?.kids ?? [];
+      const uintOf = (item: typeof nonce) => item === undefined ? 0n : rlpUint(item) ?? (() => { throw new Error('account framing'); })();
+      if (account !== null && (storageRoot.list || storageRoot.str.length !== 32 || codeHash.list || codeHash.str.length !== 32)) throw new Error('account framing');
       if (!Array.isArray(proof.storageProof) || proof.storageProof.length !== slots.length) throw new Error('wrong storage slots');
       const paths = new Map<bigint, unknown>();
       for (const row of proof.storageProof) {
@@ -750,27 +750,50 @@ export class EvmReader {
         if (!slots.includes(slot) || paths.has(slot)) throw new Error('unexpected or duplicate storage key');
         paths.set(slot, row.proof);
       }
-      const readSlot = (slot: bigint) => {
+      const words = slots.map((slot) => {
+        if (account === null) throw new Error('storage of an absent account');
         const value = mptLookup(storageRoot.str, HE(u256(slot)), nodesOf(paths.get(slot)));
         const word = value === null ? 0n : rlpUint(rlpDecode(value));
         if (word === null || (value !== null && word === 0n)) throw new Error('noncanonical storage value');
         return word;
-      };
-      const packed = readSlot(0n);
-      const segment = (packed >> 152n) & ((1n << 48n) - 1n);
-      const population = (packed >> 144n) & 255n;
-      if (population >= cfg.K) throw new Error('invalid segment population');
-      const head = readSlot(1n + segment % 2n);
-      readSlot(2n - segment % 2n);
-      if (head === 0n) throw new Error('active vault head is absent');
-      const height = pacing ? readSlot(5n) : 0n;
-      if (height > block.header.number || (segment === 0n && height !== 0n) ||
-        (pacing === true && segment !== 0n && height === 0n)) throw new Error('invalid last seal height');
-      const lastSeal = height === 0n ? undefined : height;
-      return { segment, head: u256(head), population, lastSeal };
+      });
+      return { nonce: uintOf(nonce), balance: uintOf(balance), codeHash: codeHash?.str, words };
     } catch (e) {
-      return refuse('ProviderFault', `vault state proof does not verify: ${(e as Error).message}`);
+      return refuse('ProviderFault', `certified state proof does not verify: ${(e as Error).message}`);
     }
+  }
+
+  /** The payer's nonce and balance at a certified block. */
+  public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint }> {
+    const { nonce, balance } = await this.proofAt(block, address, []);
+    return { nonce, balance };
+  }
+
+  /** Open certified vault storage. With the deployment's seal spacing, also authenticate the last seal height. */
+  public async vaultHeadAt(cfg: Config, block: { header: Header; hash: Uint8Array }, vaultCodeHash: Uint8Array, spacing?: number): Promise<CertifiedVaultHead & { population: bigint; lastSeal?: bigint }> {
+    // Both vault variants share this layout. Slot 0 packs the 48-bit segment at bit 152;
+    // slots 1 and 2 hold the alternating heads. Pin every proof read to the same block.
+    const { codeHash, words } = await this.proofAt(block, cfg.vault, [0n, 1n, 2n, ...(spacing === undefined ? [] : [5n])]);
+    const invalid = (what: string) => refuse('ProviderFault', `vault state proof does not verify: ${what}`);
+    if (!codeHash || !eq(codeHash, vaultCodeHash)) return invalid('vault account does not match the pinned runtime');
+    const segment = (words[0] >> 152n) & ((1n << 48n) - 1n);
+    const population = (words[0] >> 144n) & 255n;
+    if (population >= cfg.K) return invalid('invalid segment population');
+    const head = words[segment % 2n === 0n ? 1 : 2];
+    if (head === 0n) return invalid('active vault head is absent');
+    const height = words[3] ?? 0n;
+    // The vault writes slot 5 at every seal when spacing is enabled, and never otherwise.
+    if (height > block.header.number || (height !== 0n && (segment === 0n || spacing === 0)) ||
+      (spacing && segment !== 0n && height === 0n)) return invalid('last seal height differs from the deployment spacing');
+    return { segment, head: u256(head), population, lastSeal: height === 0n ? undefined : height };
+  }
+
+  /** The identifiers paid into the open segment at a certified block. */
+  public async vaultIdsAt(cfg: Config, block: { header: Header; hash: Uint8Array }, at: { segment: bigint; population: bigint }): Promise<Uint8Array[]> {
+    if (at.population === 0n) return [];
+    const first = 16n + (at.segment % 2n) * cfg.K;
+    const { words } = await this.proofAt(block, cfg.vault, Array.from({ length: Number(at.population) }, (_, i) => first + BigInt(i)));
+    return words.map(u256);
   }
 
   public async vaultConfig(vault: Uint8Array): Promise<Uint8Array> {

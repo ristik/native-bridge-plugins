@@ -174,17 +174,16 @@ export interface ReturnRecord extends Base {
   b1Opening?: Hex;
   recovery?: {
     generation: Hex; calls: Dec; totalFee: Dec; runCuts: number[]; advanceGaps: number;
-    observed: Dec; receiptP99Ms: Dec; finalInclusionMs: Dec; qualifiedForMs: Dec;
+    observed: Dec;
+    /** Timed catch-up bounds of a test deployment. Qualified returns have none. */
+    receiptP99Ms?: Dec; finalInclusionMs?: Dec; qualifiedForMs?: Dec;
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
-    admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
-      /** Returns admitted without this rule can only be read and reconciled. */
-      baseFeeRule?: 'd2-deployment-bound';
-      startingNonce?: Dec;
-      settlementWindowVersion?: 1;
-      finalSettlement?: { inclusionBlock: Dec; paidBlock: Dec };
-      /** Absolute expiry and the full remaining block/time allowance at holder signing. */
-      feeWindow?: { throughBlock: Dec; expiresMs: Dec; blocks: number; durationMs: Dec };
+    admission?: {
+      /** Returns admitted under another schema can only be read and reconciled. */
+      schema: 'unicity-nb2-admission-v2'; binding: Hex; receiptBytes: number; maxReplacementsPerNonce: number;
+      /** The certified block the route was priced at, and the payer's nonce there. */
+      block: Dec; blockHash: Hex; startingNonce: Dec;
     };
     /** ERC20 signing ceilings used to price portable calls. */
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
@@ -630,6 +629,18 @@ export class Journal {
 
   private b1PayoutKey(id: Hex): string {
     return `nb2/b1-payout/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  /** The highest execution block this journal has verified. Every later observation must match or extend it. */
+  public async certifiedHead(): Promise<{ raw: string | null; number: bigint; hash: Uint8Array } | null> {
+    const raw = await this.store.get(this.key('certified-head'));
+    if (raw === null) return null;
+    const { number, hash } = JSON.parse(raw) as { number: Dec; hash: Hex };
+    return { raw, number: undec(number), hash: unhex(hash) };
+  }
+
+  public putCertifiedHead(previous: string | null, number: bigint, hash: Uint8Array): Promise<boolean> {
+    return this.store.putIf(this.key('certified-head'), previous, JSON.stringify({ number: dec(number), hash: hex(hash) }));
   }
 
   public async stagedB1Payout(id: Hex): Promise<StagedB1Payout | undefined> {

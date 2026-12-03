@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { b1BurnMask, b1PayerRenewalId, type B1PayerRenewal } from '../../src/nb2/admission.js';
+import { b1Advances, b1BurnMask, b1PayerRenewalId, type B1PayerRenewal } from '../../src/nb2/admission.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { u256 } from '../../src/nb2/cbor.js';
 import { decodeConfig, TEST_PARAMS } from '../../src/nb2/config.js';
@@ -10,7 +10,7 @@ import { firstOwnerOf } from '../../src/nb2/deposit.js';
 import { decodeSignedTx } from '../../src/nb2/evm.js';
 import { hex, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
 import { EvmReader, type JsonRpc } from '../../src/nb2/rpc.js';
-import { checkRemainingRecoveryRuns, quoteRecoveryGapBatch, recoveryCatchUpCalls, type RecoveryCalibrationRange } from '../../src/nb2/recovery-cost.js';
+import { checkRemainingRecoveryRuns, quoteRecoveryGapBatch, type RecoveryCalibrationRange } from '../../src/nb2/recovery-cost.js';
 import { burnPredicate, parseTransfer } from '../../src/nb2/token.js';
 import { appendTransfer, localOwner, transferRequest } from '../../src/nb2/tokenops.js';
 import { TrustInput } from '../../src/nb2/trust.js';
@@ -19,7 +19,7 @@ import { evmAccount, key, setup } from './world.js';
 
 const dir = new URL('../../../../tests/nb2-journal/', import.meta.url);
 const fixture = (name: string) => new URL(name, dir);
-type Observation = { block: string; hash: string; segment: string; time: string;
+type Observation = { block: string; hash: string; segment: string;
   calls: { method: string; args: unknown[]; answer: unknown }[] };
 
 async function writeTypescriptBurn() {
@@ -40,13 +40,12 @@ async function writeTypescriptBurn() {
       return answer;
     } });
     const block = await evm.certifiedExecutionHead(cfg, root.trust);
-    const state = await evm.vaultHeadAt(cfg, block, pins.vaultRuntimeCodeHash);
-    return { block: String(block.header.number), hash: hex(block.hash), segment: String(state.segment),
-      time: String(block.header.timestamp * 1000n), calls };
+    const state = await evm.vaultHeadAt(cfg, block, pins.vaultRuntimeCodeHash, 0);
+    return { block: String(block.header.number), hash: hex(block.hash), segment: String(state.segment), calls };
   };
   const origin = await observe();
   record.recovery = JSON.parse(readFileSync(fixture('b1-plan.json'), 'utf8'));
-  Object.assign(record.recovery!.admission!, { block: origin.block, blockHash: origin.hash, admittedAtMs: origin.time });
+  Object.assign(record.recovery!.admission!, { block: origin.block, blockHash: origin.hash });
   record.b1Opening = hex(key('typescript B1 opening'));
   const data = encodeReturnData({ d: bridge.domain, asset: cfg.asset, recipient: payer.address, amount: 7n, minIndex: 0n });
   const { tx, cd } = await transferRequest(held, owner, { recipient: burnPredicate(HU(data)), data, mask: b1BurnMask(record), deadline: null });
@@ -82,7 +81,7 @@ test('TypeScript opens the Rust certified B1 burn and prices its remaining work'
   assert.deepEqual(parseTransfer(unhex(r.burnTx!)).mask, b1BurnMask(r));
   assert.equal(hex(appendTransfer(unhex(r.source), unhex(r.burnTx!), unhex(f.proof))), r.burned);
   assert.equal(hex((await verifyReturn(gamma, unhex(r.burned!), trust, TEST_PARAMS)).eta), r.eta);
-  assert.notDeepEqual(b1BurnMask({ ...r, recovery: { ...r.recovery!, progressEnd: '67' } }), b1BurnMask(r));
+  assert.notDeepEqual(b1BurnMask({ ...r, recovery: { ...r.recovery!, calls: '16' } }), b1BurnMask(r));
   assert.throws(() => b1BurnMask({ ...r, b1Opening: 'ff' + r.b1Opening!.slice(2) }), /malformed B1 burn opening/);
   const [origin, restored] = await Promise.all([f.origin, f.restored].map(async (observation: Observation) => {
     const rpc: JsonRpc = { call: async <T>(method: string, args: unknown[]): Promise<T> => {
@@ -92,7 +91,7 @@ test('TypeScript opens the Rust certified B1 burn and prices its remaining work'
     } };
     const reader = new EvmReader(rpc);
     const block = await reader.certifiedExecutionHead(cfg, trust);
-    const state = await reader.vaultHeadAt(cfg, block, unhex(f.vaultRuntime));
+    const state = await reader.vaultHeadAt(cfg, block, unhex(f.vaultRuntime), 0);
     return { block: block.header.number, hash: hex(block.hash), segment: state.segment };
   }));
   assert.equal(String(origin.block), r.recovery!.admission!.block);
@@ -109,28 +108,23 @@ function priceRemaining(r: ReturnRecord, gamma: Uint8Array, current: bigint): bi
     minReceiptBytes: 0, max: { entry, operations, gaps, pages: 32, receiptBytes: 26489, openingBytes: 393216, calldataBytes: 393216 }, execution: 1_000_000n,
   });
   const ranges = [row('run', 1, 0), ...[1, 2, 3].map((n) => row('advanceGaps', 0, n)), ...[0, 1, 2].map((n) => row('redeemRecovered', 0, n))];
-  const b = plan.admission!;
-  const advances = recoveryCatchUpCalls(plan.advanceGaps, { signedStart: BigInt(r.a), observed: BigInt(plan.observed), duringProgress: 0n,
-    advancePeakSeals: BigInt(b.advanceArrivals), finalPeakSeals: BigInt(b.finalArrivals), receiptP99Ms: BigInt(plan.receiptP99Ms),
-    finalInclusionMs: BigInt(plan.finalInclusionMs), qualifiedForMs: BigInt(plan.qualifiedForMs) },
-    { covered: 0n, observed: current, progressEnd: BigInt(plan.progressEnd!) });
-  assert.equal(advances, 66n);
+  const advances = b1Advances(current - BigInt(r.a), plan.advanceGaps);
+  assert.equal(advances, 21n);
   const e = plan.envelope!;
   const calibration = { ranges, pins: new Uint8Array(32), runtimeHash: new Uint8Array(32) };
   const limits = { chainId: cfg.chainId, maxNonce: BigInt(e.maxNonce), gas: BigInt(e.gas), calldataBytes: e.calldataBytes,
     signedBytes: e.signedBytes, maxFeePerGas: BigInt(e.maxFeePerGas), maxPriorityFeePerGas: BigInt(e.maxPriorityFeePerGas), balance: 0n, feeBudget: 0n };
-  const gap = quoteRecoveryGapBatch(cfg.K, plan.advanceGaps, calibration, limits, b.receiptBytes)!;
-  const runs = checkRemainingRecoveryRuns(unhex(r.source), plan.runCuts, 0, calibration, limits, false, b.receiptBytes);
+  const gap = quoteRecoveryGapBatch(cfg.K, plan.advanceGaps, calibration, limits, plan.admission!.receiptBytes)!;
+  const runs = checkRemainingRecoveryRuns(unhex(r.source), plan.runCuts, 0, calibration, limits, false, plan.admission!.receiptBytes);
   return runs + advances * gap.advance.fee + gap.settle.fee;
 }
 
 test('both SDKs share renewal digests, and a renewed budget counts every attempt in the journal', async () => {
-  const { terms, tag, freshSettlementTags, restoredTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+  const { terms, tag, restoredTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
   const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
   const { chain, options } = await setup();
   const bridge = await NativeBridgeV2.open(options('B1 renewal interop'));
-  const renewal = { returnId: terms.returnId, expiresMs: BigInt(terms.expiresMs), throughBlock: BigInt(terms.throughBlock),
-    firstTip: BigInt(terms.firstTip), maxReplacementsPerNonce: terms.maxReplacementsPerNonce };
+  const renewal = { returnId: terms.returnId, maxReplacementsPerNonce: terms.maxReplacementsPerNonce };
   const caps = { gas: 21_000n, signedBytes: 512, calldataBytes: 256, maxNonce: BigInt(terms.maxNonce),
     maxFeePerGas: BigInt(terms.maxFeePerGas), maxPriorityFeePerGas: BigInt(terms.maxPriorityFeePerGas), feeBudget: BigInt(terms.feeBudget) };
   const digest = (terms: B1PayerRenewal) => b1PayerRenewalId(terms, caps);
@@ -145,7 +139,7 @@ test('both SDKs share renewal digests, and a renewed budget counts every attempt
   await chain.mine([unhex(send.raw)]);
   await chain.mine([]);
   assert.equal(await bridge.evm.nonce(from, 'finalized'), request.nonce);
-  const check = (saved: ReturnRecord) => bridge['checkOrdinaryBudget'](saved, from, request, raw.length, renewal, caps);
+  const check = (saved: ReturnRecord) => bridge['checkOrdinaryBudget'](saved, from, request, raw.length, 1_000_000n, renewal, caps);
   await check(record);
   for (const renewals of [undefined, [tag], ['0x' + '00'.repeat(32)]]) {
     await assert.rejects(check({ ...record, sends: [{ ...send, renewals }] }), /exceeds the remaining renewed B1 fee budget/);
