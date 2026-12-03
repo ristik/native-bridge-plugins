@@ -1418,7 +1418,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
   try {
     return await recoverPacket(w, rec, policy);
   } catch (error) {
-    if (error instanceof SettlementWaiting) return error.result;
+    if (w.bridge.admissionMode && error instanceof SettlementWaiting) return error.result;
     throw error;
   }
 }

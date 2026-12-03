@@ -564,6 +564,7 @@ export function requirePacedNativeTestRelease(manifest: Uint8Array, expectedSha2
       !digest(recovery.runtimeHash) || !digest(recovery.salt) || !/^0x[0-9a-f]{40}$/.test(recovery.address) ||
       !boundedInt(network?.chainId, 1) || !digest(pins?.executionGenesis) || pins.executionGenesis !== network.genesisHash ||
       pins.executionGenesis !== deployment?.executionGenesis || deployment.walletRevision !== walletRevision ||
+      release.bridge?.sources?.['native-bridge-plugins'] !== walletRevision ||
       !/^0x[0-9a-f]{40}$/.test(pins.vaultAddress) || pins.vaultAddress !== vault?.address ||
       !digest(pins.vaultRuntimeCodeHash) || pins.vaultRuntimeCodeHash !== vault.runtimeCodeHash || pins.deploymentBlock !== vault.block ||
       pins.gamma !== deployment.gamma || pins.build !== deployment.build ||

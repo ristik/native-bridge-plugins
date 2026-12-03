@@ -443,7 +443,7 @@ export class NativeBridgeV2 {
     this.#kw = bridgeKey.slice();
     if (opts.requireBackup !== false && opts.backup === undefined) refuse('BadInput', 'a backup of the intent high-water mark is required (or requireBackup: false on a test deployment)');
     this.journal = new Journal(opts.journal, this.domain);
-    this.evm = new EvmReader(opts.rpc);
+    this.evm = new EvmReader(opts.rpc, pacedTest !== undefined);
     this.gas = opts.gas ?? new MeasuredGasModel();
     this.keyScheme = opts.keyScheme ?? DEFAULT_KEY_SCHEME;
   }
@@ -462,12 +462,14 @@ export class NativeBridgeV2 {
   public static async openPacedNativeTest(opts: BridgeOptions, manifest: Uint8Array, expectedSha256: string, walletRevision: string): Promise<NativeBridgeV2> {
     const release = requirePacedNativeTestRelease(manifest, expectedSha256, walletRevision);
     const pins = structuredClone(opts.pins);
+    if (pins.b1Admission !== undefined) fail('CapacityPreflight', 'paced native test manifest has competing qualified admission pins');
     const key = unhex(release.certifiedTip.publicKey);
     if (!opts.certifiedTipRpc || opts.certifiedTipRpc === opts.rpc ||
         (opts.certifiedTipPublicKey && !eq(opts.certifiedTipPublicKey, key))) {
       fail('CapacityPreflight', 'the release-bound independent certified tip source is required');
     }
-    const b = new NativeBridgeV2({ ...opts, pins, certifiedTipPublicKey: key, trust: await opts.trust.snapshot() }, release);
+    const b = new NativeBridgeV2({ ...opts, pins, certifiedTipPublicKey: key, trust: await opts.trust.snapshot(),
+      unsafeTestTrust: false, trustFreshnessMs: opts.trustFreshnessMs ?? TESTNET_TRUST_FRESHNESS_MS }, release);
     const published = release.pins;
     if (b.cfg.erc20 || pins.erc20 || pins.stateReadOnly !== false || published.stateReadOnly !== false ||
         b.cfg.chainId !== release.chainId || hex(b.cfg.executionGenesis) !== published.executionGenesis ||

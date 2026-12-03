@@ -322,7 +322,7 @@ export interface ReceiptProof { proof: DepositProof; encoded: Uint8Array; blockN
 
 /** The typed RPC reads the wallet uses. */
 export class EvmReader {
-  public constructor(public readonly rpc: JsonRpc) {}
+  public constructor(public readonly rpc: JsonRpc, private readonly reportSettlementWait = false) {}
 
   public async blockNumber(): Promise<bigint> {
     return qtyOf(await this.rpc.call('eth_blockNumber', []), 'eth_blockNumber');
@@ -701,7 +701,7 @@ export class EvmReader {
         refuse('ReceiptLimit', `the payout's receipt would be ${limit.length ?? 'over'} bytes at the finalized head; the bridge-receipt `
           + `limit is ${limit.limit}`, error);
       }
-      if (nextBlock) this.waitForSeal(error);
+      if (nextBlock && this.reportSettlementWait) this.waitForSeal(error);
       if (error instanceof RpcError) {
         const raw = revertDataOf(error);
         if (raw && decodeRevert(raw)?.rule === 'StaleEndpoint') fail('StaleEndpoint', 'payout history expired at the finalized head');
@@ -858,7 +858,7 @@ export class EvmReader {
         value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
         maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, ...await this.simulationBlockParams('latest', nextBlock)]), 'exact type-2 eth_call');
     } catch (error) {
-      if (nextBlock) this.waitForSeal(error);
+      if (nextBlock && this.reportSettlementWait) this.waitForSeal(error);
       throw error;
     }
   }
