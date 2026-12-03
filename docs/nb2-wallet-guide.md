@@ -59,7 +59,7 @@ The current generation is `tn-public-regen9` (EVM chain ID `1480579750`). Test v
     limits, the deployment block), the operating envelope, and the plug-in commit it was released with (`bridge.sources`). The chain ID is
     `package.chainId` (it is also `eth_chainId` and `/api/network`), and the vault is `deployment.fields.vault`.
   - `trust-base.bundle.cbor` and `trust-base.genesis.entryid`: the network's trust-base history and its pin.
-  - For new `d2-deployment-bound` burns, place the generation's original `network/b1-profile.json` beside `nb2-release.json` as `b1-profile.json`.
+  - For new burns on a release with qualified admission, place the generation's original `network/b1-profile.json` beside `nb2-release.json` as `b1-profile.json`.
     The wallet checks the exact file bytes against the approved admission binding's `blockPolicySha256`.
 
   ```sh
@@ -196,65 +196,55 @@ for pending and completed attempts. Ordinary and recovered attempts from the sam
 share a total fee budget in the local return journal. Use a dedicated payer account while
 this flow is active.
 
-Your return competes with other EVM transactions at market fees. The pre-burn
-quote reserves funds for the horizon in `feeWindow.blocks` at the quoted
-base-fee ceiling. The 73-call campaign route quoted 1,560 blocks. Higher fees
-can delay payout. If the base fee exceeds the ceiling, the wallet pauses
-payout signing and rebroadcasting while it checks for certified payment. You can
-wait for fees to fall or explicitly fund new terms after the quote expires.
+A return on a release with qualified admission has no payout deadline. The vault pays each burn at
+most once, so the wallet can settle whenever the payer's fee caps allow it. The payer's fees are
+bounded by one durable `feeBudget` for the return.
 
-Rust wallets should display `HolderAdmissionPrice.market_fee_disclosure`
-alongside the quote in the `show_holder_price` callback before asking the holder
-to sign.
+Your return competes with other EVM transactions at market fees. Before the burn is signed, the
+wallet prices the whole route at the payer's fee cap. The price covers every Run, the gap advances
+for the seals certified so far plus the release's `reserveSegments`, the settlement with its
+`settlementRetries`, and the admitted ordinary attempts. The CLI shows this reserve next to an
+estimate at the current base fee. It refuses the burn if the balance, the budget or the nonce limit
+doesn't cover the reserve. Rust wallets show `HolderAdmissionPrice`, including its
+`market_fee_disclosure`, in the `show_holder_price` callback before the holder signs.
 
-To complete an unpaid deployment-bound B1 burn once its original fee authorization reaches
-its quoted block or time expiry, supply updated payer limits and a `renewal` object in the
-same policy file. Include the existing `returnId`,
-`freshTerms: true`, `expiresMs` (absolute Unix milliseconds), and `throughBlock` (execution
-block number). Choose `baseFeeCeilingWei`, `inclusionTipWei`, `maxReplacementsPerNonce`, and
-`replacementFeeCapWei` for current market conditions. Use decimal strings for the fee and
-deadline fields and a JSON integer for the replacement count. Set the replacement cap to
-`"0"` when authorizing zero replacements. In-window and legacy renewals still use `firstTip`.
+Each transaction bids twice the certified base fee plus the tip, within the payer's caps. The wallet
+pauses in two cases, and the burn stays valid in both:
 
-A ceiling of `"2000000"` and tip of `"100000"` start the bid at 2,100,000 wei/gas. For one
-replacement, a cap of `"2310001"` covers the first fee bump. The top-level fee and priority caps
-must also cover the intended bids. The wallet checks certified payment, outstanding nonces, the
-cumulative fee budget, and the payer's balance. It pauses payout signing and rebroadcasting
-when base fees exceed the payer's ceiling. The original signed burn and admission quote stay in
-the private backup.
+- **The market is above the caps.** Wait for fees to fall, or raise the caps.
+- **The budget or balance no longer covers the rest of the route.** Fund the payer or approve a
+  higher budget. Later seals by other users can add gap advances beyond the reserve.
 
-Use a decimal `checkpointNonce` to authorize a Run or Advance in its own renewal. Wait
-for the certified checkpoint before authorizing the next nonce. For a fresh payout, put the
-single authorized nonce in `renewal.settlementNonce` as a decimal string. The renewal allows
-fee-only replacements at that nonce. A certified mined failure consumes the nonce, so either
-device needs a new renewal to sign again.
+To raise the caps or the budget after the burn, put new limits in the payer policy together with a
+`renewal` object. Only this return and its replacement count are named there. The policy's
+`maxNonce`, `maxFeePerGas`, `maxPriorityFeePerGas`, `feeBudget` and optional `maxTransactionFee` are
+the new limits, and the budget counts everything already spent or signed in this journal.
 
-If a saved settlement blocks the first checkpoint and its endpoint is provably stale, use the
-same fresh market fee fields and include a `drain` object.
-Set `drain.nonce` to the saved nonce as a decimal string and `drain.txHash` to the exact signed
-transaction hash recorded in the journal. Set the fee caps and `feeBudget` for this call and
-include its certifying child block in `throughBlock` and `expiresMs`. Omit `checkpointNonce` and
-`settlement` and `settlementNonce` from this renewal. The wallet verifies the saved packet and
-the current certified endpoint before replaying or replacing its fees. This call can spend gas to clear the nonce.
-Wait for its certified failure, then use a new `checkpointNonce` renewal for each checkpoint
-and fresh settlement terms with the paying packet's nonce.
+```json
+"feeBudget": "90000000000000",
+"renewal": { "returnId": "0x<return ID>", "maxReplacementsPerNonce": 2 }
+```
 
-Rust recovery callers use `offer_holder_recovery` to recheck the settlement
-deadline before broadcasting the exact journaled packet. A mined settlement
-failure keeps the original window. A new settlement nonce requires explicit
-fresh payer terms.
+Before every payout signature, and again before the broadcast, the wallet proves these facts at one
+certified block:
 
-Rust callers supply `B1PayerRenewal.drain` or `checkpoint_nonce` to `holder_recovery_bid`.
-Pass the signed journal bytes with a drain and verify the certified failure before authorizing
-the next nonce. Use `submit_redeem_with_renewal` or `reconcile_with_renewal` for ordinary renewals,
-and `reconcile` to read certified payment after expiry.
+- The payer's nonce is the one the transaction uses. A retry therefore waits until the earlier
+  transaction is certified.
+- The return is unpaid, from its signed start through all sealed segments and the live one.
+- A settlement's history endpoint is still accepted by the vault.
 
-Run and Advance checkpoints also need a reader that serves `eth_getProof` by block hash for the
-vault account and its head slots. If the primary RPC does not serve it, include a proof-capable
-execution or archive RPC in `archives`. The wallet verifies this proof against the latest certified
-execution block it can authenticate across the configured readers before checking the entire sealed
-suffix. The previous-buffer shortcut is available only for terminal settlement, where the vault
-checks that buffer itself.
+The wallet verifies blocks and authority changes from the pinned trust base. It saves the highest
+certified block and refuses an answer that goes back behind it. It waits when evidence is missing.
+The reader must serve `eth_getProof` by block hash for the vault's head slots, the vault's live ID
+slots and the payer account. If the primary RPC doesn't, include one that does in `archives`.
+
+A payout that would close a segment before the vault's seal spacing has passed is refused with
+`SealTooSoon` and the first block at which it can land. This check is free. Run `redeem` again after
+that block. The wallet rebuilds the packet for the same burn.
+
+Rust recovery callers price each packet with `holder_recovery_bid`, keep the signed bytes with
+`retain_payer_send`, and broadcast them with `offer_holder_recovery`, which repeats the checks. Use
+`submit_redeem_with_renewal` or `reconcile_with_renewal` for renewed ordinary payouts.
 
 ```sh
 nb2-wallet plan-return coin --recipient "$RECIPIENT" --return-policy payer.json
@@ -331,19 +321,16 @@ because the signer may have produced a usable transaction. A retry at the same n
 twice: each nonce costs its highest fee once. If another transaction uses the nonce, the reserved fee
 still counts, and continuing can need a renewal with a higher budget.
 
-Returns admitted before deployment-bound fees (`d2-deployment-bound`) can't be signed or broadcast
+If someone else's payout lands after this wallet signed but before it broadcast, the wallet keeps
+the signed packet to itself. Its nonce stays reserved. Use that nonce for any other transaction
+before the same account funds another qualified return.
+
+Returns from releases without the `unicity-nb2-admission-v2` schema can't be signed or broadcast
 any more. Their certified payment can still be read and reconciled. Releases with
 `disposableTestnet` work as before.
 
-On a paced release, the original payer retains final settlement authority during its
-authorization window. An explicit in-window renewal cannot authorize a different payer
-to settle. Once the original authorization expires, a separate relayer can use its own
-funded account and explicit fresh market terms. Include `settlementNonce` for the
-paying transaction. A paced paying renewal also includes `settlement.inclusionBlock`, `settlement.paidBlock`, and `settlement.expiresMs`. The payout
-still goes to the recipient named in the signed burn. A backup or signed checkpoint alone
-conveys no settlement authority. To price recovery from a restored Complete in Rust, set the
-local return record's `executionPayer` to the relayer's address and supply the relayer's fresh
-terms to `bind_final_settlement` and `holder_recovery_bid`.
+Another payer can settle the same burn from a backup at any time, with its own funded account and
+its own consent. The payout still goes to the recipient named in the signed burn.
 
 Repeat the same command if inclusion or certification is pending. Supply an alternate archive
 when a reader reports `EvidencePruned` and the backup lacks the needed proof. A certified backup

@@ -191,34 +191,27 @@ hook and full burn verification before it can be used to redeem.
 Once a record holds `burnTx`, its burn never changes. Neither does `a`, so a refreshed witness only rebuilds the history. A record in
 `burn-requested` resubmits exactly `burnRequest`.
 
-The optional `recovery` record carries the signing schedule. `progressEnd` stores the highest segment already priced during sequential Run certification and any covered restore or fallback delay. `envelope` carries the nonce, fee, gas and byte ceilings used to price the schedule.
+The optional `recovery` record carries the signing schedule. On test releases, `progressEnd` stores the highest segment already priced during sequential Run certification and any covered restore or fallback delay. `envelope` carries the nonce, fee, gas and byte ceilings used to price the schedule.
 
 A payout send's `renewals` array names the payer authorizations under which its
 signed bytes were offered. Both SDKs write the lowercase `0x`-prefixed SHA-256
 digest of compact UTF-8 JSON with keys sorted lexicographically. The object contains
-`returnId`, `expiresMs`, `throughBlock`, `maxFeePerGas`,
-`maxPriorityFeePerGas`, `maxNonce`, `feeBudget`, `maxTransactionFee` and
-`maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
-Numbers are unsigned decimal strings, with the replacement count as a JSON
-integer and an absent transaction cap as an empty string. In-window
-terms include `firstTip`. Fresh market terms include `freshTerms: true`,
-`baseFeeCeilingWei`, `inclusionTipWei` and `replacementFeeCapWei`.
-A fresh paying renewal includes its `settlementNonce` as a decimal string. A paced paying
-renewal also includes the absolute deadlines in `settlement`. A checkpoint
-authorization contains its `checkpointNonce` as a decimal string. A drain
-authorization includes the `drain` object with its decimal `nonce` and signed
-`txHash`. Consent on a restored journal includes the `restored` object with the
-`journal` name and `earlierFees`, a decimal string in wei or `unknown`.
+`returnId`, `maxFeePerGas`, `maxPriorityFeePerGas`, `maxNonce`, `feeBudget`,
+`maxTransactionFee` and `maxReplacementsPerNonce`. The return ID is lowercase
+`0x`-prefixed hex. Numbers are unsigned decimal strings, with the replacement count
+as a JSON integer and an absent transaction cap as an empty string. Consent on a
+restored journal includes the `restored` object with the `journal` name and
+`earlierFees`, a decimal string in wei or `unknown`.
 A renewal's `feeBudget` covers every attempt in the journal, including attempts signed
-under other authorizations. Only a drain on an intact journal has its own budget.
+under other authorizations.
 
 Replacements at one payer nonce contribute their maximum fee.
 
-Both SDKs write the funded B1 observation and bid into `recovery.admission`. Its
-`binding` is the canonical SHA-256 of the common release-envelope binding.
-`admittedAtMs`, `block`, `firstFee`, `firstTip`, `advanceArrivals` and
-`finalArrivals` are decimal strings. The certified `blockHash` is hex.
-`holderWindowMs`, `receiptBytes` and `maxReplacementsPerNonce` are JSON integers.
+A qualified return has a `recovery.admission` object. Its `schema` is
+`unicity-nb2-admission-v2`, and `binding` is the canonical SHA-256 of the release's
+admission binding. `block` and `startingNonce` are decimal strings: the certified block
+of the quote and the payer's certified nonce there. The certified `blockHash` is hex.
+`receiptBytes` and `maxReplacementsPerNonce` are JSON integers.
 The burn mask commits to SHA-256 of the compact JSON object containing
 `returnId`, `domain`, `recipient`, `a`, `anchor` (the `startHead`) and
 `recovery`. Sort object keys recursively and omit absent optional fields.
@@ -264,19 +257,7 @@ The order covers a send mined between two reads, and backends of a load-balanced
  "sends":[{"hash":"0x4f…","raw":"0x02f8…","nonce":"0","gas":"147516","at":"1763200000000"}],"plannedBlock":"1204"}
 ```
 
-Paced recovery stores its settlement window under
-`nb2/v1/<D>/settlement-window/<returnId>`. Both identifiers are lowercase
-hexadecimal without `0x`. The object holds `inclusionBlock`, `paidBlock` and
-`expiresMs` as decimal strings. The window uses the certified endpoint and
-observation time from before packet preparation. The compare-and-swap precedes
-simulation and signing. A child row under this key, scoped to the payer window
-and the Keccak-256 of exact settlement calldata, retains the packet's own
-certified block, segment, observation time and deadlines. Fee-only replacements
-reuse that row. The original window still limits a refreshed packet.
-
-A paced rescue includes `settlement` in its payer authorization and renewal
-digest. Its absolute `inclusionBlock`, `paidBlock`, and `expiresMs` are decimal
-strings. The packet rows are scoped by these limits. The `rescue` child record
-retains them for portable Complete export and receipt polling. A second device
-must use an explicit authorization and its original limits. Certified Paid
-can still close the return after expiry.
+Both SDKs store the highest certified execution block of a qualified release under
+`nb2/v1/<D>/certified-head` as `{"number":"<dec>","hash":"0x…"}`. The value only moves
+forward, by compare-and-swap. A lower head is missing evidence. A head up to 32 blocks
+higher must lead back to the saved hash through its parents.

@@ -351,21 +351,17 @@ The SDK schedules all cuts before signing. Future predecessor receipts are price
 
 Let `A(t)` bound new seals in any interval of duration `t`. Require `A(W) ≤ 64`. Let `P` bound restore, burn certification, import, allowed ordinary attempts and all Run waits. Set `D = c₀ − a + 64 + A(P)`. For batch `q` and maximum Advance-to-usable-proof time `τ` including retries, require `b = A(τ) < q`. Budget `ceil(D/(q−b))` Advances and every terminal suffix below `q`, including zero. Both service and fee horizons must cover `W + P + ceil(D/(q−b)) × τ` plus bounded final inclusion and refresh. Allow at most one new seal through inclusion from a current endpoint, zero from a previous endpoint.
 
-For a B1 release, the wallet takes the holder, restore, burn, import, Run,
-Advance and refresh windows from `peakWindowEnvelope`. An unpaced release uses
-the published final time bound. A paced release uses the height rule below.
-It uses the same envelope's `maxRunCalls` and `advanceBatch` with the ordinary
-attempt limit in `feeEnvelope`. The payer supplies a fee cap and authorization
-window that must cover the resulting schedule.
+The arrival and time bounds above apply to releases without qualified admission. A B1 release
+prices a fixed seal reserve instead and has no service horizon, see
+[B1 release admission](#b1-release-admission).
 
 Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings. An ordinary call outside the per-call payer limits leaves the continuation route available. At signing the SDK checks the greater route plus the capped fees for ordinary attempts against the spendable balance and authorized budget, and checks nonce capacity for the full schedule. A payer with an outstanding return can spend its reserve on that return. During a Run replay, observed seals consume the arrival allowance already included at signing.
 
-The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls, arrivals, inclusion and funding and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
+The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls and the admission envelope and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
 
-The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The reviewed arrivals section pins the seal curve as `sealCurve`. The wallet's
-`peakWindowEnvelope` must carry that same curve. Promotion prices the fee and
-nonce reserve using the SDK's full schedule at the wallet's actual holder,
-progress, Advance and final windows, within the reviewed limits. A manifest
+The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The reviewed
+admission section fixes the wallet's `admissionEnvelope` bounds. Promotion prices the
+fee and nonce reserve with the SDK's full schedule under those bounds. A manifest
 must pin the token's `payoutLogs`, including its Transfer. The SDK's
 worst-case receipt calculation checks that the payout and a segment seal
 fit together under the bridge receipt limit.
@@ -374,7 +370,7 @@ When the wallet manifest sets `pins.erc20.fundingQualified`, the release profile
 must pin `protocol/calibration/erc20-qualified-release.json` even if the outer
 calibration flag is false. An independently trusted reviewer signs the exact
 deployment and authority identity, `qualifiedBounds` digest, wallet manifest
-digest, and the hashes of all three section verification outputs. The checker
+digest, and the hashes of both section verification outputs. The checker
 reads the pinned manifest through the wallet readers and verifies the review
 against `protocol/erc20-qualification-reviewers.json`. The reviewer signs
 `unicity/erc20-funding-review/v1` followed by a newline and the compact,
@@ -386,50 +382,16 @@ opening it. The allowlist is empty until a qualified reviewer is enrolled.
 Staging uses a disabled wallet manifest.
 
 Each section verification output binds the claimed bounds to its independently
-verified, content-pinned inputs. The reviewer authenticates the certified fee
-reference and genesis emitter membership for the factory, vault and recovery.
+verified, content-pinned inputs. The reviewer authenticates genesis emitter
+membership for the factory, vault and recovery.
 The signed deployment identity includes the factory runtime, original activation
 transaction and emitter digest. The private observations remain available as
 calibration inputs for their original deployments.
 
-The fee envelope binds a certified reference block and its base fee to the
-pinned B1 execution and ordinary gas capacity. New `d2-deployment-bound` burns
-require a quoted capacity of 60,000,000 gas that matches the authenticated
-`b1-profile.json`, a denominator of 8 throughout the quote, and a certified
-starting base fee and projected fees at or below the qualified ceiling of at
-most 2,000,000 wei/gas. Rust callers provide the exact generation profile
-bytes with `HolderReleaseAdmission::with_generation_profile`. The release binding covers the fee
-evidence, replacement cap and expiry. The fee projection uses quoted limits on
-ordinary gas and the effective fee policy, including scheduled VR changes,
-from the pricing parent through final inclusion. Actual market fees can exceed
-the quote and delay payout. The wallets refuse to sign or broadcast under the
-older `d2-protocol-maximum` rule. The ERC20 block horizon must cover at least the 1,579 blocks spanned
-by the archived return. The time window covers progress, catch-up and final
-inclusion. Each fresh nonce starts with `baseFeeCeiling + inclusionTip`.
-Each replacement raises both fields by `floor(previous / 10) + 1`, including
-any still-live same-nonce signed bids. Qualification and admission use the same
-`b1RecoveryBid` helper and price the maximum replacement exposure for each payable nonce. The
-wallet checks that the remaining blocks and time cover the full plan before
-holder signing. EVM signing and rebroadcast check each packet against its
-recorded cap, tip and expiry. A fee breach pauses signing and rebroadcast while
-receipt reconciliation continues. Production ERC20 funding uses the reference
-wallet for the deployment-specific signed fee envelope. Rust continuation
-relayers use `holder_recovery_bid` with their journaled packets to price a
-fresh bid or check a saved bid before rebroadcast. Retain each signed recovery
-packet in the payer journal before offering it to the network. A replay passes
-the exact saved bytes with the earlier packets.
-
-An in-window renewal inherits the burn's fee rule and stays within the signed
-deadline and release caps. Once a deployment-bound authorization has expired,
-a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and
-choose a base-fee ceiling, inclusion tip, replacement count and replacement fee cap.
-The wallet uses the same bid ladder under those bounds and preserves the exposure already
-recorded per nonce.
-
-With a 2,000,000 wei/gas ceiling, a 100,000 wei/gas tip and one replacement,
-the first cap is 2,100,000 wei/gas. The maximum replacement is 2,310,001 wei/gas
-with a 110,001 wei/gas tip. A 24M-gas call reserves 0.000055440024 native units
-at that cap.
+Production ERC20 funding uses the reference wallet. Rust continuation relayers use
+`holder_recovery_bid` with their journaled packets to price a fresh bid or a replacement. Retain
+each signed recovery packet in the payer journal before offering it to the network. A replay
+passes the exact saved bytes to `offer_holder_recovery` with the earlier packets.
 
 The checker uses the SDK's scheduler to quote a complete fresh mint and
 prospective burn within `maxRunCalls`, including opened pages, the mint's two
@@ -442,8 +404,8 @@ seals and arrivals through ordinary inclusion. The production manifest requires
 ### B1 release admission
 
 An adopting B1 release binds the base v1.1 specification and the standalone
-holder commitment amendment in `profile.specification` and in both admission
-envelopes. The TypeScript wallet checks these entries in the manifest. Rust SDK
+holder commitment amendment in `profile.specification` and in the admission
+envelope's binding. The TypeScript wallet checks these entries in the manifest. Rust SDK
 callers pass the independently verified entries in `BridgeOptions.release_specification`
 with their qualified recovery policy.
 
@@ -455,115 +417,70 @@ behavior. It uses up to 32 single-operation Runs, three-gap Advances and
 recovered settlement tails of zero through two. The SDK checks all short
 Advances and terminal tails in addition to the full batch.
 
-A release names the maximum wire and gas exposure for each admitted call and
-the holder and service windows. The wallet verifies the certified head,
-reserves the 64 new seals plus recovery arrivals, and evaluates the D2 fee
-rule through the last inclusion. It reserves failed ordinary attempts and
-the full fallback, with one maximum fee per payable nonce. The wallet shows
-the final ceiling before it asks the holder to sign. A missing or exceeded
-bound returns `CapacityPreflight`. The signed part can still be spent on
-Unicity after a refused preflight.
+The release publishes one `admissionEnvelope`:
 
-### Paced final settlement
+```json
+{
+  "schema": "unicity-nb2-admission-v2",
+  "qualification": "qualified",
+  "binding": { "admissionBoundsSha256": "0x…", "sealSpacingBlocks": 11, "…": "…" },
+  "bounds": {
+    "evidenceSha256": "0x…",
+    "assetClass": "native-eoa",
+    "ordinaryAttempts": 1,
+    "maxRunCalls": 604,
+    "advanceBatch": 64,
+    "reserveSegments": 64,
+    "settlementRetries": 2,
+    "maxCalls": 700,
+    "maxReplacementsPerNonce": 2
+  }
+}
+```
 
-A paced B1 release publishes `blockRate` and authenticates the whole object
-through both envelopes' `binding.blockRateSha256`. It includes the deployed
-seal spacing L, the v1 minimum certified block interval I, the observation
-freshness policy and the maximum certified block interval through settlement.
-For the private campaign the proposed values are L = 11, I = 1,000 ms and
-5,000 ms per certified block through settlement. With at most one unseen
-block, the seal arrival curve uses period `(L − 1) × I` and one seal per
-period. The fee block curve covers that unseen block in its burst.
+| Bound | Meaning | Range |
+|---|---|---|
+| `evidenceSha256` | digest of the pinned execution evidence | nonzero |
+| `assetClass` | `native-eoa` or `erc20-exact` | |
+| `ordinaryAttempts` | ordinary settlements priced before the recovered route | 0 to 64, 0 for ERC20 |
+| `maxRunCalls` | Run transactions | 1 to 604, at most 32 for ERC20 |
+| `advanceBatch` | segments in one Advance | 1 to 1,024, 3 for ERC20 |
+| `reserveSegments` | seals priced beyond those certified at the quote | 1 to 1,024 |
+| `settlementRetries` | recovered settlements that can be mined without paying | 0 to 64 |
+| `maxCalls` | all transactions of the route | at least 1 |
+| `maxReplacementsPerNonce` | fee replacements of one transaction | 0 to 64 |
 
-For a certified endpoint at H, both wallets authenticate the vault state and
-the last seal height S. The first possible new seal is
-`E = max(H + 1, S + L)`, or `H + 1` before the first seal. When spacing
-controls the window, the quoted deadlines are `E + 1` for inclusion and
-`E + 2` for observing certified Paid. Before the first seal or when
-`S + L ≤ H + 1`, a current-segment packet instead has quoted deadlines of
-`H + L − 1` for inclusion and `H + L` for certified Paid. Its time limit
-is the observation time plus L maximum certified block intervals. Tighter
-payer limits apply. Admission requires `L ≥ d + 5`, where d is the maximum
-tip lag in blocks. This leaves room for one block to arrive during preparation.
-New paced burns authorize this rule through `settlementWindowVersion: 1` in
-the signed admission. Releases at the previous `L = d + 4` boundary can
-still be reopened for existing burns. Older burns keep any retained packet
-deadline. Without a retained legacy window, a paying packet requires fresh
-payer terms. Meeting the quoted deadlines depends on competitive bids and
-service availability.
+`binding.admissionBoundsSha256` is the SHA-256 of the compact, key-sorted JSON of `bounds`.
+`binding.sealSpacingBlocks` equals the manifest's `pins.sealSpacingBlocks`. The wallet checks the
+SHA-256 of the whole binding against its approved value, and the generation's `b1-profile.json`
+against `binding.blockPolicySha256`. That profile must leave 60,000,000 gas for ordinary
+transactions.
 
-Immediately after a seal, the quoted deadlines are 12 and 13 blocks away at
-spacing 11. Admission reserves `L + 2` blocks at the published wall-clock
-allowance per block since the final endpoint can be reached after catch-up.
-The certified endpoint and observation time used to prepare a settlement
-are retained with the exact calldata, payer, nonce, and deadlines on first
-preparation. Wallets check the certified anchor, live head, maximum tip lag,
-and builder delay before signing and again before broadcasting. A
-previous-segment packet must land before the next possible seal. They
-refuse a closing packet when the certified segment population and seal spacing
-put it beyond the quoted window. A mined failure keeps the original window and
-charges the failed nonce to the original payer budget. A new settlement nonce
-requires explicit fresh payer terms. Wallets continue to reconcile
-certified payment evidence after a deadline expires.
+With the signed start `a`, the certified segment `c` and the batch `q`, the route has
 
-After the original payer authorization expires, explicit `freshTerms` may
-fund a rescue once payment and outstanding sends have been checked. A paying
-renewal binds one `settlementNonce` into the payer authorization digest. A paced
-renewal also includes `settlement.inclusionBlock`, `settlement.paidBlock`, and
-`settlement.expiresMs` as absolute limits. A paying
-packet's first certified window must cover all three limits. The wallet
-refuses wider terms before preparing the paying packet. The accepted
-authorization keeps its absolute limits on every device. A resolved Complete
-backup carries the retained deadlines and nonce. The receiving wallet takes
-payer consent from its explicit policy.
+`Runs + floor((c − a + reserveSegments) / q) + (1 + settlementRetries) + ordinary attempts`
 
-An exact signed and journaled settlement can use fresh terms at the existing
-unused nonce. The wallet verifies the prior bids and receipts and keeps the
-call unchanged. A replay uses the same signed bytes. A replacement changes
-only the fees.
+transactions, at most `maxCalls`. The wallet prices each at its admitted gas and the payer's fee
+cap. It refuses the burn with `CapacityPreflight` if the payer's balance, budget or nonce limit is
+too small. The signed part can still be spent on Unicity after a refused preflight.
 
-When the signed call is provably stale, a `drain` renewal can authorize the stale
-call and its certification. Checkpoint renewals and the final settlement use
-their own subsequent authorizations.
+The release has no fee ceiling, no expiry and no seal arrival curve. Seals beyond the reserve cost
+more gap advances. If the remaining route no longer fits the budget, the wallet pauses until the
+payer approves more.
 
-Rust relayers capture `certified_settlement_endpoint` before preparing the
-witnesses, call `bind_final_settlement` with that endpoint and the assembled
-packet, then use `holder_recovery_bid` to price signatures and replacements.
-For a same-nonce rescue, supply the durable signed bytes as earlier packets
-to `holder_recovery_bid`. It rechecks and binds their exact call itself.
-After reconciling receipts, use `check_final_settlement` with the exact
-calldata to check the certified Paid deadline.
+Each bid is `min(2 × base fee + tip, cap)` with the base fee of the certified block and a tip of at
+least 1 wei. A replacement raises both fields by at least `floor(previous / 10) + 1`. The budget
+charges `gas limit × maxFeePerGas`, with the highest bid at one nonce and the sum over nonces. The
+wallet reserves this amount before it asks the payer to sign.
 
-Configure a separate certified-tip RPC and its compressed signer key in
-`BridgeOptions.certifiedTipRpc` and `certifiedTipPublicKey` (TypeScript),
-`BridgeOptions.certified_tip_rpc` and `certified_tip_public_key` (Rust), or
-with `--certified-tip-rpc` and `--certified-tip-key` in the reference wallet.
-Rust callers load the whole published release with
-`HolderReleaseAdmission::from_deployment_release`.
+### Seal spacing
 
-The release's `observationFreshness.tipSourcePolicySha256` is the canonical
-SHA-256 of the compact JSON object `{"publicKey":"0x..."}`, using the lowercase
-hex compressed signer key. Publish the digest as lowercase hex with a
-`0x` prefix. The release attests its service's
-`maxTipLagBlocks` (d), and the service attests that the reported certified block
-is within d through the signed expiry, including read and verification
-latency. A recent execution timestamp alone supplies no height-lag bound.
+With a seal spacing of L blocks, the vault accepts a payout that closes a segment only from block
+`N = last seal + L`. The wallet reads the last seal from the certified vault state. A closing payout
+before `N` is refused with `SealTooSoon` and `N`, at no cost. After `N` the wallet refreshes its
+state and continues with the same burn. Payouts that don't close the segment are never delayed.
 
-The wallet calls `unicity_getCertifiedTipV1` with the execution genesis hash
-as its single argument. The reply contains `number` and `validUntilMs` as hex
-quantities, the 32-byte `hash`, and the 65-byte `signature` as hex data.
-The signature uses the release's compressed secp256k1 key and encodes low-s
-`r || s || recoveryId`. It covers SHA-256 of these bytes in order.
-
-1. ASCII `nb2/certified-tip/v1`
-2. The 32-byte execution genesis hash
-3. The tip height as a big-endian uint64
-4. The 32-byte certified execution block hash
-5. The release's d as a big-endian uint64
-6. The expiry in Unix milliseconds as a big-endian uint64
-
-The source also serves the attested block and its child certificate through
-the standard execution and companion methods. At quote, before the burn
-signature, and at settlement refresh, the wallet validates the certificate,
-requires the same block hash or a direct child of the snapshot, and enforces
-`0 ≤ T − H` and `T − H + d ≤ 1`. A stale snapshot requires a fresh quote.
+A settlement is valid against the current segment or the one before it. Other users can close two
+segments while a payout is being prepared or is in flight. The wallet then builds the settlement
+again from its last certified checkpoint. A settlement that was mined too late consumes its nonce
+and at most its reserved fee. `settlementRetries` prices that case.
