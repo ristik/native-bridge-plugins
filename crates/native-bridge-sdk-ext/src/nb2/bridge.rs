@@ -4042,17 +4042,12 @@ impl NativeBridgeV2 {
                 );
             }
         } else {
-            let payer_scope = format!("{}/{}", self.cfg.chain_id, super::util::to_hex(&payer));
-            let claim = self
+            // A payer claim can outlive the return it was written for, so only an unrestored journal keeps the original deadline.
+            if self
                 .journal
-                .store
-                .get(&format!("nb2/b1-payer/v1/{payer_scope}"))?;
-            let expected = format!(
-                "{}return/{}#sign:",
-                self.journal.prefix,
-                super::util::to_hex(&return_id)
-            );
-            if !claim.is_some_and(|claim| claim.starts_with(&expected)) {
+                .restored_journal(self.cfg.chain_id, record)?
+                .is_some()
+            {
                 return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
             }
         }

@@ -309,8 +309,15 @@ copy can't be reused on another.
 SDK callers read the journal name and original total with `restoredConsent` in TypeScript or
 `restored_consent` in Rust, and show them before asking for consent. Rust callers import a record
 from a backup with `journal.restore_return`. It marks the journal as restored before the record can
-be used, and it never replaces a return the journal already holds. `journal.put_return` is only for
-updating a return whose local history is intact.
+be used, and it never replaces a return the journal already holds. There is no public way to write a
+return record directly. A caller that signs recovery payouts keeps each packet with
+`journal.retain_payer_send` and can then record its payer with `journal.bind_execution_payer`.
+
+A wallet directory can keep a journal name although the return and the fees charged to that name are
+gone. Importing the backup there only serves to read a certified payment. The wallet refuses to sign or
+broadcast, whatever the policy says. Import the backup into a fresh wallet directory and approve fresh
+terms there. The same happens if the wallet stops exactly between writing the name and the return during
+a first import. Restarting a wallet with intact history keeps the name and its approved terms.
 
 Use one durable writer per wallet directory, and move a return to another device with a portable
 backup. Copying a whole wallet directory, or rolling one back to an earlier state, isn't supported.

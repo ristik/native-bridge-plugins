@@ -2015,8 +2015,8 @@ export class NativeBridgeV2 {
       }
       await this.checkB1RenewalNonces(payer, replacing?.nonce, replacing?.hashes.map((hash) => ({ to: this.cfg.vault, hash })));
     } else {
-      const claim = await this.journal.store.get(`nb2/b1-payer/v1/${this.cfg.chainId}/${toHex(originalPayer)}`);
-      if (!claim?.startsWith(`nb2/v1/${toHex(this.domain)}/return/${record.returnId.slice(2)}#sign:`)) {
+      // A payer claim can outlive the return it was written for, so only an unrestored journal keeps the original deadline.
+      if (await this.journal.restoredJournal(this.cfg.chainId, record) !== undefined) {
         fail('CapacityPreflight', 'settlement deadline is unavailable on this journal; fresh payer consent is required after expiry');
       }
     }
@@ -2516,14 +2516,17 @@ export class NativeBridgeV2 {
         await this.journal.putReturn(selected);
       }
       if (row.paid === 'keep') return selected;
-      // A backup carries no signed fees, so the original fee budget cannot be applied to this copy.
-      if (action === 'adopt' && verified.recovery?.admission) await this.journal.markRestored(returnId);
+      const commit = async (record: ReturnRecord): Promise<void> => {
+        // A backup carries no signed fees, so the original fee budget cannot be applied to this copy.
+        if (action === 'adopt' && verified.recovery?.admission) await this.journal.markImported(returnId);
+        await this.journal.putReturn(record);
+      };
       // The signed request binds eta even when the holder has yet to obtain a terminal.
       const payment = { ...selected, eta };
       const payout = await this.findPaid(payment, archives, false, evidence);
       selected = payment;
       if (payout) {
-        await this.journal.putReturn(payment);
+        await commit(payment);
         if (payout.state === 'needs-archive') this.requireReturnArchive(payout.txHash, payout.missing);
         return payment;
       }
@@ -2539,7 +2542,7 @@ export class NativeBridgeV2 {
       if (selected.status === 'paid') return selected;
       const localPlan = await beforeCommit?.(structuredClone(selected), structuredClone(verified));
       if (localPlan !== undefined) selected = { ...selected, recovery: localPlan ?? undefined };
-      if (selected !== existing) await this.journal.putReturn(selected);
+      if (selected !== existing) await commit(selected);
       return selected;
     });
   }

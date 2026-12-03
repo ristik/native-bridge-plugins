@@ -20,6 +20,8 @@ import { decodeToken } from './token.js';
 
 export const JOURNAL_FORMAT = 'unicity-nb2-journal';
 export const JOURNAL_VERSION = 1;
+/** Replaces the name of a restored copy that lost its return and the attempts charged to that name. */
+const LOST_HISTORY = 'lost-history';
 
 /**
  * Durable key-value storage. `putIf` is a compare-and-swap: it writes `value` only when the stored value is exactly `expected` (null:
@@ -546,11 +548,28 @@ export class Journal {
   }
 
   /**
+   * Call just before writing a return imported from a backup. A name without its return means that this copy lost the attempts
+   * already charged to that name, so nothing can be spent from here any more.
+   */
+  public async markImported(id: Hex): Promise<void> {
+    const key = this.restoredKey(id);
+    if (await this.store.putIf(key, null, hex(crypto.getRandomValues(new Uint8Array(32))))) return;
+    const name = await this.store.get(key);
+    if (name !== LOST_HISTORY && !await this.store.putIf(key, name, LOST_HISTORY)) {
+      refuse('JournalConflict', 'the restored return marker changed under this wallet (another process?): reload and retry');
+    }
+  }
+
+  /**
    * Only the journal that signed a qualified burn holds all its fees: a portable backup carries none. That journal keeps its payer
    * claim until the return is Paid, so a missing claim also identifies copies restored before the marker existed.
    */
   public async restoredJournal(chain: bigint, record: ReturnRecord): Promise<Hex | undefined> {
     const marked = await this.store.get(this.restoredKey(record.returnId));
+    if (marked === LOST_HISTORY) {
+      fail('CapacityPreflight', 'this wallet was restored before and has since lost the return with its attempts, so it can no longer spend on it. ' +
+        'Import the backup into a fresh wallet directory and approve fresh terms there. A certified payment can still be read here');
+    }
     if (marked !== null) return marked as Hex;
     const claim = await this.store.get(`nb2/b1-payer/v1/${chain}/${toHex(unhex(record.payer ?? record.recipient))}`);
     return claim?.startsWith(this.key('return', record.returnId.slice(2)) + '#sign:') ? undefined : this.markRestored(record.returnId);

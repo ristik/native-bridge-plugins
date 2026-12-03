@@ -586,6 +586,17 @@ test('only the journal that signed the burn counts as complete, and each copy ha
   assert.equal(await restored.markRestored(record.returnId), name);
   assert.notEqual(await copy().restoredJournal(3n, record), name);
 
+  // An import names a fresh store once. With a name but no return, this copy lost what was charged to that name.
+  const imported = copy();
+  await imported.markImported(record.returnId);
+  const first = await imported.restoredJournal(3n, record);
+  assert.match(first!, /^0x[0-9a-f]{64}$/);
+  assert.equal(await imported.restoredJournal(3n, record), first);
+  for (let i = 0; i < 2; i++) {
+    await imported.markImported(record.returnId);
+    await assert.rejects(imported.restoredJournal(3n, record), /Import the backup into a fresh wallet directory/);
+  }
+
   // A device that signed another burn of the same token and then imported this one lacks its attempts.
   await original.markRestored(record.returnId);
   assert.match((await original.restoredJournal(3n, record))!, /^0x[0-9a-f]{64}$/);

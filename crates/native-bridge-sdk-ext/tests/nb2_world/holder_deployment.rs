@@ -19,7 +19,9 @@ use native_bridge_sdk_ext::nb2::errors::{Error, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::header::bind_header;
-use native_bridge_sdk_ext::nb2::journal::{b1_burn_mask, hex, unhex, JournalStore, ReturnRecord};
+use native_bridge_sdk_ext::nb2::journal::{
+    b1_burn_mask, hex, unhex, Journal, JournalStore, ReturnRecord,
+};
 use native_bridge_sdk_ext::nb2::mpt::mpt_verify;
 use native_bridge_sdk_ext::nb2::recovery::{
     recovery_generation, recovery_rpc_source, GapCursor, GapEntry, GapPacket, GapPredecessor,
@@ -1992,12 +1994,81 @@ fn check_copied_journal(retained: bool) {
         assert_eq!(name.map(|(name, _)| name), marked);
     }
 
-    let second = copy(World::store());
+    // An import stopped after either of its two writes never gains the original journal's authority, even with
+    // the original claim present and after `burn` finishes the imported burn.
+    struct StopAfter(Arc<dyn JournalStore>, AtomicUsize);
+    impl JournalStore for StopAfter {
+        fn get(&self, key: &str) -> Result<Option<String>, Error> {
+            self.0.get(key)
+        }
+        fn put_if(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool, Error> {
+            let written = self.0.put_if(key, expected, value)?;
+            if self.1.fetch_sub(1, Ordering::SeqCst) == 1 {
+                return Err(Error::Other("stopped import".into()));
+            }
+            Ok(written)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, Error> {
+            self.0.list(prefix)
+        }
+    }
+    let mut pending = record.clone();
+    pending.status = "burn-requested".into();
+    pending.burned = None;
+    pending.eta = None;
+    let unsigned = owner.1.load(Ordering::SeqCst);
+    for writes in [1, 2] {
+        let store = World::store();
+        assert!(store.put_if(&claim_key, None, &claim).unwrap());
+        let stopping = Arc::new(StopAfter(store.clone(), AtomicUsize::new(writes)));
+        let error = Journal::new(stopping, bridge.domain)
+            .restore_return(&pending)
+            .unwrap_err();
+        assert!(error.to_string().contains("stopped import"), "{error}");
+        let reopened = device(store);
+        let held = reopened.journal.ret(&hex(&plan.return_id)).unwrap();
+        assert_eq!(held.is_some(), writes == 2);
+        assert_eq!(
+            reopened.burn(&plan.return_id, &owner).is_ok(),
+            held.is_some()
+        );
+        let message = if held.is_some() {
+            lacking
+        } else {
+            reopened.journal.restore_return(&pending).unwrap();
+            reopened.burn(&plan.return_id, &owner).unwrap();
+            "Import the backup into a fresh wallet directory"
+        };
+        refused(&reopened, &request, &terms, message);
+    }
+    assert_eq!(owner.1.load(Ordering::SeqCst), unsigned);
     terms.fee_budget = budget;
     terms.restored = Some(RestoredConsent {
         journal: name,
         earlier_fees: Some(original),
     });
+    // The name of a restored copy can survive too, without the return and the fees charged to that name.
+    let name_key = format!(
+        "nb2/restored/v1/{}/{}",
+        &hex(&bridge.domain)[2..],
+        &hex(&plan.return_id)[2..]
+    );
+    let saved_name = first.journal.store.get(&name_key).unwrap().unwrap();
+    assert_eq!(saved_name, hex(&name));
+    let emptied_store = World::store();
+    assert!(emptied_store.put_if(&name_key, None, &saved_name).unwrap());
+    let fresh_wallet = "Import the backup into a fresh wallet directory";
+    for emptied in [copy(emptied_store.clone()), device(emptied_store)] {
+        refused(&emptied, &request, &terms, fresh_wallet);
+        let error = emptied.restored_consent(&plan.return_id).unwrap_err();
+        assert!(error.to_string().contains(fresh_wallet), "{error}");
+        assert!(emptied
+            .offer_holder_recovery(&plan.return_id, &signed.raw, &[], Some(&terms))
+            .is_err());
+    }
+    assert_eq!(sends(), sent + 1);
+
+    let second = copy(World::store());
     refused(&second, &request, &terms, "belongs to another copy");
     let (other, _) = second.restored_consent(&plan.return_id).unwrap().unwrap();
     assert_ne!(other, name);
@@ -2178,6 +2249,43 @@ fn an_ordinary_payout_after_a_failed_run_stays_within_one_fee_budget() {
     );
     assert_eq!(sends.load(Ordering::SeqCst), 2);
     assert_eq!(signer.1.load(Ordering::SeqCst), 1);
+
+    // A wallet that kept only its restore name can't spend, and still reads the certified payment.
+    world.chain.set_pre(None);
+    let record = reopened
+        .journal
+        .ret(&hex(&plan.return_id))
+        .unwrap()
+        .unwrap();
+    reader_of(&world)
+        .send_raw(&unhex(&record.sends[0].raw).unwrap())
+        .unwrap();
+    let emptied = open(
+        &world,
+        World::store(),
+        release(&world, &deployment, 90, Some(reference)),
+        &deployment,
+        9,
+        &clock_offset,
+    );
+    let name_key = format!(
+        "nb2/restored/v1/{}/{}",
+        &hex(&bridge.domain)[2..],
+        &hex(&plan.return_id)[2..]
+    );
+    assert!(emptied
+        .journal
+        .store
+        .put_if(&name_key, None, &hex(&key("lost name")))
+        .unwrap());
+    let mut portable = record.clone();
+    portable.sends.clear();
+    portable.status = "burned".into();
+    portable.first_send_block = None;
+    emptied.journal.restore_return(&portable).unwrap();
+    assert!(emptied.restored_consent(&plan.return_id).is_err());
+    assert_eq!(emptied.reconcile(&plan.return_id).unwrap().state(), "paid");
+    assert_eq!(emptied.restored_consent(&plan.return_id).unwrap(), None);
 }
 
 fn mine_holder_runs(
@@ -2534,7 +2642,7 @@ fn certify_legacy_paced_burn(
     record.burned = Some(hex(&burned));
     record.eta = Some(hex(&verdict.eta));
     record.status = "burned".into();
-    bridge.journal.put_return(&record).unwrap();
+    put_return(&bridge.journal, &record);
     let claim = format!(
         "nb2/v1/{}/return/{}#sign:{}",
         &hex(&bridge.domain)[2..],
@@ -4273,15 +4381,10 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     assert!(copied.put_if(&key, previous.as_deref(), &value).unwrap());
                 }
                 assert!(earlier > BigUint::default());
-                let mut signed = portable
+                portable
                     .journal
-                    .ret_for_update(&hex(&admitted.return_id))
-                    .unwrap()
+                    .bind_execution_payer(&hex(&admitted.return_id), &original.raw)
                     .unwrap();
-                signed
-                    .extra
-                    .insert("executionPayer".into(), json!(hex(&payer.address())));
-                portable.journal.put_return(&signed).unwrap();
                 let (journal, _) = portable
                     .restored_consent(&admitted.return_id)
                     .unwrap()

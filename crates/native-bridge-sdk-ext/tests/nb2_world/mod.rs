@@ -26,7 +26,9 @@ use native_bridge_sdk_ext::nb2::gas::{GasModel, MeasuredGasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::header::{
     empty_trie_root, empty_uncle_hash, encode_header, Header,
 };
-use native_bridge_sdk_ext::nb2::journal::{JournalStore, MemoryJournalStore};
+use native_bridge_sdk_ext::nb2::journal::{
+    Journal, JournalStore, MemoryJournalStore, ReturnRecord,
+};
 use native_bridge_sdk_ext::nb2::mpt::build_trie;
 use native_bridge_sdk_ext::nb2::rlp::{
     rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc, rlp_uint_enc,
@@ -58,6 +60,14 @@ pub const AGG_PARTITION: u32 = 7;
 pub const VAULT: [u8; 20] = [0xaa; 20];
 pub const VERIFIER: [u8; 20] = [0xbb; 20];
 pub const SNAPSHOT_FORMAT: &str = "unicity-nb2-offline-world";
+
+/// Write a fabricated return row. The SDK has no public writer for one.
+pub fn put_return(journal: &Journal, record: &ReturnRecord) {
+    let key = format!("{}return/{}", journal.prefix, &record.return_id[2..]);
+    let held = journal.store.get(&key).unwrap();
+    let next = serde_json::to_string(record).unwrap();
+    assert!(journal.store.put_if(&key, held.as_deref(), &next).unwrap());
+}
 
 pub fn sha(b: &[u8]) -> [u8; 32] {
     hu(&[b])

@@ -31,6 +31,8 @@ use super::util::{from_hex, to_hex};
 
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
 pub const JOURNAL_VERSION: u64 = 1;
+/// Replaces the name of a restored copy that lost its return and the attempts charged to that name.
+const LOST_HISTORY: &str = "lost-history";
 const ERC20_RETURN_VALIDATION_RETRIES: usize = 3;
 pub(crate) type PayerBids = BTreeMap<[u8; 32], (BigUint, BigUint)>;
 
@@ -804,18 +806,37 @@ impl Journal {
         self.read(&self.key("return", Some(id.get(2..).unwrap_or(""))), true)
     }
 
-    /// Update a return whose history this journal already holds. Import one from a backup with
-    /// [`Journal::restore_return`]: a plain write can't tell that signed attempts are missing.
-    pub fn put_return(&self, r: &ReturnRecord) -> Result<()> {
+    /// Crate-private, because a plain write can't tell that signed attempts are missing. Callers import a backup
+    /// with [`Journal::restore_return`] and record their payer with [`Journal::bind_execution_payer`].
+    pub(crate) fn put_return(&self, r: &ReturnRecord) -> Result<()> {
         self.write(
             &self.key("return", Some(r.return_id.get(2..).unwrap_or(""))),
             r,
         )
     }
 
+    /// Bind a held return to the account that signed `raw`, a payout packet already kept with
+    /// [`Journal::retain_payer_send`]. A return never changes its execution payer.
+    pub fn bind_execution_payer(&self, id: &str, raw: &[u8]) -> Result<()> {
+        let Some(mut record) = self.ret_for_update(id)? else {
+            return refuse(
+                WalletReason::NotPending,
+                "this journal holds no such return",
+            );
+        };
+        let tx = decode_signed_tx(raw).map_err(Error::Other)?;
+        self.require_indexed_payer_send(tx.request.chain_id, &record, raw, None)?;
+        record
+            .extra
+            .insert("executionPayer".into(), Value::String(hex(&tx.from)));
+        self.put_return(&record)
+    }
+
     /// Import a return from a portable backup. The journal is marked as restored before the record becomes
     /// usable, so a qualified payout needs its payer's fresh consent even when this journal still holds the
-    /// original payer claim. An existing return is never replaced, because it can hold sends the backup lacks.
+    /// original payer claim, or stopped before it finished the import and another command completed the burn. An existing return is never replaced, because it can hold sends the backup lacks.
+    /// If this journal was already restored once and has lost the return since, the import only serves to read a
+    /// certified payment: every qualified payout is refused, and the payer has to import into a fresh store.
     pub fn restore_return(&self, r: &ReturnRecord) -> Result<()> {
         let id = hex(&unhex_n::<32>(&r.return_id)?);
         if r.base != self.base("return") || r.return_id != id {
@@ -834,7 +855,7 @@ impl Journal {
         if self.store.get(&key)?.is_some() {
             return exists();
         }
-        self.mark_restored(&id)?;
+        self.mark_imported(&id)?;
         let value = serde_json::to_string(r).expect("a journal record serializes");
         if !self.store.put_if(&key, None, &value)? {
             return exists();
@@ -1300,6 +1321,24 @@ impl Journal {
         }
     }
 
+    /// A name without its return means that this copy lost the attempts already charged to that name.
+    fn mark_imported(&self, return_id: &str) -> Result<()> {
+        let key = self.restored_key(return_id);
+        if self.store.put_if(&key, None, &hex(&fresh_mask()))? {
+            return Ok(());
+        }
+        let name = self.store.get(&key)?;
+        if name.as_deref() != Some(LOST_HISTORY)
+            && !self.store.put_if(&key, name.as_deref(), LOST_HISTORY)?
+        {
+            return refuse(
+                WalletReason::JournalConflict,
+                "the restored return marker changed under this wallet (another process?): reload and retry",
+            );
+        }
+        Ok(())
+    }
+
     fn restored_key(&self, return_id: &str) -> String {
         format!(
             "nb2/restored/v1/{}/{}",
@@ -1317,6 +1356,13 @@ impl Journal {
         record: &ReturnRecord,
     ) -> Result<Option<[u8; 32]>> {
         if let Some(name) = self.store.get(&self.restored_key(&record.return_id))? {
+            if name == LOST_HISTORY {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "this wallet was restored before and has since lost the return with its attempts, so it can no longer spend on it. \
+                     Import the backup into a fresh wallet directory and approve fresh terms there. A certified payment can still be read here",
+                );
+            }
             return unhex_n::<32>(&name).map(Some);
         }
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;

@@ -288,6 +288,8 @@ test({
   const nonce = await holder.bridge.evm.nonce(holder.signer.address);
   const original = { ...policy, feeBudget: proposed.price!.totalFee, maxNonce: lost ? policy.maxNonce : nonce + proposed.price!.calls - 1n };
   const file = join(dir, 'b1-private.json');
+  // Another device of the same holder: it holds the token and the planned return, and never signed the burn.
+  if (scenario === 'original') cpSync(holder.dir, join(dir, 'planned-device'), { recursive: true });
   const { eta } = await burn(holder, 'coin', undefined, undefined, original, file, () => undefined);
   if (!ordinary) {
     await sealTestSegments(chain, await open('seals'), seals);
@@ -836,6 +838,83 @@ test({
     output = await recoverStep(relay, restored, terms);
     assert.equal(output.state, 'checkpoint');
   }
+  // The copy has spent part of its budget. Only its name survives in this wallet, without the return and its fees.
+  let emptied: Wallet | undefined;
+  if (scenario === 'original') {
+    const name = terms.renewal!.restored!.journal as `0x${string}`;
+    const marker = `nb2/restored/v1/${restored.domain.slice(2)}/${restored.returnId.slice(2)}`;
+    assert.equal(await relay.bridge.journal.store.get(marker), name);
+    const restarted = await open(device, rpc, { seed: key('holder'), now: clock });
+    assert.equal((await restarted.bridge.restoredConsent(unhex(restored.returnId)))!.journal, name, 'a restart keeps the name');
+    emptied = await open('emptied', rpc, { seed: key('holder'), now: clock });
+    assert.ok(await emptied.bridge.journal.store.putIf(marker, null, name));
+    const record = await restoreReturn(emptied, file, original);
+    const signed = t.mock.method(emptied.signer, 'signTransaction');
+    const offered = t.mock.method(emptied.bridge.evm, 'sendRaw');
+    const lostHistory = { rule: 'CapacityPreflight', message: /Import the backup into a fresh wallet directory and approve fresh terms/ };
+    for (const approved of [terms, original]) await assert.rejects(recoverStep(emptied, record, approved), lostHistory);
+    await assert.rejects(emptied.bridge.restoredConsent(unhex(restored.returnId)), lostHistory);
+    // Importing again does not bring the name back.
+    await restoreReturn(emptied, file, original);
+    await assert.rejects(recoverStep(emptied, record, terms), lostHistory);
+    assert.equal(signed.mock.callCount() + offered.mock.callCount(), 0);
+
+    // An import stopped after any durable write never gains the original journal's authority, whether `burn` or another
+    // import continues it.
+    // The surviving claim is the one that marks the original journal.
+    const claimKey = `nb2/b1-payer/v1/${cfg.chainId}/${hx(holder.signer.address).slice(2)}`;
+    const claim = (await holder.bridge.journal.store.get(claimKey))!;
+    assert.match(claim, /#sign:/);
+    let finishedBurns = 0;
+    for (const [token, next, claimed] of [[true, 'burn', false], [true, 'burn', true], [false, 'import', true]] as const) {
+      for (let writes = 1; ; writes++) {
+        const copy = `stopped-${token}-${claimed}-${writes}`;
+        if (token) cpSync(join(dir, 'planned-device'), join(dir, copy), { recursive: true });
+        const reopen = () => open(copy, rpc, { seed: key('holder'), now: clock });
+        const stopping = await reopen();
+        const { store } = stopping.bridge.journal;
+        if (claimed) assert.ok(await store.putIf(claimKey, await store.get(claimKey), claim));
+        const put = store.putIf.bind(store);
+        let left = writes;
+        t.mock.method(store, 'putIf', async (...args: Parameters<typeof put>) => {
+          if (left <= 0) throw new Error('stopped import');
+          const written = await put(...args);
+          if (--left === 0) throw new Error('stopped import');
+          return written;
+        });
+        const stopped = await restoreReturn(stopping, file, original).then(() => false, (e: Error) => /stopped import/.test(e.message) || assert.fail(e));
+        if (!stopped) break;
+        const reopened = await reopen();
+        const signed = t.mock.method(reopened.signer, 'signTransaction');
+        const held = await reopened.bridge.journal.ret(restored.returnId);
+        const imported = held?.burnRequest === restored.burnRequest;
+        if (next === 'burn') {
+          const finished = burn(reopened, 'coin', undefined, undefined, original);
+          if (imported) { await finished; finishedBurns++; }
+          else await assert.rejects(finished);
+        }
+        else await restoreReturn(reopened, file, original);
+        const record = (await reopened.bridge.journal.ret(restored.returnId))!;
+        const refusal = { rule: 'CapacityPreflight', message: /restored without the return's earlier attempts|Import the backup into a fresh wallet directory/ };
+        if (record.burned) await assert.rejects(recoverStep(reopened, record, original), refusal);
+        else assert.equal(record.status, 'planned');
+        // Whatever the record says, this journal never counts as the one that signed the burn.
+        const origin = await reopened.bridge.journal.restoredJournal(cfg.chainId, record).catch((e: Error) => e.message);
+        assert.match(origin!, /^0x[0-9a-f]{64}$|Import the backup into a fresh wallet directory/);
+        assert.equal(signed.mock.callCount(), 0);
+      }
+    }
+    assert.ok(finishedBurns >= 2, `burn finished ${finishedBurns} interrupted imports`);
+
+    // A first import that fails before it stores the return leaves no name behind, so it can be repeated.
+    const retried = await open('retried', rpc, { now: clock });
+    const interrupted = t.mock.method(retried.bridge.journal, 'markImported', async () => { throw new Error('interrupted import'); });
+    await assert.rejects(restoreReturn(retried, file, original), /interrupted import/);
+    interrupted.mock.restore();
+    assert.equal(await retried.bridge.journal.store.get(marker), null);
+    await restoreReturn(retried, file, original);
+    assert.match((await retried.bridge.restoredConsent(unhex(restored.returnId)))!.journal, /^0x[0-9a-f]{64}$/);
+  }
   if (scenario === 'tranches') {
     await assert.rejects(recoverStep(relay, restored, terms), /specified nonce/);
     terms = { ...terms, renewal: { ...terms.renewal!, checkpointNonce: await relay.bridge.evm.nonce(relay.signer.address) } };
@@ -981,6 +1060,7 @@ test({
     const late = await open('after payment', rpc, { now: clock });
     assert.equal((await restoreReturn(late, file, original)).status, 'paid');
   }
+  if (emptied) assert.equal((await restoreReturn(emptied, file, original)).status, 'paid');
   assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
 });
 }

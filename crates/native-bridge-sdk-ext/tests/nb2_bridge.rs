@@ -822,7 +822,7 @@ fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certifie
             "recovery".into(),
             json!({"observed": "1", "admission": admission}),
         );
-        x.b.journal.put_return(&record).unwrap();
+        put_return(&x.b.journal, &record);
     };
     let terms = B1PayerRenewal {
         return_id: id,
@@ -863,7 +863,7 @@ fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certifie
     // An older version already signed and offered this payout.
     let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
     record.extra.remove("recovery");
-    x.b.journal.put_return(&record).unwrap();
+    put_return(&x.b.journal, &record);
     assert_eq!(x.b.submit_redeem(&id, &signer).unwrap().state(), "pending");
     admit(None);
     refused(x.b.reconcile(&id));
