@@ -90,13 +90,16 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             'inclusionAndFunding': {
                 'maxRunCalls': 4, 'maxNonce': 255, 'startingNonce': 0, 'feeWindowMs': 500_000,
                 'progressWindowMs': 30_000, 'ordinaryAttempts': 0, 'ordinaryInclusionMs': 0,
-                'maximumFeePerGas': str(checker.MAX_B1_BASE_FEE + 500_000), 'priorityFeePerGas': '500000',
+                'maximumFeePerGas': str(checker.D2_BASE_FEE_CEILING + 500_000), 'priorityFeePerGas': '500000',
                 'maximumPriorityFeePerGas': '500000', 'maxReplacementsPerNonce': 0,
                 'freeBalance': str(10**30), 'authorizedBudget': str(10**30),
                 'feeHorizon': {'executionCommit': checker.B1_FEE_EXECUTION, 'referenceBlock': 21, 'throughBlock': 1_600,
                                'referenceBlockHash': '0x' + 'eb' * 32, 'referenceBaseFeePerGas': '1000000',
-                               'ordinaryGasCapacity': 28_000_000, 'blocks': 1_579, 'minimumTipPerGas': '500000',
-                               'maximumLiveFeePerGas': '0', 'maximumLiveTipPerGas': '0', 'maximumLiveGasLimit': 0},
+                               'ordinaryGasCapacity': 60_000_000, 'blocks': 1_579, 'minimumTipPerGas': '500000',
+                               'maximumLiveFeePerGas': '0', 'maximumLiveTipPerGas': '0', 'maximumLiveGasLimit': 0,
+                               'baseFeeRule': 'd2-deployment-bound', 'baseFeeCeilingWei': str(checker.D2_BASE_FEE_CEILING),
+                               'd2': [{'throughBlock': 1_600, 'maxOrdinaryGas': 30_000_000,
+                                       'floorWei': str(checker.D2_BASE_FEE_CEILING), 'denominator': 8}]},
             },
         }
 
@@ -170,6 +173,13 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
                                                      'burnMs': 1, 'importMs': 0, 'ordinaryMs': timing['ordinaryInclusionMs'],
                                                      'runMs': 1, 'advanceMs': 8000, 'finalMs': 9000, 'refreshMs': 0,
                                                      'maxRunCalls': timing['maxRunCalls'], 'advanceBatch': 3}}
+        self.bind_bounds(manifest)
+
+    def bind_bounds(self, manifest):
+        fee, peak = manifest['feeEnvelope'], manifest['peakWindowEnvelope']
+        digest = '0x' + checker.canonical_sha256({'fee': fee['bounds'], 'peak': peak['bounds']})
+        for envelope in (fee, peak):
+            envelope['binding']['admissionBoundsSha256'] = digest
 
     def repin_review(self, record, *, sign=True):
         if sign:
@@ -224,6 +234,8 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             manifest['peakWindowEnvelope']['bounds']['evidenceSha256'] = support['arrivals']['sha256']
         if peak_overrides:
             manifest['peakWindowEnvelope']['bounds'].update(peak_overrides)
+        if not published:
+            self.bind_bounds(manifest)
         manifest_path = checker.QUALIFIED_ERC20_MANIFEST
         self.release['evidence'][manifest_path] = self.write_bytes(manifest_path, json.dumps(manifest).encode())
         record = {
@@ -250,10 +262,10 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
             self.check()
         fee['feeHorizon']['blocks'] = 1_579
         fee['feeHorizon']['throughBlock'] = 1_600
-        fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 499_999)
+        fee['maximumFeePerGas'] = str(checker.D2_BASE_FEE_CEILING + 499_999)
         with self.assertRaisesRegex(AssertionError, 'cannot cover the full block horizon'):
             self.check()
-        fee['maximumFeePerGas'] = str(checker.MAX_B1_BASE_FEE + 500_000)
+        fee['maximumFeePerGas'] = str(checker.D2_BASE_FEE_CEILING + 500_000)
         self.check()
         fee['feeHorizon']['ordinaryGasCapacity'] += 1
         with self.assertRaisesRegex(AssertionError, 'capacity must be divisible by the elasticity'):
@@ -262,14 +274,14 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
     def test_replaces_at_highest_live_fee_and_gas_exposure(self):
         self.complete()
         fee = self.release['qualifiedBounds']['inclusionAndFunding']
-        prior = checker.MAX_B1_BASE_FEE + 500_001
+        prior = checker.D2_BASE_FEE_CEILING + 500_001
         fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas='500002', maximumLiveGasLimit=24_000_000)
         fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(prior))
         with self.assertRaisesRegex(AssertionError, 'replacement fee cap differs'):
             self.check()
         fee['maximumFeePerGas'] = str(prior + prior // 10 + 1)
         fee['maximumPriorityFeePerGas'] = str(500002 + 500002 // 10 + 1)
-        fee['authorizedBudget'] = str(10**27)
+        fee['authorizedBudget'] = str(10**14)
         with self.assertRaisesRegex(AssertionError, 'insufficient ERC20 funded reserve'):
             self.check()
         fee['authorizedBudget'] = str(10**30)
@@ -291,6 +303,10 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         fee['d2'][0]['floorWei'] = '2000001'
         with self.assertRaisesRegex(AssertionError, 'D2 fee policy exceeds the qualified ceiling'):
             self.check()
+        for rule in (None, 'd2-protocol-maximum'):
+            fee['baseFeeRule'] = rule
+            with self.assertRaisesRegex(AssertionError, 'predates deployment-bound fees'):
+                self.check()
 
     def test_qualification_rejects_live_bid_that_the_shared_signer_cannot_include(self):
         self.complete()
@@ -298,7 +314,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         prior = 10**19
         fee['feeHorizon'].update(maximumLiveFeePerGas=str(prior), maximumLiveTipPerGas=str(prior), maximumLiveGasLimit=24_000_000)
         bumped = prior + prior // 10 + 1
-        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(bumped + checker.MAX_B1_BASE_FEE), maximumPriorityFeePerGas=str(bumped))
+        fee.update(maxReplacementsPerNonce=1, maximumFeePerGas=str(bumped + checker.D2_BASE_FEE_CEILING), maximumPriorityFeePerGas=str(bumped))
         with self.assertRaisesRegex(AssertionError, 'B1 bid is outside the authorized limits or cannot cover inclusion'):
             self.check()
 

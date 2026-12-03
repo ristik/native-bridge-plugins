@@ -280,6 +280,61 @@ nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb
   --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
 
+#### Continue a return from a backup
+
+A portable backup carries the signed burn and certified proofs, without the signed payout
+transactions or their fees. A signed transaction that never landed can't be found on chain
+either. A journal restored from a backup therefore can't tell how much of the approved budget
+is already committed. On a release with qualified admission, such a journal refuses to sign or
+rebroadcast a payout under the original budget. This applies to a relayer's first import as
+well, because an import looks the same each time. Reconciling a certified payment and continuing
+on the journal that signed the burn need no extra consent.
+
+The refusal names the restored journal and the original total. To continue, put a `renewal` in the
+payer policy with the usual terms and a `restored` object:
+
+```json
+"restored": { "journal": "0x<journal from the refusal>", "earlierFees": "unknown" }
+```
+
+`earlierFees` is the most that attempts outside this journal can cost, as a decimal string in wei.
+It must be at least the original total. Include every renewal approved on another device. Use
+`"unknown"` if you can't bound them. The policy's `feeBudget` is a new budget for this journal.
+It covers all attempts signed here, across later renewals. The CLI prints the consent before it
+continues. Your figure for outside attempts is your own statement, which the wallet can't check:
+the printed combined maximum holds only if the figure does. With `"unknown"`, you approve an
+additional local budget, and the combined total has no guaranteed limit. Each restore gets a new journal name, so consent for one
+copy can't be reused on another.
+
+SDK callers read the journal name and original total with `restoredConsent` in TypeScript or
+`restored_consent` in Rust, and show them before asking for consent. Rust callers import a record
+from a backup with `journal.restore_return`. It marks the journal as restored before the record can
+be used, and it never replaces a return the journal already holds. There is no public way to write a
+return record directly. A caller that signs recovery payouts keeps each packet with
+`journal.retain_payer_send` and can then record its payer with the bridge's `bind_execution_payer`,
+which accepts only such a retained packet for this deployment's chain.
+
+A wallet directory can keep a journal name although the return and the fees charged to that name are
+gone. Importing the backup there only serves to read a certified payment. The wallet refuses to sign or
+broadcast, whatever the policy says. Import the backup into a fresh wallet directory and approve fresh
+terms there. The same happens if the wallet stops exactly between writing the name and the return during
+a first import. Restarting a wallet with intact history keeps the name and its approved terms.
+
+Use one durable writer per wallet directory, and move a return to another device with a portable
+backup. Copying a whole wallet directory, or rolling one back to an earlier state, isn't supported.
+Such a copy includes the original journal's state, so the wallet can't detect it and can exceed the
+approved budget.
+
+The wallet reserves a payout's nonce and maximum fee in its journal before it asks the payer to sign.
+The reservation stays if the signer refuses or the wallet stops before storing the signed packet,
+because the signer may have produced a usable transaction. A retry at the same nonce isn't counted
+twice: each nonce costs its highest fee once. If another transaction uses the nonce, the reserved fee
+still counts, and continuing can need a renewal with a higher budget.
+
+Returns admitted before deployment-bound fees (`d2-deployment-bound`) can't be signed or broadcast
+any more. Their certified payment can still be read and reconciled. Releases with
+`disposableTestnet` work as before.
+
 On a paced release, the original payer retains final settlement authority during its
 authorization window. An explicit in-window renewal cannot authorize a different payer
 to settle. Once the original authorization expires, a separate relayer can use its own

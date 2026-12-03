@@ -179,6 +179,7 @@
   },
   "feeEnvelope": {
     "binding": {
+      "admissionBoundsSha256": "0xdd1fb406e1ae61e225e57c3fcce2ec729d3073f9617fbc492d454d11b79c39fa",
       "authorityCodec": "b1-16-128-65-256-32",
       "blockPolicySha256": "0xb3a442151772a1a7714976c08ae1dd0f68aaee26a397f47fb1a67f763add2daa",
       "calibrationSha256": "0x195a6f8ff0168754c1853b6008c068ff52b5efd8375c27805ba0d6f5ed34f3ff",
@@ -209,18 +210,26 @@
     },
     "bounds": {
       "assetClass": "erc20-exact",
-      "baseFeeCeilingWei": "4611686018427387904",
-      "baseFeeRule": "d2-protocol-maximum",
+      "baseFeeCeilingWei": "2000000",
+      "baseFeeRule": "d2-deployment-bound",
       "erc20Reference": {
         "baseFeeWei": "1000000",
         "block": 21,
         "blockHash": "0xebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebeb",
+        "d2": [
+          {
+            "denominator": 8,
+            "floorWei": "2000000",
+            "maxOrdinaryGas": 30000000,
+            "throughBlock": 1600
+          }
+        ],
         "liveFeeWei": "0",
         "liveTipWei": "0",
-        "ordinaryGasCapacity": 28000000,
+        "ordinaryGasCapacity": 60000000,
         "throughBlock": 1600
       },
-      "evidenceSha256": "0x7dc36ffffa0aae2b734160c9e07ea342e76898b6be1bc6fd6039388f21f1229a",
+      "evidenceSha256": "0x8bbbed3910c03bfc160f05c032ce1824f7314e8f421f664fc907aba5c669d357",
       "inclusionTipWei": "500000",
       "maxBlocks": 1579,
       "maxBlocksInWindow": {
@@ -333,6 +342,7 @@
   },
   "peakWindowEnvelope": {
     "binding": {
+      "admissionBoundsSha256": "0xdd1fb406e1ae61e225e57c3fcce2ec729d3073f9617fbc492d454d11b79c39fa",
       "authorityCodec": "b1-16-128-65-256-32",
       "blockPolicySha256": "0xb3a442151772a1a7714976c08ae1dd0f68aaee26a397f47fb1a67f763add2daa",
       "calibrationSha256": "0x195a6f8ff0168754c1853b6008c068ff52b5efd8375c27805ba0d6f5ed34f3ff",

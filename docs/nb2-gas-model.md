@@ -402,8 +402,8 @@ bytes with `HolderReleaseAdmission::with_generation_profile`. The release bindin
 evidence, replacement cap and expiry. The fee projection uses quoted limits on
 ordinary gas and the effective fee policy, including scheduled VR changes,
 from the pricing parent through final inclusion. Actual market fees can exceed
-the quote and delay payout. `d2-protocol-maximum` retains the `2^62` wei per gas
-ceiling. The ERC20 block horizon must cover at least the 1,579 blocks spanned
+the quote and delay payout. The wallets refuse to sign or broadcast under the
+older `d2-protocol-maximum` rule. The ERC20 block horizon must cover at least the 1,579 blocks spanned
 by the archived return. The time window covers progress, catch-up and final
 inclusion. Each fresh nonce starts with `baseFeeCeiling + inclusionTip`.
 Each replacement raises both fields by `floor(previous / 10) + 1`, including
@@ -424,7 +424,7 @@ deadline and release caps. Once a deployment-bound authorization has expired,
 a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and
 choose a base-fee ceiling, inclusion tip, replacement count and replacement fee cap.
 The wallet uses the same bid ladder under those bounds and preserves the exposure already
-recorded per nonce. The protocol-maximum fee rule applies to legacy burns.
+recorded per nonce.
 
 With a 2,000,000 wei/gas ceiling, a 100,000 wei/gas tip and one replacement,
 the first cap is 2,100,000 wei/gas. The maximum replacement is 2,310,001 wei/gas

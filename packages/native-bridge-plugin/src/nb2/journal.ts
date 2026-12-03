@@ -20,6 +20,8 @@ import { decodeToken } from './token.js';
 
 export const JOURNAL_FORMAT = 'unicity-nb2-journal';
 export const JOURNAL_VERSION = 1;
+/** Replaces the name of a restored copy that lost its return and the attempts charged to that name. */
+const LOST_HISTORY = 'lost-history';
 
 /**
  * Durable key-value storage. `putIf` is a compare-and-swap: it writes `value` only when the stored value is exactly `expected` (null:
@@ -176,6 +178,7 @@ export interface ReturnRecord extends Base {
     /** Maximum segment already covered by the Run arrival allowance at signing. */
     progressEnd?: Dec;
     admission?: { receiptBytes: number; maxReplacementsPerNonce: number; firstFee: Dec; firstTip: Dec; admittedAtMs: Dec; block: Dec; blockHash: Hex; binding: Hex; holderWindowMs: number; advanceArrivals: Dec; finalArrivals: Dec;
+      /** Returns admitted without this rule can only be read and reconciled. */
       baseFeeRule?: 'd2-deployment-bound';
       startingNonce?: Dec;
       settlementWindowVersion?: 1;
@@ -533,6 +536,45 @@ export class Journal {
     }
   }
 
+  private restoredKey(id: Hex): string {
+    return `nb2/restored/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  /** Name this copy of a return whose earlier attempts are missing. The name is stable here and different on every other restore. */
+  public async markRestored(id: Hex): Promise<Hex> {
+    const key = this.restoredKey(id);
+    await this.store.putIf(key, null, hex(crypto.getRandomValues(new Uint8Array(32))));
+    return (await this.store.get(key) ?? refuse('JournalNotPersisted', 'the restored return marker disappeared')) as Hex;
+  }
+
+  /**
+   * Call just before writing a return imported from a backup. A name without its return means that this copy lost the attempts
+   * already charged to that name, so nothing can be spent from here any more.
+   */
+  public async markImported(id: Hex): Promise<void> {
+    const key = this.restoredKey(id);
+    if (await this.store.putIf(key, null, hex(crypto.getRandomValues(new Uint8Array(32))))) return;
+    const name = await this.store.get(key);
+    if (name !== LOST_HISTORY && !await this.store.putIf(key, name, LOST_HISTORY)) {
+      refuse('JournalConflict', 'the restored return marker changed under this wallet (another process?): reload and retry');
+    }
+  }
+
+  /**
+   * Only the journal that signed a qualified burn holds all its fees: a portable backup carries none. That journal keeps its payer
+   * claim until the return is Paid, so a missing claim also identifies copies restored before the marker existed.
+   */
+  public async restoredJournal(chain: bigint, record: ReturnRecord): Promise<Hex | undefined> {
+    const marked = await this.store.get(this.restoredKey(record.returnId));
+    if (marked === LOST_HISTORY) {
+      fail('CapacityPreflight', 'this wallet was restored before and has since lost the return with its attempts, so it can no longer spend on it. ' +
+        'Import the backup into a fresh wallet directory and approve fresh terms there. A certified payment can still be read here');
+    }
+    if (marked !== null) return marked as Hex;
+    const claim = await this.store.get(`nb2/b1-payer/v1/${chain}/${toHex(unhex(record.payer ?? record.recipient))}`);
+    return claim?.startsWith(this.key('return', record.returnId.slice(2)) + '#sign:') ? undefined : this.markRestored(record.returnId);
+  }
+
   /** Validate every ERC20 return and EVM signing fence before opening or reusing a payer. */
   public async erc20Returns(chainId: bigint): Promise<{ key: string; record: ReturnRecord; chainId: bigint }[]> {
     const prefix = 'nb2/payer/v1/';
@@ -560,8 +602,8 @@ export class Journal {
     requireExecutionPayer(record, from);
     const payer = this.payerSendPath(request.chainId, from, record);
     const exposure = request.gas * request.maxFeePerGas;
-    if (record.recovery?.admission?.feeWindow) {
-      if (record.recovery.admission.baseFeeRule && !await this.payerHistoryComplete(payer)) {
+    if (record.recovery?.admission) {
+      if (!await this.payerHistoryComplete(payer)) {
         const fees = await this.readPayerFeeMaxima(payer);
         if (fees.size || await this.store.get(`nb2/payer-sends/v1/${payer}`) !== null) unsupportedErc20Return();
         await this.completePayerHistory(payer);
@@ -574,6 +616,16 @@ export class Journal {
     }
     await this.retainPayerMaximum(`nb2/payer-fees/v1/${payer}/${request.nonce}`, exposure);
     await this.retainPayerMaximum(`nb2/payer-sends/v1/${payer}`, request.nonce);
+  }
+
+  /**
+   * Count a payout's maximum fee before its payer is asked to sign. An external signer can keep a usable packet although this process
+   * stops before storing it. The reservation stays even after a refusal, and one nonce only ever costs its highest fee.
+   */
+  public async reservePayerFee(record: ReturnRecord, payer: Uint8Array, request: TxRequest): Promise<void> {
+    requireExecutionPayer(record, payer);
+    await this.retainPayerMaximum(`nb2/payer-reservations/v1/${this.payerSendPath(request.chainId, payer, record)}/${request.nonce}`,
+      request.gas * request.maxFeePerGas);
   }
 
   private b1PayoutKey(id: Hex): string {
@@ -701,8 +753,19 @@ export class Journal {
     }
   }
 
-  /** Read the maximum signed fee at each nonce across both return routes. */
+  /** Read the maximum signed or reserved fee at each nonce across both return routes. */
   public async payerFeeMaxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array): Promise<Map<bigint, bigint>> {
+    return this.addReservations(record, chainId, payer, await this.signedErc20Maxima(record, chainId, payer));
+  }
+
+  private async addReservations(record: ReturnRecord, chainId: bigint, payer: Uint8Array, fees: Map<bigint, bigint>): Promise<Map<bigint, bigint>> {
+    for (const [nonce, fee] of await this.readMaxima(`nb2/payer-reservations/v1/${this.payerSendPath(chainId, payer, record)}/`)) {
+      if (fee > (fees.get(nonce) ?? 0n)) fees.set(nonce, fee);
+    }
+    return fees;
+  }
+
+  private async signedErc20Maxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array): Promise<Map<bigint, bigint>> {
     if (record.domain !== hex(this.domain)) refuse('BadInput', 'return belongs to another payer journal domain');
     requireExecutionPayer(record, payer);
     const history = await this.requireErc20ReturnState(chainId, await this.ret(record.returnId) ?? record);
@@ -716,9 +779,13 @@ export class Journal {
     return fees;
   }
 
-  /** Deployment-bound exposure is scoped to the return and payer, across all authorizations. */
+  /** Exposure is scoped to the return and payer, across all authorizations and both routes. */
   public async holderFeeMaxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array, erc20: boolean): Promise<Map<bigint, bigint>> {
-    if (erc20) return this.payerFeeMaxima(record, chainId, payer);
+    return this.addReservations(record, chainId, payer, await this.signedFeeMaxima(record, chainId, payer, erc20));
+  }
+
+  private async signedFeeMaxima(record: ReturnRecord, chainId: bigint, payer: Uint8Array, erc20: boolean): Promise<Map<bigint, bigint>> {
+    if (erc20) return this.signedErc20Maxima(record, chainId, payer);
     if (record.domain !== hex(this.domain)) refuse('BadInput', 'return belongs to another payer journal domain');
     const history = await this.ret(record.returnId) ?? record;
     requireExecutionPayer(history, payer);
@@ -738,8 +805,11 @@ export class Journal {
     return fees;
   }
 
-  private async readPayerFeeMaxima(path: string): Promise<Map<bigint, bigint>> {
-    const prefix = `nb2/payer-fees/v1/${path}/`;
+  private readPayerFeeMaxima(path: string): Promise<Map<bigint, bigint>> {
+    return this.readMaxima(`nb2/payer-fees/v1/${path}/`);
+  }
+
+  private async readMaxima(prefix: string): Promise<Map<bigint, bigint>> {
     const fees = new Map<bigint, bigint>();
     for (const key of await this.store.list(prefix)) {
       const value = await this.store.get(key);
@@ -783,7 +853,7 @@ export class Journal {
   /** Exact fee caps for every qualified packet that can still compete at this nonce. */
   public async qualifiedPayerBids(record: ReturnRecord, chainId: bigint, payer: Uint8Array, nonce: bigint,
     known?: readonly Hex[], erc20 = true): Promise<Pick<TxRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>[]> {
-    const fees = await this.holderFeeMaxima(record, chainId, payer, erc20);
+    const fees = await this.signedFeeMaxima(record, chainId, payer, erc20);
     const prefix = `nb2/payer-bids/v1/${this.payerSendPath(chainId, payer, record)}/${nonce}/`;
     let highest = 0n;
     const bids = [];

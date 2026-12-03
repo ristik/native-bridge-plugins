@@ -13,7 +13,7 @@ import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
 import { ascii, u64, u256 } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
-import { Journal, MemoryJournalStore } from '../../src/nb2/journal.js';
+import { Journal, MemoryJournalStore, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
 import { signTx } from '../../src/nb2/evm.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
@@ -28,8 +28,8 @@ const hex = (b: Uint8Array) => '0x' + toHex(b);
 const digest = hex(new Uint8Array(32).fill(7));
 const generationProfile = readFileSync(new URL('../../../../tests/nb2-journal/b1-profile.json', import.meta.url));
 const fee: NonNullable<FeeEnvelope['bounds']> = {
-  evidenceSha256: digest, baseFeeRule: 'd2-protocol-maximum',
-  baseFeeCeilingWei: String(1n << 62n), inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
+  evidenceSha256: digest, baseFeeRule: 'd2-deployment-bound',
+  baseFeeCeilingWei: '2000000', inclusionTipWei: '1', replacementFeeCapWei: '0', maxReplacementsPerNonce: 0,
   maxCalls: 200, maxBlocks: 200, maxTimeMs: 2000, maxBlocksInWindow: { burst: 0, periodMs: 1, perPeriod: 1 },
   ordinaryAttempts: 0, assetClass: 'native-eoa',
 };
@@ -49,7 +49,7 @@ test('deployment-bound pricing covers the D2 gas boundary and a scheduled child 
     ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0' };
   const price = (d2: NonNullable<NonNullable<FeeEnvelope['bounds']>['erc20Reference']>['d2'],
     observed?: { number: bigint; baseFeePerGas: bigint }) =>
-    qualifiedB1Fees({ ...fee, assetClass: 'erc20-exact', baseFeeRule: 'd2-deployment-bound', baseFeeCeilingWei: sample.baseFeeCeilingWei,
+    qualifiedB1Fees({ ...fee, assetClass: 'erc20-exact', baseFeeCeilingWei: sample.baseFeeCeilingWei,
       inclusionTipWei: sample.inclusionTipWei, replacementFeeCapWei: sample.replacementFeeCapWei,
       maxReplacementsPerNonce: sample.maxReplacementsPerNonce, erc20Reference: { ...reference, d2 } }, observed);
   const { first, maximum, ceiling, tip } = price([early, late]);
@@ -162,12 +162,11 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
 });
 
 for (const [policy, pacingMismatch] of [
-  ['legacy', false], ['deployment', false], ['paced-d0', false], ['paced-d1', false],
-  ['legacy', true], ['paced-d0', true],
+  ['deployment', false], ['paced-d0', false], ['paced-d1', false],
+  ['deployment', true], ['paced-d0', true],
 ] as const) {
 test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsistent with ${policy} admission`
   : `native planReturn and burn enforce ${policy} admission`, async (t) => {
-  const deploymentBound = policy !== 'legacy';
   const paced = policy.startsWith('paced');
   const tipLag = Number(policy.endsWith('d1'));
   const tipSecret = key('independent B1 tip signer');
@@ -202,16 +201,16 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
   const reference = chain.blocks.at(-2)!;
   const throughBlock = reference.header.number + BigInt(fee.maxBlocks);
-  const checkedFee: NonNullable<FeeEnvelope['bounds']> = deploymentBound ? {
+  const checkedFee: NonNullable<FeeEnvelope['bounds']> = {
     ...fee, ...(paced && { maxTimeMs: 120_000, maxBlocksInWindow: { burst: 1, periodMs: 1000, perPeriod: 1 } }),
-    baseFeeRule: 'd2-deployment-bound', baseFeeCeilingWei: sample.baseFeeCeilingWei, inclusionTipWei: sample.inclusionTipWei,
+    baseFeeCeilingWei: sample.baseFeeCeilingWei, inclusionTipWei: sample.inclusionTipWei,
     maxReplacementsPerNonce: sample.maxReplacementsPerNonce, replacementFeeCapWei: sample.replacementFeeCapWei,
     erc20Reference: { block: Number(reference.header.number), blockHash: hex(reference.hash), baseFeeWei: String(reference.header.baseFeePerGas),
       throughBlock: Number(throughBlock), ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0',
       d2: [{ throughBlock: Number(throughBlock), maxOrdinaryGas: sample.ordinaryGasCapacity / 2,
         floorWei: sample.baseFeeCeilingWei, denominator: sample.denominator }] },
-  } : fee;
-  if (deploymentBound) binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: checkedFee, peak: checkedPeak });
+  };
+  binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: checkedFee, peak: checkedPeak });
   if (blockRate) binding.blockRateSha256 = b1CalibrationDigest(blockRate);
   let delay = 0;
   const now = () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 + delay;
@@ -249,8 +248,8 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   chain.fund(payer.address, live);
   const admission: NonNullable<ReturnAdmission['b1']> = { deployment: { salt: pins, recovery, pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash },
     calibration: { pins, runtimeHash, vaultRuntimeHash: opts.pins.vaultRuntimeCodeHash, ranges: rows },
-    limits: { ...bounds, maxFeePerGas: deploymentBound ? BigInt(sample.replacementFeeCapWei) : (1n << 62n) + 1n,
-      maxPriorityFeePerGas: deploymentBound ? BigInt(sample.replacementTipWei) : 1n,
+    limits: { ...bounds, maxFeePerGas: BigInt(sample.replacementFeeCapWei),
+      maxPriorityFeePerGas: BigInt(sample.replacementTipWei),
       maxTransactionFee: 10n ** 27n, feeBudget: 10n ** 29n, balance: 10n ** 29n }, feeWindowMs: paced ? 120_000n : 2000n, ordinaryAttempts: 0n };
   if (pacingMismatch) {
     const plan = () => strict.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
@@ -379,12 +378,17 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     return;
   }
   const altered = structuredClone(strictOptions.pins.b1Admission!);
-  if (deploymentBound) {
-    const modified = structuredClone(altered);
-    modified.fee!.bounds!.maxTimeMs++;
-    const other = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: modified } });
-    await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
-      /fee bounds differ from the release binding/);
+  const modified = structuredClone(altered);
+  modified.fee!.bounds!.maxTimeMs++;
+  const other = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: modified } });
+  await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+    /fee bounds differ from the release binding/);
+  for (const baseFeeRule of [undefined, 'd2-protocol-maximum']) {
+    const old = structuredClone(altered);
+    Object.assign(old.fee!.bounds!, { baseFeeRule });
+    const refused = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: old } });
+    await assert.rejects(refused.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }),
+      { rule: 'CapacityPreflight', message: /predates deployment-bound fees/ });
   }
   for (const specification of [{}, { ...HOLDER_COMMITMENT_SPECIFICATION,
     'docs/design/nb2-continuation-v1.1-holder-commitment.md': '9'.repeat(64) }]) {
@@ -432,92 +436,88 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   chain.balances.set(toHex(payer.address), gasBudget - 1n);
   let signed = 0;
   const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
-  if (deploymentBound) {
-    await t.test('checks D2 intervals and the authenticated forced-gas reservation before signing', async () => {
-      const release = strictOptions.pins.b1Admission!;
-      const wrongProfile = Buffer.from(JSON.stringify({ maxGas: 182_732_739, systemGas: 124_732_739, forcedGas: 0, ordinaryCapacity: 58_000_000 }));
-      const forcedProfile = { maxGas: 184_832_739, systemGas: 124_732_739, forcedGas: 100_000, ordinaryCapacity: 60_000_000 };
-      type Policy = NonNullable<Parameters<typeof NativeBridgeV2.open>[0]['pins']['b1Admission']>;
-      const openWithPolicy = async (mutate: (policy: Policy) => void) => {
-        const policy = structuredClone(release);
-        mutate(policy);
-        policy.fee!.binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: policy.fee!.bounds, peak: policy.peak!.bounds });
-        policy.peak!.binding = policy.fee!.binding;
-        policy.expectedBinding = b1CalibrationDigest(policy.fee!.binding);
-        const other = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: policy } });
-        other.evm.call = strict.evm.call;
-        other.evm.fees = strict.evm.fees;
-        return other;
-      };
-      const pinProfile = (policy: Policy, profile: Uint8Array) => {
-        policy.generationProfile = profile;
-        policy.fee!.binding.blockPolicySha256 = hex(sha256(profile));
-      };
-      const mutations: [string, (policy: Policy) => void][] = [
-        ['D2 denominator must be 8', ({ fee }) => {
-          const [range] = fee!.bounds!.erc20Reference!.d2!;
-          fee!.bounds!.erc20Reference!.d2 = [{ ...range, throughBlock: Number(throughBlock) - 1 }, { ...range, denominator: 9 }];
-        }],
-        ['ordinary gas capacity differs', ({ fee }) => { fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000; }],
-        ['ordinary gas capacity differs', (policy) => {
-          pinProfile(policy, wrongProfile);
-          policy.fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000;
-        }],
-        ['ordinary gas capacity differs', (policy) => {
-          pinProfile(policy, Buffer.from(JSON.stringify({ ...forcedProfile, maxGas: 184_732_739 })));
-        }],
-        ['mismatched B1 generation profile', (policy) => { policy.generationProfile = wrongProfile; }],
-        ['D2 fee policy exceeds', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].floorWei = '2000001'; }],
-        ['D2 fee policy ends before', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].throughBlock--; }],
-      ];
-      chain.balances.set(toHex(payer.address), live);
-      for (const [message, mutate] of mutations) {
-        const other = await openWithPolicy(mutate);
-        const expected = { rule: 'CapacityPreflight', message: new RegExp(message) };
-        await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
-        await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission }), expected);
-        assert.equal(signed, 0);
-      }
-      chain.baseFeePerGas = 2_000_001n;
-      await chain.mine([]);
-      await chain.mine([]);
-      await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission }), /certified parent exceeds the D2 projection/);
+  await t.test('checks D2 intervals and the authenticated forced-gas reservation before signing', async () => {
+    const release = strictOptions.pins.b1Admission!;
+    const wrongProfile = Buffer.from(JSON.stringify({ maxGas: 182_732_739, systemGas: 124_732_739, forcedGas: 0, ordinaryCapacity: 58_000_000 }));
+    const forcedProfile = { maxGas: 184_832_739, systemGas: 124_732_739, forcedGas: 100_000, ordinaryCapacity: 60_000_000 };
+    type Policy = NonNullable<Parameters<typeof NativeBridgeV2.open>[0]['pins']['b1Admission']>;
+    const openWithPolicy = async (mutate: (policy: Policy) => void) => {
+      const policy = structuredClone(release);
+      mutate(policy);
+      policy.fee!.binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: policy.fee!.bounds, peak: policy.peak!.bounds });
+      policy.peak!.binding = policy.fee!.binding;
+      policy.expectedBinding = b1CalibrationDigest(policy.fee!.binding);
+      const other = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: policy } });
+      other.evm.call = strict.evm.call;
+      other.evm.fees = strict.evm.fees;
+      return other;
+    };
+    const pinProfile = (policy: Policy, profile: Uint8Array) => {
+      policy.generationProfile = profile;
+      policy.fee!.binding.blockPolicySha256 = hex(sha256(profile));
+    };
+    const mutations: [string, (policy: Policy) => void][] = [
+      ['D2 denominator must be 8', ({ fee }) => {
+        const [range] = fee!.bounds!.erc20Reference!.d2!;
+        fee!.bounds!.erc20Reference!.d2 = [{ ...range, throughBlock: Number(throughBlock) - 1 }, { ...range, denominator: 9 }];
+      }],
+      ['ordinary gas capacity differs', ({ fee }) => { fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000; }],
+      ['ordinary gas capacity differs', (policy) => {
+        pinProfile(policy, wrongProfile);
+        policy.fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000;
+      }],
+      ['ordinary gas capacity differs', (policy) => {
+        pinProfile(policy, Buffer.from(JSON.stringify({ ...forcedProfile, maxGas: 184_732_739 })));
+      }],
+      ['mismatched B1 generation profile', (policy) => { policy.generationProfile = wrongProfile; }],
+      ['D2 fee policy exceeds', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].floorWei = '2000001'; }],
+      ['D2 fee policy ends before', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].throughBlock--; }],
+    ];
+    chain.balances.set(toHex(payer.address), live);
+    for (const [message, mutate] of mutations) {
+      const other = await openWithPolicy(mutate);
+      const expected = { rule: 'CapacityPreflight', message: new RegExp(message) };
+      await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
+      await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission }), expected);
+      assert.equal(signed, 0);
+    }
+    chain.baseFeePerGas = 2_000_001n;
+    await chain.mine([]);
+    await chain.mine([]);
+    await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission }), /certified parent exceeds the D2 projection/);
+    assert.equal(signed, 0);
+    assert.equal(agg.calls, burned);
+    chain.baseFeePerGas = 2_000_000n;
+    await chain.mine([]);
+    await chain.mine([]);
+    const forced = await openWithPolicy((policy) => pinProfile(policy, Buffer.from(JSON.stringify(forcedProfile))));
+    assert.ok((await forced.planReturn(token, payer.address, payer.address, { admission: { b1: admission } })).price);
+    assert.ok((await plan()).price);
+    chain.balances.set(toHex(payer.address), gasBudget - 1n);
+  });
+  await t.test('requires authenticated zero spacing before the first seal', async () => {
+    assert.equal(chain.vault.state().segment, 0n);
+    const release = strictOptions.pins.b1Admission!;
+    const pacedBinding = { ...binding, sealSpacingBlocks: 11 };
+    chain.balances.set(toHex(payer.address), live);
+    for (const sealSpacingBlocks of [11, 0, undefined]) {
+      const other = await NativeBridgeV2.open({ ...strictOptions, pins: {
+        ...strictOptions.pins, sealSpacingBlocks, b1Admission: {
+          ...release, expectedBinding: b1CalibrationDigest(pacedBinding),
+          fee: { ...release.fee!, binding: pacedBinding }, peak: { ...release.peak!, binding: pacedBinding },
+        },
+      } });
+      other.evm.call = strict.evm.call;
+      other.evm.fees = strict.evm.fees;
+      const expected = { rule: 'CapacityPreflight', message: sealSpacingBlocks === 11
+        ? /holder policy seal spacing differs/ : /lacks matching authenticated deployment seal spacing/ };
+      await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
+      await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission, showPrice: () => {} }), expected);
       assert.equal(signed, 0);
       assert.equal(agg.calls, burned);
-      chain.baseFeePerGas = 2_000_000n;
-      await chain.mine([]);
-      await chain.mine([]);
-      const forced = await openWithPolicy((policy) => pinProfile(policy, Buffer.from(JSON.stringify(forcedProfile))));
-      assert.ok((await forced.planReturn(token, payer.address, payer.address, { admission: { b1: admission } })).price);
-      assert.ok((await plan()).price);
-      chain.balances.set(toHex(payer.address), gasBudget - 1n);
-    });
-  }
-  if (policy === 'legacy') {
-    await t.test('requires authenticated zero spacing before the first seal', async () => {
-      assert.equal(chain.vault.state().segment, 0n);
-      const release = strictOptions.pins.b1Admission!;
-      const pacedBinding = { ...binding, sealSpacingBlocks: 11 };
-      chain.balances.set(toHex(payer.address), live);
-      for (const sealSpacingBlocks of [11, 0, undefined]) {
-        const other = await NativeBridgeV2.open({ ...strictOptions, pins: {
-          ...strictOptions.pins, sealSpacingBlocks, b1Admission: {
-            ...release, expectedBinding: b1CalibrationDigest(pacedBinding),
-            fee: { ...release.fee!, binding: pacedBinding }, peak: { ...release.peak!, binding: pacedBinding },
-          },
-        } });
-        other.evm.call = strict.evm.call;
-        other.evm.fees = strict.evm.fees;
-        const expected = { rule: 'CapacityPreflight', message: sealSpacingBlocks === 11
-          ? /holder policy seal spacing differs/ : /lacks matching authenticated deployment seal spacing/ };
-        await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
-        await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission, showPrice: () => {} }), expected);
-        assert.equal(signed, 0);
-        assert.equal(agg.calls, burned);
-      }
-      chain.balances.set(toHex(payer.address), gasBudget - 1n);
-    });
-  }
+    }
+    chain.balances.set(toHex(payer.address), gasBudget - 1n);
+  });
   await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('refused price') }), refusal);
   assert.equal(signed, 0);
   assert.equal(agg.calls, burned);
@@ -529,17 +529,15 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     delay = price.holderWindowMs;
   } }), { rule: 'CapacityPreflight', message: /quote expired/ });
   delay = 0;
-  if (deploymentBound) {
-    const saneHead = await strict.evm.saneHead();
-    let head = saneHead;
-    const liveHead = t.mock.method(strict.evm, 'saneHead', async () => head);
-    await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
-      head = throughBlock - BigInt(price.blocks) + 1n;
-    } }), /does not cover the remaining time or blocks/);
-    liveHead.mock.restore();
-    chain.balances.set(toHex(payer.address), gasBudget);
-    admission.limits.feeBudget = gasBudget;
-  }
+  const saneHead = await strict.evm.saneHead();
+  let head = saneHead;
+  const liveHead = t.mock.method(strict.evm, 'saneHead', async () => head);
+  await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
+    head = throughBlock - BigInt(price.blocks) + 1n;
+  } }), /does not cover the remaining time or blocks/);
+  liveHead.mock.restore();
+  chain.balances.set(toHex(payer.address), gasBudget);
+  admission.limits.feeBudget = gasBudget;
   assert.equal(signed, 0);
   assert.equal(agg.calls, burned);
   const result = await strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
@@ -570,4 +568,36 @@ test('B1 an unsigned abandoned claim is replaceable and a signing claim is fence
   await assert.rejects(first.claimB1Payer(3n, payer, id, 'blocked'), /reservation|disappeared/);
   await current.cancel();
   await (await first.claimB1Payer(3n, payer, id, 'released')).beginSigning();
+});
+
+test('only the journal that signed the burn counts as complete, and each copy has its own stable name', async () => {
+  const record = { recipient: hex(new Uint8Array(20).fill(3)), returnId: hex(new Uint8Array(32).fill(4)) } as ReturnRecord;
+  const copy = () => new Journal(new MemoryJournalStore(), new Uint8Array(32).fill(1));
+  const original = copy();
+  const claim = await original.claimB1Payer(3n, unhex(record.recipient), record.returnId, 'burn');
+  await claim.beginSigning();
+  assert.equal(await original.restoredJournal(3n, record), undefined);
+
+  // An older SDK version restored this copy without a marker. It has no claim on the payer either.
+  const restored = copy();
+  const name = await restored.restoredJournal(3n, record);
+  assert.match(name!, /^0x[0-9a-f]{64}$/);
+  assert.equal(await restored.restoredJournal(3n, record), name);
+  assert.equal(await restored.markRestored(record.returnId), name);
+  assert.notEqual(await copy().restoredJournal(3n, record), name);
+
+  // An import names a fresh store once. With a name but no return, this copy lost what was charged to that name.
+  const imported = copy();
+  await imported.markImported(record.returnId);
+  const first = await imported.restoredJournal(3n, record);
+  assert.match(first!, /^0x[0-9a-f]{64}$/);
+  assert.equal(await imported.restoredJournal(3n, record), first);
+  for (let i = 0; i < 2; i++) {
+    await imported.markImported(record.returnId);
+    await assert.rejects(imported.restoredJournal(3n, record), /Import the backup into a fresh wallet directory/);
+  }
+
+  // A device that signed another burn of the same token and then imported this one lacks its attempts.
+  await original.markRestored(record.returnId);
+  assert.match((await original.restoredJournal(3n, record))!, /^0x[0-9a-f]{64}$/);
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { b1BurnMask, b1PayerRenewalIds } from '../../src/nb2/admission.js';
+import { b1BurnMask, b1PayerRenewalId, type B1PayerRenewal } from '../../src/nb2/admission.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { u256 } from '../../src/nb2/cbor.js';
 import { decodeConfig, TEST_PARAMS } from '../../src/nb2/config.js';
@@ -124,8 +124,8 @@ function priceRemaining(r: ReturnRecord, gamma: Uint8Array, current: bigint): bi
   return runs + advances * gap.advance.fee + gap.settle.fee;
 }
 
-test('TypeScript charges the shared journal for consumed Rust and legacy TypeScript renewal tags', async () => {
-  const { terms, tags, freshSettlementTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+test('both SDKs share renewal digests, and a renewed budget counts every attempt in the journal', async () => {
+  const { terms, tag, freshSettlementTags, restoredTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
   const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
   const { chain, options } = await setup();
   const bridge = await NativeBridgeV2.open(options('B1 renewal interop'));
@@ -133,13 +133,13 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
     firstTip: BigInt(terms.firstTip), maxReplacementsPerNonce: terms.maxReplacementsPerNonce };
   const caps = { gas: 21_000n, signedBytes: 512, calldataBytes: 256, maxNonce: BigInt(terms.maxNonce),
     maxFeePerGas: BigInt(terms.maxFeePerGas), maxPriorityFeePerGas: BigInt(terms.maxPriorityFeePerGas), feeBudget: BigInt(terms.feeBudget) };
-  assert.deepEqual(b1PayerRenewalIds(renewal, caps), [tags.canonical, tags.legacyTsEmptyCheckpoint, tags.legacyRust]);
-  for (const [index, settlementNonce] of [7n, 8n].entries()) {
-    assert.deepEqual(b1PayerRenewalIds({ ...renewal, freshTerms: true, baseFeeCeilingWei: 5n,
-      inclusionTipWei: 1n, replacementFeeCapWei: 7n, settlementNonce,
-      settlement: { inclusionBlock: 118n, paidBlock: 119n, expiresMs: 1_700_000_190_000n } }, caps),
-    [freshSettlementTags[index]]);
-  }
+  const digest = (terms: B1PayerRenewal) => b1PayerRenewalId(terms, caps);
+  assert.equal(digest(renewal), tag);
+  assert.deepEqual([7n, 8n].map((settlementNonce) => digest({ ...renewal, freshTerms: true, baseFeeCeilingWei: 5n,
+    inclusionTipWei: 1n, replacementFeeCapWei: 7n, settlementNonce,
+    settlement: { inclusionBlock: 118n, paidBlock: 119n, expiresMs: 1_700_000_190_000n } })), freshSettlementTags);
+  assert.deepEqual([1_000_000n, 'unknown' as const].map((earlierFees) =>
+    digest({ ...renewal, restored: { journal: '0x' + '5a'.repeat(32), earlierFees } })), restoredTags);
   const raw = unhex(next);
   const { from, request } = decodeSignedTx(raw);
   const record: ReturnRecord = { ...burned, domain: hex(bridge.domain), sends: [] };
@@ -148,16 +148,32 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
   await chain.mine([unhex(send.raw)]);
   await chain.mine([]);
   assert.equal(await bridge.evm.nonce(from, 'finalized'), request.nonce);
-  const check = (saved: ReturnRecord) => bridge['checkOrdinaryRenewalBudget'](saved, from, request, raw.length, renewal, caps);
-  assert.equal(await check(record), tags.canonical, 'a single attempt fits the budget');
-  for (const tag of Object.values(tags) as string[]) {
-    const saved = { ...record, sends: [{ ...send, renewals: [tag] }] };
-    await bridge.journal.retForUpdate(record.returnId);
-    await bridge.journal.putReturn(saved);
-    const reopened = (await bridge.journal.ret(record.returnId))!;
-    await assert.rejects(() => check(reopened), /exceeds the remaining renewed B1 fee budget/);
-    if (tag === tags.legacyRust) await assert.rejects(() =>
-      bridge['checkOrdinaryRenewalBudget'](reopened, from, request, raw.length, renewal, { ...caps, maxTransactionFee: 180_000n }),
-    /exceeds the remaining renewed B1 fee budget/);
+  const check = (saved: ReturnRecord) => bridge['checkOrdinaryBudget'](saved, from, request, raw.length, renewal, caps);
+  await check(record);
+  for (const renewals of [undefined, [tag], ['0x' + '00'.repeat(32)]]) {
+    await assert.rejects(check({ ...record, sends: [{ ...send, renewals }] }), /exceeds the remaining renewed B1 fee budget/);
   }
+});
+
+test('a fee reserved before signing counts once per nonce and leaves the signed bid history alone', async () => {
+  const { send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+  const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
+  const { options } = await setup();
+  const { journal, domain } = await NativeBridgeV2.open(options('B1 reservation'));
+  const record: ReturnRecord = { ...burned, domain: hex(domain), sends: [] };
+  const { from, request } = decodeSignedTx(unhex(send.raw));
+  const fee = request.gas * request.maxFeePerGas;
+  const maxima = () => journal.holderFeeMaxima(record, request.chainId, from, false);
+  const bids = () => journal.qualifiedPayerBids(record, request.chainId, from, request.nonce, undefined, false);
+  for (const maxFeePerGas of [request.maxFeePerGas, request.maxFeePerGas + 1n, request.maxFeePerGas - 1n]) {
+    await journal.reservePayerFee(record, from, { ...request, maxFeePerGas });
+  }
+  assert.deepEqual(await maxima(), new Map([[request.nonce, fee + request.gas]]));
+  assert.deepEqual(await bids(), [], 'a retry at the reserved nonce has no signed packet to replace');
+  await journal.retainPayerSend(record, unhex(send.raw));
+  assert.deepEqual(await maxima(), new Map([[request.nonce, fee + request.gas]]));
+  assert.equal((await bids()).length, 1);
+  const later = decodeSignedTx(unhex(next)).request;
+  await journal.reservePayerFee(record, from, later);
+  assert.deepEqual(await maxima(), new Map([[request.nonce, fee + request.gas], [later.nonce, later.gas * later.maxFeePerGas]]));
 });

@@ -331,7 +331,7 @@ def check_erc20_calls(calls, caps, chain_id, gas_reserve):
             uint(row['signedBytes'], erc20_envelope_bytes(chain_id, calldata, gas), caps['signedBytes'], f'{entry} signed bytes')
 
 
-MAX_B1_BASE_FEE = 1 << 62
+D2_BASE_FEE_CEILING = 2_000_000
 # The archived, certified ERC20 run spans 1,579 blocks from first signing reference through payout.
 ERC20_MIN_FEE_BLOCKS = 1_579
 B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
@@ -339,30 +339,30 @@ B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
 
 def fee_policy(funding):
     fee = funding['feeHorizon']
-    return {'assetClass': 'erc20-exact', 'baseFeeRule': fee.get('baseFeeRule', 'd2-protocol-maximum'),
-            'baseFeeCeilingWei': fee.get('baseFeeCeilingWei', str(MAX_B1_BASE_FEE)),
+    return {'assetClass': 'erc20-exact', 'baseFeeRule': fee['baseFeeRule'],
+            'baseFeeCeilingWei': fee['baseFeeCeilingWei'],
             'inclusionTipWei': funding['priorityFeePerGas'], 'maxReplacementsPerNonce': funding['maxReplacementsPerNonce'],
             'replacementFeeCapWei': funding['maximumFeePerGas'] if funding['maxReplacementsPerNonce'] else '0',
             'ordinaryAttempts': funding['ordinaryAttempts'], 'maxTimeMs': funding['feeWindowMs'],
             'erc20Reference': {'block': fee['referenceBlock'], 'blockHash': fee['referenceBlockHash'],
                                'baseFeeWei': fee['referenceBaseFeePerGas'], 'throughBlock': fee['throughBlock'],
                                'ordinaryGasCapacity': fee['ordinaryGasCapacity'], 'liveFeeWei': fee['maximumLiveFeePerGas'],
-                               'liveTipWei': fee['maximumLiveTipPerGas'], **({'d2': fee['d2']} if 'd2' in fee else {})}}
+                               'liveTipWei': fee['maximumLiveTipPerGas'], 'd2': fee['d2']}}
 
 
 def check_fee_horizon(funding, caps):
     fee = funding['feeHorizon']
-    deployment_bound = fee.get('baseFeeRule') == 'd2-deployment-bound'
-    names = {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
+    assert fee.get('baseFeeRule') == 'd2-deployment-bound', 'ERC20 fee horizon predates deployment-bound fees'
+    fields(fee, {'executionCommit', 'referenceBlock', 'referenceBlockHash', 'referenceBaseFeePerGas',
                  'ordinaryGasCapacity', 'blocks', 'throughBlock', 'minimumTipPerGas',
-                 'maximumLiveFeePerGas', 'maximumLiveTipPerGas', 'maximumLiveGasLimit'}
-    fields(fee, names | ({'baseFeeRule', 'baseFeeCeilingWei', 'd2'} if deployment_bound else set()), 'fee horizon')
+                 'maximumLiveFeePerGas', 'maximumLiveTipPerGas', 'maximumLiveGasLimit',
+                 'baseFeeRule', 'baseFeeCeilingWei', 'd2'}, 'fee horizon')
     assert fee['executionCommit'] == B1_FEE_EXECUTION, 'unsupported ERC20 B1 fee execution pin'
     number = uint(fee['referenceBlock'], 0, 2**64 - 1, 'fee reference block')
     hex_field(fee['referenceBlockHash'], 64, 'fee reference block hash', '0x')
     blocks = uint(fee['blocks'], ERC20_MIN_FEE_BLOCKS, 2**64 - 1 - number, 'fee horizon blocks')
     assert type(fee['throughBlock']) is int and fee['throughBlock'] == number + blocks, 'invalid ERC20 fee horizon end block'
-    ceiling = decimal(fee['baseFeeCeilingWei'], 1, MAX_B1_BASE_FEE, 'deployment base fee ceiling') if deployment_bound else MAX_B1_BASE_FEE
+    ceiling = decimal(fee['baseFeeCeilingWei'], 1, D2_BASE_FEE_CEILING, 'deployment base fee ceiling')
     decimal(fee['referenceBaseFeePerGas'], 1, ceiling, 'reference base fee')
     capacity = uint(fee['ordinaryGasCapacity'], caps['submittedGas'], 2**64 - 1, 'B1 ordinary gas capacity')
     assert capacity % 2 == 0, 'B1 ordinary gas capacity must be divisible by the elasticity'

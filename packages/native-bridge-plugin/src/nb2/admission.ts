@@ -4,7 +4,7 @@ import { fromHex, toHex } from '../bytes.js';
 import { replacementBid, type TxRequest } from './evm.js';
 import { fail, Nb2Error } from './errors.js';
 import { array, ascii, scanNative, tagContent } from './cbor.js';
-import { HE, HU } from './crypto.js';
+import { HU } from './crypto.js';
 import type { ReturnRecord } from './journal.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
@@ -87,7 +87,7 @@ export interface FeeEnvelope {
   bounds: null | {
     /** Digest of pinned successful execution/forwarding bounds and token behavior evidence. */
     evidenceSha256: string;
-    baseFeeRule: 'd2-protocol-maximum' | 'd2-deployment-bound';
+    baseFeeRule: 'd2-deployment-bound';
     baseFeeCeilingWei: string;
     inclusionTipWei: string;
     replacementFeeCapWei: string;
@@ -136,14 +136,19 @@ export function quoteB1BidCeiling(ceiling: bigint, tip: bigint, replacements: nu
 
 export function b1BaseFeeCeiling(fee: NonNullable<FeeEnvelope['bounds']>): bigint {
   const ceiling = boundedWei(fee.baseFeeCeilingWei, 1n);
-  if (ceiling <= MAX_BASE_FEE && (fee.baseFeeRule === 'd2-deployment-bound' ||
-      (fee.baseFeeRule === 'd2-protocol-maximum' && ceiling === MAX_BASE_FEE))) return ceiling;
-  return fail('CapacityPreflight', 'invalid D2 base fee ceiling');
+  if (ceiling > MAX_BASE_FEE) fail('CapacityPreflight', 'invalid D2 base fee ceiling');
+  return ceiling;
+}
+
+/** Only deployment-bound returns keep every fee in the payer index that bounds their budget. */
+export function requireDeploymentBound(rule: unknown): void {
+  if (rule !== 'd2-deployment-bound') {
+    fail('CapacityPreflight', 'this qualified release or return predates deployment-bound fees and can no longer be signed or broadcast. Its certified payment can still be read');
+  }
 }
 
 /** Authenticate the exact generation profile bytes named by the approved release binding. */
 export function checkD2GenerationProfile(fee: NonNullable<FeeEnvelope['bounds']>, binding: AdmissionBinding, profile?: Uint8Array): void {
-  if (fee.baseFeeRule !== 'd2-deployment-bound') return;
   if (!profile || binding.blockPolicySha256 !== '0x' + toHex(sha256(profile))) {
     fail('CapacityPreflight', 'missing or mismatched B1 generation profile');
   }
@@ -162,11 +167,10 @@ export function checkD2GenerationProfile(fee: NonNullable<FeeEnvelope['bounds']>
 /** Validate the release's pricing parent and the fee-policy bounds through last inclusion. */
 export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observed?: { number: bigint; baseFeePerGas: bigint }) {
   const ref = fee.erc20Reference;
-  const deploymentBound = fee.baseFeeRule === 'd2-deployment-bound';
   const ceiling = b1BaseFeeCeiling(fee);
   if (!ref || !boundedInt(ref.block, 0) ||
     !boundedInt(ref.throughBlock, ref.block + (fee.assetClass === 'erc20-exact' ? 1579 : 1)) ||
-    !/^0x[0-9a-f]{64}$/.test(ref.blockHash) || (deploymentBound && !digest(ref.blockHash)) ||
+    !digest(ref.blockHash) || !ref.blockHash.startsWith('0x') ||
     !boundedInt(ref.ordinaryGasCapacity, fee.assetClass === 'erc20-exact' ? 24_000_000 : 2) || ref.ordinaryGasCapacity % 2 !== 0) {
     fail('CapacityPreflight', 'invalid qualified B1 fee reference or block horizon');
   }
@@ -177,44 +181,42 @@ export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observe
   if ((liveFee === 0n) !== (liveTip === 0n) || liveTip > liveFee || base > ceiling) {
     fail('CapacityPreflight', 'ERC20 fee ceiling cannot cover the full block horizon and replacements');
   }
-  if (deploymentBound) {
-    if (ceiling > D2_BASE_FEE_CEILING) fail('CapacityPreflight', 'D2 base fee ceiling exceeds 2000000 wei');
-    if (ref.ordinaryGasCapacity !== D2_ORDINARY_CAPACITY) fail('CapacityPreflight', 'D2 ordinary gas capacity must be 60000000');
-    if (!Array.isArray(ref.d2) || ref.d2.length === 0 || ref.throughBlock - ref.block > 100_000) {
-      fail('CapacityPreflight', 'missing D2 gas and fee policy for the full horizon');
-    }
-    let at = ref.block;
-    let bound = base;
-    if (observed && (observed.number < BigInt(at) || observed.number > BigInt(ref.throughBlock) ||
-        (observed.number === BigInt(at) && observed.baseFeePerGas > bound))) {
-      fail('CapacityPreflight', 'certified parent is outside the D2 projection');
-    }
-    const target = BigInt(ref.ordinaryGasCapacity / 2);
-    for (const range of ref.d2) {
-      if (!range || !boundedInt(range.throughBlock, at + 1, ref.throughBlock) ||
-        !boundedInt(range.maxOrdinaryGas, 0, ref.ordinaryGasCapacity)) {
-        fail('CapacityPreflight', 'invalid D2 fee policy range');
-      }
-      if (range.denominator !== D2_DENOMINATOR) fail('CapacityPreflight', 'D2 denominator must be 8');
-      const floor = boundedWei(range.floorWei, 1n);
-      if (floor > MAX_BASE_FEE) fail('CapacityPreflight', 'D2 floor exceeds the protocol maximum');
-      const excess = BigInt(range.maxOrdinaryGas) - target;
-      const denominator = target * BigInt(D2_DENOMINATOR);
-      for (; at < range.throughBlock; at++) {
-        if (excess > 0n) {
-          const delta = bound * excess / denominator;
-          bound += delta || 1n;
-        }
-        if (bound < floor) bound = floor;
-        if (bound > MAX_BASE_FEE) bound = MAX_BASE_FEE;
-        if (bound > ceiling) fail('CapacityPreflight', 'D2 fee policy exceeds the qualified ceiling');
-        if (observed?.number === BigInt(at + 1) && observed.baseFeePerGas > bound) {
-          fail('CapacityPreflight', 'certified parent exceeds the D2 projection');
-        }
-      }
-    }
-    if (at !== ref.throughBlock) fail('CapacityPreflight', 'D2 fee policy ends before the payout horizon');
+  if (ceiling > D2_BASE_FEE_CEILING) fail('CapacityPreflight', 'D2 base fee ceiling exceeds 2000000 wei');
+  if (ref.ordinaryGasCapacity !== D2_ORDINARY_CAPACITY) fail('CapacityPreflight', 'D2 ordinary gas capacity must be 60000000');
+  if (!Array.isArray(ref.d2) || ref.d2.length === 0 || ref.throughBlock - ref.block > 100_000) {
+    fail('CapacityPreflight', 'missing D2 gas and fee policy for the full horizon');
   }
+  let at = ref.block;
+  let bound = base;
+  if (observed && (observed.number < BigInt(at) || observed.number > BigInt(ref.throughBlock) ||
+      (observed.number === BigInt(at) && observed.baseFeePerGas > bound))) {
+    fail('CapacityPreflight', 'certified parent is outside the D2 projection');
+  }
+  const target = BigInt(ref.ordinaryGasCapacity / 2);
+  for (const range of ref.d2) {
+    if (!range || !boundedInt(range.throughBlock, at + 1, ref.throughBlock) ||
+      !boundedInt(range.maxOrdinaryGas, 0, ref.ordinaryGasCapacity)) {
+      fail('CapacityPreflight', 'invalid D2 fee policy range');
+    }
+    if (range.denominator !== D2_DENOMINATOR) fail('CapacityPreflight', 'D2 denominator must be 8');
+    const floor = boundedWei(range.floorWei, 1n);
+    if (floor > MAX_BASE_FEE) fail('CapacityPreflight', 'D2 floor exceeds the protocol maximum');
+    const excess = BigInt(range.maxOrdinaryGas) - target;
+    const denominator = target * BigInt(D2_DENOMINATOR);
+    for (; at < range.throughBlock; at++) {
+      if (excess > 0n) {
+        const delta = bound * excess / denominator;
+        bound += delta || 1n;
+      }
+      if (bound < floor) bound = floor;
+      if (bound > MAX_BASE_FEE) bound = MAX_BASE_FEE;
+      if (bound > ceiling) fail('CapacityPreflight', 'D2 fee policy exceeds the qualified ceiling');
+      if (observed?.number === BigInt(at + 1) && observed.baseFeePerGas > bound) {
+        fail('CapacityPreflight', 'certified parent exceeds the D2 projection');
+      }
+    }
+  }
+  if (at !== ref.throughBlock) fail('CapacityPreflight', 'D2 fee policy ends before the payout horizon');
   const bids = quoteB1BidCeiling(ceiling, tip, fee.maxReplacementsPerNonce,
     liveFee === 0n ? undefined : { maxFeePerGas: liveFee, maxPriorityFeePerGas: liveTip });
   if (boundedWei(fee.replacementFeeCapWei) !== (fee.maxReplacementsPerNonce === 0 ? 0n : bids.maximum.maxFeePerGas)) {
@@ -291,7 +293,7 @@ export interface B1PayerRenewal {
   returnId: string;
   expiresMs: bigint;
   throughBlock: bigint;
-  /** The original inclusion tip for an in-window or legacy renewal. */
+  /** The original inclusion tip for an in-window renewal. */
   firstTip?: bigint;
   /** Required for fresh terms. In-window renewals can inherit the authenticated ceiling. */
   baseFeeCeilingWei?: bigint;
@@ -307,7 +309,16 @@ export interface B1PayerRenewal {
   checkpointNonce?: bigint;
   /** Authorize one proven-stale settlement anchored to a durable signed packet. */
   drain?: { nonce: bigint; txHash: string };
+  /** Required on a journal that lacks the return's earlier attempts. `feeBudget` then bounds every attempt in this journal. */
+  restored?: RestoredConsent;
   maxReplacementsPerNonce: number;
+}
+
+/** The payer accepts `earlierFees` outside the named journal, in addition to the new fee budget. */
+export interface RestoredConsent {
+  journal: string;
+  /** Worst-case wei that attempts missing from this journal can still cost, or could already have cost. */
+  earlierFees: bigint | 'unknown';
 }
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
@@ -333,9 +344,6 @@ function freshB1Fees(renewal: B1PayerRenewal) {
 export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
   const admission = plan.admission!;
   if (renewal?.freshTerms) {
-    if (admission.baseFeeRule !== 'd2-deployment-bound') {
-      fail('CapacityPreflight', 'fresh market terms require a deployment-bound admission');
-    }
     const { ceiling, first, maxFee, replacementLimit } = freshB1Fees(renewal);
     const maxFeePerGas = renewedCaps && renewedCaps.maxFeePerGas < maxFee ? renewedCaps.maxFeePerGas : maxFee;
     const maxPriorityFeePerGas = renewedCaps && renewedCaps.maxPriorityFeePerGas < maxFeePerGas
@@ -348,10 +356,9 @@ export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal
   }
   const original = { maxFeePerGas: BigInt(admission.firstFee), maxPriorityFeePerGas: BigInt(admission.firstTip) };
   const originalCaps = { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) };
-  const deployment = admission.baseFeeRule === 'd2-deployment-bound';
-  const ceiling = renewal?.baseFeeCeilingWei ?? (deployment || !renewal ? original.maxFeePerGas - original.maxPriorityFeePerGas : MAX_BASE_FEE);
+  const ceiling = renewal?.baseFeeCeilingWei ?? original.maxFeePerGas - original.maxPriorityFeePerGas;
   const tip = renewal?.firstTip ?? original.maxPriorityFeePerGas;
-  const caps = renewedCaps && !deployment ? renewedCaps : {
+  const caps = {
     maxFeePerGas: renewedCaps && renewedCaps.maxFeePerGas < originalCaps.maxFeePerGas ? renewedCaps.maxFeePerGas : originalCaps.maxFeePerGas,
     maxPriorityFeePerGas: renewedCaps && renewedCaps.maxPriorityFeePerGas < originalCaps.maxPriorityFeePerGas
       ? renewedCaps.maxPriorityFeePerGas : originalCaps.maxPriorityFeePerGas,
@@ -361,38 +368,20 @@ export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal
 }
 
 /** The shared TS and Rust authorization encoding in the private payout journal. */
-function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
-  return {
+export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
+  return b1CalibrationDigest({
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
     firstTip: renewal.firstTip?.toString(), checkpointNonce: renewal.checkpointNonce?.toString(),
     inclusionTipWei: renewal.inclusionTipWei?.toString(), replacementFeeCapWei: renewal.replacementFeeCapWei?.toString(),
     drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
+    restored: renewal.restored && { journal: renewal.restored.journal, earlierFees: String(renewal.restored.earlierFees) },
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
     freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
     settlementNonce: renewal.settlementNonce?.toString(),
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
-  };
-}
-
-export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): string {
-  return b1CalibrationDigest(b1PayerRenewalFields(renewal, caps));
-}
-
-/** Read the original Rust array and the TS whole-return object with an empty checkpoint field. */
-export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
-  const fields = b1PayerRenewalFields(renewal, caps);
-  const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined && !renewal.drain && renewal.baseFeeCeilingWei === undefined &&
-      renewal.freshTerms === undefined && renewal.settlement === undefined && renewal.settlementNonce === undefined &&
-      renewal.inclusionTipWei === undefined && renewal.replacementFeeCapWei === undefined) {
-    ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
-    const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
-      fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];
-    ids.push('0x' + toHex(HE(ascii(JSON.stringify(legacyRust)))));
-  }
-  return ids;
+  });
 }
 
 export function checkB1RenewedPayout(request: TxRequest, signedBytes: number, caps: B1PayerLimits | undefined): asserts caps is B1PayerLimits {
@@ -471,6 +460,7 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   const f = fee.bounds;
   const p = peak.bounds;
+  requireDeploymentBound(f.baseFeeRule);
   if (!digest(f.evidenceSha256) || !digest(p.evidenceSha256) ||
     !boundedInt(f.maxReplacementsPerNonce, 0, 64) ||
     !boundedInt(f.maxCalls, 1) || !boundedInt(f.maxBlocks, 1, 100_000) || !boundedInt(f.maxTimeMs, 1) ||
@@ -483,9 +473,7 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   b1BaseFeeCeiling(f);
   const boundsDigest = fee.binding.admissionBoundsSha256;
-  if ((f.baseFeeRule === 'd2-deployment-bound' || boundsDigest !== undefined || peak.binding.admissionBoundsSha256 !== undefined) &&
-    (f.baseFeeRule !== 'd2-deployment-bound' || boundsDigest !== b1CalibrationDigest({ fee: f, peak: p }) ||
-      peak.binding.admissionBoundsSha256 !== boundsDigest)) {
+  if (boundsDigest !== b1CalibrationDigest({ fee: f, peak: p }) || peak.binding.admissionBoundsSha256 !== boundsDigest) {
     fail('CapacityPreflight', 'D2 deployment fee bounds differ from the release binding');
   }
   if (!rate?.sealSpacingBlocks && !fee.binding.blockRateSha256 && !peak.binding.blockRateSha256) {
@@ -496,7 +484,7 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   const final = rate?.finalSettlement;
   const source = rate?.observationFreshness;
   const implied = rate?.sealArrivals;
-  if (!rate || f.baseFeeRule !== 'd2-deployment-bound' ||
+  if (!rate ||
       fee.binding.blockRateSha256 !== b1CalibrationDigest(rate) || peak.binding.blockRateSha256 !== fee.binding.blockRateSha256 ||
       !boundedInt(spacing, 2) || interval?.policy !== 'v1' || !boundedInt(interval.minimumMs, 1) ||
       rate.observationLagBlocks !== 1 || !source || source.walletCheck !== 'certified-tip-ancestry-v1' ||

@@ -48,6 +48,10 @@ Contested ordinary signing reprices the remaining Run cuts, Advances, and every 
 
 `nb2/payer-fees/v1/<chainId>/<payer>/<D>/<id>/<nonce>` records the maximum locally signed fee across both routes for a payer nonce. `nb2/payer-fee-index/v2/<chainId>/<payer>/<D>/<id>` records completion for that exact chain, payer, and return. The authenticated deployment registers its chain before this history can be read or marked complete. A recorded execution payer requires the scoped marker even without a nonce watermark. The signing gate can initialize the index for a payer with no recorded execution history. Exact rebroadcast requires the same scoped index and retains the packet's fee before submission to an RPC. Competing returns wait for the execution payer's index and finalized nonce.
 
+`nb2/payer-reservations/v1/<chainId>/<payer>/<D>/<id>/<nonce>` records the maximum fee, as a decimal string, that a qualified payout can cost at this nonce. Both SDKs write it before asking the payer to sign, and it only ever increases. It stays after a refused or interrupted signature. Budgets count the higher of the reserved and the signed fee at each nonce. Replacement and outstanding-nonce checks use signed packets only, so a reservation without a packet doesn't block a retry.
+
+`nb2/b1-payer/v1/<chainId>/<payer>` holds the original journal's payer claim, `nb2/v1/<D>/return/<id>#sign:<fence>`, from the qualified burn signature until Paid. `nb2/restored/v1/<D>/<id>` holds a random lowercase `0x`-prefixed 32-byte name for a copy of the return that lacks its earlier attempts. Both SDKs create the name when a qualified payout finds neither this name nor the payer claim, and the import of a backup (`restoreReturn` in TypeScript, `restore_return` in Rust) writes it just before the record. It stays the same while the return is present. If an import finds a name but no signed return, it replaces the name with `lost-history`, because the fees charged to that name are gone. This value is final: every qualified payout signature and broadcast is refused, and the payer imports into a fresh wallet directory. Certified Paid can still be reconciled. With a name present, each payout signature and broadcast needs a renewal with matching `restored` consent.
+
 The fee scope is initialized before the journal persists the first EVM nonce fence for an eligible ERC20 return. An existing EVM nonce fence requires that scoped index. A bare holder reservation can still initialize its first fee scope. Each new signed packet is indexed before it can reach an RPC. A rebroadcast checks the existing entry and preserves the fee and nonce watermarks.
 
 The authorized budget covers the sum of prior per-nonce maxima and the remaining schedule. An ordinary replacement charges the maximum of the proposed allowance and the highest signed fee at that nonce. A replacement at the same nonce may change only the fee fields. A saved stale call can be replayed byte for byte under the applicable payer authorization. Once its failure is certified, the next nonce becomes available and the failed packet still counts against the fee budget. Recovery quotes use the current certified backlog and verified checkpoint coverage.
@@ -196,23 +200,19 @@ digest of compact UTF-8 JSON with keys sorted lexicographically. The object cont
 `maxPriorityFeePerGas`, `maxNonce`, `feeBudget`, `maxTransactionFee` and
 `maxReplacementsPerNonce`. The return ID is lowercase `0x`-prefixed hex.
 Numbers are unsigned decimal strings, with the replacement count as a JSON
-integer and an absent transaction cap as an empty string. In-window and legacy
+integer and an absent transaction cap as an empty string. In-window
 terms include `firstTip`. Fresh market terms include `freshTerms: true`,
 `baseFeeCeilingWei`, `inclusionTipWei` and `replacementFeeCapWei`.
 A fresh paying renewal includes its `settlementNonce` as a decimal string. A paced paying
 renewal also includes the absolute deadlines in `settlement`. A checkpoint
 authorization contains its `checkpointNonce` as a decimal string. A drain
 authorization includes the `drain` object with its decimal `nonce` and signed
-`txHash`.
+`txHash`. Consent on a restored journal includes the `restored` object with the
+`journal` name and `earlierFees`, a decimal string in wei or `unknown`.
+A renewal's `feeBudget` covers every attempt in the journal, including attempts signed
+under other authorizations. Only a drain on an intact journal has its own budget.
 
-Readers also recognize the older TypeScript whole-return hash with an empty
-`checkpointNonce` and the older Rust Keccak-256 hash of a JSON array containing
-`returnId`, `expiresMs`, `throughBlock`, `firstTip`, `maxFeePerGas`,
-`maxPriorityFeePerGas`, `maxNonce`, `feeBudget` and `maxReplacementsPerNonce`
-in that order. The older Rust format applies to whole-return terms and did not
-encode a transaction cap. Readers count such a tag when the other terms match,
-including when the current authorization specifies a cap. A matching send
-contributes to the same budget under any of these identifiers. Replacements at one payer nonce contribute their maximum fee.
+Replacements at one payer nonce contribute their maximum fee.
 
 Both SDKs write the funded B1 observation and bid into `recovery.admission`. Its
 `binding` is the canonical SHA-256 of the common release-envelope binding.

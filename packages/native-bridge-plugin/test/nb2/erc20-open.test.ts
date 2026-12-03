@@ -308,11 +308,10 @@ test({
   'peer-complete': 'B1 ERC20 lower Run after peer Complete requires indexed bids and a live tip before broadcasting',
 }[scenario], async (t) => {
   const replace = scenario !== 'resume';
-  const deploymentBound = scenario === 'replace';
   const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
   const generationProfile = readFileSync(new URL('../../../../tests/nb2-journal/b1-profile.json', import.meta.url));
-  const ceiling = deploymentBound ? BigInt(sample.baseFeeCeilingWei) : MAX_BASE_FEE;
-  const firstTip = deploymentBound ? BigInt(sample.inclusionTipWei) : 1n;
+  const ceiling = BigInt(sample.baseFeeCeilingWei);
+  const firstTip = BigInt(sample.inclusionTipWei);
   const firstFee = ceiling + firstTip;
   const replacementFee = replacementBid(firstFee);
   const replacementTip = replacementBid(firstTip);
@@ -327,18 +326,18 @@ test({
   x.chain.code.set(toHex(x.cfg.erc20!.token), tokenCode);
   const word = '0x' + '99'.repeat(32);
   const walletRevision = 'a'.repeat(40);
-  const reference = x.chain.blocks[deploymentBound ? x.chain.blocks.length - 2 : 0];
+  const reference = x.chain.blocks.at(-2)!;
   const throughBlock = reference.header.number + 1579n;
   const feeBounds: NonNullable<FeeEnvelope['bounds']> = {
-    evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: deploymentBound ? 'd2-deployment-bound' : 'd2-protocol-maximum',
+    evidenceSha256: word, assetClass: 'erc20-exact', baseFeeRule: 'd2-deployment-bound',
     baseFeeCeilingWei: String(ceiling), inclusionTipWei: String(firstTip), replacementFeeCapWei: replace ? String(replacementFee) : '0',
     maxReplacementsPerNonce: replace ? 1 : 0, maxCalls: 200, maxBlocks: 1579, maxTimeMs: 200_000,
     maxBlocksInWindow: { burst: 40, periodMs: 1_000, perPeriod: 1 }, ordinaryAttempts: 0,
-    erc20Reference: { block: Number(reference.header.number), blockHash: hex(deploymentBound ? reference.hash : x.cfg.executionGenesis),
+    erc20Reference: { block: Number(reference.header.number), blockHash: hex(reference.hash),
       baseFeeWei: String(reference.header.baseFeePerGas), throughBlock: Number(throughBlock),
       ordinaryGasCapacity: sample.ordinaryGasCapacity, liveFeeWei: '0', liveTipWei: '0',
-      ...(deploymentBound ? { d2: [{ throughBlock: Number(throughBlock), maxOrdinaryGas: sample.ordinaryGasCapacity / 2,
-        floorWei: String(ceiling), denominator: sample.denominator }] } : {}) },
+      d2: [{ throughBlock: Number(throughBlock), maxOrdinaryGas: sample.ordinaryGasCapacity / 2,
+        floorWei: String(ceiling), denominator: sample.denominator }] },
   };
   const peakBounds: NonNullable<PeakWindowEnvelope['bounds']> = {
     evidenceSha256: word, holderWindowMs: 10_000, observationAgeMs: 2000, serviceHorizonMs: 200_000, arrivals: { burst: 0, periodMs: 200, perPeriod: 1 },
@@ -352,7 +351,7 @@ test({
     specification: HOLDER_COMMITMENT_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), token: hex(x.cfg.erc20!.token),
     tokenRuntime: hex(HE(tokenCode)),
-    ...(deploymentBound ? { admissionBoundsSha256: b1CalibrationDigest({ fee: feeBounds, peak: peakBounds }) } : {}),
+    admissionBoundsSha256: b1CalibrationDigest({ fee: feeBounds, peak: peakBounds }),
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, signedBytes: 524_288, calldataBytes: 393_216, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
@@ -376,14 +375,12 @@ test({
   assert.equal(plan.record.recovery?.ordinary, undefined);
   assert.equal(plan.price?.maxFeePerGas, replace ? replacementFee : firstFee);
   assert.equal(plan.price?.maxPriorityFeePerGas, replace ? replacementTip : firstTip);
-  if (deploymentBound) b1.limits.feeBudget = plan.price!.totalFee;
+  b1.limits.feeBudget = plan.price!.totalFee;
   const before = x.agg.calls;
   await assert.rejects(bridge.burn(plan.returnId, owner, { b1: { ...b1, limits: { ...b1.limits, feeBudget: plan.price!.totalFee - 1n } } }), { rule: 'CapacityPreflight' });
-  if (deploymentBound) {
-    x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee - 1n);
-    await assert.rejects(bridge.burn(plan.returnId, owner, { b1, showPrice: () => assert.fail('refused price') }), { rule: 'CapacityPreflight' });
-    x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee);
-  }
+  x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee - 1n);
+  await assert.rejects(bridge.burn(plan.returnId, owner, { b1, showPrice: () => assert.fail('refused price') }), { rule: 'CapacityPreflight' });
+  x.chain.balances.set(toHex(x.payer.address), plan.price!.totalFee);
   x.blockRecipient();
   await assert.rejects(bridge.burn(plan.returnId, owner, { b1 }), { rule: 'CapacityPreflight' });
   assert.equal(x.agg.calls, before);
@@ -428,46 +425,37 @@ test({
   const burned = await bridge.burn(plan.returnId, watched, { b1, showPrice: ({ blocks }) => { head = throughBlock - BigInt(blocks); } });
   assert.equal(signerCalls, 1);
   const saved = (await bridge.journal.ret(hex(plan.returnId)))!;
-  if (deploymentBound) {
-    const window = saved.recovery!.admission!.feeWindow!;
-    const omitted = { returnId: saved.returnId, throughBlock: BigInt(window.throughBlock),
-      expiresMs: BigInt(window.expiresMs), firstTip, maxReplacementsPerNonce: 1 };
-    const loose = { maxFeePerGas: replacementFee + 1n, maxPriorityFeePerGas: replacementTip + 1n };
-    head = await saneHead();
-    await bridge.checkB1PayoutWindow(saved, true, omitted);
-    await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, omitted, loose);
-    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, loose, omitted, loose), { rule: 'CapacityPreflight' });
-    for (const invalid of [{ ...omitted, maxReplacementsPerNonce: 2 }, { ...omitted, firstTip: firstTip + 1n },
-      { ...omitted, throughBlock: omitted.throughBlock + 1n }, { ...omitted, expiresMs: omitted.expiresMs + 1n }]) {
-      await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /outside the authenticated deployment fee policy/);
-    }
-    const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: ceiling,
-      inclusionTipWei: firstTip, replacementFeeCapWei: replacementFee, throughBlock: throughBlock + 10n };
-    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, fresh), /require an expired deployment-bound authorization/);
-    head = throughBlock;
-    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, omitted), /require an expired deployment-bound authorization/);
-    await bridge.checkB1PayoutWindow(saved, true, fresh);
-    for (const invalid of [{ ...fresh, baseFeeCeilingWei: MAX_BASE_FEE },
-      { ...fresh, inclusionTipWei: undefined }, { ...fresh, replacementFeeCapWei: undefined },
-      { ...fresh, replacementFeeCapWei: firstFee - 1n }]) {
-      await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /require explicit market fee bounds/);
-    }
-    await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, fresh, loose);
-    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { ...loose, maxPriorityFeePerGas: firstTip }, fresh, loose),
-      { rule: 'CapacityPreflight' });
+  const window = saved.recovery!.admission!.feeWindow!;
+  const omitted = { returnId: saved.returnId, throughBlock: BigInt(window.throughBlock),
+    expiresMs: BigInt(window.expiresMs), firstTip, maxReplacementsPerNonce: Number(replace) };
+  const loose = { maxFeePerGas: replacementFee + 1n, maxPriorityFeePerGas: replacementTip + 1n };
+  head = await saneHead();
+  await bridge.checkB1PayoutWindow(saved, true, omitted);
+  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, omitted, loose);
+  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, loose, omitted, loose), { rule: 'CapacityPreflight' });
+  for (const invalid of [{ ...omitted, maxReplacementsPerNonce: omitted.maxReplacementsPerNonce + 1 }, { ...omitted, firstTip: firstTip + 1n },
+    { ...omitted, throughBlock: omitted.throughBlock + 1n }, { ...omitted, expiresMs: omitted.expiresMs + 1n }]) {
+    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /outside the authenticated deployment fee policy/);
   }
+  const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: ceiling,
+    inclusionTipWei: firstTip, replacementFeeCapWei: replace ? replacementFee : 0n, throughBlock: throughBlock + 10n };
+  await assert.rejects(bridge.checkB1PayoutWindow(saved, true, fresh), /require an expired deployment-bound authorization/);
+  head = throughBlock;
+  await assert.rejects(bridge.checkB1PayoutWindow(saved, true, omitted), /require an expired deployment-bound authorization/);
+  await bridge.checkB1PayoutWindow(saved, true, fresh);
+  for (const invalid of [{ ...fresh, baseFeeCeilingWei: MAX_BASE_FEE },
+    { ...fresh, inclusionTipWei: undefined }, { ...fresh, replacementFeeCapWei: undefined },
+    { ...fresh, replacementFeeCapWei: firstFee - 1n }]) {
+    await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /require explicit market fee bounds/);
+  }
+  await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, fresh, loose);
+  await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { ...loose, maxPriorityFeePerGas: firstTip }, fresh, loose),
+    { rule: 'CapacityPreflight' });
   head = throughBlock - 1n;
   await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip });
   head = throughBlock;
   const bid = { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip };
   await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid), { rule: 'CapacityPreflight' });
-  if (!deploymentBound) {
-    const renewal = { returnId: saved.returnId, throughBlock: throughBlock + 1n,
-      expiresMs: BigInt(saved.recovery!.admission!.feeWindow!.expiresMs), firstTip, maxReplacementsPerNonce: 0 };
-    await bridge.checkErc20FeeWindow(saved, false, bid, renewal, bid);
-    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, bid, renewal, { ...bid, maxFeePerGas: firstFee - 1n }),
-      { rule: 'CapacityPreflight' });
-  }
   mockHead.mock.restore();
   mockFees.mock.restore();
   // The certified curve allows the clamp even when the second (under-lock) check sees a live fee this high.
@@ -531,8 +519,8 @@ test({
     assert.ok(hasPeerComplete(wallet, restored));
     assert.equal(await bridge.evm.nonce(x.payer.address, 'latest'), original.request.nonce);
 
-    let priority = 2n;
-    bridge.evm.fees = async () => ({ baseFee: MAX_BASE_FEE - 1n, priority });
+    let priority = replacementTip;
+    bridge.evm.fees = async () => ({ baseFee: ceiling - 1n, priority });
     x.chain.coldCall = async () => runLogs(originalRun);
     const signer = t.mock.method(x.payer, 'signTransaction');
     const bidPrefix = `nb2/payer-bids/v1/${x.cfg.chainId}/${toHex(x.payer.address)}/${restored.domain.slice(2)}/${restored.returnId.slice(2)}/${original.request.nonce}/`;
@@ -560,13 +548,13 @@ test({
     const checkImport = bridge.evm.checkReturnImport.bind(bridge.evm);
     const imported = t.mock.method(bridge.evm, 'checkReturnImport', async (...args: Parameters<typeof checkImport>) => {
       await checkImport(...args);
-      priority = 3n;
+      priority = replacementTip + 1n;
     });
     await assert.rejects(recoverStep(wallet, restored, policy), /B1 bid is outside the authorized limits or cannot cover inclusion/);
     assert.equal(imported.mock.callCount(), 1);
     assert.equal(signer.mock.callCount(), 1, 'the replacement was signed while the tip still covered inclusion');
     assert.deepEqual(signer.mock.calls[0].arguments[0],
-      { ...original.request, maxFeePerGas: replacementFee, maxPriorityFeePerGas: 2n });
+      { ...original.request, maxFeePerGas: replacementFee, maxPriorityFeePerGas: replacementTip });
     assert.equal((await store.list(bidPrefix)).length, 2, 'the replacement bid was indexed with its signed bytes');
     assert.equal(sent.mock.callCount(), 1, 'the fee check refused to broadcast the underpriced replacement');
     return;
@@ -606,15 +594,13 @@ test({
       restarted.evm.fees = bridge.evm.fees;
       wallet.bridge = restarted;
       const sent = t.mock.method(restarted.evm, 'sendRaw');
-      if (deploymentBound) {
-        baseFee = ceiling + 1n;
-        await assert.rejects(recoverStep(wallet, saved, policy), /base fee exceeds the authorized B1 ceiling/);
-        assert.equal(sign.mock.callCount(), 1);
-        assert.equal(sent.mock.callCount(), 0);
-        const breach = await store.get(`nb2/b1-fee-breach/v1/${toHex(bridge.domain)}/${saved.returnId.slice(2)}`);
-        assert.equal(JSON.parse(breach!).baseFeeWei, String(ceiling + 1n));
-        baseFee = ceiling;
-      }
+      baseFee = ceiling + 1n;
+      await assert.rejects(recoverStep(wallet, saved, policy), /base fee exceeds the authorized B1 ceiling/);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 0);
+      const breach = await store.get(`nb2/b1-fee-breach/v1/${toHex(bridge.domain)}/${saved.returnId.slice(2)}`);
+      assert.equal(JSON.parse(breach!).baseFeeWei, String(ceiling + 1n));
+      baseFee = ceiling;
       priority = firstTip + 1n;
       const nonce = restarted.evm.nonce.bind(restarted.evm);
       const consumed = t.mock.method(restarted.evm, 'nonce', async (...[payer, at]: Parameters<typeof nonce>) =>
@@ -629,7 +615,7 @@ test({
         assert.equal(sent.mock.callCount(), 0);
         priority = firstTip;
       }
-      if (deploymentBound) {
+      if (replace) {
         sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted replacement'); });
         assert.equal((await recoverStep(wallet, saved, policy)).state, 'pending');
         assert.equal(sign.mock.callCount(), 2);
@@ -642,7 +628,7 @@ test({
       const result = await recoverStep(wallet, saved, policy);
       assert.equal(result.state, 'checkpoint');
       assert.equal(sign.mock.callCount(), replace ? 2 : 1);
-      assert.equal(sent.mock.callCount(), deploymentBound ? 2 : 1);
+      assert.equal(sent.mock.callCount(), replace ? 2 : 1);
       const raw = sent.mock.calls.at(-1)!.arguments[0];
       if (replace) assert.deepEqual(decodeSignedTx(raw).request,
         { ...original, maxFeePerGas: replacementFee, maxPriorityFeePerGas: replacementTip });
@@ -662,12 +648,10 @@ test({
     topics: [TOPIC.Paid, burned.eta, addressWord(recipient)], data: u256(20n) }] : undefined;
   assert.equal((await recoverStep(wallet, saved, policy)).state, 'paid');
   assert.equal((await bridge.journal.ret(saved.returnId))?.status, 'paid');
-  if (deploymentBound) {
-    assert.equal((await recoverStep(wallet, saved, policy)).state, 'paid');
-    const paid = x.chain.blocks.flatMap(({ receipts }) => receipts.flatMap(({ logs }) => logs))
-      .filter(({ topics }) => topics.length >= 2 && hex(topics[0]) === hex(TOPIC.Paid) && hex(topics[1]) === hex(burned.eta));
-    assert.equal(paid.length, 1);
-  }
+  assert.equal((await recoverStep(wallet, saved, policy)).state, 'paid');
+  const paid = x.chain.blocks.flatMap(({ receipts }) => receipts.flatMap(({ logs }) => logs))
+    .filter(({ topics }) => topics.length >= 2 && hex(topics[0]) === hex(TOPIC.Paid) && hex(topics[1]) === hex(burned.eta));
+  assert.equal(paid.length, 1);
 });
 }
 
