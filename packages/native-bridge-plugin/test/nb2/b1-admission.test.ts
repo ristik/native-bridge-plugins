@@ -13,7 +13,7 @@ import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
 import { ascii, u64, u256 } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
-import { Journal, MemoryJournalStore } from '../../src/nb2/journal.js';
+import { Journal, MemoryJournalStore, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
 import { signTx } from '../../src/nb2/evm.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
@@ -570,4 +570,25 @@ test('B1 an unsigned abandoned claim is replaceable and a signing claim is fence
   await assert.rejects(first.claimB1Payer(3n, payer, id, 'blocked'), /reservation|disappeared/);
   await current.cancel();
   await (await first.claimB1Payer(3n, payer, id, 'released')).beginSigning();
+});
+
+test('only the journal that signed the burn counts as complete, and each copy has its own stable name', async () => {
+  const record = { recipient: hex(new Uint8Array(20).fill(3)), returnId: hex(new Uint8Array(32).fill(4)) } as ReturnRecord;
+  const copy = () => new Journal(new MemoryJournalStore(), new Uint8Array(32).fill(1));
+  const original = copy();
+  const claim = await original.claimB1Payer(3n, unhex(record.recipient), record.returnId, 'burn');
+  await claim.beginSigning();
+  assert.equal(await original.restoredJournal(3n, record), undefined);
+
+  // An older SDK version restored this copy without a marker. It has no claim on the payer either.
+  const restored = copy();
+  const name = await restored.restoredJournal(3n, record);
+  assert.match(name!, /^0x[0-9a-f]{64}$/);
+  assert.equal(await restored.restoredJournal(3n, record), name);
+  assert.equal(await restored.markRestored(record.returnId), name);
+  assert.notEqual(await copy().restoredJournal(3n, record), name);
+
+  // A device that signed another burn of the same token and then imported this one lacks its attempts.
+  await original.markRestored(record.returnId);
+  assert.match((await original.restoredJournal(3n, record))!, /^0x[0-9a-f]{64}$/);
 });

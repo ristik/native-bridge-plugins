@@ -3051,6 +3051,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         settlement_nonce: None,
         checkpoint_nonce: None,
         drain: None,
+        restored: None,
         max_fee_per_gas: amount("maxFeePerGas"),
         max_priority_fee_per_gas: amount("maxPriorityFeePerGas"),
         max_nonce: n("maxNonce"),
@@ -3080,6 +3081,19 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         assert_eq!(
             fresh.journal_ids(),
             [fixture["freshSettlementTags"][index].as_str().unwrap()]
+        );
+    }
+    let consents = [Some(1_000_000u64.into()), None].map(|earlier_fees| B1PayerRenewal {
+        restored: Some(RestoredConsent {
+            journal: [0x5a; 32],
+            earlier_fees,
+        }),
+        ..renewal.clone()
+    });
+    for (index, consent) in consents.iter().enumerate() {
+        assert_eq!(
+            consent.journal_ids(),
+            [fixture["restoredTags"][index].as_str().unwrap()]
         );
     }
     let next = decode_signed_tx(&bytes(&fixture["next"])).unwrap();
@@ -3118,6 +3132,41 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
     let reopened = bridge.journal.ret(&record.return_id).unwrap().unwrap();
     let error = bridge
         .check_b1_renewed_request(&reopened, &next.from, &next.request, &renewal)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the renewed B1 payer limits"),
+        "{error}"
+    );
+    // A copied journal charges every local attempt, whichever authorization signed it.
+    renewal.max_transaction_fee = None;
+    record.sends[0]
+        .extra
+        .insert("renewals".into(), json!([hex(&[0u8; 32])]));
+    record
+        .extra
+        .insert("executionPayer".into(), json!(hex(&next.from)));
+    let chain = next.request.chain_id;
+    bridge.journal.register_payer_chain(chain).unwrap();
+    bridge
+        .journal
+        .retain_payer_send(&record, &unhex(&record.sends[0].raw).unwrap())
+        .unwrap();
+    let index = format!(
+        "nb2/payer-fee-index/v2/{chain}/{}/{}/{}",
+        &hex(&next.from)[2..],
+        &record.base.domain[2..],
+        &record.return_id[2..]
+    );
+    bridge.journal.store.put_if(&index, None, "1").unwrap();
+    bridge.journal.ret_for_update(&record.return_id).unwrap();
+    bridge.journal.put_return(&record).unwrap();
+    bridge
+        .check_b1_renewed_request(&record, &next.from, &next.request, &renewal)
+        .unwrap();
+    let error = bridge
+        .check_b1_renewed_request(&record, &next.from, &next.request, &consents[0])
         .unwrap_err();
     assert!(
         error

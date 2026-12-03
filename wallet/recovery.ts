@@ -1,4 +1,4 @@
-import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1SettlementFields, b1RecoveryBid, checkB1RenewedPayout, type B1PayerRenewal, type B1PayoutSchedule } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1SettlementFields, b1RecoveryBid, checkB1RenewedPayout, cumulativeB1Fees, type B1PayerRenewal, type B1PayoutSchedule } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 /** Durable, key-independent NB2-C return continuation for the reference wallet. */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
@@ -65,10 +65,16 @@ export function readPayerPolicy(path: string): PayerPolicy {
       r.baseFeeCeilingWei === undefined)) {
     throw new Error('invalid drain authorization');
   }
+  const restored = r?.restored;
+  if (restored !== undefined && (!restored || typeof restored.journal !== 'string' || !/^0x[0-9a-f]{64}$/.test(restored.journal) ||
+      (restored.earlierFees !== 'unknown' && (typeof restored.earlierFees !== 'string' || !/^(0|[1-9][0-9]*)$/.test(restored.earlierFees))))) {
+    throw new Error('invalid restored-journal consent');
+  }
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
     freshTerms: r.freshTerms,
     settlementNonce: r.settlementNonce === undefined ? undefined : uint(r.settlementNonce),
     drain: r.drain && { nonce: uint(r.drain.nonce), txHash: r.drain.txHash },
+    restored: restored && { journal: restored.journal, earlierFees: restored.earlierFees === 'unknown' ? 'unknown' as const : uint(restored.earlierFees) },
     settlement: r.settlement === undefined ? undefined : {
       inclusionBlock: uint(r.settlement?.inclusionBlock), paidBlock: uint(r.settlement?.paidBlock), expiresMs: uint(r.settlement?.expiresMs),
     },
@@ -83,6 +89,14 @@ export function readPayerPolicy(path: string): PayerPolicy {
     feeBudget: uint(p.feeBudget), feeWindowMs: p.feeWindowMs === undefined ? undefined : uint(p.feeWindowMs),
     ordinaryAttemptsBeforeFallback: p.ordinaryAttemptsBeforeFallback === undefined ? undefined : uint(p.ordinaryAttemptsBeforeFallback),
     archives: p.archives ?? [], renewal };
+}
+
+/** What the payer accepts when a copied journal continues a return. */
+export function restoredFeeConsent({ feeBudget, renewal }: PayerPolicy): string | undefined {
+  if (!renewal?.restored) return;
+  const { earlierFees } = renewal.restored;
+  return `this journal lacks earlier payout attempts. They can cost ${earlierFees === 'unknown' ? 'an unknown total' : `up to ${earlierFees} wei`}, ` +
+    `and this journal up to ${feeBudget} wei more. ${earlierFees === 'unknown' ? 'The combined maximum is unknown' : `The combined maximum is ${earlierFees + feeBudget} wei`}`;
 }
 
 interface ReleaseRecovery {
@@ -194,7 +208,7 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
   const recovery = loadRecovery(w, rec);
   const { journal, cfg } = w.bridge;
   const legacy = uint(recovery?.fees ?? '0');
-  const cumulative = rec.recovery?.admission?.baseFeeRule === 'd2-deployment-bound';
+  const cumulative = cumulativeB1Fees(rec.recovery, policy?.renewal);
   let byNonce = new Map<bigint, bigint>();
   if (cfg.erc20) {
     await checkRecoveryPayerFees(journal, cfg.chainId, await journal.ret(rec.returnId) ?? rec, recovery);
@@ -224,7 +238,7 @@ async function reservedFees(w: Wallet, rec: ReturnRecord, payer: Uint8Array, ord
   const replacementFee = replacing === undefined ? 0n : byNonce.get(replacing) ?? 0n;
   if (replacing !== undefined) byNonce.delete(replacing);
   const attempts = Array.from(byNonce, ([nonce, fee]) => ({ nonce, fee, renewed: renewed.has(nonce) }));
-  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), cumulative: cumulative && !policy?.renewal?.drain, replacementFee, attempts };
+  return { total: attempts.reduce((sum, tx) => sum + tx.fee, legacy), cumulative: cumulative && (!policy?.renewal?.drain || policy.renewal.restored !== undefined), replacementFee, attempts };
 }
 
 function recoveryEmitter(w: Wallet): Uint8Array | undefined {

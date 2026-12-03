@@ -5,7 +5,7 @@ use native_bridge_sdk_ext::nb2::abi::address_word;
 use native_bridge_sdk_ext::nb2::bridge::{
     B1Drain, B1PayerRenewal, B1SettlementLimits, BridgeOptions, Erc20ActivationPins,
     Erc20RecoveryCheckpoint, Erc20ReturnRecovery, HolderReleaseAdmission, NativeBridgeV2,
-    ReconcileResult, HOLDER_COMMITMENT_SPECIFICATION,
+    ReconcileResult, RestoredConsent, HOLDER_COMMITMENT_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, encode_config, production_params, Build, Erc20Config,
@@ -1256,6 +1256,7 @@ fn public_native_and_wuct_deployment_burn_and_restart_enforce_funding_and_renewa
             settlement_nonce: None,
             checkpoint_nonce: None,
             drain: None,
+            restored: None,
             max_fee_per_gas: 3_000_000u64.into(),
             max_priority_fee_per_gas: 200_000u64.into(),
             max_nonce: 255,
@@ -1767,6 +1768,7 @@ fn check_fresh_recovery_backlog(per_period: u64) {
         settlement_nonce: None,
         checkpoint_nonce: None,
         drain: None,
+        restored: None,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         // With an arrival of one, the 68 uncovered seals already use all
@@ -1892,6 +1894,7 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
         settlement_nonce: None,
         checkpoint_nonce: None,
         drain: None,
+        restored: None,
         max_fee_per_gas: cap.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         max_nonce: nonce + quote.calls,
@@ -1915,6 +1918,31 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
     let bid = |device: &NativeBridgeV2, request: &TxRequest, terms: &B1PayerRenewal| {
         device.holder_recovery_bid(&plan.return_id, request, &[], false, Some(terms), None)
     };
+    let refused =
+        |device: &NativeBridgeV2, request: &TxRequest, terms: &B1PayerRenewal, message| {
+            let error = bid(device, request, terms).unwrap_err();
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(message), "{error}");
+        };
+    let original: BigUint = record.extra["recovery"]["totalFee"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(bridge.restored_consent(&plan.return_id).unwrap(), None);
+    let (name, earlier) = first.restored_consent(&plan.return_id).unwrap().unwrap();
+    assert_eq!(earlier, original);
+    let lacking = "restored without the return's earlier attempts";
+    refused(&first, &request, &terms, lacking);
+    terms.restored = Some(RestoredConsent {
+        journal: name,
+        earlier_fees: Some(&original - 1u8),
+    });
+    refused(&first, &request, &terms, "states less than");
+    terms.restored = Some(RestoredConsent {
+        journal: name,
+        earlier_fees: Some(original.clone()),
+    });
     // Approve exactly the fees of the remaining route.
     let mut low = BigUint::default();
     while low < terms.fee_budget {
@@ -1941,18 +1969,25 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
         world.chain.mine(state, vec![]);
     });
     request.nonce += 1;
-    let error = bid(&first, &request, &terms).unwrap_err();
-    assert!(
-        error.to_string().contains("funded holder budget"),
-        "{error}"
-    );
+    refused(&first, &request, &terms, "funded holder budget");
+    // Another authorization does not reset the budget of this copy.
+    terms.expires_ms += 1;
+    refused(&first, &request, &terms, "funded holder budget");
+    terms.fee_budget = &budget + &spent;
+    bid(&first, &request, &terms).unwrap();
 
     let second = copy();
-    let repeated = bid(&second, &request, &terms);
-    assert!(
-        repeated.is_err(),
-        "the copy authorized {budget} wei again after {spent} wei of the same budget was spent"
-    );
+    terms.fee_budget = budget;
+    refused(&second, &request, &terms, "belongs to another copy");
+    let (other, _) = second.restored_consent(&plan.return_id).unwrap().unwrap();
+    assert_ne!(other, name);
+    terms.restored = None;
+    refused(&second, &request, &terms, lacking);
+    terms.restored = Some(RestoredConsent {
+        journal: other,
+        earlier_fees: None,
+    });
+    bid(&second, &request, &terms).unwrap();
 }
 
 fn mine_holder_runs(
@@ -2155,6 +2190,7 @@ fn check_single_checkpoint_advance_renewal(paced_vault: bool) {
         settlement_nonce: None,
         checkpoint_nonce: Some(request.nonce),
         drain: None,
+        restored: None,
         max_fee_per_gas: fee.clone(),
         max_priority_fee_per_gas: 100_000u64.into(),
         max_nonce: request.nonce,
@@ -2732,6 +2768,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     settlement_nonce: None,
                     checkpoint_nonce: None,
                     drain: None,
+                    restored: None,
                     max_fee_per_gas: 2_310_001u64.into(),
                     max_priority_fee_per_gas: 110_001u64.into(),
                     max_nonce: relay_nonce + if fail_first { 5 } else { 0 },
@@ -2755,6 +2792,16 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     .unwrap_err()
                     .to_string()
                     .contains("another settlement payer requires fresh payer terms"));
+                let consent = |device: &NativeBridgeV2| {
+                    let (journal, earlier) = device
+                        .restored_consent(&admitted.return_id)
+                        .unwrap()
+                        .unwrap();
+                    Some(RestoredConsent {
+                        journal,
+                        earlier_fees: Some(earlier),
+                    })
+                };
                 terms.fresh_terms = true;
                 terms.settlement_nonce = Some(relay_nonce);
                 terms.base_fee_ceiling_wei = Some(2_000_000);
@@ -2768,6 +2815,11 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     paid_block: head + if fail_first { 9 } else { 4 },
                     expires_ms: wall + if fail_first { 55_000 } else { 15_000 },
                 });
+                assert!(bind(&terms)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restored without the return's earlier attempts"));
+                terms.restored = consent(&relay_bridge);
                 assert!(bind(&terms)
                     .unwrap_err()
                     .to_string()
@@ -2912,6 +2964,10 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                         .unwrap();
                     let second_signer = CountPayer(&relay, AtomicUsize::new(0));
                     for (device, signer) in [(&relay_bridge, &signer), (&second, &second_signer)] {
+                        let terms = B1PayerRenewal {
+                            restored: consent(device),
+                            ..terms.clone()
+                        };
                         assert!(matches!(
                             device.reconcile(&admitted.return_id).unwrap(),
                             ReconcileResult::NotPaid { .. }
@@ -3633,6 +3689,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                 settlement_nonce: None,
                 checkpoint_nonce: None,
                 drain: None,
+                restored: None,
                 max_fee_per_gas: 2_310_001u64.into(),
                 max_priority_fee_per_gas: 200_000u64.into(),
                 max_nonce: 200,
@@ -3791,7 +3848,22 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
             let newer = portable.certified_settlement_endpoint().unwrap().unwrap();
             if !wuct {
                 assert!(portable
-                    .bind_final_settlement(&admitted.return_id, &packet, &newer, Some(&renewal))
+                    .bind_final_settlement(
+                        &admitted.return_id,
+                        &packet,
+                        &newer,
+                        Some(&B1PayerRenewal {
+                            restored: Some(RestoredConsent {
+                                journal: portable
+                                    .restored_consent(&admitted.return_id)
+                                    .unwrap()
+                                    .unwrap()
+                                    .0,
+                                earlier_fees: None,
+                            }),
+                            ..renewal.clone()
+                        }),
+                    )
                     .unwrap_err()
                     .to_string()
                     .contains("last qualified settlement inclusion block has closed"));

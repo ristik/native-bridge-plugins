@@ -533,6 +533,28 @@ export class Journal {
     }
   }
 
+  private restoredKey(id: Hex): string {
+    return `nb2/restored/v1/${toHex(this.domain)}/${id.slice(2)}`;
+  }
+
+  /** Name this copy of a return whose earlier attempts are missing. The name is stable here and different on every other restore. */
+  public async markRestored(id: Hex): Promise<Hex> {
+    const key = this.restoredKey(id);
+    await this.store.putIf(key, null, hex(crypto.getRandomValues(new Uint8Array(32))));
+    return (await this.store.get(key) ?? refuse('JournalNotPersisted', 'the restored return marker disappeared')) as Hex;
+  }
+
+  /**
+   * Only the journal that signed a qualified burn holds all its fees: a portable backup carries none. That journal keeps its payer
+   * claim until the return is Paid, so a missing claim also identifies copies restored before the marker existed.
+   */
+  public async restoredJournal(chain: bigint, record: ReturnRecord): Promise<Hex | undefined> {
+    const marked = await this.store.get(this.restoredKey(record.returnId));
+    if (marked !== null) return marked as Hex;
+    const claim = await this.store.get(`nb2/b1-payer/v1/${chain}/${toHex(unhex(record.payer ?? record.recipient))}`);
+    return claim?.startsWith(this.key('return', record.returnId.slice(2)) + '#sign:') ? undefined : this.markRestored(record.returnId);
+  }
+
   /** Validate every ERC20 return and EVM signing fence before opening or reusing a payer. */
   public async erc20Returns(chainId: bigint): Promise<{ key: string; record: ReturnRecord; chainId: bigint }[]> {
     const prefix = 'nb2/payer/v1/';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { b1BurnMask, b1PayerRenewalIds } from '../../src/nb2/admission.js';
+import { b1BurnMask, b1PayerRenewalIds, type B1PayerRenewal } from '../../src/nb2/admission.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { u256 } from '../../src/nb2/cbor.js';
 import { decodeConfig, TEST_PARAMS } from '../../src/nb2/config.js';
@@ -125,7 +125,7 @@ function priceRemaining(r: ReturnRecord, gamma: Uint8Array, current: bigint): bi
 }
 
 test('TypeScript charges the shared journal for consumed Rust and legacy TypeScript renewal tags', async () => {
-  const { terms, tags, freshSettlementTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+  const { terms, tags, freshSettlementTags, restoredTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
   const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
   const { chain, options } = await setup();
   const bridge = await NativeBridgeV2.open(options('B1 renewal interop'));
@@ -140,6 +140,8 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
       settlement: { inclusionBlock: 118n, paidBlock: 119n, expiresMs: 1_700_000_190_000n } }, caps),
     [freshSettlementTags[index]]);
   }
+  const consents = [1_000_000n, 'unknown' as const].map((earlierFees) => ({ ...renewal, restored: { journal: '0x' + '5a'.repeat(32), earlierFees } }));
+  assert.deepEqual(consents.map((consent) => b1PayerRenewalIds(consent, caps)), restoredTags.map((tag: string) => [tag]));
   const raw = unhex(next);
   const { from, request } = decodeSignedTx(raw);
   const record: ReturnRecord = { ...burned, domain: hex(bridge.domain), sends: [] };
@@ -148,8 +150,12 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
   await chain.mine([unhex(send.raw)]);
   await chain.mine([]);
   assert.equal(await bridge.evm.nonce(from, 'finalized'), request.nonce);
-  const check = (saved: ReturnRecord) => bridge['checkOrdinaryRenewalBudget'](saved, from, request, raw.length, renewal, caps);
+  const check = (saved: ReturnRecord, terms: B1PayerRenewal = renewal) => bridge['checkOrdinaryRenewalBudget'](saved, from, request, raw.length, terms, caps);
   assert.equal(await check(record), tags.canonical, 'a single attempt fits the budget');
+  // A copied journal charges every local attempt, whichever authorization signed it.
+  const other = { ...record, sends: [{ ...send, renewals: ['0x' + '00'.repeat(32)] }] };
+  assert.equal(await check(other), tags.canonical);
+  await assert.rejects(check(other, consents[0]), /exceeds the remaining renewed B1 fee budget/);
   for (const tag of Object.values(tags) as string[]) {
     const saved = { ...record, sends: [{ ...send, renewals: [tag] }] };
     await bridge.journal.retForUpdate(record.returnId);

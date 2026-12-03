@@ -26,6 +26,7 @@ use super::deposit::{decode_receipt_backing, is_native_uct_deposit};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletReason};
 use super::evm::decode_signed_tx;
 use super::token::decode_token;
+use super::tokenops::fresh_mask;
 use super::util::{from_hex, to_hex};
 
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
@@ -1201,6 +1202,54 @@ impl Journal {
             self.store.get(&format!("nb2/payer/v1/{scope}"))?.as_deref(),
         )?;
         self.read_payer_fee_maxima(&path)
+    }
+
+    /// Name this copy of a return whose earlier attempts are missing. The name is stable here and different on
+    /// every other restore. Call this before storing a qualified return that came from a backup.
+    pub fn mark_restored(&self, return_id: &str) -> Result<[u8; 32]> {
+        let key = self.restored_key(return_id);
+        self.store.put_if(&key, None, &hex(&fresh_mask()))?;
+        match self.store.get(&key)? {
+            Some(name) => unhex_n::<32>(&name),
+            None => refuse(
+                WalletReason::JournalNotPersisted,
+                "the restored return marker disappeared",
+            ),
+        }
+    }
+
+    fn restored_key(&self, return_id: &str) -> String {
+        format!(
+            "nb2/restored/v1/{}/{}",
+            to_hex(&self.domain),
+            return_id.trim_start_matches("0x")
+        )
+    }
+
+    /// Only the journal that signed a qualified burn holds all its fees: a portable backup carries none. That
+    /// journal keeps its payer claim until the return is Paid, so a missing claim also identifies copies
+    /// restored before the marker existed.
+    pub(crate) fn restored_journal(
+        &self,
+        chain_id: u64,
+        record: &ReturnRecord,
+    ) -> Result<Option<[u8; 32]>> {
+        if let Some(name) = self.store.get(&self.restored_key(&record.return_id))? {
+            return unhex_n::<32>(&name).map(Some);
+        }
+        let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
+        let claim = self
+            .store
+            .get(&format!("nb2/b1-payer/v1/{chain_id}/{}", to_hex(&payer)))?;
+        let signed = format!(
+            "{}return/{}#sign:",
+            self.prefix,
+            record.return_id.trim_start_matches("0x")
+        );
+        if claim.is_some_and(|claim| claim.starts_with(&signed)) {
+            return Ok(None);
+        }
+        self.mark_restored(&record.return_id).map(Some)
     }
 
     pub(crate) fn holder_fee_maxima(

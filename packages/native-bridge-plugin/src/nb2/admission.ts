@@ -307,7 +307,21 @@ export interface B1PayerRenewal {
   checkpointNonce?: bigint;
   /** Authorize one proven-stale settlement anchored to a durable signed packet. */
   drain?: { nonce: bigint; txHash: string };
+  /** Required on a journal that lacks the return's earlier attempts. `feeBudget` then bounds every attempt in this journal. */
+  restored?: RestoredConsent;
   maxReplacementsPerNonce: number;
+}
+
+/** The payer accepts `earlierFees` outside the named journal, in addition to the new fee budget. */
+export interface RestoredConsent {
+  journal: string;
+  /** Worst-case wei that attempts missing from this journal can still cost, or could already have cost. */
+  earlierFees: bigint | 'unknown';
+}
+
+/** Every local attempt counts against the budget, whichever authorization signed it. */
+export function cumulativeB1Fees(plan: ReturnRecord['recovery'], renewal?: B1PayerRenewal): boolean {
+  return plan?.admission?.baseFeeRule === 'd2-deployment-bound' || renewal?.restored !== undefined;
 }
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
@@ -367,6 +381,7 @@ function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
     firstTip: renewal.firstTip?.toString(), checkpointNonce: renewal.checkpointNonce?.toString(),
     inclusionTipWei: renewal.inclusionTipWei?.toString(), replacementFeeCapWei: renewal.replacementFeeCapWei?.toString(),
     drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
+    restored: renewal.restored && { journal: renewal.restored.journal, earlierFees: String(renewal.restored.earlierFees) },
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
     freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
     settlementNonce: renewal.settlementNonce?.toString(),
@@ -384,7 +399,7 @@ export function b1PayerRenewalId(renewal: B1PayerRenewal, caps: B1PayerLimits): 
 export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits): string[] {
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
-  if (renewal.checkpointNonce === undefined && !renewal.drain && renewal.baseFeeCeilingWei === undefined &&
+  if (renewal.checkpointNonce === undefined && !renewal.drain && !renewal.restored && renewal.baseFeeCeilingWei === undefined &&
       renewal.freshTerms === undefined && renewal.settlement === undefined && renewal.settlementNonce === undefined &&
       renewal.inclusionTipWei === undefined && renewal.replacementFeeCapWei === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));

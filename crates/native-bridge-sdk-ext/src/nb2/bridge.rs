@@ -172,6 +172,15 @@ pub struct B1Drain {
     pub tx_hash: [u8; 32],
 }
 
+/// The payer accepts fees of attempts missing from the named journal, in addition to the new budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredConsent {
+    /// From `NativeBridgeV2::restored_consent`.
+    pub journal: [u8; 32],
+    /// Worst-case wei the missing attempts can still cost, or could already have cost. `None` states that it is unknown.
+    pub earlier_fees: Option<BigUint>,
+}
+
 /// Explicit payer terms for an existing B1 return.
 #[derive(Clone)]
 pub struct B1PayerRenewal {
@@ -191,6 +200,8 @@ pub struct B1PayerRenewal {
     pub settlement_nonce: Option<u64>,
     pub checkpoint_nonce: Option<u64>,
     pub drain: Option<B1Drain>,
+    /// Required on a journal that lacks the return's earlier attempts. `fee_budget` then bounds every attempt in this journal.
+    pub restored: Option<RestoredConsent>,
     pub max_fee_per_gas: BigUint,
     pub max_priority_fee_per_gas: BigUint,
     pub max_nonce: u64,
@@ -319,6 +330,16 @@ impl B1PayerRenewal {
                 json!({"nonce": dec(drain.nonce), "txHash": hex(&drain.tx_hash)}),
             );
         }
+        if let Some(restored) = &self.restored {
+            let earlier = restored
+                .earlier_fees
+                .as_ref()
+                .map_or_else(|| "unknown".into(), dec);
+            fields.insert(
+                "restored",
+                json!({"journal": hex(&restored.journal), "earlierFees": earlier}),
+            );
+        }
         fields
     }
 
@@ -337,6 +358,7 @@ impl B1PayerRenewal {
             || self.settlement_nonce.is_some()
             || self.checkpoint_nonce.is_some()
             || self.drain.is_some()
+            || self.restored.is_some()
         {
             return vec![self.journal_id()];
         }
@@ -5518,6 +5540,77 @@ impl NativeBridgeV2 {
         self.check_b1_payout_window_with_progress(record, renewal, false, None, None)
     }
 
+    /// What the payer must accept before an unpaid return can spend from this journal: its name and the most
+    /// the burn's own authorization could spend elsewhere. `None` when the journal holds every attempt.
+    /// Renewals approved elsewhere are unknown here.
+    pub fn restored_consent(&self, return_id: &[u8; 32]) -> Result<Option<([u8; 32], BigUint)>> {
+        let Some(record) = self.journal.ret(&hex(return_id))? else {
+            return Ok(None);
+        };
+        let plan = record.extra.get("recovery");
+        if record.status == "paid"
+            || !plan.is_some_and(|plan| plan.get("admission").is_some_and(|v| !v.is_null()))
+        {
+            return Ok(None);
+        }
+        let original = undec(
+            plan.and_then(|plan| plan["totalFee"].as_str())
+                .unwrap_or(""),
+        )?;
+        Ok(self
+            .journal
+            .restored_journal(self.cfg.chain_id, &record)?
+            .map(|journal| (journal, original)))
+    }
+
+    /// Every signature and broadcast of a qualified payout passes here through `check_b1_payout_window`.
+    fn check_restored_consent(
+        &self,
+        record: &ReturnRecord,
+        renewal: Option<&B1PayerRenewal>,
+    ) -> Result<()> {
+        let consent = renewal.and_then(|terms| terms.restored.as_ref());
+        let Some(journal) = self.journal.restored_journal(self.cfg.chain_id, record)? else {
+            if consent.is_some() {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "this journal holds every attempt. Remove the restored-journal consent",
+                );
+            }
+            return Ok(());
+        };
+        let original = undec(record.extra["recovery"]["totalFee"].as_str().unwrap_or(""))?;
+        let Some(consent) = consent else {
+            return Err(Nb2Error::with_detail(
+                Rule::CapacityPreflight,
+                format!(
+                    "this journal was restored without the return's earlier attempts, so its fee budget cannot be reused. \
+                     Attempts under the original authorization can cost up to {original} wei, and any renewal approved elsewhere adds to that. \
+                     Renew the payer authorization with the restored journal {} and earlier fees of at least that total, or unknown",
+                    hex(&journal)
+                ),
+            )
+            .into());
+        };
+        if consent.journal != journal {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "the restored-journal consent belongs to another copy of this return",
+            );
+        }
+        if consent
+            .earlier_fees
+            .as_ref()
+            .is_some_and(|fees| *fees < original)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "the restored-journal consent states less than the original authorization can cost",
+            );
+        }
+        Ok(())
+    }
+
     fn check_b1_payout_window_with_progress(
         &self,
         record: &ReturnRecord,
@@ -5544,6 +5637,14 @@ impl NativeBridgeV2 {
         }
         if admission.is_none() && renewal.is_none() {
             return Ok(());
+        }
+        if admission.is_some() {
+            self.check_restored_consent(record, renewal)?;
+        } else if renewal.is_some_and(|terms| terms.restored.is_some()) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "restored-journal consent requires the original B1 admission",
+            );
         }
         if let Some(terms) = renewal {
             if terms.settlement_nonce.is_some()
@@ -5862,8 +5963,22 @@ impl NativeBridgeV2 {
                 "scoped renewal cannot pay an ordinary settlement",
             );
         }
-        let mut fees = BTreeMap::new();
-        fees.insert(request.nonce, &request.max_fee_per_gas * request.gas);
+        // A copied journal charges every local attempt, whichever authorization signed it.
+        let mut fees = if terms.restored.is_some() {
+            self.journal.holder_fee_maxima(
+                record,
+                self.cfg.chain_id,
+                payer,
+                self.cfg.erc20.is_some(),
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        let cost = &request.max_fee_per_gas * request.gas;
+        let reserved = fees.entry(request.nonce).or_default();
+        if cost > *reserved {
+            *reserved = cost;
+        }
         let ids = terms.journal_ids();
         let mut known = None;
         for send in &record.sends {
@@ -6808,7 +6923,12 @@ impl NativeBridgeV2 {
         if let Some(terms) = renewal.filter(|terms| terms.drain.is_some()) {
             let fee = (BigUint::from(packet.gas) * &packet.max_fee_per_gas)
                 .max(exposure.remove(&packet.nonce).unwrap_or_default());
-            if fee > terms.fee_budget || fee > self.evm.balance_at(payer, "finalized")? {
+            let spent = if terms.restored.is_some() {
+                exposure.values().sum::<BigUint>()
+            } else {
+                BigUint::default()
+            };
+            if &fee + spent > terms.fee_budget || fee > self.evm.balance_at(payer, "finalized")? {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "drain bid exceeds the authorized fee budget or balance",
@@ -6843,8 +6963,10 @@ impl NativeBridgeV2 {
         };
         let holder = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
         // The starting nonce in the signed quote belongs to the original payer.
-        // Another payer's budget uses their own durable fee index for this return.
-        if !(renewal.is_some_and(|terms| terms.fresh_terms) && *payer != holder) {
+        // Another payer's budget uses their own durable fee index for this return. A copied journal
+        // lacks the nonces its consent already accounts for.
+        let restored = renewal.is_some_and(|terms| terms.restored.is_some());
+        if !restored && !(renewal.is_some_and(|terms| terms.fresh_terms) && *payer != holder) {
             if let Some(start) = plan["admission"]["startingNonce"].as_str() {
                 let start = undec64(start)?;
                 if start > packet.nonce

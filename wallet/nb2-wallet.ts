@@ -31,7 +31,7 @@ import {
   RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
 } from './core.js';
-import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
+import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
@@ -108,6 +108,8 @@ const READ_ONLY = new Set(['address', 'tokens', 'status']);
 
 async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary: boolean, cold = false): Promise<void> {
   const formatAmount = await assetDisplay(w);
+  const consent = restoredFeeConsent(policy);
+  if (consent) say(consent);
   for (;;) {
     const result = await resumePayout(w, rec, policy, ordinary, cold);
     if (result.state === 'paid') {

@@ -807,6 +807,23 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         let mut opts = x.w.options("w", x.store.clone());
         opts.now = Some(Box::new(move || now));
         let bridge = NativeBridgeV2::open(opts).unwrap();
+        // The journal that signs a qualified burn keeps this claim on its payer.
+        assert!(x
+            .store
+            .put_if(
+                &format!(
+                    "nb2/b1-payer/v1/{}/{}",
+                    x.w.cfg.chain_id,
+                    &hex(&x.payer.address())[2..]
+                ),
+                None,
+                &format!(
+                    "nb2/v1/{}/return/{}#sign:burn",
+                    &hex(&bridge.domain)[2..],
+                    &hex(&id)[2..]
+                ),
+            )
+            .unwrap());
         let (mut parent, mut child) = x.w.chain.with(|chain| {
             (
                 chain.blocks[(head - 1) as usize].clone(),
@@ -815,6 +832,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
         });
         use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
         use native_bridge_sdk_ext::nb2::header::encode_header;
+        use native_bridge_sdk_ext::nb2::journal::JournalStore;
         let (state_root, proof) = x.w.chain.holder_state(65, 0, 0, [1; 32], &[0, 1, 2]);
         parent.header.state_root = state_root.to_vec();
         parent.hash = he(&[&encode_header(&parent.header)]);
@@ -914,6 +932,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
             settlement_nonce: None,
             checkpoint_nonce: None,
             drain: None,
+            restored: None,
             max_fee_per_gas: big(15),
             max_priority_fee_per_gas: big(1),
             max_nonce: 20,
@@ -959,6 +978,7 @@ fn b1_public_payout_checks_both_deadlines_and_reconciles_paid_after_expiry() {
                 settlement_nonce: None,
                 checkpoint_nonce: None,
                 drain: None,
+                restored: None,
                 max_fee_per_gas: big(15),
                 max_priority_fee_per_gas: big(1),
                 max_nonce: 20,

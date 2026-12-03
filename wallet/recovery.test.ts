@@ -30,7 +30,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { FakeChain, FakeAggregator, evmAccount, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
-import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
+import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoredFeeConsent, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -205,13 +205,21 @@ async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, 
   }
 }
 
+/** The explicit payer consent a copied journal needs, with the original terms and the smallest earlier total it accepts. */
+async function restoredTerms(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, change: Partial<NonNullable<PayerPolicy['renewal']>> = {}): Promise<PayerPolicy> {
+  const { journal, originalFees } = (await w.bridge.restoredConsent(unhex(rec.returnId)))!;
+  const { feeWindow, firstTip, maxReplacementsPerNonce } = rec.recovery!.admission!;
+  return { ...policy, renewal: { returnId: rec.returnId, expiresMs: BigInt(feeWindow!.expiresMs), throughBlock: BigInt(feeWindow!.throughBlock),
+    firstTip: BigInt(firstTip), maxReplacementsPerNonce, restored: { journal, earlierFees: originalFees }, ...change } };
+}
+
 for (const scenario of ['original', 'renewed', 'ordinary', 'deployment-bound', 'deployment-recovery', 'tranches', 'peer', 'stale-bid',
   'lost-before-signing', 'lost-after-signing', 'lost-after-broadcast'] as const) {
 test({
   'lost-before-signing': 'a restore made while the original device was about to sign stays within the approved fee budget',
   'lost-after-signing': 'a restore that omits a signed Run which lands later stays within the approved fee budget',
   'lost-after-broadcast': 'a restore that omits a mined failed Run stays within the approved fee budget',
-  original: 'B1 late second-device restore pays at the original balance and nonce caps',
+  original: 'B1 late second-device restore pays at the original balance and nonce caps after fresh consent',
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
   peer: 'B1 after peer Complete rebids the exact lower Run and reads every signed hash',
@@ -309,6 +317,7 @@ test({
   };
   const authorized = () => [...exposure.values()].reduce((sum, fee) => sum + fee, 0n);
   let unseen: Uint8Array | undefined;
+  let unseenFees = 0n;
   if (lost) {
     const first = (await holder.bridge.journal.returns())[0];
     chain.coldCall = async (_vault, to) => {
@@ -332,8 +341,13 @@ test({
       unseen = sent.mock.calls.at(-1)!.arguments[0];
       authorize(unseen);
     }
+    unseenFees = authorized();
+    assert.ok(unseenFees > 0n && unseenFees <= original.feeBudget);
   }
-  const relay = await open('late-device', ordinary || cumulative ? rpc : primary, { seed: key('holder'), now: clock });
+  // The other scenarios continue on the journal that signed the burn. Restoring its own backup there needs no consent.
+  const copied = lost || scenario === 'original' || scenario === 'renewed' || scenario === 'ordinary';
+  const device = copied ? 'late-device' : 'holder';
+  const relay = await open(device, ordinary || cumulative ? rpc : primary, { seed: key('holder'), now: clock });
   chain.fund(relay.signer.address, scenario === 'tranches' ? policy.feeBudget : original.feeBudget);
   tampered.pending.recovery.admission.admittedAtMs = '1';
   const changed = join(dir, 'b1-tampered.json');
@@ -379,7 +393,7 @@ test({
           JSON.stringify({ record: restored, raw: staged.send.raw, rows }, null, 2) + '\n');
       }
       stop.mock.restore();
-      const restarted = await open('late-device', rpc, { seed: key('holder'), now: clock });
+      const restarted = await open(device, rpc, { seed: key('holder'), now: clock });
       t.mock.method(restarted.signer, 'signTransaction', async () => assert.fail('must use the pending payout'));
       const send = t.mock.method(restarted.bridge.evm, 'sendRaw');
       let baseFee = ceiling + 1n;
@@ -395,10 +409,13 @@ test({
       return;
     }
     let liveHead = await relay.bridge.evm.saneHead();
+    const { journal } = (await relay.bridge.restoredConsent(unhex(restored.returnId)))!;
     const termsAt = (throughBlock: bigint) => ({ ...original, renewal: {
       returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n, throughBlock,
-      firstTip: 1n, maxReplacementsPerNonce: 0,
+      firstTip: 1n, maxReplacementsPerNonce: 0, restored: { journal, earlierFees: 'unknown' as const },
     } });
+    await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, original)),
+      /restored without the return's earlier attempts/);
     for (const through of [liveHead - 1n, liveHead, liveHead + 1n]) {
       await assert.rejects(relay.bridge.submitRedeem(unhex(restored.returnId), relay.signer, ordinaryPayout(relay, restored, termsAt(through))),
         /remaining time or blocks/);
@@ -424,7 +441,7 @@ test({
     assert.equal(tx.request.maxFeePerGas, MAX_BASE_FEE + 1n);
     assert.equal(await relay.bridge.evm.receipt(tx.hash), null);
     stop.mock.restore();
-    const restarted = await open('late-device', rpc, { seed: key('holder'), now: clock });
+    const restarted = await open(device, rpc, { seed: key('holder'), now: clock });
     t.mock.method(restarted.signer, 'signTransaction', async () => assert.fail('must replay the indexed payout'));
     const send = t.mock.method(restarted.bridge.evm, 'sendRaw');
     for (const through of [liveHead - 1n, liveHead, liveHead + 1n]) {
@@ -433,6 +450,8 @@ test({
     }
     assert.equal(send.mock.callCount(), 0);
     const beforeDeadline = termsAt(liveHead + 6n);
+    await assert.rejects(restarted.bridge.submitRedeem(unhex(restored.returnId), restarted.signer, ordinaryPayout(restarted, restored, original)),
+      /this saved payout requires renewed B1 payer authorization/);
     const resume = (terms: PayerPolicy) =>
       restarted.bridge.submitRedeem(unhex(restored.returnId), restarted.signer, ordinaryPayout(restarted, restored, terms));
     await assert.rejects(resume({ ...beforeDeadline, feeBudget: tx.request.gas * tx.request.maxFeePerGas }),
@@ -459,6 +478,22 @@ test({
     return;
   }
   let terms: PayerPolicy = original;
+  if (copied && scenario !== 'renewed') {
+    const signed = t.mock.method(relay.signer, 'signTransaction');
+    const offered = t.mock.method(relay.bridge.evm, 'sendRaw');
+    await assert.rejects(recoverStep(relay, restored, original), { rule: 'CapacityPreflight', message: /restored without the return's earlier attempts/ });
+    terms = await restoredTerms(relay, restored, original);
+    const consent = terms.renewal!.restored!;
+    assert.equal(restoredFeeConsent(original), undefined);
+    assert.ok(restoredFeeConsent(terms)!.includes(`The combined maximum is ${BigInt(restored.recovery!.totalFee) + original.feeBudget} wei`));
+    const changed = (change: Partial<typeof consent>) => ({ ...terms, renewal: { ...terms.renewal!, restored: { ...consent, ...change } } });
+    await assert.rejects(recoverStep(relay, restored, { ...terms, renewal: { ...terms.renewal!, restored: undefined } }), /restored without the return's earlier attempts/);
+    await assert.rejects(recoverStep(relay, restored, changed({ earlierFees: original.feeBudget - 1n })), /must state at least that or "unknown"/);
+    await assert.rejects(recoverStep(relay, restored, changed({ journal: hx(key('another restore')) })), /belongs to another copy of this return/);
+    assert.equal(signed.mock.callCount() + offered.mock.callCount(), 0);
+    signed.mock.restore();
+    offered.mock.restore();
+  }
   if (lost) {
     if (scenario === 'lost-after-signing') await chain.call('eth_sendRawTransaction', [hx(unseen!)]);
     const sign = relay.signer.signTransaction.bind(relay.signer);
@@ -474,6 +509,9 @@ test({
     const renewal = { returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
       throughBlock: (await relay.bridge.evm.saneHead()) + 100n, firstTip: 1n, maxReplacementsPerNonce: 0 };
     const full = { ...policy, renewal };
+    assert.equal(await relay.bridge.restoredConsent(unhex(restored.returnId)), undefined);
+    await assert.rejects(recoverStep(relay, restored, { ...full, renewal: { ...renewal, restored: { journal: hx(key('copy')), earlierFees: 'unknown' } } }),
+      /this journal holds every attempt/);
     const sign = t.mock.method(relay.signer, 'signTransaction');
     await assert.rejects(recoverStep(relay, restored, full), /remaining time or blocks/);
     assert.equal(sign.mock.callCount(), 0);
@@ -481,10 +519,9 @@ test({
   }
   if (scenario === 'renewed') {
     const sign = t.mock.method(relay.signer, 'signTransaction');
-    await assert.rejects(recoverStep(relay, restored, original), /original holder window expired/);
-    const renewal = { returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
-      throughBlock: (await relay.bridge.evm.saneHead()) + 100n, firstTip: 1n, maxReplacementsPerNonce: 0 };
-    terms = { ...original, renewal };
+    await assert.rejects(recoverStep(relay, restored, original), /restored without the return's earlier attempts/);
+    terms = await restoredTerms(relay, restored, original, { expiresMs: BigInt(clock()) + 100_000n,
+      throughBlock: (await relay.bridge.evm.saneHead()) + 100n });
     const nonce = relay.bridge.evm.nonce.bind(relay.bridge.evm);
     const pending = t.mock.method(relay.bridge.evm, 'nonce', async (...[payer, at]: Parameters<EvmReader['nonce']>) =>
       at === 'pending' ? (await nonce(payer, 'latest')) + 1n : nonce(payer, at));
@@ -541,7 +578,7 @@ test({
     const scope = `${cfg.chainId}/${hx(lower.from).slice(2)}/${restored.domain.slice(2)}/${restored.returnId.slice(2)}`;
     const marker = `nb2/payer-fee-index/v2/${scope}`;
     assert.ok(await store.putIf(marker, '1', ''));
-    await assert.rejects(open('late-device', rpc, { seed: key('holder'), now: clock }),
+    await assert.rejects(open(device, rpc, { seed: key('holder'), now: clock }),
       /journal is from an unsupported pre-release wallet version\. Start a fresh wallet with the current version/);
     assert.ok(await store.putIf(marker, '', '1'));
     const raisedBid = t.mock.method(relay.bridge.evm, 'fees', async () => ({ ...await market(), priority: tip + 1n }));
@@ -558,7 +595,7 @@ test({
     assert.ok(failed.request.maxFeePerGas > lower.request.maxFeePerGas);
     const spent = failed.request.gas * failed.request.maxFeePerGas;
 
-    const restarted = await open('late-device', rpc, { seed: key('holder'), now: clock });
+    const restarted = await open(device, rpc, { seed: key('holder'), now: clock });
     chain.fund(restarted.signer.address, policy.feeBudget);
     const plan = restored.recovery!;
     const calibration = { pins: deployment.pins, runtimeHash: deployment.runtimeHash, vaultRuntimeHash: deployment.vaultRuntimeHash,
@@ -600,7 +637,7 @@ test({
     assert.equal((await recoverStep(restarted, restored, replacement)).state, 'pending');
     const packet = decodeSignedTx(send.mock.calls[0].arguments[0]);
     const packetBudget = spent + packet.request.gas * packet.request.maxFeePerGas;
-    const resumed = await open('late-device', rpc, { seed: key('holder'), now: clock });
+    const resumed = await open(device, rpc, { seed: key('holder'), now: clock });
     const replay = t.mock.method(resumed.bridge.evm, 'sendRaw');
     for (const budget of [packetBudget, replacement.feeBudget - 1n]) {
       await assert.rejects(recoverStep(resumed, restored, { ...replacement, feeBudget: budget }), /does not fund the remaining recovery/);
@@ -621,10 +658,18 @@ test({
     assert.equal(first.state, 'pending');
     const originalRaw = offer.mock.calls[0].arguments[0];
     const originalTx = decodeSignedTx(originalRaw);
+    // An earlier SDK version could sign on a copied journal. Its saved packet needs consent before it is offered again.
+    await relay.bridge.journal.markRestored(restored.returnId as `0x${string}`);
+    const unapproved = async () => {
+      await assert.rejects(recoverStep(relay, restored, original), /restored without the return's earlier attempts/);
+      assert.equal(offer.mock.callCount(), 1);
+    };
+    await unapproved();
     const peer = await open('peer-device');
     chain.fund(peer.signer.address, policy.feeBudget);
     const peerRecord = await restoreReturn(peer, file, original);
-    output = await recoverStep(peer, peerRecord, original);
+    await assert.rejects(recoverStep(peer, peerRecord, original), /restored without the return's earlier attempts/);
+    output = await recoverStep(peer, peerRecord, await restoredTerms(peer, peerRecord, original));
     assert.equal(output.state, 'checkpoint');
     const portable = join(dir, 'peer-complete.json');
     await publishReturnBackup(peer, peerRecord, portable);
@@ -648,12 +693,17 @@ test({
     });
     const poolReads = t.mock.method(relay.bridge.evm, 'pendingCalls', async (to: Uint8Array) =>
       pooled && eq(to, originalTx.request.to) ? [{ hash: originalTx.hash, calldata: originalTx.request.data }] : pending(to));
+    const { journal } = (await relay.bridge.restoredConsent(unhex(restored.returnId)))!;
     const renewFor = async (blocks: bigint) => ({ ...original, renewal: {
       returnId: restored.returnId, expiresMs: BigInt(clock()) + 100_000n,
       throughBlock: (await relay.bridge.evm.saneHead()) + blocks, firstTip: 1n, maxReplacementsPerNonce: 1,
+      restored: { journal, earlierFees: 'unknown' as const },
     } });
     const reads = t.mock.method(relay.bridge.evm, 'receipt');
     const sign = t.mock.method(relay.signer, 'signTransaction');
+    // The saved bid is now too low, so this would sign a replacement.
+    await unapproved();
+    assert.equal(sign.mock.callCount(), 0);
     const signingTerms = await renewFor(6n);
     advanceBeforeSigning = true;
     await assert.rejects(recoverStep(relay, restored, signingTerms), /remaining time or blocks/);
@@ -699,7 +749,7 @@ test({
     terms = { ...terms, renewal: { ...terms.renewal!, checkpointNonce: await relay.bridge.evm.nonce(relay.signer.address) } };
   }
   if (scenario === 'renewed') {
-    await assert.rejects(recoverStep(relay, restored, original), /original holder window expired/);
+    await assert.rejects(recoverStep(relay, restored, original), /restored without the return's earlier attempts/);
   }
   const rootProof = await recoveryRpcSource(relay.bridge.evm, output.txHash!)(deployment.recovery, complete.event);
   const logs = await relay.bridge.evm.segmentLogs(cfg.vault, BigInt(restored.fromBlock), 0n, BigInt(seals));
@@ -714,6 +764,14 @@ test({
       assert.deepEqual(data, advance.calldata);
       return [{ address: to, topics: advance.event!.topics, data: advance.event!.data }];
     };
+    if (scenario === 'renewed' && from === 0) {
+      // Another authorization does not reset the budget of a copied journal, as the consent states one combined maximum.
+      const { request } = decodeSignedTx(unhex(JSON.parse(readFileSync(join(relay.dir, `recovery-${restored.returnId.slice(2)}.json`), 'utf8')).attempts.at(-1)));
+      const next = { ...terms, renewal: { ...terms.renewal!, expiresMs: terms.renewal!.expiresMs + 1n } };
+      await assert.rejects(recoverStep(relay, restored, { ...next, feeBudget: request.gas * request.maxFeePerGas - 1n }),
+        /remaining budget exceed the declared limits/);
+      terms = next;
+    }
     output = await recoverStep(relay, restored, terms);
     assert.equal(output.state, 'checkpoint');
     evidenceOfPrior = await recoveryRpcSource(relay.bridge.evm, output.txHash!)(deployment.recovery, advance.event!);
@@ -814,12 +872,23 @@ test({
   }
   output = await recoverStep(relay, restored, terms);
   assert.equal(output.state, 'paid');
-  if (lost) assert.ok(authorized() <= original.feeBudget, `authorized ${authorized()} wei of the approved ${original.feeBudget}`);
+  if (lost) {
+    const { earlierFees } = terms.renewal!.restored!;
+    assert.ok(typeof earlierFees === 'bigint' && unseenFees <= earlierFees);
+    assert.ok(authorized() - unseenFees <= terms.feeBudget, `authorized ${authorized() - unseenFees} wei of the approved ${terms.feeBudget}`);
+  }
   const paid = (await relay.bridge.journal.ret(restored.returnId))!;
   assert.deepEqual(unhex(paid.eta!), eta);
   assert.deepEqual(paid.recovery, restored.recovery);
   assert.equal(paid.burned, restored.burned);
   assert.equal((await recoverStep(relay, restored, terms)).state, 'paid');
+  if (copied) {
+    // A certified payment needs no payer terms, here or on another fresh copy.
+    assert.equal((await recoverStep(relay, restored, original)).state, 'paid');
+    assert.equal(await relay.bridge.restoredConsent(unhex(restored.returnId)), undefined);
+    const late = await open('after payment', rpc, { now: clock });
+    assert.equal((await restoreReturn(late, file, original)).status, 'paid');
+  }
   assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
 });
 }
@@ -1452,11 +1521,14 @@ test({
   const relayBalance = 1_000_000_000_000_000n;
   chain.fund(relay.signer.address, relayBalance);
   const restored = await restoreReturn(relay, completeFile, policy);
+  const withConsent = async (w: Wallet, terms: PayerPolicy): Promise<PayerPolicy> => ({ ...terms, renewal: { ...terms.renewal!,
+    restored: { journal: (await w.bridge.restoredConsent(unhex(rec.returnId)))!.journal, earlierFees: 'unknown' } } });
   const relaySign = t.mock.method(relay.signer, 'signTransaction');
   const sent = t.mock.method(relay.bridge.evm, 'sendRaw');
-  await assert.rejects(recoverStep(relay, restored, inWindow), /another settlement payer requires fresh payer terms/);
+  await assert.rejects(recoverStep(relay, restored, inWindow), /restored without the return's earlier attempts/);
+  await assert.rejects(recoverStep(relay, restored, await withConsent(relay, inWindow)), /another settlement payer requires fresh payer terms/);
   const nonce = await relay.bridge.evm.nonce(relay.signer.address);
-  await assert.rejects(recoverStep(relay, restored, rescue(nonce)), /require an expired deployment-bound authorization/);
+  await assert.rejects(recoverStep(relay, restored, await withConsent(relay, rescue(nonce))), /require an expired deployment-bound authorization/);
   assert.equal(relaySign.mock.callCount(), 0);
   assert.equal(sent.mock.callCount(), 0);
 
@@ -1465,7 +1537,7 @@ test({
   clockOffset = 120_000;
   if (scenario === 'fresh-failure') {
     const height = chain.blocks.at(-2)!.header.number;
-    const terms = rescue(nonce);
+    const terms = await withConsent(relay, rescue(nonce));
     terms.maxNonce = nonce + 5n;
     terms.feeBudget = relayBalance / 2n;
     terms.renewal!.settlement = {
@@ -1505,7 +1577,8 @@ test({
     const secondSign = t.mock.method(anotherDevice.signer, 'signTransaction');
     const secondSend = t.mock.method(anotherDevice.bridge.evm, 'sendRaw');
     await assert.rejects(recoverStep(relay, restored, terms), refusal);
-    await assert.rejects(recoverStep(anotherDevice, copied, terms), refusal);
+    await assert.rejects(recoverStep(anotherDevice, copied, terms), /belongs to another copy of this return/);
+    await assert.rejects(recoverStep(anotherDevice, copied, await withConsent(anotherDevice, terms)), refusal);
     assert.equal(relaySign.mock.callCount(), 1);
     assert.equal(sent.mock.callCount(), 1);
     assert.equal(secondSign.mock.callCount(), 0);
@@ -1548,12 +1621,15 @@ test({
   const second = await open('second rescue device', rpc, { ...tip, seed: key('holder') });
   const returned = await restoreReturn(second, rescueBackup, carried);
   const secondSign = t.mock.method(second.signer, 'signTransaction');
-  await assert.rejects(recoverStep(second, returned, carried), /last qualified settlement inclusion block has closed/);
+  await assert.rejects(recoverStep(second, returned, carried), /restored without the return's earlier attempts/);
+  await assert.rejects(recoverStep(second, returned, await withConsent(second, carried)), /last qualified settlement inclusion block has closed/);
   assert.equal(secondSign.mock.callCount(), 0);
-  const terms = { ...rescue(nonce), feeBudget: relayBalance, maxNonce: nonce };
+  const terms = { ...await withConsent(relay, rescue(nonce)), feeBudget: relayBalance, maxNonce: nonce };
   const path = join(dir, 'h1-market-policy.json');
   writeFileSync(path, JSON.stringify(terms, (_key, value) => typeof value === 'bigint' ? String(value) : value));
   const funded = readPayerPolicy(path);
+  assert.deepEqual(funded.renewal!.restored, terms.renewal!.restored);
+  assert.match(restoredFeeConsent(funded)!, /The combined maximum is unknown/);
   const live = relay.bridge.evm.fees.bind(relay.bridge.evm);
   const breach = t.mock.method(relay.bridge.evm, 'fees', async () => ({ ...await live(), baseFee: 2_000_001n }));
   await assert.rejects(recoverStep(relay, restored, funded), /base fee exceeds the authorized B1 ceiling/);

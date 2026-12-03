@@ -251,6 +251,37 @@ nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb
   --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
 
+#### Continue a return from a backup
+
+A portable backup carries the signed burn and certified proofs, without the signed payout
+transactions or their fees. A signed transaction that never landed can't be found on chain
+either. A journal restored from a backup therefore can't tell how much of the approved budget
+is already committed. On a release with qualified admission, such a journal refuses to sign or
+rebroadcast a payout under the original budget. This applies to a relayer's first import as
+well, because an import looks the same each time. Reconciling a certified payment and continuing
+on the journal that signed the burn need no extra consent.
+
+The refusal names the restored journal and the original total. To continue, put a `renewal` in the
+payer policy with the usual terms and a `restored` object:
+
+```json
+"restored": { "journal": "0x<journal from the refusal>", "earlierFees": "unknown" }
+```
+
+`earlierFees` is the most that attempts outside this journal can cost, as a decimal string in wei.
+It must be at least the original total. Include every renewal approved on another device. Use
+`"unknown"` if you can't bound them. The policy's `feeBudget` is a new budget for this journal.
+It covers all attempts signed here, across later renewals. The CLI prints both amounts and their
+combined maximum before it continues. Each restore gets a new journal name, so consent for one
+copy can't be reused on another.
+
+SDK callers read the journal name and original total with `restoredConsent` in TypeScript or
+`restored_consent` in Rust, and show them before asking for consent. Rust callers that store a
+record from a backup call `journal.mark_restored` first.
+
+Copying or rolling back a whole wallet directory bypasses this check, because the copy
+includes the original journal's state. Move a return with a portable backup instead.
+
 On a paced release, the original payer retains final settlement authority during its
 authorization window. An explicit in-window renewal cannot authorize a different payer
 to settle. Once the original authorization expires, a separate relayer can use its own
