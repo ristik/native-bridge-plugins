@@ -407,6 +407,8 @@ export class GatewayAggregator {
 const tag = (s: string): Uint8Array => new TextEncoder().encode(s);
 
 export interface OpenOptions {
+  /** Independently installed build pins for integrations that package the wallet without Git. */
+  pacedTestBuild?: { manifestSha256: string; walletRevision: string };
   now?: () => number;
   trustFreshnessMs?: number;
   /** run the installation check (chain ID, config() = Γ, the vault's runtime code hash); default true */
@@ -576,8 +578,8 @@ export class Wallet {
     this.source = opts.trustSource ?? new AggregatorClient(this.conn.aggregator);
     const http = new HttpJsonRpc(this.conn.rpc, { timeoutMs: 120_000 });
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
-    const testRevision = this.release.admissionMode === PACED_NATIVE_TEST ? localWalletRevision() ?? '' : undefined;
-    const testDigest = process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 ?? '';
+    const testRevision = this.release.admissionMode === PACED_NATIVE_TEST ? opts.pacedTestBuild?.walletRevision ?? localWalletRevision() ?? '' : undefined;
+    const testDigest = opts.pacedTestBuild?.manifestSha256 ?? process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 ?? '';
     const testRelease = testRevision === undefined ? undefined : requirePacedNativeTestRelease(this.manifest, testDigest, testRevision);
     const tipUrl = this.conn.certifiedTipRpc ?? testRelease?.certifiedTip.url;
     const tipKey = this.conn.certifiedTipPublicKey ?? testRelease?.certifiedTip.publicKey;

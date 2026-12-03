@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, PACED_NATIVE_TEST, PACED_NATIVE_TEST_DISCLOSURE, requirePacedNativeTestRelease, settlementPacketHeights, type AdmissionPrice } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import type { ReturnAdmission } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
@@ -27,7 +26,7 @@ import { segmentSealedData } from '../packages/native-bridge-plugin/src/nb2/segm
 import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { FakeChain, FakeAggregator, evmAccount, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
-import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
+import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex, type OpenOptions } from './core.js';
 import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
@@ -152,7 +151,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
   writeFileSync(join(dir, 'trust-base.genesis.entryid'), hx(root.pin));
   const conn = connectionOf({ release: manifest, rpc: 'http://127.0.0.1:9' });
-  const open = (name: string, override: JsonRpc = rpc, opts: { aggregator?: Aggregator; trustSource?: ITrustBaseSource; seed?: Uint8Array; now?: () => number; certifiedTipRpc?: JsonRpc; certifiedTipPublicKey?: Uint8Array } = {}) => {
+  const open = (name: string, override: JsonRpc = rpc, opts: { aggregator?: Aggregator; trustSource?: ITrustBaseSource; seed?: Uint8Array; now?: () => number; certifiedTipRpc?: JsonRpc; certifiedTipPublicKey?: Uint8Array; pacedTestBuild?: OpenOptions['pacedTestBuild'] } = {}) => {
     const wallet = new Wallet(join(dir, name), opts.seed ?? key(name), conn);
     const envelope = wallet.pins.b1Admission;
     if (production && envelope?.fee) {
@@ -160,7 +159,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
       envelope.expectedBinding = b1CalibrationDigest(envelope.fee.binding);
     }
     return wallet.open({ lock: false, rpc: override, aggregator: opts.aggregator ?? aggregator, gas, trustSource: opts.trustSource,
-      certifiedTipRpc: opts.certifiedTipRpc, certifiedTipPublicKey: opts.certifiedTipPublicKey,
+      certifiedTipRpc: opts.certifiedTipRpc, certifiedTipPublicKey: opts.certifiedTipPublicKey, pacedTestBuild: opts.pacedTestBuild,
       now: opts.now ?? (production ? () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 : undefined) });
   };
   const w = await open('holder');
@@ -174,7 +173,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
 test('paced native test manifest gates, live windows and payment after backup restore', async (t) => {
   const { open, chain, cfg, deployment, manifest, dir, rpc, rpcOn } = await setup(t, false, true);
   const old = JSON.parse(readFileSync(manifest, 'utf8'));
-  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const revision = 'a'.repeat(40);
   const tipKey = key('paced test tip');
   const publicKey = secp256k1.getPublicKey(tipKey);
   const pinned: Record<string, any> = { ...old, schema: 'unicity-nb2-release', version: '1.1', admissionMode: PACED_NATIVE_TEST, status: 'testnet-provisional', realValueAuthorized: false,
@@ -240,14 +239,8 @@ test('paced native test manifest gates, live windows and payment after backup re
   const setPinned = (doc: typeof pinned) => {
     const bytes = manifestBytes(doc);
     writeFileSync(manifest, bytes);
-    process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 = hx(sha256(bytes));
+    return { manifestSha256: hx(sha256(bytes)), walletRevision: revision };
   };
-  const oldPin = process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256;
-  t.after(() => {
-    if (oldPin === undefined) delete process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256;
-    else process.env.NB2_TEST_ADMISSION_MANIFEST_SHA256 = oldPin;
-  });
-  setPinned(pinned);
   let tipFault: 'stale' | 'expired' | 'bad-signature' | 'lagging' | undefined;
   let served = chain;
   const now = () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000;
@@ -262,11 +255,10 @@ test('paced native test manifest gates, live windows and payment after backup re
     return { number: '0x' + tip.header.number.toString(16), hash: hx(tip.hash), validUntilMs: '0x' + validUntilMs.toString(16),
       signature: hx(concat(signature.subarray(1), signature.subarray(0, 1))) } as T;
   } };
-  const opts = { certifiedTipRpc: tipRpc, certifiedTipPublicKey: publicKey, now };
+  const opts = { certifiedTipRpc: tipRpc, certifiedTipPublicKey: publicKey, now, pacedTestBuild: setPinned(pinned) };
   const wrongChain = structuredClone(pinned);
   wrongChain.package.chainId++;
-  setPinned(wrongChain);
-  await assert.rejects(open('holder', rpc, opts), /wallet pins differ/);
+  await assert.rejects(open('holder', rpc, { ...opts, pacedTestBuild: setPinned(wrongChain) }), /wallet pins differ/);
   setPinned(pinned);
   const wrongGenesis: JsonRpc = { call: async <T>(method: string, params: unknown[]) =>
     method === 'eth_getBlockByNumber' && params[0] === '0x0' ? null as T : rpc.call<T>(method, params) };
@@ -285,6 +277,8 @@ test('paced native test manifest gates, live windows and payment after backup re
   assert.deepEqual(proposed.price?.finalSettlement, { inclusionBlock: height + 10n, paidBlock: height + 11n });
   assert.equal(proposed.price?.marketFeeDisclosure, PACED_NATIVE_TEST_DISCLOSURE);
 
+  await assert.rejects(burn(holder, 'coin', undefined, undefined, policy, undefined, () => {}),
+    /requires a durable burn backup/);
   const backup = join(dir, 'paced-test-return.json');
   const displayed: string[] = [];
   await burn(holder, 'coin', undefined, undefined, policy, backup, (price) => { displayed.push(price.marketFeeDisclosure); });
@@ -349,7 +343,25 @@ test('paced native test manifest gates, live windows and payment after backup re
   tipFault = undefined;
   assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'checkpoint');
   assert.deepEqual(completion, tx.hash);
+
+  interrupted = true;
+  restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+  await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery/);
+  const firstSettlement = decodeSignedTx(unhex(packet().raw));
+  chain.baseFeePerGas = 16n;
+  await chain.mine([]);
+  await chain.mine([]);
+  let replacement: ReturnType<typeof decodeSignedTx> | undefined;
+  const paidRpc: JsonRpc = { call: async <T>(method: string, params: unknown[]) => {
+    if (method === 'eth_sendRawTransaction') replacement = decodeSignedTx(unhex(String(params[0])));
+    return rpc.call<T>(method, params);
+  } };
+  restoredWallet = await open(resumedDir, paidRpc, { ...opts, seed: key('holder') });
   assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'paid');
+  assert.ok(replacement);
+  assert.equal(replacement.request.nonce, firstSettlement.request.nonce);
+  assert.deepEqual(replacement.request.data, firstSettlement.request.data);
+  assert.notDeepEqual(replacement.hash, firstSettlement.hash);
   assert.ok((await restoredWallet.bridge.journal.ret(restored.returnId))?.paid?.receipt);
 
   // The busy vault must retain the full eleven-block spacing rather than the idle packet deadline.
