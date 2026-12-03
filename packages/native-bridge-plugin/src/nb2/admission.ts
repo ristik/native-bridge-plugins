@@ -29,15 +29,25 @@ export function b1BurnMask(record: ReturnRecord): Uint8Array {
     fromHex(b1CalibrationDigest(context).slice(2))!);
 }
 
-export const HOLDER_COMMITMENT_SPECIFICATION = Object.freeze({
-  'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',
+const CONTINUATION_V1_1 = { 'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b' };
+
+/** The wire specification and the holder terms every qualified admission binds. */
+export const HOLDER_TERMS_SPECIFICATION = Object.freeze({
+  ...CONTINUATION_V1_1,
+  'docs/design/nb2-continuation-v1.2-holder-terms.md': 'c46cd260b0e9031244efa0406f4167457f8f4cb15ab4a3bdd955003c105005af',
+});
+
+/** The earlier terms, with settlement deadlines. They only mark a release that can never count as disposable without its pin. */
+export const DEADLINE_TERMS_SPECIFICATION = Object.freeze({
+  ...CONTINUATION_V1_1,
   'docs/design/nb2-continuation-v1.1-holder-commitment.md': '67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504',
 });
 
-export function hasHolderCommitmentBinding(specification: unknown): boolean {
+export function bindsSpecification(specification: unknown, expected: Readonly<Record<string, string>> = HOLDER_TERMS_SPECIFICATION): boolean {
   if (!specification || typeof specification !== 'object') return false;
   const declared = new Map(Object.entries(specification));
-  return declared.size === 2 && Object.entries(HOLDER_COMMITMENT_SPECIFICATION).every(([path, hash]) => declared.get(path) === hash);
+  const pins = Object.entries(expected);
+  return declared.size === pins.length && pins.every(([path, hash]) => declared.get(path) === hash);
 }
 
 export interface AdmissionBinding {
@@ -236,8 +246,8 @@ export function requireB1Envelope(envelope: AdmissionEnvelope | undefined): Admi
     fail('CapacityPreflight', 'the release has no qualified B1 admission bounds');
   }
   const { binding, bounds } = envelope;
-  if (!hasHolderCommitmentBinding(binding?.specification)) {
-    fail('CapacityPreflight', 'the release does not bind the approved holder commitment and base v1.1 specification');
+  if (!bindsSpecification(binding?.specification)) {
+    fail('CapacityPreflight', 'the release does not bind the v1.2 holder terms and the base v1.1 specification');
   }
   const erc20 = bounds.assetClass === 'erc20-exact';
   if ((!erc20 && bounds.assetClass !== 'native-eoa') || !digest(bounds.evidenceSha256) ||

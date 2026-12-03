@@ -1,4 +1,4 @@
-import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, type AdmissionBounds } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, type AdmissionBounds } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
@@ -229,14 +229,14 @@ async function qualified(t: TestContext, { wuct = false, ordinary = false, spaci
   const binding = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: spacing,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: hx(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
-    specification: HOLDER_COMMITMENT_SPECIFICATION, admissionBoundsSha256: b1CalibrationDigest(bounds),
+    specification: HOLDER_TERMS_SPECIFICATION, admissionBoundsSha256: b1CalibrationDigest(bounds),
     calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: doc.recovery.ordinaryRanges ?? [] }),
     token: cfg.erc20 ? hx(cfg.erc20.token) : null,
     tokenRuntime: cfg.erc20 ? hx(HE(chain.code.get(hx(cfg.erc20.token).slice(2))!)) : null,
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 } };
   doc.admissionEnvelope = { schema: B1_ADMISSION_SCHEMA, qualification: 'qualified', binding, bounds };
-  doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
+  doc.profile = { specification: HOLDER_TERMS_SPECIFICATION };
   writeFileSync(join(dir, 'b1-profile.json'), generationProfile);
   writeFileSync(manifest, JSON.stringify(doc));
   const holder = await open('holder');
@@ -332,7 +332,7 @@ test('a qualified quote prices the whole route at the payer cap and refuses what
   assert.equal(price!.calls, BigInt(1 + 1 + bounds.settlementRetries));
   assert.equal(price!.baseFeePerGas, 7n);
   assert.equal(price!.estimatedFee, price!.totalFee / policy.maxFeePerGas * 8n);
-  assert.match(price!.marketFeeDisclosure, /no deadline/);
+  assert.match(price!.marketFeeDisclosure, /Fees can use up this budget while the principal is still in the vault\..*no deadline/);
   assert.deepEqual(Object.keys(record.recovery!.admission!).sort(),
     ['binding', 'block', 'blockHash', 'maxReplacementsPerNonce', 'receiptBytes', 'schema', 'startingNonce']);
   assert.equal(record.recovery!.qualifiedForMs, undefined);
@@ -465,7 +465,7 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
   });
 
 test('a payment by someone else while the payer signs is never followed by a broadcast', async (t) => {
-  const { holder, open, chain, cfg, rec, policy, main, paidEvents, eta } = await burned(t, { spacing: 11 });
+  const { holder, open, chain, cfg, rec, policy, main, paidEvents, eta, file } = await burned(t, { spacing: 11 });
   await reachSettlement(holder, rec, policy);
   const peer = await open('peer');
   chain.fund(peer.signer.address, 10n ** 18n);
@@ -487,6 +487,12 @@ test('a payment by someone else while the payer signs is never followed by a bro
   assert.equal((await recoverStep(reopened, rec, policy)).state, 'paid');
   assert.deepEqual(unhex((await reopened.bridge.journal.ret(rec.returnId))!.eta!), eta);
   assert.ok(eq(main.eta, eta));
+  // A restored copy needs consent before it signs, and none to find the payment.
+  const restored = await open('restored-device', undefined, { seed: key('holder') });
+  const unsigned = [t.mock.method(restored.signer, 'signTransaction'), t.mock.method(restored.bridge.evm, 'sendRaw')];
+  const copy = await restoreReturn(restored, file, policy);
+  assert.equal((await recoverStep(restored, copy, policy)).state, 'paid');
+  assert.deepEqual(unsigned.map(({ mock }) => mock.callCount()), [0, 0]);
   assert.equal(paidEvents(), 1);
 });
 
@@ -533,6 +539,8 @@ test('replayed, truncated and conflicting RPC answers make the wallet wait witho
   while (BigInt(older.blocks.length) <= saved.number + 1n) await older.mine([]);
   await refuses(rpcOn(older), { reason: 'ProviderFault', message: /conflicting certified execution heads/ });
   await older.mine([]);
+  await refuses(rpcOn(older), { reason: 'ProviderFault', message: /does not extend the highest verified block/ });
+  for (let i = 0; i < 100; i++) await older.mine([]);
   await refuses(rpcOn(older), { reason: 'ProviderFault', message: /does not extend the highest verified block/ });
 
   const rpc = rpcOn(chain);
@@ -595,6 +603,95 @@ test('a payment hidden from the log index is found in the sealed history and the
   await assert.rejects(recoverStep(w, rec, policy), { reason: 'AlreadyPaid', message: /sealed segment 0/ });
   assert.equal(sign.mock.callCount(), 0);
 });
+
+test('a forged seal cannot report the return as paid, and an honest archive settles it', async (t) => {
+  const { open, chain, rec, policy, main, rpcOn, paidEvents, cfg } = await burned(t);
+  await sealOthers(chain, await open('sealer'), 2);
+  const rpc = rpcOn(chain);
+  // The primary names this return in a segment that is consistent on its own, but not with the certified head.
+  const forging: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const answer = await rpc.call<unknown>(method, params);
+    if (method !== 'eth_getLogs') return answer as T;
+    return (answer as { topics: string[]; data: string }[]).map((log) => {
+      if (log.topics[0] !== hx(TOPIC.SegmentSealed) || BigInt(log.topics[1]) !== 0n) return log;
+      const before = unhex(log.data).slice(0, 32);
+      const ids = [main.eta, ...Array.from({ length: Number(cfg.K) - 1 }, (_, i) => HE(u256(9000n + BigInt(i))))].sort((a, b) => Buffer.compare(a, b));
+      return { ...log, data: hx(segmentSealedData(before, nextHead(chain.domain, 0n, before, GapTree.build(ids)!.root), ids)) };
+    }) as T;
+  } };
+  const w = await open('holder', forging);
+  const sign = t.mock.method(w.signer, 'signTransaction');
+  await assert.rejects(recoverStep(w, rec, policy), (error: unknown) =>
+    error instanceof WalletError && ['ProviderFault', 'EvidenceMissing'].includes(error.reason) || error instanceof Nb2Error && error.rule === 'SegmentLog');
+  assert.equal(sign.mock.callCount(), 0);
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+    if (url !== 'http://archive.invalid') return fetch(url, opts);
+    const body = JSON.parse(String(opts.body));
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: await rpc.call(body.method, body.params) }));
+  });
+  const archived = { ...policy, archives: ['http://archive.invalid'] };
+  await reachSettlement(w, rec, archived);
+  assert.equal((await recoverStep(w, rec, archived)).state, 'paid');
+  assert.equal(paidEvents(), 1);
+});
+
+for (const overtaken of ['while signing', 'before a replay', 'in the unsigned vault view'] as const) test(
+  `an ordinary payout overtaken ${overtaken} is never broadcast with a history the vault refuses`, { timeout: 120_000 }, async (t) => {
+    const { open, chain, cfg, rec, main, policy, rpcOn, paidEvents } = await burned(t, { ordinary: true, maxReplacementsPerNonce: 3, settlementRetries: 4 });
+    const script = chain.coldCall!;
+    chain.coldCall = async (vault, to, data) => {
+      if (!eq(to, cfg.vault) || !eq(data.subarray(0, 4), SELECTOR.redeem)) return script(vault, to, data);
+      const at = 4 + Number(BigInt(hx(data.subarray(100, 132))));
+      const history = data.slice(at + 32, at + 32 + Number(BigInt(hx(data.subarray(at, at + 32)))));
+      vault.redeem(main.eta, main.minSegment, history, { ret: verdictAbi(main) });
+      return [];
+    };
+    const sealer = await open('sealer');
+    await sealOthers(chain, sealer, 1);
+    const id = unhex(rec.returnId);
+    const rpc = rpcOn(chain);
+    // Every unsigned answer agrees with the old history. Only the certified state shows that the vault moved on.
+    const view = overtaken === 'in the unsigned vault view' ? chain.fork() : undefined;
+    const approving: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+      const { to, data } = (method === 'eth_call' || method === 'eth_estimateGas' ? params[0] : {}) as { to?: string; data?: string };
+      if (to === hx(cfg.vault) && data?.startsWith(hx(SELECTOR.redeem))) return (method === 'eth_call' ? '0x' : '0x493e0') as T;
+      if (view && (to === hx(cfg.vault) || method === 'eth_getStorageAt')) return rpcOn(view).call<T>(method, params);
+      return rpc.call<T>(method, params);
+    } };
+    const w = await open('holder', approving);
+    const submit = (wallet: Wallet) => wallet.bridge.submitRedeem(id, wallet.signer, ordinaryPayout(wallet, rec, policy));
+    const sign = w.signer.signTransaction.bind(w.signer);
+    const signer = t.mock.method(w.signer, 'signTransaction', sign);
+    const sent = t.mock.method(w.bridge.evm, 'sendRaw');
+    if (overtaken === 'while signing') {
+      signer.mock.mockImplementationOnce(async (request: Parameters<typeof sign>[0]) => {
+        const raw = await sign(request);
+        await sealOthers(chain, sealer, 2);
+        return raw;
+      });
+      await assert.rejects(submit(w), { rule: 'StaleEndpoint', message: /does not carry the certified vault history/ });
+      assert.equal(sent.mock.callCount(), 0);
+    } else if (overtaken === 'before a replay') {
+      sent.mock.mockImplementationOnce(throttled('offline'));
+      assert.equal((await submit(w)).state, 'pending');
+      await sealOthers(chain, sealer, 2);
+      // Reading its state never signs, and the overtaken bytes stay offline.
+      const reopened = await open('holder', approving);
+      const replay = t.mock.method(reopened.bridge.evm, 'sendRaw');
+      assert.equal((await reconcileReturn(reopened, rec, policy)).result.state, 'pending');
+      assert.equal(replay.mock.callCount(), 0);
+      sent.mock.resetCalls();
+    } else {
+      await sealOthers(chain, sealer, 3);
+    }
+    assert.equal((await submit(w)).state, 'paid');
+    assert.equal(sent.mock.callCount(), 1);
+    const nonces = signer.mock.calls.map((call) => call.arguments[0].nonce);
+    assert.equal(new Set(nonces).size, 1, 'a rebuilt payout keeps its nonce');
+    assert.equal(nonces.length, view ? 1 : 2);
+    assert.equal(paidEvents(), 1);
+  });
 
 test('an exhausted budget pauses the return, and a raised one finishes it', async (t) => {
   const { holder, chain, rec, policy, route, paidEvents, dir } = await burned(t, { settlementRetries: 1 });
@@ -1972,7 +2069,7 @@ test('ordinary signing re-prices the reserve against the newest bid inside the p
 test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a cold backup', async (t) => {
   const { chain, cfg, dir, deployment, manifest, rpc, aggregator } = await setup(t, false, true, false, true);
   const release = JSON.parse(readFileSync(manifest, 'utf8'));
-  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const specification = DEADLINE_TERMS_SPECIFICATION;
   const envelope = { qualification: 'unqualified', bounds: null, binding: { specification } };
   const raw = Buffer.from(JSON.stringify({ ...release, status: 'testnet-provisional', realValueAuthorized: false,
     bridge: { sources: { 'native-bridge-plugins': 'f153a9914c12d12382bef8de5a6da62908b86a3c' } },

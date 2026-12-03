@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { toHex } from '../../src/bytes.js';
+import { eq, toHex } from '../../src/bytes.js';
 import {
   B1_ADMISSION_SCHEMA, b1Advances, b1CalibrationDigest, b1PayerRenewalId, b1PayoutBid, B1_RECEIPT_BYTES, checkB1Lineage, checkB1Market, forwardReserve,
-  HOLDER_COMMITMENT_SPECIFICATION, requireB1Envelope, requirePayerBudget, wholePathPrice, type AdmissionBinding, type AdmissionBounds, type AdmissionEnvelope,
+  DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, requireB1Envelope, requirePayerBudget, wholePathPrice, type AdmissionBinding, type AdmissionBounds, type AdmissionEnvelope,
 } from '../../src/nb2/admission.js';
 import { addressWord } from '../../src/nb2/abi.js';
 import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
@@ -13,8 +13,11 @@ import { ascii, u256 } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
 import { Journal, MemoryJournalStore, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
+import { WalletError } from '../../src/nb2/errors.js';
 import { signTx } from '../../src/nb2/evm.js';
+import { encodeHeader, type Header } from '../../src/nb2/header.js';
 import { HE } from '../../src/nb2/crypto.js';
+import { RpcError } from '../../src/nb2/rpc.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
 import { GapTree, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
@@ -109,7 +112,7 @@ test('a release admits only its exact schema, class limits and bound digest', ()
   const envelope = (change: Partial<AdmissionBounds>, top: Partial<AdmissionEnvelope> = {}): AdmissionEnvelope => {
     const changed = { ...release, ...change };
     return { schema: B1_ADMISSION_SCHEMA, qualification: 'qualified', bounds: changed,
-      binding: { specification: HOLDER_COMMITMENT_SPECIFICATION, admissionBoundsSha256: b1CalibrationDigest(changed) } as unknown as AdmissionBinding, ...top };
+      binding: { specification: HOLDER_TERMS_SPECIFICATION, admissionBoundsSha256: b1CalibrationDigest(changed) } as unknown as AdmissionBinding, ...top };
   };
   assert.deepEqual(requireB1Envelope(envelope({})), release);
   const erc20 = { assetClass: 'erc20-exact' } as const;
@@ -187,7 +190,7 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
     sealSpacingBlocks: spacing, admissionBoundsSha256: b1CalibrationDigest(release),
     verifierRuntime: hex(cfg.verifierCodeHash), recoveryRuntime: hex(runtimeHash), recoveryPins: hex(pins), profileSha256: hex(cfg.semanticProfileHash),
     receiptRule: digest, emitterDigest: digest, blockPolicySha256: hex(sha256(generationProfile)), calibrationSha256: b1CalibrationDigest({ ranges: rows, ordinaryRanges: [] }),
-    specification: HOLDER_COMMITMENT_SPECIFICATION,
+    specification: HOLDER_TERMS_SPECIFICATION,
     token: null, tokenRuntime: null, walletRevision, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
     ingress: { gas: 24_000_000, calldataBytes: 393_216, signedBytes: 524_288, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
@@ -271,9 +274,9 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
     [/does not bind/, ({ envelope }) => { envelope!.binding.receiptRule = '0x' + '66'.repeat(32); }, false],
     [/does not bind/, ({ envelope }) => { envelope!.binding.genesis = digest; }],
     [/does not bind/, ({ envelope }) => { envelope!.binding.walletRevision = 'b'.repeat(40); }],
-    [/bind the approved holder commitment/, ({ envelope }) => { envelope!.binding.specification = {}; }],
-    [/bind the approved holder commitment/, ({ envelope }) => { envelope!.binding.specification = { ...HOLDER_COMMITMENT_SPECIFICATION,
-      'docs/design/nb2-continuation-v1.1-holder-commitment.md': '9'.repeat(64) }; }],
+    [/bind the v1\.2 holder terms/, ({ envelope }) => { envelope!.binding.specification = {}; }],
+    [/bind the v1\.2 holder terms/, ({ envelope }) => { envelope!.binding.specification = DEADLINE_TERMS_SPECIFICATION; }],
+    [/bind the v1\.2 holder terms/, ({ envelope }) => { envelope!.binding.specification = { ...DEADLINE_TERMS_SPECIFICATION, ...HOLDER_TERMS_SPECIFICATION }; }],
     [/mismatched B1 generation profile/, (changed) => { changed.generationProfile = Buffer.from('{}'); }],
     [/ordinary gas capacity differs/, profile({ maxGas: 182_732_739, systemGas: 124_732_739, forcedGas: 0, ordinaryCapacity: 58_000_000 })],
     [/ordinary gas capacity differs/, profile({ ...forcedProfile, maxGas: 184_732_739 })],
@@ -285,6 +288,31 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
     await refusedBy(await openWith(undefined, { pinned }), /lacks matching authenticated deployment seal spacing/);
   }
   await assert.rejects(strict.planReturn(token, payer.address, payer.address), refusal);
+  // Only the certified state decides whether the recipient can have code. The RPC's own nonce and code reads are never asked.
+  const contract = new Uint8Array(20).fill(0x77);
+  const unused = new Uint8Array(20).fill(0x78);
+  const other = new Uint8Array(20).fill(0x79);
+  chain.code.set(toHex(contract), code);
+  for (const address of [contract, other]) chain.nonces.set(toHex(address), 1n);
+  chain.fund(unused, 1n);
+  await settle();
+  const planTo = (recipient: Uint8Array) => strict.planReturn(token, recipient, payer.address, { admission: { b1: admission } });
+  const { code: codeOf, nonce: nonceOf } = strict.evm;
+  strict.evm.code = async (address) => eq(address, contract) ? new Uint8Array() : codeOf.call(strict.evm, address);
+  strict.evm.nonce = async (address, tag) => eq(address, payer.address) ? nonceOf.call(strict.evm, address, tag) : 1n;
+  for (const recipient of [contract, unused, new Uint8Array(20).fill(0x7a)]) {
+    await assert.rejects(planTo(recipient), { rule: 'CapacityPreflight', message: /an account without code that has already sent a transaction/ });
+  }
+  assert.equal((await planTo(other)).price!.totalFee, price.totalFee);
+  Object.assign(strict.evm, { code: codeOf, nonce: nonceOf });
+  // The total budget applies with or without a limit on each transaction.
+  const { maxTransactionFee, ...uncapped } = admission.limits;
+  const planCapped = (limits: typeof uncapped) => strict.planReturn(token, payer.address, payer.address, { admission: { b1: { ...admission, limits } } });
+  assert.equal((await planCapped(uncapped)).price!.totalFee, price.totalFee);
+  await assert.rejects(planCapped({ ...uncapped, feeBudget: price.totalFee - 1n }), refusal);
+  await assert.rejects(planCapped({ ...uncapped, maxTransactionFee: 1n } as typeof uncapped), refusal);
+  assert.ok(maxTransactionFee! > 1n);
+
   const noBudget = structuredClone(admission);
   Reflect.deleteProperty(noBudget.limits, 'feeBudget');
   await assert.rejects(strict.planReturn(token, payer.address, payer.address, { admission: { b1: noBudget } }), refusal);
@@ -390,4 +418,74 @@ test('only the journal that signed the burn counts as complete, and each copy ha
   // A device that signed another burn of the same token and then imported this one lacks its attempts.
   await original.markRestored(record.returnId);
   assert.match((await original.restoredJournal(3n, record))!, /^0x[0-9a-f]{64}$/);
+});
+
+test('the certified head links a long absence in saved steps and refuses a conflicting history at any distance', async () => {
+  const { opts } = await minted();
+  const open = async () => NativeBridgeV2.open(opts);
+  const first = await (await open()).certifiedHead();
+  type Block = { header: Header; hash: Uint8Array };
+  const extend = (from: Block, count: number, seed: number): Block[] => {
+    const blocks = [from];
+    for (let i = 1; i <= count; i++) {
+      const header = { ...first.header, number: from.header.number + BigInt(i), parentHash: blocks[i - 1].hash, extraData: Uint8Array.of(seed) };
+      blocks.push({ header, hash: HE(encodeHeader(header)) });
+    }
+    return blocks;
+  };
+  // A day offline is 34,560 blocks of 2.5 seconds.
+  const days = 34_560;
+  const honest = extend(first, days, 1);
+  const reads = { headers: 0, certificates: 0, active: 0, peak: 0, failAt: -1 };
+  const connect = async (blocks: Block[]) => {
+    const bridge = await open();
+    const at = (number: bigint) => blocks[Number(number - first.header.number)];
+    Object.assign(bridge.evm, {
+      certifiedExecutionHead: async () => blocks.at(-1)!,
+      certifiedExecutionAt: async (_cfg: unknown, _trust: unknown, number: bigint) => { reads.certificates++; return at(number); },
+      headerByNumber: async (number: bigint) => {
+        if (++reads.headers === reads.failAt) throw new RpcError(429, 0, 'rate limited');
+        reads.peak = Math.max(reads.peak, ++reads.active);
+        await Promise.resolve();
+        reads.active--;
+        return at(number) ?? null;
+      },
+    });
+    return bridge;
+  };
+  const saved = async () => (await (await open()).journal.certifiedHead())!;
+  reads.failAt = 1_000;
+  await assert.rejects((await connect(honest)).certifiedHead(), { status: 429 });
+  let reached = await saved();
+  assert.equal(reached.number - first.header.number, 15n * 64n, 'every complete step before the interruption is kept');
+
+  // Every distance from one block to far beyond a step has to lead back to the saved block.
+  const distance = Number(reached.number - first.header.number);
+  for (const ahead of [0, 1, 33, 64, 65, 5_000]) {
+    const fork = extend(honest[distance - 1], ahead + 1, 2);
+    await assert.rejects((await connect([...honest.slice(0, distance - 1), ...fork])).certifiedHead(), { reason: 'ProviderFault', message: /conflicting certified execution heads/ });
+  }
+  const gap = [...honest];
+  delete gap[distance + 70];
+  await assert.rejects((await connect(gap)).certifiedHead(), { reason: 'EvidenceMissing', message: /does not serve the header/ });
+  assert.equal((await saved()).number, reached.number + 64n, 'missing evidence keeps the last verified head');
+
+  let calls = 0;
+  reads.headers = reads.certificates = 0;
+  reads.failAt = -1;
+  for (;; calls++) {
+    try {
+      assert.deepEqual((await (await connect(honest)).certifiedHead()).hash, honest.at(-1)!.hash);
+      break;
+    } catch (error) {
+      assert.ok(error instanceof WalletError && error.reason === 'CatchingUp' && error.retryable, String(error));
+      const next = await saved();
+      assert.equal(next.number - reached.number >= 4_096n, true);
+      reached = next;
+    }
+  }
+  assert.equal(calls, Math.floor((days - distance - 64) / 4_096));
+  assert.ok(reads.headers <= days && reads.certificates <= days / 64, 'every block is read once');
+  assert.ok(reads.peak > 1 && reads.peak <= 8);
+  assert.deepEqual((await saved()).hash, honest.at(-1)!.hash);
 });

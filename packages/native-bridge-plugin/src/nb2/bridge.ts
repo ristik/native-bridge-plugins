@@ -54,9 +54,15 @@ import { sha256 } from '@noble/hashes/sha2.js';
 type CertifiedBlock = { header: Header; hash: Uint8Array };
 
 /** Everything a payout decision reads, proven at one certified block. */
-interface CertifiedPayerState extends CertifiedVaultHead { population: bigint; lastSeal?: bigint; live: Uint8Array[]; nonce: bigint; balance: bigint; block: CertifiedBlock }
+interface CertifiedPayerState extends CertifiedVaultHead {
+  population: bigint; lastSeal?: bigint; live: Uint8Array[]; nonce: bigint; balance: bigint; codeHash?: Uint8Array; block: CertifiedBlock;
+}
 
-export interface B1PayoutState extends CertifiedPayerState { market: { baseFee: bigint; priority: bigint } }
+export interface B1PayoutState extends CertifiedPayerState {
+  market: { baseFee: bigint; priority: bigint };
+  /** The sealed segments from the signed start to the certified head, when they fit in an ordinary settlement. */
+  sealed?: readonly Segment[];
+}
 
 export interface B1PayoutCall {
   /** The payer's certified nonce by default. */
@@ -65,6 +71,8 @@ export interface B1PayoutCall {
   bid?: B1Bid;
   /** The last sealed segment a recovered settlement covers. The vault accepts its current segment and the one before. */
   endpoint?: bigint;
+  /** The exact calldata of an ordinary settlement. It must carry the certified history up to one of those two segments. */
+  ordinary?: Uint8Array;
 }
 
 export interface B1PayoutTerms {
@@ -77,8 +85,13 @@ export interface B1PayoutTerms {
   archives?: readonly EvmReader[];
 }
 
-/** Blocks over which a new certified head is also linked to the saved one by its parent hashes. */
-const CERTIFIED_HEAD_WALK = 32n;
+/** Headers linked to the saved head before the next certified block is saved. */
+const HEAD_BATCH = 64n;
+/** Headers linked in one call. A wallet further behind repeats the call. */
+const HEAD_WALK = 4_096n;
+const HEAD_READS = 8;
+/** The longest history one ordinary settlement can carry. */
+const ORDINARY_GAPS = 1_024n;
 
 const assetSelector = (signature: string) => HE(ascii(signature)).slice(0, 4);
 
@@ -418,7 +431,7 @@ export class NativeBridgeV2 {
   private trustSuspended = false;
   private refreshingTrust?: Promise<void>;
   /** Sealed history already proven free of each return. It only ever grows. */
-  private readonly unpaidHistory = new Map<string, { segment: bigint; head: Uint8Array }>();
+  private readonly unpaidHistory = new Map<string, { segment: bigint; head: Uint8Array; sealed?: readonly Segment[] }>();
 
   private constructor(options: BridgeOptions) {
     const { bridgeKey, ...opts } = options;
@@ -1521,16 +1534,16 @@ export class NativeBridgeV2 {
       catch { fail('CapacityPreflight', 'token payout is outside the exact transfer class'); }
     } else {
       checkRecoveryCalibration(this.cfg, deployment, calibration, this.cfg.chainId);
-      const [address, runtime, graphPins, generation, code, nonce] = await Promise.all([
+      const [address, runtime, graphPins, generation, code] = await Promise.all([
         this.evm.call(this.cfg.vault, assetSelector('RECOVERY()')),
         this.evm.call(this.cfg.vault, assetSelector('RECOVERY_RUNTIME()')),
         this.evm.call(this.cfg.vault, assetSelector('RECOVERY_PINS()')),
         this.evm.call(this.cfg.vault, assetSelector('RECOVERY_GENERATION()')),
-        this.evm.code(deployment.recovery), this.evm.nonce(recipient, 'finalized'),
+        this.evm.code(deployment.recovery),
       ]);
       if (!eq(address, addressWord(deployment.recovery)) || !eq(runtime, deployment.runtimeHash) || !eq(graphPins, deployment.pins) ||
-        !eq(generation, recoveryGeneration(deployment.salt, this.domain)) || !eq(HE(code), deployment.runtimeHash) || nonce === 0n || (await this.evm.code(recipient)).length !== 0) {
-        fail('CapacityPreflight', 'recovery graph or recipient is outside the qualified native class');
+        !eq(generation, recoveryGeneration(deployment.salt, this.domain)) || !eq(HE(code), deployment.runtimeHash)) {
+        fail('CapacityPreflight', 'recovery graph is outside the qualified native class');
       }
       await verifyRecoveryDependencies(this.evm, deployment.recovery);
     }
@@ -1546,12 +1559,19 @@ export class NativeBridgeV2 {
     const a = undec(record.a);
     const state = await this.certifiedPayerState(payer);
     const { segment: c, block } = state;
+    if (!erc20) {
+      // Once an account has sent a transaction it can never hold contract code.
+      const account = eq(recipient, payer) ? state : await this.evm.accountAt(block, recipient);
+      if (!account.codeHash || !eq(account.codeHash, HE()) || account.nonce === 0n) {
+        fail('CapacityPreflight', 'the recipient is outside the qualified native class: it must be an account without code that has already sent a transaction');
+      }
+    }
     if (a > c || (a === 0n && c !== 0n) || (a === c && !eq(state.head, unhex(record.startHead)))) {
       fail('CapacityPreflight', 'signed start differs from the certified vault head');
     }
     const configured = input.limits;
-    if (!validRecoveryLimits({ ...configured, chainId: this.cfg.chainId }) || typeof configured.maxTransactionFee !== 'bigint' ||
-      typeof input.ordinaryAttempts !== 'bigint' || input.ordinaryAttempts < 0n) fail('CapacityPreflight', 'missing authorized per-transaction fee or ordinary attempts');
+    if (!validRecoveryLimits({ ...configured, chainId: this.cfg.chainId }) ||
+      typeof input.ordinaryAttempts !== 'bigint' || input.ordinaryAttempts < 0n) fail('CapacityPreflight', 'invalid payer limits or ordinary attempts');
     const min = (x: bigint, y: bigint) => x < y ? x : y;
     const limits = this.erc20Limits(configured);
     limits.calldataBytes = Math.min(configured.calldataBytes, binding.ingress.calldataBytes);
@@ -1592,6 +1612,7 @@ export class NativeBridgeV2 {
       reserveSegments: bounds.reserveSegments, settlementRetries: bounds.settlementRetries,
       marketFeeDisclosure: `${RETURN_MARKET_FEES} This quote reserves ${totalFee} wei for ${reserve.calls} transactions at no more than ${limits.maxFeePerGas} wei/gas. `
         + 'Above that cap, or once the reserve is used, the wallet pauses. Wait for fees to fall, or raise the cap or the budget. '
+        + 'Fees can use up this budget while the principal is still in the vault. It stays there for this return until the return is paid. '
         + 'The payout has no deadline, and other returns can delay it.' };
     record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(price.calls), totalFee: dec(totalFee),
       runCuts: schedule.run.map(({ shape }) => shape.operations), advanceGaps: bounds.advanceBatch, observed: dec(c),
@@ -1645,16 +1666,30 @@ export class NativeBridgeV2 {
   }
 
   /**
-   * Authenticate this reader's newest certified block from the trust pin. A block behind the highest one this journal has verified
-   * is a replay or a lagging node, so the caller waits.
+   * Authenticate this reader's newest certified block from the trust pin. It must extend the highest one this journal has verified. A
+   * block behind that one is a replay or a lagging node, so the caller waits. After a long absence each certified step is saved, so an
+   * interrupted or repeated call continues from there.
    */
   public async certifiedHead(reader = this.evm): Promise<CertifiedBlock> {
-    const block = await this.retryingTrust((trust) => reader.certifiedExecutionHead(this.cfg, trust));
-    await this.retainCertifiedHead(block, reader);
-    return block;
+    for (let walked = 0n; ; walked += HEAD_BATCH) {
+      const block = await this.retryingTrust((trust) => reader.certifiedExecutionHead(this.cfg, trust));
+      const saved = await this.journal.certifiedHead();
+      if (!saved || block.header.number <= saved.number + HEAD_BATCH) {
+        await this.retainCertifiedHead(block, reader);
+        return block;
+      }
+      if (walked >= HEAD_WALK) {
+        refuse('CatchingUp', `verified the chain up to block ${saved.number} of ${block.header.number}. Retry to continue from there`);
+      }
+      const next = saved.number + HEAD_BATCH;
+      await this.retainCertifiedHead(await this.retryingTrust((trust) => reader.certifiedExecutionAt(this.cfg, trust, next)), reader);
+    }
   }
 
-  /** Durably raise the highest verified head to `block`, which must match or extend it. */
+  /**
+   * Durably raise the highest verified head to `block`, which must match or extend it. Over at most one batch the parent hashes have to
+   * lead back to the saved block. Only a test release may jump further.
+   */
   public async retainCertifiedHead(block: CertifiedBlock, reader = this.evm): Promise<void> {
     for (;;) {
       const saved = await this.journal.certifiedHead();
@@ -1663,23 +1698,33 @@ export class NativeBridgeV2 {
         if (ahead < 0n) {
           refuse('EvidenceMissing', `certified execution head is behind the highest verified block ${saved.number}. Wait for this RPC to catch up or use another`);
         }
-        // Certified blocks are final. Over a short distance, the parent hashes also have to lead back to the saved block.
-        if (ahead <= CERTIFIED_HEAD_WALK) {
-          let { hash } = block;
-          let { header } = block;
-          while (header.number > saved.number) {
-            hash = header.parentHash;
-            if (header.number === saved.number + 1n) break;
-            const parent = await reader.headerByHash(hash);
-            if (parent.header.number !== header.number - 1n) refuse('ProviderFault', 'certified execution ancestry is inconsistent');
-            ({ header } = parent);
-          }
-          if (!eq(hash, saved.hash)) refuse('ProviderFault', 'conflicting certified execution heads: the new head does not extend the highest verified block');
-        }
+        if (ahead <= HEAD_BATCH) await this.checkAncestry(saved, block, reader);
+        else if (!this.opts.pins.disposableTestnet) refuse('CatchingUp', 'the new head is too far from the highest verified block to be saved at once');
         if (ahead === 0n) return;
       }
       if (await this.journal.putCertifiedHead(saved?.raw ?? null, block.header.number, block.hash)) return;
     }
+  }
+
+  private async checkAncestry(saved: { number: bigint; hash: Uint8Array }, block: CertifiedBlock, reader: EvmReader): Promise<void> {
+    const headers: CertifiedBlock[] = [];
+    let next = saved.number + 1n;
+    await Promise.all(Array.from({ length: HEAD_READS }, async () => {
+      while (next < block.header.number) {
+        const number = next++;
+        headers[Number(number - saved.number) - 1] = await reader.headerByNumber(number) ??
+          refuse('EvidenceMissing', `the RPC does not serve the header of block ${number}`);
+      }
+    }));
+    if (block.header.number > saved.number) headers.push(block);
+    let { hash } = saved;
+    for (const child of headers) {
+      if (!eq(child.header.parentHash, hash)) {
+        refuse('ProviderFault', 'conflicting certified execution heads: the new head does not extend the highest verified block');
+      }
+      ({ hash } = child);
+    }
+    if (!eq(hash, block.hash)) refuse('ProviderFault', 'conflicting certified execution heads at the highest verified block');
   }
 
   /** Vault state, payer nonce and payer balance at one certified block. */
@@ -1696,39 +1741,55 @@ export class NativeBridgeV2 {
 
   /**
    * Prove that the return is unpaid at the block `state` was read from: every sealed segment from its signed start folds to the
-   * proven vault head without its identifier, and so do the live slots. Missing logs mean wait.
+   * proven vault head without its identifier, and so do the live slots. Missing logs mean wait. Returns the sealed segments when an
+   * ordinary settlement could carry them.
    */
-  private async proveUnpaid(record: ReturnRecord, state: CertifiedPayerState, archives: readonly EvmReader[]): Promise<void> {
+  private async proveUnpaid(record: ReturnRecord, state: CertifiedPayerState, archives: readonly EvmReader[]): Promise<readonly Segment[] | undefined> {
     const eta = unhex(record.eta!);
     const paid = (where: string) => refuse('AlreadyPaid', `the return is already paid in ${where} at certified block ${state.block.header.number}. Reconcile its Paid receipt`);
+    const a = undec(record.a);
     const cached = this.unpaidHistory.get(record.returnId);
-    const start = cached && cached.segment <= state.segment ? cached : { segment: undec(record.a), head: unhex(record.startHead) };
+    const start = cached && cached.segment <= state.segment ? cached : { segment: a, head: unhex(record.startHead), sealed: [] };
     if (start.segment > state.segment) refuse('EvidenceMissing', 'the certified vault state precedes the signed start');
     let missing: unknown = new WalletError('EvidenceMissing', 'sealed vault history is incomplete');
-    let folded = false;
+    let added: Segment[] | undefined;
     for (const reader of new Set([this.evm, ...archives])) {
       try {
         const logs = start.segment === state.segment ? [] : await reader.segmentLogs(this.cfg.vault, undec(record.fromBlock), start.segment, state.segment);
         let { segment, head } = start;
+        const seals: Segment[] = [];
         for (const log of logs) {
           if (beInt(log.topics[1]) !== segment) throw new WalletError('EvidenceMissing', `the RPC omitted the seal of segment ${segment}`);
           const seal = checkSegmentLog(this.domain, this.cfg.K, segment, head, log.data);
-          if (seal.z.some((id) => eq(id, eta))) paid(`sealed segment ${segment}`);
+          seals.push(seal);
           head = seal.after;
           segment++;
         }
         if (segment !== state.segment) throw new WalletError('EvidenceMissing', `the RPC returned seals up to segment ${segment} of ${state.segment}`);
         if (!eq(head, state.head)) throw new WalletError('ProviderFault', 'sealed vault history does not fold to the certified head');
-        folded = true;
+        added = seals;
         break;
       } catch (error) {
-        if (error instanceof WalletError && error.reason === 'AlreadyPaid') throw error;
         missing = error;
       }
     }
-    if (!folded) throw missing;
-    this.unpaidHistory.set(record.returnId, { segment: state.segment, head: state.head });
+    if (!added) throw missing;
+    // Only logs that fold to the certified head can say that the return is paid.
+    const payment = added.find((seal) => seal.z.some((id) => eq(id, eta)));
+    if (payment) paid(`sealed segment ${payment.index}`);
+    const sealed = start.sealed && state.segment - a <= ORDINARY_GAPS ? [...start.sealed, ...added] : undefined;
+    this.unpaidHistory.set(record.returnId, { segment: state.segment, head: state.head, sealed });
     if (state.live.some((id) => eq(id, eta))) paid('the open segment');
+    return sealed;
+  }
+
+  /** The vault accepts a history up to its current segment or the one before. A seal may follow the certified block. */
+  private checkOrdinaryHistory(record: ReturnRecord, segment: bigint, sealed: readonly Segment[] | undefined, calldata: Uint8Array): void {
+    const a = undec(record.a);
+    const eta = unhex(record.eta!);
+    const exact = sealed && [segment, segment - 1n].some((endpoint) => endpoint >= a && eq(calldata, redeemCalldata(evidenceOf(unhex(record.burned!)), eta, a,
+      buildHistory([...sealed], eta, a, endpoint, unhex(record.startHead)).history)));
+    if (!exact) fail('StaleEndpoint', 'this settlement does not carry the certified vault history. Retry to rebuild it for the same return');
   }
 
   /**
@@ -1760,7 +1821,8 @@ export class NativeBridgeV2 {
       refuse('NotPending', `the payer's certified nonce is ${state.nonce}, not ${nonce}. Reconcile the earlier transaction and wait for its certified result`);
     }
     await this.checkPayerNonce(payer, nonce, terms.known);
-    await this.proveUnpaid(record, state, terms.archives ?? []);
+    const sealed = await this.proveUnpaid(record, state, terms.archives ?? []);
+    if (call.ordinary) this.checkOrdinaryHistory(record, state.segment, sealed, call.ordinary);
     if (call.endpoint !== undefined && call.endpoint + 1n < state.segment) {
       fail('StaleEndpoint', 'the vault sealed past this settlement. Retry to rebuild it for the same return');
     }
@@ -1770,7 +1832,7 @@ export class NativeBridgeV2 {
     const market = { baseFee: state.block.header.baseFeePerGas, priority: (await this.evm.fees()).priority };
     checkB1Market(call.bid ?? { maxFeePerGas: caps.maxFeePerGas,
       maxPriorityFeePerGas: market.priority > 0n ? market.priority : 1n }, caps, market);
-    return { ...state, market };
+    return { ...state, sealed, market };
   }
 
   /** No other transaction of this account may be waiting. A known packet at the same nonce can be replaced. */
@@ -2239,30 +2301,36 @@ export class NativeBridgeV2 {
     if (rec.status !== 'burned' && rec.status !== 'submitted') refuse('NotPending', `return ${rec.returnId} is ${rec.status}`);
   }
 
-  private async buildRedeemInner(rec: ReturnRecord, envelope?: RedeemOptions['envelope']): Promise<RedeemTx> {
+  private async vaultHistory(rec: ReturnRecord): Promise<{ segment: bigint; sealed: readonly Segment[] }> {
     const a = undec(rec.a);
-    const eta = unhex(rec.eta!);
-    const evidence = evidenceOf(unhex(rec.burned!));
     for (let attempt = 0; ; attempt++) {
       const st = await this.evm.vaultState(this.cfg.vault);
       if (st.segment < a) refuse('NotPending', `the vault is at segment ${st.segment}, below the burn index ${a}: wait (FutureIndex)`);
       const logs = await this.evm.segmentLogs(this.cfg.vault, undec(rec.fromBlock), a, st.segment);
-      const segs: Segment[] = [];
+      const sealed: Segment[] = [];
       let before = unhex(rec.startHead);
       for (const l of logs) {
-        const j = BigInt(hexq(l.topics[1]));
-        const s = checkSegmentLog(this.domain, this.cfg.K, j, before, l.data);
-        segs.push(s);
+        const s = checkSegmentLog(this.domain, this.cfg.K, BigInt(hexq(l.topics[1])), before, l.data);
+        sealed.push(s);
         before = s.after;
       }
-      if (!eq(before, st.head)) {
-        // the chain moved between the reads, or the provider is inconsistent: read again once
-        if (attempt < 2) continue;
-        refuse('ProviderFault', 'the served segment logs do not fold to the vault\'s current head');
-      }
-      const { history, paid } = buildHistory(segs, eta, a, st.segment, unhex(rec.startHead));
+      if (eq(before, st.head)) return { segment: st.segment, sealed };
+      // the chain moved between the reads, or the provider is inconsistent: read again once
+      if (attempt >= 2) refuse('ProviderFault', 'the served segment logs do not fold to the vault\'s current head');
+    }
+  }
+
+  /** With a certified state, the calldata depends on nothing the RPC can choose. */
+  private async buildRedeemInner(rec: ReturnRecord, envelope?: RedeemOptions['envelope'], certified?: B1PayoutState): Promise<RedeemTx> {
+    const a = undec(rec.a);
+    const eta = unhex(rec.eta!);
+    const evidence = evidenceOf(unhex(rec.burned!));
+    for (let attempt = 0; ; attempt++) {
+      const { segment, sealed } = certified ?? await this.vaultHistory(rec);
+      if (!sealed) return fail('CapacityPreflight', 'the sealed history is too long for an ordinary settlement. Use the recovery route');
+      const { history, paid } = buildHistory([...sealed], eta, a, segment, unhex(rec.startHead));
       if (paid !== null) refuse('AlreadyPaid', `the redemption ID is in sealed segment ${paid}: reconcile`);
-      const P = st.segment - a;
+      const P = segment - a;
       const calldata = redeemCalldata(evidence, eta, a, history);
       const pins = this.opts.pins;
       const lO = BigInt(otherBytes(evidence.length));
@@ -2282,7 +2350,7 @@ export class NativeBridgeV2 {
       else {
         const e = decodeRevert(est.revert ?? new Uint8Array());
         const action = classifyRedeemError(e);
-        if (action === 'rebuild-history' && attempt < 2) continue;
+        if (action === 'rebuild-history' && !certified && attempt < 2) continue;
         if (action === 'reconcile') refuse('AlreadyPaid', 'the vault reports AlreadyPaid: reconcile');
         if (e !== null) throw redeemRefusal(e, `simulation refused (${action})`);
         // no rule: an RPC without simulation; the model's bound stands
@@ -2291,7 +2359,7 @@ export class NativeBridgeV2 {
       const encoded = envelope && envelope.encodedBytes < pins.maxEncodedTxBytes ? envelope.encodedBytes : pins.maxEncodedTxBytes;
       const gasCap = envelope && envelope.gas < pins.userGasLimit ? envelope.gas : pins.userGasLimit;
       capacityExceeded(encoded, BigInt(evidence.length), lO, this.cfg.K, P, gasLimit!, gasCap);
-      return { returnId: unhex(rec.returnId), calldata, gasLimit: gasLimit!, P, endpoint: st.segment, history, eta, claimedStart: a };
+      return { returnId: unhex(rec.returnId), calldata, gasLimit: gasLimit!, P, endpoint: segment, history, eta, claimedStart: a };
     }
   }
 
@@ -2341,19 +2409,22 @@ export class NativeBridgeV2 {
       const superseded = expired ? fresh.sends.filter((send) => undec(send.nonce) === expired!.nonce).map((send) => unhex(send.hash)) : [];
       const competing = await this.settlementGate(fresh, archives, options.recovery, undefined, superseded);
       if (competing) return competing;
+      const qualified = fresh.recovery?.admission;
+      const nonce = expired?.nonce ?? (qualified ? await this.evm.nonce(signer.address) : undefined);
+      const signed = fresh.sends.filter((send) => undec(send.nonce) === nonce)
+        .map((send) => decodeSignedTx(unhex(send.raw)));
+      const known = signed.map(({ hash }) => ({ hash, to: this.cfg.vault }));
+      const terms = { renewal, caps: renewedLimits, known, archives };
+      const state = await this.checkB1Payout(fresh, signer.address, { nonce: nonce ?? 0n, to: this.cfg.vault }, terms);
       let rtx: RedeemTx;
       try {
-        rtx = await this.buildRedeemInner(fresh, options.envelope);
+        rtx = await this.buildRedeemInner(fresh, options.envelope, state);
       } catch (error) {
         // A latest-state estimate can refuse a missing epoch before the finalized preflight runs.
         if (error instanceof Nb2Error && error.rule === 'VerifierRefused') await this.checkOrdinaryImport(fresh);
         throw error;
       }
       const gas = rtx.gasLimit * gasBump > this.opts.pins.userGasLimit ? this.opts.pins.userGasLimit : rtx.gasLimit * gasBump;
-      const qualified = fresh.recovery?.admission;
-      const nonce = expired?.nonce ?? (qualified ? await this.evm.nonce(signer.address) : undefined);
-      const signed = fresh.sends.filter((send) => undec(send.nonce) === nonce)
-        .map((send) => decodeSignedTx(unhex(send.raw)));
       if (nonce !== undefined) {
         const request = { chainId: this.cfg.chainId, nonce, gas, to: this.cfg.vault, value: 0n, data: rtx.calldata };
         // The vault pays a return at most once and one nonce is mined once, so a qualified payout can be rebuilt at its own nonce.
@@ -2366,9 +2437,6 @@ export class NativeBridgeV2 {
       const candidates = nonce !== undefined && qualified
         ? await this.journal.qualifiedPayerBids(fresh, this.cfg.chainId, signer.address, nonce, signed.map(({ hash }) => hex(hash)), !!this.cfg.erc20)
         : signed.map(({ request }) => request);
-      const known = signed.map(({ hash }) => ({ hash, to: this.cfg.vault }));
-      const terms = { renewal, caps: renewedLimits, known, archives };
-      const state = await this.checkB1Payout(fresh, signer.address, { nonce: nonce ?? 0n, to: this.cfg.vault }, terms);
       const firstSendBlock = qualified && (fresh.firstSendBlock ?? dec(await this.evm.saneHead()));
       const replace = expired && { nonce: expired.nonce, pooled, candidates };
       const tx = await this.signed(signer, this.cfg.vault, rtx.calldata, 0n, gas,
@@ -2444,7 +2512,7 @@ export class NativeBridgeV2 {
       if (this.cfg.erc20) await this.journal.preparePayerBroadcast(fresh, this.cfg.chainId, tx.raw);
       // The signer may have taken a while. The signed packet stays reserved whatever this finds.
       if (qualified) {
-        await this.checkB1Payout(fresh, signer.address, { nonce: tx.request.nonce, to: this.cfg.vault, bid: tx.request },
+        await this.checkB1Payout(fresh, signer.address, { nonce: tx.request.nonce, to: this.cfg.vault, bid: tx.request, ordinary: rtx.calldata },
           { ...terms, known: [...known, { hash: tx.hash, to: this.cfg.vault }] });
       }
       const r = await this.broadcastAndWait(tx);
@@ -2889,7 +2957,15 @@ export class NativeBridgeV2 {
         if (!renewal && send.renewals?.length) fail('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
         const caps = authorization?.b1PayerLimits;
         const terms = { renewal, caps, archives, known: sameNonce.map(({ hash }) => ({ to: request.to, hash: unhex(hash) })) };
-        const state = await this.checkB1Payout(rec, from, { nonce: request.nonce, to: request.to }, terms);
+        let state: B1PayoutState | undefined;
+        try {
+          state = await this.checkB1Payout(rec, from, { nonce: request.nonce, to: request.to, ordinary: request.data }, terms);
+        } catch (error) {
+          if (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint') throw error;
+          if (!onExpired) return { state: 'pending', txHash };
+          onExpired(request, true);
+          return { state: 'not-paid' };
+        }
         if (state) {
           const { market } = state;
           if (onExpired && (request.maxPriorityFeePerGas < market.priority || request.maxFeePerGas < market.baseFee + request.maxPriorityFeePerGas)) {

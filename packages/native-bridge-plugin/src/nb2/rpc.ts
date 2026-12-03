@@ -763,10 +763,10 @@ export class EvmReader {
     }
   }
 
-  /** The payer's nonce and balance at a certified block. */
-  public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint }> {
-    const { nonce, balance } = await this.proofAt(block, address, []);
-    return { nonce, balance };
+  /** An account's nonce, balance and code hash at a certified block. An account that does not exist has no code hash. */
+  public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint; codeHash?: Uint8Array }> {
+    const { nonce, balance, codeHash } = await this.proofAt(block, address, []);
+    return { nonce, balance, codeHash };
   }
 
   /** Open certified vault storage. With the deployment's seal spacing, also authenticate the last seal height. */

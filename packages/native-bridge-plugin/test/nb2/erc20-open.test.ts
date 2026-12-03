@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, type AdmissionBinding, type AdmissionBounds } from '../../src/nb2/admission.js';
+import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, HOLDER_TERMS_SPECIFICATION, type AdmissionBinding, type AdmissionBounds } from '../../src/nb2/admission.js';
 import { toHex } from '../../src/bytes.js';
 import { addressWord, decodeBytesReturn } from '../../src/nb2/abi.js';
 import { ERC20_PROFILE_HASH, IMPORTED_TIP_PROFILE_HASH, NativeBridgeV2, type RedeemOptions, type ReturnAdmission } from '../../src/nb2/bridge.js';
@@ -333,7 +333,7 @@ test({
     sealSpacingBlocks: 0,
     verifierRuntime: hex(x.cfg.verifierCodeHash), recoveryRuntime: hex(input.deployment.runtimeHash), recoveryPins: hex(input.deployment.pins),
     profileSha256: hex(x.cfg.semanticProfileHash), blockPolicySha256: hex(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision,
-    specification: HOLDER_COMMITMENT_SPECIFICATION,
+    specification: HOLDER_TERMS_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), token: hex(x.cfg.erc20!.token),
     tokenRuntime: hex(HE(tokenCode)),
     admissionBoundsSha256: b1CalibrationDigest(bounds),

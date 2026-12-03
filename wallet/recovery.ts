@@ -17,7 +17,7 @@ import {
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { requireFeeOnlyReplacement } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { ascii, beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
-import type { B1PayoutState, B1PayoutTerms } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
+import type { B1PayoutCall, B1PayoutState, B1PayoutTerms } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
 import type { CertifiedVaultHead } from '../packages/native-bridge-plugin/src/nb2/recovery.js';
 import { fsyncDir, hx, readRetrying, unhex, writeDurable, type Wallet } from './core.js';
 
@@ -524,7 +524,7 @@ export async function importReturn(w: Wallet, backup: Backup, policy?: PayerPoli
           if (local?.pending) superseded.push(local.pending.raw);
           const journal: RecoveryJournal = {
             ...initialJournal(session, incoming, release), complete: { seq: endpoint.seq, location: endpoint.location },
-            fees: local?.fees, attempts: local?.attempts, signerEpochs: local?.signerEpochs, ordinaryHandoff: local?.ordinaryHandoff, renewals: local?.renewals, replacedSettlements: local?.replacedSettlements, superseded: superseded.length ? superseded : undefined,
+            fees: local?.fees, attempts: local?.attempts, signerEpochs: local?.signerEpochs, endpoints: local?.endpoints, ordinaryHandoff: local?.ordinaryHandoff, renewals: local?.renewals, replacedSettlements: local?.replacedSettlements, superseded: superseded.length ? superseded : undefined,
           };
           if ((await w.bridge.journal.ret(verified.returnId))?.burnRequest) saveRecovery(w, verified, journal);
           else freshCheckpoint = journal;
@@ -658,6 +658,8 @@ interface RecoveryJournal {
   renewals?: Record<string, string[]>;
   /** Earlier payout bytes replaced at the same payer nonce. Reconcile them without resubmitting. */
   replacedSettlements?: string[];
+  /** The last sealed segment each signed settlement covers, by transaction hash. */
+  endpoints?: Record<string, string>;
   /** The ordinary send whose free nonce was used for the first continuation packet. */
   ordinaryHandoff?: string;
   /** Signed local attempts whose work has been superseded by a certified peer cursor. */
@@ -1234,7 +1236,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
       checkReplacements(w, rec, lower.request, attempts);
       const cursor = await replay(w, session, active, journal);
-      const state = await w.bridge.checkB1Payout(rec, lower.from, lower.request, payoutTerms(w, policy, attempts));
+      const state = await w.bridge.checkB1Payout(rec, lower.from, savedCall(w, journal, lower), payoutTerms(w, policy, attempts));
       if (state && !recoveryBidCovers(lower.request, state.market)) {
         const txHash = await rebidLowerRecovery(w, active, release, journal, cursor, lower, attempts, policy!, uint(epoch), state);
         return { record: rec, result: { state: 'pending', txHash } };
@@ -1245,7 +1247,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       const stale = await savedSettlementIsStale(settlement,
         () => recoveryImportPreflight(w, rec, journal, lower.from, lower.request, uint(epoch)));
       if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
-      await offerRecoveryBytes(w, rec, lower, attempts, policy);
+      await offerRecoveryBytes(w, rec, journal, lower, attempts, policy);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
   }
@@ -1274,11 +1276,18 @@ function signedBids(w: Wallet, rec: ReturnRecord, payer: Uint8Array, nonce: bigi
   return w.bridge.journal.qualifiedPayerBids(rec, w.bridge.cfg.chainId, payer, nonce, attempts.map(({ hash }) => hx(hash)), !!w.bridge.cfg.erc20);
 }
 
-async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, tx: SavedRecoverySend, attempts: readonly SavedRecoverySend[],
+/** A saved settlement is offered only while the vault still accepts the segment it ends at. Without a saved segment it counts as overtaken. */
+function savedCall(w: Wallet, journal: RecoveryJournal, { request, hash }: SavedRecoverySend): B1PayoutCall {
+  if (!eq(request.to, w.bridge.cfg.vault)) return { nonce: request.nonce, to: request.to };
+  const endpoint = journal.endpoints?.[hx(hash)];
+  return { nonce: request.nonce, to: request.to, endpoint: endpoint === undefined ? -1n : uint(endpoint) };
+}
+
+async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal, tx: SavedRecoverySend, attempts: readonly SavedRecoverySend[],
   policy?: PayerPolicy): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, tx.raw);
   await w.bridge.journal.indexDurableSend(tx.raw);
-  await w.bridge.checkB1Payout(rec, tx.from, { ...tx.request, bid: tx.request }, payoutTerms(w, policy, attempts));
+  await w.bridge.checkB1Payout(rec, tx.from, { ...savedCall(w, journal, tx), bid: tx.request }, payoutTerms(w, policy, attempts));
   try { await w.bridge.evm.sendRaw(tx.raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1303,19 +1312,21 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
     nonce, remainingCalls: calls, renewedB1: !!renewal, maxNonce: limits.maxNonce,
     beforeSigning: async () => { await checkRouteFunds(w, rec, release, journal, cursor, from, request, state, policy, true); },
   });
-  await w.bridge.checkB1Payout(rec, from, { ...request, bid: request }, payoutTerms(w, policy, attempts));
+  await w.bridge.checkB1Payout(rec, from, { ...savedCall(w, journal, lower), bid: request }, payoutTerms(w, policy, attempts));
   await signedBids(w, rec, from, nonce, attempts);
   await w.bridge.journal.reservePayerFee(rec, from, request);
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
   (journal.signerEpochs ??= {})[hx(tx.hash)] = String(epoch);
+  const endpoint = journal.endpoints?.[hx(lower.hash)];
+  if (endpoint !== undefined) journal.endpoints![hx(tx.hash)] = endpoint;
   if (renewal) (journal.renewals ??= {})[hx(tx.hash)] = [b1PayerRenewalId(renewal, policy)];
   await w.bridge.journal.stageB1Payout(rec.returnId, { route: 'recovery', raw: hx(tx.raw), continuation: journal });
   await finishStagedRecovery(w, rec);
   await recoveryImportPreflight(w, rec, journal, from, request, epoch);
   const signed = { ...tx, from, raw: tx.raw };
-  await offerRecoveryBytes(w, rec, signed, [signed, ...attempts], policy);
+  await offerRecoveryBytes(w, rec, journal, signed, [signed, ...attempts], policy);
   return tx.hash;
 }
 
@@ -1520,14 +1531,15 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         },
       });
     }
+    const endpoint = cut.kind === 'settle' ? (cursor.gap!.cursor?.next ?? uint(rec.a)) + BigInt(cut.gaps.length) : undefined;
     if (state) {
-      const endpoint = cut.kind === 'settle' ? (cursor.gap!.cursor?.next ?? uint(rec.a)) + BigInt(cut.gaps.length) : undefined;
       await checkRouteFunds(w, current, release, journal, cursor, w.signer.address, request, state, policy);
       await w.bridge.checkB1Payout(rec, w.signer.address, { ...request, bid: request, endpoint }, terms);
       await signedBids(w, current, w.signer.address, nonce, attempts);
       await w.bridge.journal.reservePayerFee(current, w.signer.address, request);
     }
     const tx = await signTx(w.signer, request);
+    if (endpoint !== undefined) (journal.endpoints ??= {})[hx(tx.hash)] = String(endpoint);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
       if (expired) (journal.replacedSettlements ??= []).push(journal.pending!.raw);

@@ -13,7 +13,7 @@ import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/t
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
-import { B1_ADMISSION_SCHEMA, HOLDER_COMMITMENT_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
@@ -374,7 +374,7 @@ test('connectionOf gives a friendly error for invalid RPC URLs even with an expl
 });
 
 test('native test admission requires an exact release pin and only provisional native test value', () => {
-  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const specification = DEADLINE_TERMS_SPECIFICATION;
   const base = {
     status: 'testnet-provisional', realValueAuthorized: false, deployment: { fundingQualified: false },
     profile: { specification },
@@ -404,7 +404,8 @@ test('native test admission requires an exact release pin and only provisional n
   const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: `0x${'22'.repeat(32)}`,
     vaultInitcodeHash: `0x${'33'.repeat(32)}`, recoveryInitcodeHash: `0x${'44'.repeat(32)}`, activationTx: `0x${'55'.repeat(32)}` };
   // The payer-budget schema, alone and beside the two older envelopes.
-  const admissionEnvelope = { schema: B1_ADMISSION_SCHEMA, qualification: 'unqualified', bounds: null, binding: { specification } };
+  const admissionEnvelope = { schema: B1_ADMISSION_SCHEMA, qualification: 'unqualified', bounds: null,
+    binding: { specification: HOLDER_TERMS_SPECIFICATION } };
   for (const older of [{}, { feeEnvelope: undefined, peakWindowEnvelope: undefined }]) {
     const changed = JSON.stringify({ ...base, ...older, admissionEnvelope });
     writeFileSync(release, changed);
