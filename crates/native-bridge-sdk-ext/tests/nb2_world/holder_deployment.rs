@@ -568,7 +568,9 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
     let plan = valid.plan_return(&token, &payer, &payer, None).unwrap();
     let (fee, peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
     let wrong_profile =
-        br#"{"maxGas":182732739,"systemGas":124732739,"ordinaryCapacity":58000000}"#;
+        br#"{"maxGas":182732739,"systemGas":124732739,"forcedGas":0,"ordinaryCapacity":58000000}"#;
+    let mismatched_reservation =
+        br#"{"maxGas":184732739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
     for (profile, denominator, capacity, rebind, message) in [
         (
             Some(GENERATION_PROFILE),
@@ -588,6 +590,13 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
             Some(wrong_profile.as_slice()),
             8,
             58_000_000,
+            true,
+            "ordinary gas capacity differs",
+        ),
+        (
+            Some(mismatched_reservation.as_slice()),
+            8,
+            60_000_000,
             true,
             "ordinary gas capacity differs",
         ),
@@ -641,7 +650,14 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
     }
     let mut stripped = release(&world, &deployment, 90, None);
     stripped.deployment_bound = None;
-    let mut options = holder_options(&world, store, stripped, &deployment, 0, &clock_offset);
+    let mut options = holder_options(
+        &world,
+        store.clone(),
+        stripped,
+        &deployment,
+        0,
+        &clock_offset,
+    );
     options
         .erc20_return_recovery
         .as_mut()
@@ -655,7 +671,19 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
     assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
     assert!(error.to_string().contains("lacks its bound D2 terms"));
     assert_eq!(owner.1.load(Ordering::SeqCst), 0);
-    valid.burn(&plan.return_id, &owner).unwrap();
+
+    let matching_reservation =
+        br#"{"maxGas":184832739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
+    let (mut fee, mut peak) = (fee, peak);
+    fee["binding"]["blockPolicySha256"] = json!(hex(&Sha256::digest(matching_reservation)));
+    peak["binding"] = fee["binding"].clone();
+    let release =
+        HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+            .unwrap()
+            .with_generation_profile(matching_reservation.to_vec());
+    let bridge = open_with(release);
+    let plan = bridge.plan_return(&token, &payer, &payer, None).unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
     assert_eq!(owner.1.load(Ordering::SeqCst), 1);
 }
 

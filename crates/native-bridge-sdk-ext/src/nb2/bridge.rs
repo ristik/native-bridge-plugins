@@ -420,7 +420,8 @@ impl D2DeploymentBound {
         })?;
         let capacity = profile["maxGas"].as_u64().and_then(|max| {
             let system = profile["systemGas"].as_u64().filter(|&gas| gas != 0)?;
-            max.checked_sub(system)
+            let forced = profile["forcedGas"].as_u64()?;
+            max.checked_sub(system)?.checked_sub(forced)
         });
         if capacity != Some(D2_ORDINARY_CAPACITY)
             || profile["ordinaryCapacity"].as_u64() != capacity

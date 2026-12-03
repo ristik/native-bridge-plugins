@@ -401,27 +401,12 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   let signed = 0;
   const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
   if (deploymentBound) {
-    await t.test('refuses invalid D2 intervals and generation capacity before signing', async () => {
+    await t.test('checks D2 intervals and the authenticated forced-gas reservation before signing', async () => {
       const release = strictOptions.pins.b1Admission!;
-      const wrongProfile = Buffer.from(JSON.stringify({ maxGas: 182_732_739, systemGas: 124_732_739, ordinaryCapacity: 58_000_000 }));
+      const wrongProfile = Buffer.from(JSON.stringify({ maxGas: 182_732_739, systemGas: 124_732_739, forcedGas: 0, ordinaryCapacity: 58_000_000 }));
+      const forcedProfile = { maxGas: 184_832_739, systemGas: 124_732_739, forcedGas: 100_000, ordinaryCapacity: 60_000_000 };
       type Policy = NonNullable<Parameters<typeof NativeBridgeV2.open>[0]['pins']['b1Admission']>;
-      const mutations: [string, (policy: Policy) => void][] = [
-        ['D2 denominator must be 8', ({ fee }) => {
-          const [range] = fee!.bounds!.erc20Reference!.d2!;
-          fee!.bounds!.erc20Reference!.d2 = [{ ...range, throughBlock: Number(throughBlock) - 1 }, { ...range, denominator: 9 }];
-        }],
-        ['ordinary gas capacity differs', ({ fee }) => { fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000; }],
-        ['ordinary gas capacity differs', (policy) => {
-          policy.generationProfile = wrongProfile;
-          policy.fee!.binding.blockPolicySha256 = hex(sha256(wrongProfile));
-          policy.fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000;
-        }],
-        ['mismatched B1 generation profile', (policy) => { policy.generationProfile = wrongProfile; }],
-        ['D2 fee policy exceeds', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].floorWei = '2000001'; }],
-        ['D2 fee policy ends before', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].throughBlock--; }],
-      ];
-      chain.balances.set(toHex(payer.address), live);
-      for (const [message, mutate] of mutations) {
+      const openWithPolicy = async (mutate: (policy: Policy) => void) => {
         const policy = structuredClone(release);
         mutate(policy);
         policy.fee!.binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: policy.fee!.bounds, peak: policy.peak!.bounds });
@@ -430,6 +415,32 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
         const other = await NativeBridgeV2.open({ ...strictOptions, pins: { ...strictOptions.pins, b1Admission: policy } });
         other.evm.call = strict.evm.call;
         other.evm.fees = strict.evm.fees;
+        return other;
+      };
+      const pinProfile = (policy: Policy, profile: Uint8Array) => {
+        policy.generationProfile = profile;
+        policy.fee!.binding.blockPolicySha256 = hex(sha256(profile));
+      };
+      const mutations: [string, (policy: Policy) => void][] = [
+        ['D2 denominator must be 8', ({ fee }) => {
+          const [range] = fee!.bounds!.erc20Reference!.d2!;
+          fee!.bounds!.erc20Reference!.d2 = [{ ...range, throughBlock: Number(throughBlock) - 1 }, { ...range, denominator: 9 }];
+        }],
+        ['ordinary gas capacity differs', ({ fee }) => { fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000; }],
+        ['ordinary gas capacity differs', (policy) => {
+          pinProfile(policy, wrongProfile);
+          policy.fee!.bounds!.erc20Reference!.ordinaryGasCapacity = 58_000_000;
+        }],
+        ['ordinary gas capacity differs', (policy) => {
+          pinProfile(policy, Buffer.from(JSON.stringify({ ...forcedProfile, maxGas: 184_732_739 })));
+        }],
+        ['mismatched B1 generation profile', (policy) => { policy.generationProfile = wrongProfile; }],
+        ['D2 fee policy exceeds', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].floorWei = '2000001'; }],
+        ['D2 fee policy ends before', ({ fee }) => { fee!.bounds!.erc20Reference!.d2![0].throughBlock--; }],
+      ];
+      chain.balances.set(toHex(payer.address), live);
+      for (const [message, mutate] of mutations) {
+        const other = await openWithPolicy(mutate);
         const expected = { rule: 'CapacityPreflight', message: new RegExp(message) };
         await assert.rejects(other.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
         await assert.rejects(other.burn(admitted.returnId, signer, { b1: admission }), expected);
@@ -444,6 +455,8 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
       chain.baseFeePerGas = 2_000_000n;
       await chain.mine([]);
       await chain.mine([]);
+      const forced = await openWithPolicy((policy) => pinProfile(policy, Buffer.from(JSON.stringify(forcedProfile))));
+      assert.ok((await forced.planReturn(token, payer.address, payer.address, { admission: { b1: admission } })).price);
       assert.ok((await plan()).price);
       chain.balances.set(toHex(payer.address), gasBudget - 1n);
     });

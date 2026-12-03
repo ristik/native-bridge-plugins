@@ -145,12 +145,13 @@ export function checkD2GenerationProfile(fee: NonNullable<FeeEnvelope['bounds']>
   if (!profile || binding.blockPolicySha256 !== '0x' + toHex(sha256(profile))) {
     fail('CapacityPreflight', 'missing or mismatched B1 generation profile');
   }
-  let generation: { ordinaryCapacity?: unknown; maxGas?: unknown; systemGas?: unknown } | null;
+  let generation: { ordinaryCapacity?: unknown; maxGas?: unknown; systemGas?: unknown; forcedGas?: unknown } | null;
   try { generation = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(profile)); }
   catch { fail('CapacityPreflight', 'invalid B1 generation profile'); }
   if (generation?.ordinaryCapacity !== D2_ORDINARY_CAPACITY ||
-    !boundedInt(generation.maxGas, 1) || !boundedInt(generation.systemGas, 1) ||
-    generation.maxGas - generation.systemGas !== generation.ordinaryCapacity ||
+    !boundedInt(generation.maxGas, 1) || !boundedInt(generation.systemGas, 1, generation.maxGas) ||
+    !boundedInt(generation.forcedGas, 0, generation.maxGas - generation.systemGas) ||
+    generation.maxGas - generation.systemGas - generation.forcedGas !== generation.ordinaryCapacity ||
     fee.erc20Reference?.ordinaryGasCapacity !== generation.ordinaryCapacity) {
     fail('CapacityPreflight', 'D2 ordinary gas capacity differs from the required generation capacity');
   }
