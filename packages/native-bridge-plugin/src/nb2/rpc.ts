@@ -11,14 +11,14 @@ import { concat, eq, fromHex, toHex } from '../bytes.js';
 import { receiptLimitOf } from './receipt-limit.js';
 import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawLog, type VaultState } from './abi.js';
 import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
-import { Nb2Error, WalletError, fail, refuse } from './errors.js';
+import { Nb2Error, SettlementWaiting, WalletError, fail, refuse } from './errors.js';
 import { bindHeader, decodeHeader, encodeHeader, type Header } from './header.js';
 import { HE, HU, verifyUnlockDigest } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
 import { checkCompanion } from './rules.js';
-import { array, isBytes, isUint, scanNative, ascii, u64, u256 } from './cbor.js';
+import { array, isBytes, isUint, scanNative, ascii, beInt, u64, u256 } from './cbor.js';
 
 import type { CertifiedVaultHead, RecoveryEvent, RecoveryReceiptSource } from './recovery.js';
 import { decodeUc, verifyEvmUc, type TrustInput } from './trust.js';
@@ -656,6 +656,14 @@ export class EvmReader {
     return [at === 'latest' ? qty(head) : at, null, { number: qty(head + 1n) }];
   }
 
+  private waitForSeal(error: unknown): void {
+    const raw = error instanceof RpcError && error.code !== 0 ? revertDataOf(error) : null;
+    if (raw && eq(raw.subarray(0, 4), HE(ascii('SealTooSoon(uint256)')).subarray(0, 4))) {
+      if (raw.length === 4) throw new SettlementWaiting();
+      if (raw.length === 36) throw new SettlementWaiting(beInt(raw.subarray(4)));
+    }
+  }
+
   /** Check imported authority and simulate the exact fee-bearing return against the same finalized state. */
   public async checkReturnImport(cfg: Config, epoch: bigint, tx?: {
     from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint;
@@ -693,6 +701,7 @@ export class EvmReader {
         refuse('ReceiptLimit', `the payout's receipt would be ${limit.length ?? 'over'} bytes at the finalized head; the bridge-receipt `
           + `limit is ${limit.limit}`, error);
       }
+      if (nextBlock) this.waitForSeal(error);
       if (error instanceof RpcError) {
         const raw = revertDataOf(error);
         if (raw && decodeRevert(raw)?.rule === 'StaleEndpoint') fail('StaleEndpoint', 'payout history expired at the finalized head');
@@ -844,9 +853,14 @@ export class EvmReader {
   public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
     maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, nextBlock = false): Promise<void> {
     // a pass is a well-formed hex result; anything else (null, a number, malformed hex) fails closed like any other bad answer
-    bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
-      value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
-      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, ...await this.simulationBlockParams('latest', nextBlock)]), 'exact type-2 eth_call');
+    try {
+      bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
+        value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
+        maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, ...await this.simulationBlockParams('latest', nextBlock)]), 'exact type-2 eth_call');
+    } catch (error) {
+      if (nextBlock) this.waitForSeal(error);
+      throw error;
+    }
   }
 
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */

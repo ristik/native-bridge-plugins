@@ -118,6 +118,11 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
     if (result.state === 'vanished') paymentVanished(result.txHash);
     if (result.state === 'route-blocked') routeRequired(result);
     if (result.state === 'not-paid') throw new Error('no certified payment is available');
+    if (result.state === 'waiting') {
+      say(result.nextEligibleBlock === undefined ? 'waiting for the next eligible vault seal' :
+        `waiting for the next eligible vault seal at block ${result.nextEligibleBlock}`);
+      return;
+    }
     if (result.state === 'checkpoint') {
       say(`certified recovery checkpoint ${hx(result.txHash)}`);
       continue;

@@ -323,7 +323,14 @@ test('paced native test manifest gates, live windows and payment after backup re
   };
 
   let interrupted = true;
+  let sealRefusal: string | undefined;
+  let forwarded = 0;
   const transport: JsonRpc = { call: async <T>(method: string, params: unknown[]) => {
+    if (method === 'eth_call' && sealRefusal &&
+        (params[0] as { data: string }).data.startsWith(selector('redeemRecovered(bytes)'))) {
+      throw new RpcError(200, 3, 'execution reverted', sealRefusal);
+    }
+    if (method === 'eth_sendRawTransaction') forwarded++;
     if (method === 'eth_sendRawTransaction' && interrupted) {
       interrupted = false;
       assert.ok(packet().raw);
@@ -344,8 +351,21 @@ test('paced native test manifest gates, live windows and payment after backup re
   assert.equal((await recoverStep(restoredWallet, restored, policy)).state, 'checkpoint');
   assert.deepEqual(completion, tx.hash);
 
-  interrupted = true;
   restoredWallet = await open(resumedDir, transport, { ...opts, seed: key('holder') });
+  const sign = t.mock.method(restoredWallet.signer, 'signTransaction');
+  const sentBeforeWaiting = forwarded;
+  const earliest = chain.blocks.at(-1)!.header.number + 3n;
+  const sealTooSoon = HE(ascii('SealTooSoon(uint256)')).subarray(0, 4);
+  for (const nextEligibleBlock of [earliest, undefined]) {
+    sealRefusal = hx(nextEligibleBlock === undefined ? sealTooSoon : concat(sealTooSoon, u256(nextEligibleBlock)));
+    assert.deepEqual(await recoverStep(restoredWallet, restored, policy), { state: 'waiting', reason: 'settlement-window',
+      ...(nextEligibleBlock !== undefined && { nextEligibleBlock }) });
+    assert.equal(packet(), undefined);
+  }
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(forwarded, sentBeforeWaiting);
+  sealRefusal = undefined;
+  interrupted = true;
   await assert.rejects(recoverStep(restoredWallet, restored, policy), /dropped before delivery/);
   const firstSettlement = decodeSignedTx(unhex(packet().raw));
   chain.baseFeePerGas = 16n;
@@ -363,6 +383,9 @@ test('paced native test manifest gates, live windows and payment after backup re
   assert.deepEqual(replacement.request.data, firstSettlement.request.data);
   assert.notDeepEqual(replacement.hash, firstSettlement.hash);
   assert.ok((await restoredWallet.bridge.journal.ret(restored.returnId))?.paid?.receipt);
+  for (let i = 0; i < 13; i++) await chain.mine([]);
+  await assert.rejects(restoredWallet.bridge.checkFinalSettlement(restored.returnId, firstSettlement.request.data, undefined, true),
+    /certified Paid was not observable by the settlement deadline/);
 
   // The busy vault must retain the full eleven-block spacing rather than the idle packet deadline.
   chain.lastSealHeight = BigInt(chain.blocks.length);

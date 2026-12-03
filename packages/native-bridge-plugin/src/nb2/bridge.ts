@@ -25,7 +25,7 @@ import {
   TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
-import { Nb2Error, WalletError, fail, refuse } from './errors.js';
+import { Nb2Error, SettlementWaiting, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
@@ -2249,7 +2249,8 @@ export class NativeBridgeV2 {
         paidBlock = min(paidBlock, nextSeal);
       }
     }
-    const liveHead = !awaitingPaid ? max(await this.evm.saneHead(), endpoint.tip.height) + BigInt(terms.tipMaxLagBlocks) : undefined;
+    const observedHead = awaitingPaid ? undefined : max(await this.evm.saneHead(), endpoint.tip.height);
+    const liveHead = observedHead !== undefined ? observedHead + BigInt(terms.tipMaxLagBlocks) : undefined;
     const now = BigInt(this.now());
     if (now >= endpoint.tip.validUntilMs) fail('CapacityPreflight', 'certified tip expired during settlement refresh');
     const timeLeft = expires - now;
@@ -2286,6 +2287,11 @@ export class NativeBridgeV2 {
       : liveHead! + landingLag > inclusionBlock || liveHead! + handoffBlocks > paidBlock || handoffBlocks * interval > timeLeft) {
       fail('CapacityPreflight', awaitingPaid ? 'certified Paid was not observable by the settlement deadline' :
         'the last qualified settlement inclusion block has closed');
+    }
+    if (this.pacedTest && observedHead !== undefined && endpoint.population + 1n === this.cfg.K && endpoint.lastSeal !== undefined) {
+      const next = settlementHeights(endpoint.block.header.number, endpoint.lastSeal, terms).inclusionBlock -
+        BigInt(terms.inclusionBlocksAfterEligibility);
+      if (observedHead + 1n < next) throw new SettlementWaiting(next);
     }
     const blocksLeft = (paidBlock - endpoint.tip.height) * interval;
     return { inclusionBlock, paidBlock, durationMs: min(timeLeft, blocksLeft) };

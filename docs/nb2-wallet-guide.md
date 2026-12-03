@@ -240,7 +240,10 @@ quote callback at burn. The original signed payer and limits apply on restore.
 
 The wallet uses current market bids within the payer's limits. The quote is a
 payer reserve. The certified inclusion and Paid deadlines apply to each prepared
-settlement packet. Keep the original journal to reconcile a packet whose
+settlement packet. A pacing refusal before eligibility surfaces as
+`SettlementWaiting.result`, with state `waiting` and `nextEligibleBlock` when
+available. The reference wallet returns that result to its caller. An expired
+packet window still refuses. Keep the original journal to reconcile a packet whose
 deadline has passed. Qualified releases still use the independently reviewed
 terms and their validity window.
 

@@ -11,7 +11,7 @@ import {
   payerNonceLimit, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type Erc20ReturnRecovery, type Erc20SigningBounds,
   type OrdinaryCalibrationRange, type GapPrior, type RecoveryBacklog, type RecoveryCalibration,
   type RecoveryDeployment, type RecoveryEvent, type RecoveryLimits, type RecoveryQuote, type RecoveryReceipt,
-  type ReturnAdmission, type ReturnRecord, type ReconcileResult, type TrustInput, type SendRecord, type RedeemOptions, type ReturnEvidence,
+  SettlementWaiting, type SettlementWaitingResult, type ReturnAdmission, type ReturnRecord, type ReconcileResult, type TrustInput, type SendRecord, type RedeemOptions, type ReturnEvidence,
   receiptLimitOf, type TxRequest,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
@@ -1137,7 +1137,7 @@ async function gapHistory(w: Wallet, rec: ReturnRecord, session: RecoverySession
 }
 
 export type PacketResult = { state: 'checkpoint' | 'retry'; txHash: Uint8Array };
-export type RecoveryResult = Exclude<ReconcileResult, { state: 'not-paid' }> | PacketResult;
+export type RecoveryResult = Exclude<ReconcileResult, { state: 'not-paid' }> | PacketResult | SettlementWaitingResult;
 
 function retainPayment(w: Wallet, rec: ReturnRecord, txHash: string): void {
   const saved = loadRecovery(w, rec);
@@ -1415,6 +1415,15 @@ function recoveryBidCovers(request: TxRequest, fees: { priority: bigint; baseFee
 }
 
 export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
+  try {
+    return await recoverPacket(w, rec, policy);
+  } catch (error) {
+    if (error instanceof SettlementWaiting) return error.result;
+    throw error;
+  }
+}
+
+async function recoverPacket(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
   const archive = readers(w, policy);
   const first = await reconcileForPayout(w, rec, 'recovery', policy);
   if (first.result.state !== 'not-paid') return first.result;
@@ -1587,6 +1596,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       maxPriorityFeePerGas: limits.maxPriorityFeePerGas, gas: quote.gas, to, value: 0n, data: calldata };
     // the packet's exact type, gas and fees against the bridge-receipt limit (bft-core#1355), before the ERC20 signing-nonce
     // reservation and before signing; a refusal is kept in the recovery journal beside its checkpoints
+    if (cut.kind === 'settle' && w.bridge.admissionMode) await checkRecoverySettlement(w, rec, request, policy);
     await savedSettlementIsStale(stale, () => recoveryReceiptPreflight(w, rec, journal, w.signer.address, request));
     if (!w.bridge.cfg.erc20 && renewal) await w.bridge.checkB1RenewalNonces(w.signer.address, replacing, known);
     if (w.bridge.cfg.erc20) {
@@ -1878,6 +1888,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       latestBeyondEndpoint = !stale && (await w.bridge.evm.vaultState(cfg.vault)).segment > endpoint + 1n;
     }
     if (!preflight) {
+      if (settlement && w.bridge.admissionMode) await checkRecoverySettlement(w, rec, request, policy);
       // a resumed packet is simulated exactly again before any rebroadcast, and a known refusal is not retried unchanged (a packet
       // signed in this step was just simulated)
       const latestStale = await savedSettlementIsStale(settlement,

@@ -75,6 +75,24 @@ export function wrap(outer: Rule, e: unknown): never {
   throw e;
 }
 
+export interface SettlementWaitingResult {
+  state: 'waiting';
+  reason: 'settlement-window';
+  nextEligibleBlock?: bigint;
+}
+
+/** Carry a retryable placement outcome across the signing guards without admitting the send. */
+export class SettlementWaiting extends Nb2Error {
+  public readonly result: SettlementWaitingResult;
+
+  public constructor(nextEligibleBlock?: bigint) {
+    super('CapacityPreflight', 'waiting for the next eligible vault seal');
+    this.name = 'SettlementWaiting';
+    this.result = { state: 'waiting', reason: 'settlement-window',
+      ...(nextEligibleBlock !== undefined && { nextEligibleBlock }) };
+  }
+}
+
 /**
  * Non-rule outcomes the plug-in reports (section 14.6 names a few of them without a rule: a `state()` read without `stateReadOnly`,
  * an unknown or malformed seal companion), and the plug-in's own safety refusals of NB2-07.
