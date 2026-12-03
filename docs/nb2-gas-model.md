@@ -481,9 +481,11 @@ controls the window, the quoted deadlines are `E + 1` for inclusion and
 `E + 2` for observing certified Paid. At spacing 11, before the first seal
 or once `S + L < H + 1`, the quoted deadlines are `H + 3 + d` and
 `H + 4 + d`, respectively, where d is the maximum tip lag in blocks. This
-accounts for the live execution child and the builder cutoff. Meeting the
-quoted deadlines depends on competitive bids and service availability. A
-current endpoint can tolerate the one seal that can intervene before inclusion.
+accounts for the live execution child and the builder cutoff. Admission
+requires `L ≥ d + 4`, which leaves one block between the idle inclusion
+deadline and the second-seal cap. Meeting the quoted deadlines depends on
+competitive bids and service availability. A current endpoint can tolerate
+the one seal that can intervene before inclusion.
 
 Immediately after a seal, the quoted deadlines are 12 and 13 blocks away at
 spacing 11. Admission reserves `L + 2` blocks at the published wall-clock

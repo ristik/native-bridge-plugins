@@ -765,17 +765,22 @@ test({
 });
 }
 
-for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'idle-boundary-d0', 'idle-boundary-d1', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
   'late-send': 'paced recovery explicitly refuses broadcast if the head reaches E after signing',
-  'failed-settlement': 'paced recovery refuses another original-terms signature after a different mined failure with matching pacing state',
+  'failed-settlement': 'paced recovery refuses another original-terms signature after a different mined failure, including a reopened base-version journal',
+  'idle-boundary-d0': 'paced recovery broadcasts before the first seal at the minimum spacing with zero tip lag',
+  'idle-boundary-d1': 'paced recovery broadcasts before the first seal at the minimum spacing with one-block tip lag',
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
   'stale-wuct': 'paced WUCT recovery pays after a delayed restart with a stale settlement and 16 uncovered segments',
   'stale-tranches': 'paced WUCT recovery drains a stale nonce and pays across windows with 120 uncovered segments',
 }[scenario], async (t) => {
+  const idleBoundary = scenario.startsWith('idle-boundary-');
+  const tipLag = scenario === 'idle-boundary-d1' ? 1 : 0;
+  const spacing = idleBoundary ? tipLag + 4 : 11;
   const tranches = scenario === 'stale-tranches';
   const wuct = scenario === 'stale-wuct' || tranches;
   const stale = scenario === 'stale' || wuct;
@@ -791,7 +796,7 @@ test({
     if (method !== 'unicity_getCertifiedTipV1') return rpc.call<T>(method, params);
     const block = chain.blocks.at(-2)!;
     const validUntil = now() + 500;
-    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(block.header.number), block.hash, u64(0), u64(validUntil));
+    const digest = HU(ascii('nb2/certified-tip/v1'), cfg.executionGenesis, u64(block.header.number), block.hash, u64(tipLag), u64(validUntil));
     const signature = secp256k1.sign(digest, tipKey, { prehash: false, format: 'recovered' });
     return { number: quantity(block.header.number), hash: hx(block.hash), validUntilMs: quantity(validUntil),
       signature: hx(concat(signature.subarray(1), signature.subarray(0, 1))) } as T;
@@ -803,16 +808,16 @@ test({
     max.entry === 'run' || max.gaps <= 3).map((range: any) => ({
     ...range, max: { ...range.max, receiptBytes: 26_489 }, maxSignedBytes: 524_288, maxGas: '24000000',
   }));
-  doc.pins.sealSpacingBlocks = 11;
-  doc.blockRate = { sealSpacingBlocks: 11, certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 }, observationLagBlocks: 1,
-    observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hx(publicKey) }), maxTipLagBlocks: 0,
+  doc.pins.sealSpacingBlocks = spacing;
+  doc.blockRate = { sealSpacingBlocks: spacing, certifiedBlockInterval: { policy: 'v1', minimumMs: 1000 }, observationLagBlocks: 1,
+    observationFreshness: { tipSourcePolicySha256: b1CalibrationDigest({ publicKey: hx(publicKey) }), maxTipLagBlocks: tipLag,
       walletCheck: 'certified-tip-ancestry-v1', walletRevision },
     finalSettlement: { inclusionBlocksAfterEligibility: 1, paidBlocksAfterEligibility: 2, maxCertifiedBlockIntervalMs: 5000 },
-    sealArrivals: { burst: 0, periodMs: 10_000, perPeriod: 1 } };
+    sealArrivals: { burst: 0, periodMs: (spacing - 1) * 1000, perPeriod: 1 } };
   const reference = chain.blocks.at(-2)!;
   const throughBlock = Number(reference.header.number) + (wuct ? 1579 : 200);
   const binding: Record<string, unknown> = {
-    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 11,
+    genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: spacing,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
     profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: hx(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION, blockRateSha256: b1CalibrationDigest(doc.blockRate),
@@ -875,6 +880,24 @@ test({
     from = run.end;
   }
   assert.ok(prior);
+  if (idleBoundary) {
+    chain.coldCall = payWithoutGaps;
+    chain.simulateExact = true;
+    const h = chain.blocks.at(-2)!.header.number;
+    const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+    const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
+      assert.equal(chain.blocks.at(-1)!.header.number, h + 1n);
+      await chain.mine([]);
+      return send(raw);
+    });
+    const paid = await recoverStep(holder, rec, policy);
+    assert.equal(paid.state, 'paid');
+    assert.equal(sent.mock.callCount(), 1);
+    const receipt = (await holder.bridge.evm.receipt(paid.txHash!))!;
+    assert.equal(BigInt(receipt.blockNumber), h + 3n);
+    assert.equal(chain.blocks.at(-2)!.header.number, h + 3n);
+    return;
+  }
   if (scenario === 'next-block' || scenario === 'late-send' || scenario === 'failed-settlement') {
     const seal = BigInt(chain.blocks.length);
     chain.lastSealHeight = seal;
@@ -978,6 +1001,32 @@ test({
       assert.equal(sign.mock.callCount(), 1);
       assert.equal(sent.mock.callCount(), 1);
       assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
+
+      // The base version retired the failure into attempts and stored the window without a nonce.
+      const recoveryPath = join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`);
+      const retired = JSON.parse(readFileSync(recoveryPath, 'utf8'));
+      assert.equal(retired.pending, undefined);
+      const earlier = retired.attempts.find((raw: string) => hx(decodeSignedTx(unhex(raw)).hash) === hx(failed.txHash!));
+      assert.ok(earlier);
+      const { nonce, ...baseWindow } = JSON.parse(originalWindow);
+      const firstNonce = decodeSignedTx(unhex(earlier)).request.nonce;
+      assert.equal(nonce, String(firstNonce));
+      const base = JSON.stringify(baseWindow);
+      assert.equal(await holder.bridge.journal.store.putIf(windowKey, originalWindow, base), true);
+
+      const reopened = await open('holder', provider, tip);
+      const signAfterUpgrade = t.mock.method(reopened.signer, 'signTransaction');
+      const sendAfterUpgrade = t.mock.method(reopened.bridge.evm, 'sendRaw');
+      assert.equal(await reopened.bridge.evm.nonce(reopened.signer.address), firstNonce + 1n);
+      await assert.rejects(reopened.bridge.checkFinalSettlement(rec.returnId, packet.calldata, undefined, false, firstNonce + 1n),
+        /original settlement nonce is unknown; fresh payer terms/);
+      assert.equal((await reopened.bridge.checkFinalSettlement(rec.returnId, packet.calldata, undefined, false,
+        firstNonce, undefined, () => [unhex(earlier)]))?.inclusionBlock, eligible + 1n);
+      await assert.rejects(recoverStep(reopened, rec, policy),
+        { rule: 'CapacityPreflight', message: /another settlement nonce requires fresh payer terms/ });
+      assert.equal(signAfterUpgrade.mock.callCount(), 0);
+      assert.equal(sendAfterUpgrade.mock.callCount(), 0);
+      assert.equal(await reopened.bridge.journal.store.get(windowKey), base);
       return;
     }
     while (liveHead() < eligible - 2n) await chain.mine([]);

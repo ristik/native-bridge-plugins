@@ -1787,15 +1787,23 @@ export class NativeBridgeV2 {
     return `nb2/v1/${toHex(this.domain)}/settlement-window/${returnId.slice(2)}`;
   }
 
-  /** One nonce can use the original packet window, including fee-only replacements at that nonce. */
-  public async retainOriginalSettlementNonce(returnId: string, calldata: Uint8Array, nonce: bigint): Promise<void> {
+  private async originalSettlementNonce(returnId: string, earlier: Iterable<Uint8Array>): Promise<string | undefined> {
+    const record = await this.journal.ret(returnId);
+    if (!record) return;
+    const payer = unhex(record.payer ?? record.recipient);
     const key = this.settlementKey(returnId);
-    if (await this.journal.store.get(settlementPacketKey(key, calldata)) === null) return;
-    const nonceKey = `${key}/nonce`;
-    const expected = dec(nonce);
-    if (!await this.journal.store.putIf(nonceKey, null, expected) && await this.journal.store.get(nonceKey) !== expected) {
-      fail('CapacityPreflight', 'another settlement nonce requires fresh payer terms');
+    let nonce: string | undefined;
+    for (const raw of earlier) {
+      const { from, request } = decodeSignedTx(raw);
+      if (!eq(from, payer) || request.chainId !== this.cfg.chainId || request.value !== 0n ||
+          !eq(request.to, this.cfg.vault) || !eq(request.data.subarray(0, 4), assetSelector('redeemRecovered(bytes)')) ||
+          await this.journal.store.get(settlementPacketKey(key, request.data)) === null ||
+          !await this.journal.hasQualifiedPayerBid(record, this.cfg.chainId, raw)) continue;
+      const matched = dec(request.nonce);
+      if (nonce !== undefined && nonce !== matched) return;
+      nonce = matched;
     }
+    return nonce;
   }
 
   private rescueSettlement(renewal?: B1PayerRenewal): B1SettlementLimits | undefined {
@@ -1925,7 +1933,11 @@ export class NativeBridgeV2 {
       if (!claim?.startsWith(`nb2/v1/${toHex(this.domain)}/return/${record.returnId.slice(2)}#sign:`)) {
         fail('CapacityPreflight', 'settlement deadline is unavailable on this journal; fresh payer consent is required after expiry');
       }
-      if (!await this.journal.store.putIf(key, null, JSON.stringify(deadline))) refuse('JournalConflict', 'settlement window changed during preparation');
+      // A new original window and its nonce pin must become durable together.
+      const nonce = dec(await this.evm.nonce(originalPayer));
+      if (!await this.journal.store.putIf(key, null, JSON.stringify({ ...deadline, nonce }))) {
+        refuse('JournalConflict', 'settlement window changed during preparation');
+      }
     }
     const candidate = JSON.stringify({
       ...deadline, segment: dec(segment), height: dec(height), blockHash: hex(endpoint.block.hash), observedAtMs: dec(endpoint.observedAtMs),
@@ -1948,9 +1960,9 @@ export class NativeBridgeV2 {
     if (raw !== null) return JSON.parse(raw) as SettlementWindow;
   }
 
-  /** Check the original window and the endpoint bound to this packet. Fee-only replacements share its calldata. */
+  /** Check the window and endpoint bound to this packet. A base-version window can use exact original bids from durable history. */
   public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false,
-    nonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>) {
+    nonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>, earlier?: () => Iterable<Uint8Array>) {
     if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
     const { fee, peak } = this.b1Envelopes();
     const terms = peak.finalSettlement!;
@@ -1970,8 +1982,12 @@ export class NativeBridgeV2 {
     }
     const raw = authorized ? JSON.stringify(authorized) : await this.journal.store.get(key);
     if (raw === null || bound === null) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
-    if (!awaitingPaid && !authorized && nonce !== undefined) await this.retainOriginalSettlementNonce(returnId, calldata, nonce);
-    const window = JSON.parse(raw) as SettlementWindow;
+    const window = JSON.parse(raw) as SettlementWindow & { nonce?: string };
+    if (!awaitingPaid && !authorized && nonce !== undefined) {
+      const retained = window.nonce ?? (earlier && await this.originalSettlementNonce(returnId, earlier()));
+      if (retained === undefined) fail('CapacityPreflight', 'original settlement nonce is unknown; fresh payer terms are required');
+      if (retained !== dec(nonce)) fail('CapacityPreflight', 'another settlement nonce requires fresh payer terms');
+    }
     const packet = JSON.parse(bound) as SettlementWindow & { segment: string; height: string; blockHash: string };
     const endpoint = (await this.certifiedSettlementEndpoint())!;
     const max = (a: bigint, b: bigint) => a > b ? a : b;

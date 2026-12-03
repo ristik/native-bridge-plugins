@@ -1277,6 +1277,16 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
     : first;
 }
 
+function checkRecoverySettlement(w: Wallet, rec: ReturnRecord, request: TxRequest, policy?: PayerPolicy, schedule?: B1PayoutSchedule) {
+  return w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, request.nonce, schedule, function* () {
+    const journal = loadRecovery(w, rec);
+    for (const raw of recoveryPackets(journal)) {
+      const packet = parseRecoverySend(raw);
+      if (!journal?.renewals?.[hx(packet.hash)]?.length) yield packet.raw;
+    }
+  });
+}
+
 async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy,
   schedule?: B1PayoutSchedule): Promise<void> {
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
@@ -1287,7 +1297,7 @@ async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array,
     request, caps: checkNextBid && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid,
   });
   else await w.bridge.checkErc20FeeWindow(rec, false, request, policy?.renewal, policy);
-  if (checkNextBid) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, request.nonce, schedule);
+  if (checkNextBid) await checkRecoverySettlement(w, rec, request, policy, schedule);
   try { await w.bridge.evm.sendRaw(raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
@@ -1339,7 +1349,7 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   });
   else await check();
   await w.bridge.checkB1PayoutWindow(rec, true, renewal, schedule, { request, caps: limits, checkNextBid: eq(saved.to, cfg.vault) });
-  if (eq(saved.to, cfg.vault)) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, nonce, schedule);
+  if (eq(saved.to, cfg.vault)) await checkRecoverySettlement(w, rec, request, policy, schedule);
   const tx = await signTx(w.signer, request);
   checkB1RenewedPayout(request, tx.raw.length, limits);
   (journal.superseded ??= []).push(hx(tx.raw));
@@ -1598,7 +1608,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         request, caps: stale ? qualifiedPolicy : policy, checkNextBid: stale,
       });
     }
-    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, nonce, schedule);
+    if (cut.kind === 'settle') await checkRecoverySettlement(w, rec, request, policy, schedule);
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
@@ -1798,9 +1808,6 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         failed = true;
         failedAt = BigInt(receipt.blockNumber);
         await w.bridge.verifyWithTrust((trust) => reader.verifyFailedReceipt(tx, w.bridge.cfg, trust, receipt, archive));
-        if (pending.cut.kind === 'settle' && !journal.renewals?.[hx(tx)]?.length) {
-          await w.bridge.retainOriginalSettlementNonce(rec.returnId, candidate.request.data, candidate.request.nonce);
-        }
         return 'failed';
       } catch (e) {
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
@@ -1874,7 +1881,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
       request, caps: stale && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid: stale,
     });
-    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, request.nonce, schedule);
+    if (settlement) await checkRecoverySettlement(w, rec, request, policy, schedule);
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.

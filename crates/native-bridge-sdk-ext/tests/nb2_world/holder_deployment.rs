@@ -2091,16 +2091,19 @@ impl JsonRpc for TipRpc {
 
 #[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
-    for (wuct, policy_lag, uncovered, failed_settlement) in [
-        (false, 0, 1, true),
-        (false, 0, 2, false),
-        (true, 0, 16, false),
-        (true, 0, 120, false),
-        (true, 1, 0, false),
+    for (wuct, policy_lag, uncovered, failed_settlement, idle_boundary) in [
+        (false, 0, 1, true, false),
+        (false, 0, 2, false, false),
+        (true, 0, 16, false, false),
+        (true, 0, 120, false, false),
+        (true, 1, 0, false, false),
+        (false, 0, 0, false, true),
+        (false, 1, 0, false, true),
     ] {
+        let spacing = if idle_boundary { policy_lag + 4 } else { 11 };
         let tranches = uncovered == 120;
         let (mut world, deployment) = world(wuct);
-        world.pins.seal_spacing_blocks = Some(11);
+        world.pins.seal_spacing_blocks = Some(spacing);
         let store = World::store();
         let clock_offset = Arc::new(AtomicU64::new(0));
         let owner = CountOwner(local_owner(&key("paced owner")), AtomicUsize::new(0));
@@ -2127,12 +2130,12 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         peak["bounds"]["serviceHorizonMs"] = json!(120_000);
         peak["bounds"]["observationAgeMs"] = json!(300_000);
         peak["bounds"]["advanceMs"] = json!(1000);
-        peak["bounds"]["arrivals"]["periodMs"] = json!(10_000);
+        peak["bounds"]["arrivals"]["periodMs"] = json!((spacing - 1) * 1000);
         peak["bounds"]["finalMs"] = json!(65_000);
         let tip_public_key = local_owner(&tip_key).public_key();
         let wallet_revision = "a".repeat(40);
         let rate = json!({
-            "sealSpacingBlocks": 11,
+            "sealSpacingBlocks": spacing,
             "certifiedBlockInterval": {"policy": "v1", "minimumMs": 1000},
             "observationLagBlocks": 1,
             "observationFreshness": {
@@ -2140,7 +2143,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 "maxTipLagBlocks": policy_lag, "walletCheck": "certified-tip-ancestry-v1", "walletRevision": wallet_revision
             },
             "finalSettlement": {"inclusionBlocksAfterEligibility": 1, "paidBlocksAfterEligibility": 2, "maxCertifiedBlockIntervalMs": 5000},
-            "sealArrivals": {"burst": 0, "periodMs": 10000, "perPeriod": 1},
+            "sealArrivals": {"burst": 0, "periodMs": (spacing - 1) * 1000, "perPeriod": 1},
         });
         fee["binding"]["blockRateSha256"] = json!(hex(&digest(&rate)));
         fee["binding"]["walletRevision"] = json!(wallet_revision);
@@ -2149,7 +2152,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         )));
         peak["binding"] = fee["binding"].clone();
         let expected = digest(&fee["binding"]);
-        let doc = json!({"pins": {"sealSpacingBlocks": 11}, "feeEnvelope": fee, "peakWindowEnvelope": peak, "blockRate": rate});
+        let doc = json!({"pins": {"sealSpacingBlocks": spacing}, "feeEnvelope": fee, "peakWindowEnvelope": peak, "blockRate": rate});
         let mut modified = doc.clone();
         modified["blockRate"]["finalSettlement"]["paidBlocksAfterEligibility"] = json!(3);
         assert!(HolderReleaseAdmission::from_deployment_release(&modified, expected).is_err());
@@ -2159,28 +2162,34 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             expected,
         )
         .is_err());
-        if policy_lag == 1 {
-            let mut unusable = doc.clone();
-            unusable["pins"]["sealSpacingBlocks"] = json!(2);
-            unusable["blockRate"]["sealSpacingBlocks"] = json!(2);
-            unusable["blockRate"]["sealArrivals"]["periodMs"] = json!(1000);
-            unusable["peakWindowEnvelope"]["bounds"]["arrivals"]["periodMs"] = json!(1000);
-            let mut binding = doc["feeEnvelope"]["binding"].clone();
-            binding["sealSpacingBlocks"] = json!(2);
-            binding["blockRateSha256"] = json!(hex(&digest(&unusable["blockRate"])));
-            binding["admissionBoundsSha256"] = json!(hex(&digest(&json!({
-                "fee": unusable["feeEnvelope"]["bounds"],
-                "peak": unusable["peakWindowEnvelope"]["bounds"],
-            }))));
-            unusable["feeEnvelope"]["binding"] = binding.clone();
-            unusable["peakWindowEnvelope"]["binding"] = binding.clone();
-            let error =
-                HolderReleaseAdmission::from_deployment_release(&unusable, digest(&binding))
-                    .err()
-                    .unwrap();
-            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
-            assert!(error.to_string().contains("no usable payout height"));
-            assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        if uncovered <= 2 && !idle_boundary {
+            for short in [2, policy_lag + 3, policy_lag + 4] {
+                let mut adjusted = doc.clone();
+                adjusted["pins"]["sealSpacingBlocks"] = json!(short);
+                adjusted["blockRate"]["sealSpacingBlocks"] = json!(short);
+                adjusted["blockRate"]["sealArrivals"]["periodMs"] = json!((short - 1) * 1000);
+                adjusted["peakWindowEnvelope"]["bounds"]["arrivals"]["periodMs"] =
+                    json!((short - 1) * 1000);
+                let mut binding = doc["feeEnvelope"]["binding"].clone();
+                binding["sealSpacingBlocks"] = json!(short);
+                binding["blockRateSha256"] = json!(hex(&digest(&adjusted["blockRate"])));
+                binding["admissionBoundsSha256"] = json!(hex(&digest(&json!({
+                    "fee": adjusted["feeEnvelope"]["bounds"],
+                    "peak": adjusted["peakWindowEnvelope"]["bounds"],
+                }))));
+                adjusted["feeEnvelope"]["binding"] = binding.clone();
+                adjusted["peakWindowEnvelope"]["binding"] = binding.clone();
+                let result =
+                    HolderReleaseAdmission::from_deployment_release(&adjusted, digest(&binding));
+                if short == policy_lag + 4 {
+                    assert!(result.is_ok());
+                } else {
+                    let error = result.err().unwrap();
+                    assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+                    assert!(error.to_string().contains("no usable payout height"));
+                    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+                }
+            }
         }
         let release = HolderReleaseAdmission::from_deployment_release(&doc, expected)
             .unwrap()
@@ -2254,7 +2263,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
         let admitted = plan().unwrap();
         assert_eq!(
             admitted.record.extra["recovery"]["finalInclusionMs"],
-            "65000"
+            ((spacing + 2) * 5000).to_string()
         );
         assert_eq!(
             admitted.record.extra["recovery"]["admission"]["finalArrivals"],
@@ -2292,7 +2301,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
 
         primary_head.store(0, Ordering::SeqCst);
         gap.store(2, Ordering::SeqCst);
-        if policy_lag == 0 {
+        if policy_lag == 0 || idle_boundary {
             let record = bridge
                 .journal
                 .ret(&hex(&admitted.return_id))
@@ -2328,6 +2337,53 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             bridge
                 .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                 .unwrap();
+
+            if idle_boundary {
+                let predecessor = GapPredecessor {
+                    seq: receipts.len() as u64,
+                    receipt: receipts.last().unwrap(),
+                    cursor: None,
+                };
+                let packet = session
+                    .gaps(GapEntry::Redeem, trust, &predecessor, &[], None)
+                    .unwrap();
+                let endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+                let height = world
+                    .chain
+                    .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+                bridge
+                    .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
+                    .unwrap();
+                assert_eq!(
+                    bridge
+                        .check_final_settlement(&admitted.return_id, &packet.calldata, None, false)
+                        .unwrap()
+                        .map(|(inclusion, paid, _)| (inclusion, paid)),
+                    Some((height + 3 + policy_lag, height + 4 + policy_lag))
+                );
+                request.to = world.cfg.vault;
+                request.data = packet.calldata;
+                (request.max_fee_per_gas, request.max_priority_fee_per_gas) = bridge
+                    .holder_recovery_bid(&admitted.return_id, &request, &[], true, None, None)
+                    .unwrap();
+                let tx = sign_tx(&payer, &request).unwrap();
+                bridge.journal.retain_payer_send(&record, &tx.raw).unwrap();
+                let offered = Arc::new(AtomicUsize::new(0));
+                let sends = offered.clone();
+                world.chain.set_pre(Some(Box::new(move |method, params| {
+                    if method != "eth_sendRawTransaction" {
+                        return None;
+                    }
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    let raw = unhex(params[0].as_str().unwrap()).unwrap();
+                    Some(Ok(json!(hex(&he(&[&raw])))))
+                })));
+                assert!(bridge
+                    .offer_holder_recovery(&admitted.return_id, &tx.raw, &[], None)
+                    .unwrap());
+                assert_eq!(offered.load(Ordering::SeqCst), 1);
+                continue;
+            }
 
             if failed_settlement {
                 let v = world.chain.with(|state| state.vault.state());
@@ -2509,6 +2565,29 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     .to_string()
                     .contains("another settlement nonce requires fresh payer terms"));
                 assert_eq!(store.get(&window_key).unwrap().unwrap(), original_window);
+                let mut base_window: serde_json::Value =
+                    serde_json::from_str(&original_window).unwrap();
+                assert_eq!(
+                    base_window
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("nonce")
+                        .unwrap(),
+                    json!(request.nonce.to_string())
+                );
+                let base_window = base_window.to_string();
+                assert!(store
+                    .put_if(&window_key, Some(&original_window), &base_window)
+                    .unwrap());
+                let unknown = sign(request.nonce + 1, &[]).err().unwrap();
+                assert!(unknown
+                    .to_string()
+                    .contains("original settlement nonce is unknown; fresh payer terms"));
+                let retired = sign(request.nonce + 1, &[&original.raw]).err().unwrap();
+                assert!(retired
+                    .to_string()
+                    .contains("another settlement nonce requires fresh payer terms"));
+                assert_eq!(store.get(&window_key).unwrap().unwrap(), base_window);
                 assert_eq!(historical_replays.load(Ordering::SeqCst), 0);
                 assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
                 assert_eq!(offered.load(Ordering::SeqCst), 1);

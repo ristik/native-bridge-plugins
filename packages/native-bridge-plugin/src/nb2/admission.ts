@@ -473,10 +473,11 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
       !boundedInt(f.maxBlocksInWindow?.perPeriod, 1)) {
     fail('CapacityPreflight', 'invalid paced settlement or certified tip policy');
   }
-  // Even just after a seal, the execution child, builder cutoff and tip lag must fit the spacing window.
-  if (spacing < 2 + source.maxTipLagBlocks) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
   const finalSettlement = { sealSpacingBlocks: spacing, ...final,
     tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
+  const { ready, beforeSecondSeal } = idleSettlementBounds(0n, finalSettlement);
+  // The idle window must leave a block of slack beyond the earliest handoff.
+  if (ready >= beforeSecondSeal) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
   return { fee: f, peak: { ...p, finalSettlement } };
 }
 
@@ -563,16 +564,23 @@ export function settlementHeights(height: bigint, lastSeal: bigint | undefined, 
   return { inclusionBlock: earliest + BigInt(terms.inclusionBlocksAfterEligibility ?? 1), paidBlock: earliest + BigInt(terms.paidBlocksAfterEligibility ?? 2) };
 }
 
+function idleSettlementBounds(height: bigint, terms: FinalSettlement) {
+  // The certified observation already has an execution child at height + 1.
+  const live = height + 1n + BigInt(terms.tipMaxLagBlocks);
+  const ready = settlementHeights(live, undefined, terms).inclusionBlock;
+  // The packet tolerates one intervening seal and must land before the second can arrive.
+  const endpoint = settlementHeights(height, undefined, terms);
+  const beforeSecondSeal = endpoint.inclusionBlock + BigInt(terms.sealSpacingBlocks - terms.inclusionBlocksAfterEligibility - 1);
+  return { ready, beforeSecondSeal };
+}
+
 /** Use the sampled execution child once spacing no longer determines placement. */
 export function settlementPacketHeights(height: bigint, lastSeal: bigint | undefined, terms: FinalSettlement) {
-  const live = height + 1n + BigInt(terms.tipMaxLagBlocks);
-  const waitingForSpacing = lastSeal !== undefined && lastSeal + BigInt(terms.sealSpacingBlocks) >= height + 1n;
-  const endpoint = settlementHeights(height, lastSeal, terms);
-  if (waitingForSpacing) return endpoint;
-  const ready = settlementHeights(live, lastSeal, terms);
-  // The packet tolerates one intervening seal and must land before the second can arrive.
-  const beforeSecondSeal = endpoint.inclusionBlock + BigInt(terms.sealSpacingBlocks - terms.inclusionBlocksAfterEligibility - 1);
-  const inclusionBlock = ready.inclusionBlock < beforeSecondSeal ? ready.inclusionBlock : beforeSecondSeal;
+  if (lastSeal !== undefined && lastSeal + BigInt(terms.sealSpacingBlocks) >= height + 1n) {
+    return settlementHeights(height, lastSeal, terms);
+  }
+  const { ready, beforeSecondSeal } = idleSettlementBounds(height, terms);
+  const inclusionBlock = ready < beforeSecondSeal ? ready : beforeSecondSeal;
   return { inclusionBlock, paidBlock: inclusionBlock + BigInt(terms.paidBlocksAfterEligibility - terms.inclusionBlocksAfterEligibility) };
 }
 

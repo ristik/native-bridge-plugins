@@ -19,7 +19,7 @@
 //! The calls are synchronous; calls on the same journal record are serialized within the process, and the store's
 //! compare-and-swap serializes them across processes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -333,23 +333,26 @@ impl FinalSettlement {
         Ok((earliest + self.inclusion_after_eligibility, paid))
     }
 
-    fn packet_heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
-        // The certified observation was sampled with its execution child already built.
-        let next = u128::from(height) + 1;
-        let waiting_for_spacing =
-            last_seal.is_some_and(|seal| u128::from(seal) + u128::from(self.spacing) >= next);
-        let endpoint = self.heights(height, last_seal)?;
-        if waiting_for_spacing {
-            return Ok(endpoint);
-        }
+    fn idle_bounds(self, height: u64) -> Result<(u64, u64, u64)> {
+        // The certified observation already has an execution child at height + 1.
         let quote_height = height.checked_add(1 + self.tip_lag).ok_or_else(|| {
             Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
         })?;
-        let (ready, paid) = self.heights(quote_height, last_seal)?;
+        let (ready, paid) = self.heights(quote_height, None)?;
         // The packet tolerates one intervening seal and must land before the second can arrive.
-        let before_second = endpoint
-            .0
-            .saturating_add(self.spacing - self.inclusion_after_eligibility - 1);
+        let (endpoint, _) = self.heights(height, None)?;
+        let before_second =
+            endpoint.saturating_add(self.spacing - self.inclusion_after_eligibility - 1);
+        Ok((ready, paid, before_second))
+    }
+
+    fn packet_heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
+        if last_seal
+            .is_some_and(|seal| u128::from(seal) + u128::from(self.spacing) > u128::from(height))
+        {
+            return self.heights(height, last_seal);
+        }
+        let (ready, paid, before_second) = self.idle_bounds(height)?;
         let inclusion = ready.min(before_second);
         Ok((inclusion, paid - (ready - inclusion)))
     }
@@ -740,21 +743,23 @@ impl HolderReleaseAdmission {
             {
                 return Err(bad().into());
             }
-            // Even just after a seal, the execution child, builder cutoff and tip lag must fit the spacing window.
-            if spacing < 2 + tip_lag {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "paced settlement policy has no usable payout height",
-                );
-            }
-            Some(FinalSettlement {
+            let final_settlement = FinalSettlement {
                 spacing,
                 inclusion_after_eligibility: integer(&terms["inclusionBlocksAfterEligibility"])?,
                 paid_after_eligibility: integer(&terms["paidBlocksAfterEligibility"])?,
                 max_interval_ms,
                 tip_policy_digest,
                 tip_lag,
-            })
+            };
+            let (ready, _, before_second) = final_settlement.idle_bounds(0)?;
+            // The idle window must leave a block of slack beyond the earliest handoff.
+            if ready >= before_second {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "paced settlement policy has no usable payout height",
+                );
+            }
+            Some(final_settlement)
         } else {
             None
         };
@@ -3605,28 +3610,6 @@ impl NativeBridgeV2 {
         )
     }
 
-    fn retain_original_settlement_nonce(
-        &self,
-        return_id: &[u8; 32],
-        first: u64,
-        nonce: u64,
-    ) -> Result<()> {
-        let key = format!("{}/nonce", self.settlement_key(return_id));
-        let first = dec(first);
-        let retained = if self.journal.store.put_if(&key, None, &first)? {
-            first
-        } else {
-            self.journal.store.get(&key)?.unwrap_or_default()
-        };
-        if retained != dec(nonce) {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "another settlement nonce requires fresh payer terms",
-            );
-        }
-        Ok(())
-    }
-
     fn rescue_settlement(renewal: Option<&B1PayerRenewal>) -> Result<Option<B1SettlementLimits>> {
         let Some(renewal) = renewal.filter(|terms| terms.fresh_terms) else {
             return Ok(None);
@@ -3909,10 +3892,12 @@ impl NativeBridgeV2 {
             if !claim.is_some_and(|claim| claim.starts_with(&expected)) {
                 return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
             }
+            let mut original = deadline.clone();
+            original["nonce"] = json!(dec(self.evm.nonce(&payer, "latest")?));
             if !self
                 .journal
                 .store
-                .put_if(&key, None, &deadline.to_string())?
+                .put_if(&key, None, &original.to_string())?
             {
                 return refuse(
                     WalletReason::JournalConflict,
@@ -6205,10 +6190,24 @@ impl NativeBridgeV2 {
             self.cfg.erc20.is_some(),
         )?;
         let mut packets = BTreeMap::new();
-        let original_settlement = request.to == self.cfg.vault
+        let original_key = (request.to == self.cfg.vault
             && self.final_settlement_terms().is_some()
-            && !renewal.is_some_and(|terms| terms.fresh_terms);
-        let mut original_nonce = request.nonce;
+            && !renewal.is_some_and(|terms| terms.fresh_terms))
+        .then(|| self.settlement_key(return_id));
+        let original_nonce = if let Some(key) = &original_key {
+            let raw = self.journal.store.get(key)?.ok_or_else(|| {
+                Nb2Error::with_detail(
+                    Rule::CapacityPreflight,
+                    "settlement packet has no retained certified endpoint",
+                )
+            })?;
+            let saved: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
+            saved["nonce"].as_str().map(undec64).transpose()?
+        } else {
+            None
+        };
+        let mut history_nonces = BTreeSet::new();
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
             if tx.request.nonce == request.nonce {
@@ -6227,22 +6226,21 @@ impl NativeBridgeV2 {
                     "recovery bid history differs from the payer and nonce",
                 );
             }
-            // Older journals can seed the nonce from the caller's prior signed packet and its retained original binding.
-            if original_settlement
-                && tx.request.nonce < original_nonce
-                && tx.request.to == self.cfg.vault
-                && self
-                    .journal
-                    .store
-                    .get(&settlement_packet_key(
-                        &self.settlement_key(return_id),
-                        &tx.request.data,
-                        None,
-                        None,
-                    ))?
-                    .is_some()
-            {
-                original_nonce = tx.request.nonce;
+            if let Some(key) = original_key.as_ref().filter(|_| original_nonce.is_none()) {
+                if tx.request.to == self.cfg.vault
+                    && tx.request.value == BigUint::default()
+                    && tx.request.data.get(..4) == Some(&sel("redeemRecovered(bytes)"))
+                    && self
+                        .journal
+                        .store
+                        .get(&settlement_packet_key(key, &tx.request.data, None, None))?
+                        .is_some()
+                    && self
+                        .holder_payer_bids(&record, &payer, tx.request.nonce)?
+                        .contains_key(&tx.hash)
+                {
+                    history_nonces.insert(tx.request.nonce);
+                }
             }
             let cost = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
             let old = exposure.entry(tx.request.nonce).or_default();
@@ -6381,8 +6379,28 @@ impl NativeBridgeV2 {
             self.apply_holder_bid(plan, envelope, &mut next, renewal, &BTreeMap::new())?;
         }
         if settlement.is_some() {
-            if original_settlement {
-                self.retain_original_settlement_nonce(return_id, original_nonce, packet.nonce)?;
+            if original_key.is_some() {
+                let retained = original_nonce.or_else(|| {
+                    history_nonces
+                        .first()
+                        .copied()
+                        .filter(|_| history_nonces.len() == 1)
+                });
+                match retained {
+                    None => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "original settlement nonce is unknown; fresh payer terms are required",
+                        )
+                    }
+                    Some(nonce) if nonce != packet.nonce => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "another settlement nonce requires fresh payer terms",
+                        )
+                    }
+                    Some(_) => (),
+                }
             }
             self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain)?;
         }

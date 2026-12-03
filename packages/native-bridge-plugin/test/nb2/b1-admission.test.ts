@@ -295,24 +295,31 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     const before = agg.calls;
     let signed = 0;
     const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
-    if (tipLag === 1) {
-      const unusable = structuredClone(strictOptions.pins.b1Admission!);
-      unusable.blockRate!.sealSpacingBlocks = 2;
-      unusable.blockRate!.sealArrivals!.periodMs = 1000;
-      unusable.peak!.bounds!.arrivals.periodMs = 1000;
-      const unusableBinding = { ...binding, sealSpacingBlocks: 2, blockRateSha256: b1CalibrationDigest(unusable.blockRate),
-        admissionBoundsSha256: b1CalibrationDigest({ fee: unusable.fee!.bounds, peak: unusable.peak!.bounds }) };
-      unusable.fee!.binding = unusableBinding;
-      unusable.peak!.binding = unusableBinding;
-      unusable.expectedBinding = b1CalibrationDigest(unusableBinding);
+    for (const spacing of [2, tipLag + 3, tipLag + 4]) {
+      const adjusted = structuredClone(strictOptions.pins.b1Admission!);
+      adjusted.blockRate!.sealSpacingBlocks = spacing;
+      adjusted.blockRate!.sealArrivals!.periodMs = (spacing - 1) * 1000;
+      adjusted.peak!.bounds!.arrivals.periodMs = (spacing - 1) * 1000;
+      const adjustedBinding = { ...binding, sealSpacingBlocks: spacing, blockRateSha256: b1CalibrationDigest(adjusted.blockRate),
+        admissionBoundsSha256: b1CalibrationDigest({ fee: adjusted.fee!.bounds, peak: adjusted.peak!.bounds }) };
+      adjusted.fee!.binding = adjustedBinding;
+      adjusted.peak!.binding = adjustedBinding;
+      adjusted.expectedBinding = b1CalibrationDigest(adjustedBinding);
       const shortSpacing = await NativeBridgeV2.open({
-        ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: 2, b1Admission: unusable },
+        ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: spacing, b1Admission: adjusted },
       });
-      const expected = { rule: 'CapacityPreflight', message: /no usable payout height/ };
-      await assert.rejects(shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
-      await assert.rejects(shortSpacing.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('unusable quote') }), expected);
-      assert.equal(signed, 0);
-      assert.equal(agg.calls, before);
+      const quote = () => shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
+      if (spacing === tipLag + 4) {
+        shortSpacing.evm.call = strict.evm.call;
+        shortSpacing.evm.fees = strict.evm.fees;
+        assert.deepEqual((await quote()).price?.finalSettlement, admitted.price?.finalSettlement);
+      } else {
+        const expected = { rule: 'CapacityPreflight', message: /no usable payout height/ };
+        await assert.rejects(quote(), expected);
+        await assert.rejects(shortSpacing.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('unusable quote') }), expected);
+        assert.equal(signed, 0);
+        assert.equal(agg.calls, before);
+      }
     }
     observedGap = () => 2 - tipLag;
     await assert.rejects(plan(), /observation is stale; request a fresh quote/);
