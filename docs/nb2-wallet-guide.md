@@ -117,6 +117,16 @@ for pending and completed attempts. Ordinary and recovered attempts from the sam
 share a total fee budget in the local return journal. Use a dedicated payer account while
 this flow is active.
 
+Your return competes with other EVM transactions at market fees. The pre-burn
+quote reserves funds for the stated block horizon and base-fee ceiling. Higher
+fees can delay payout. If the base fee exceeds the ceiling, the wallet pauses
+payout signing and rebroadcasting while it checks for certified payment. You can
+wait for fees to fall or explicitly fund new terms after the quote expires.
+
+Rust wallets should display `HolderAdmissionPrice.market_fee_disclosure`
+alongside the quote in the `show_holder_price` callback before asking the holder
+to sign.
+
 To complete an unpaid B1 burn after its holder window, supply updated payer limits and a
 `renewal` object in the same policy file. Use the existing `returnId` and decimal strings
 for `expiresMs` (absolute Unix milliseconds), `throughBlock` (execution block number),

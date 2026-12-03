@@ -513,6 +513,10 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
   const result = await strict.burn(admitted.returnId, signer, { b1: admission, showPrice: (price) => {
     assert.equal(signed, 0);
     assert.equal(price.totalFee, gasBudget);
+    assert.match(price.marketFeeDisclosure, /competes with other EVM transactions at market fees/);
+    assert.ok(price.marketFeeDisclosure.includes(`${price.blocks} blocks at a base fee up to ${checkedFee.baseFeeCeilingWei} wei/gas`));
+    assert.match(price.marketFeeDisclosure, /Wait for fees to fall or explicitly fund new terms after the quote expires/);
+    assert.equal(price.marketFeeDisclosure, admitted.price!.marketFeeDisclosure);
   } });
   assert.ok(result.burned.length > token.length);
   assert.equal(signed, 1);
