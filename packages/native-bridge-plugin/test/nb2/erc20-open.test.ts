@@ -310,6 +310,7 @@ test({
   const replace = scenario !== 'resume';
   const deploymentBound = scenario === 'replace';
   const sample = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/d2-deployment-bound.json', import.meta.url), 'utf8'));
+  const generationProfile = readFileSync(new URL('../../../../tests/nb2-journal/b1-profile.json', import.meta.url));
   const ceiling = deploymentBound ? BigInt(sample.baseFeeCeilingWei) : MAX_BASE_FEE;
   const firstTip = deploymentBound ? BigInt(sample.inclusionTipWei) : 1n;
   const firstFee = ceiling + firstTip;
@@ -347,7 +348,7 @@ test({
     genesis: hex(x.cfg.executionGenesis), gammaSha256: hex(sha256(opts.pins.gamma)), vaultRuntime: hex(opts.pins.vaultRuntimeCodeHash),
     sealSpacingBlocks: 0,
     verifierRuntime: hex(x.cfg.verifierCodeHash), recoveryRuntime: hex(input.deployment.runtimeHash), recoveryPins: hex(input.deployment.pins),
-    profileSha256: hex(x.cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
+    profileSha256: hex(x.cfg.semanticProfileHash), blockPolicySha256: hex(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), token: hex(x.cfg.erc20!.token),
     tokenRuntime: hex(HE(tokenCode)),
@@ -356,7 +357,7 @@ test({
     ingress: { gas: 24_000_000, signedBytes: 524_288, calldataBytes: 393_216, peerSignedBytes: 524_288, frameBytes: 1_048_576 },
   };
   const bridgeOptions: Parameters<typeof NativeBridgeV2.open>[0] = { ...opts, now: () => Number(x.chain.blocks.at(-2)!.header.timestamp) * 1000, journal: store, pins: { ...opts.pins, sealSpacingBlocks: 0, b1Admission: {
-    walletRevision, expectedBinding: b1CalibrationDigest(binding),
+    walletRevision, generationProfile, expectedBinding: b1CalibrationDigest(binding),
     fee: { schema: 'unicity-nb2-fee-v1', qualification: 'qualified', binding, bounds: feeBounds },
     peak: { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: peakBounds },
   } } };

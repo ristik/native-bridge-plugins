@@ -368,12 +368,16 @@ fn release_with_arrivals(
     per_period: u64,
 ) -> HolderReleaseAdmission {
     let (fee, peak) = deployment_envelopes(world, deployment, max_blocks, reference, per_period);
-    HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"])).unwrap()
+    HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+        .unwrap()
+        .with_generation_profile(GENERATION_PROFILE.to_vec())
 }
 
 fn digest(value: &Value) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(value).unwrap()).into()
 }
+
+const GENERATION_PROFILE: &[u8] = include_bytes!("../../../../tests/nb2-journal/b1-profile.json");
 
 fn deployment_envelopes(
     world: &World,
@@ -400,8 +404,8 @@ fn deployment_envelopes(
         "maxCalls": 80, "maxBlocks": max_blocks, "maxTimeMs": 15_000,
         "maxBlocksInWindow": {"burst": 80, "periodMs": 1000, "perPeriod": 0},
         "erc20Reference": {"block": parent.number_u64(), "blockHash": hex(&hash), "baseFeeWei": "7", "throughBlock": through,
-            "ordinaryGasCapacity": 28_000_000, "liveFeeWei": "0", "liveTipWei": "0",
-            "d2": [{"throughBlock": through, "maxOrdinaryGas": 14_000_000, "floorWei": "7", "denominator": 8}]},
+            "ordinaryGasCapacity": 60_000_000, "liveFeeWei": "0", "liveTipWei": "0",
+            "d2": [{"throughBlock": through, "maxOrdinaryGas": 30_000_000, "floorWei": "7", "denominator": 8}]},
     });
     let peak = json!({
         "holderWindowMs": 1000, "observationAgeMs": 12_000, "serviceHorizonMs": 15_000,
@@ -418,6 +422,7 @@ fn deployment_envelopes(
         "sealSpacingBlocks": world.pins.seal_spacing_blocks,
         "verifierRuntime": hex(&world.cfg.verifier_code_hash),
         "profileSha256": hex(&world.cfg.semantic_profile_hash),
+        "blockPolicySha256": hex(&Sha256::digest(GENERATION_PROFILE)),
         "recoveryRuntime": hex(&deployment.runtime_hash),
         "recoveryPins": hex(&deployment.pins),
         "token": token.map(|token| hex(&token)),
@@ -536,6 +541,153 @@ fn holder_options(
 }
 
 #[test]
+fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity() {
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    let owner = CountOwner(local_owner(&key("D2 holder")), AtomicUsize::new(0));
+    let payer = world.evm_account("D2 payer").address();
+    world.chain.with(|state| {
+        state.nonces.insert(payer, 1);
+        world.chain.mine(state, vec![]);
+        world.chain.mine(state, vec![]);
+    });
+    world.chain.set_balance(&payer, u64::MAX.into());
+    let open_with = |release| {
+        open(
+            &world,
+            store.clone(),
+            release,
+            &deployment,
+            0,
+            &clock_offset,
+        )
+    };
+    let valid = open_with(release(&world, &deployment, 90, None));
+    let token = mint(&world, &valid, &owner);
+    let plan = valid.plan_return(&token, &payer, &payer, None).unwrap();
+    let (fee, peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
+    let wrong_profile =
+        br#"{"maxGas":182732739,"systemGas":124732739,"forcedGas":0,"ordinaryCapacity":58000000}"#;
+    let mismatched_reservation =
+        br#"{"maxGas":184732739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
+    for (profile, denominator, capacity, rebind, message) in [
+        (
+            Some(GENERATION_PROFILE),
+            9,
+            60_000_000,
+            false,
+            "D2 denominator must be 8",
+        ),
+        (
+            Some(GENERATION_PROFILE),
+            8,
+            58_000_000,
+            false,
+            "ordinary gas capacity differs",
+        ),
+        (
+            Some(wrong_profile.as_slice()),
+            8,
+            58_000_000,
+            true,
+            "ordinary gas capacity differs",
+        ),
+        (
+            Some(mismatched_reservation.as_slice()),
+            8,
+            60_000_000,
+            true,
+            "ordinary gas capacity differs",
+        ),
+        (
+            Some(wrong_profile.as_slice()),
+            8,
+            60_000_000,
+            false,
+            "mismatched B1 generation profile",
+        ),
+        (
+            None,
+            8,
+            60_000_000,
+            false,
+            "missing or mismatched B1 generation profile",
+        ),
+    ] {
+        let (mut fee, mut peak) = (fee.clone(), peak.clone());
+        let reference = &mut fee["bounds"]["erc20Reference"];
+        let mut later = reference["d2"][0].clone();
+        reference["d2"][0]["throughBlock"] = json!(reference["throughBlock"].as_u64().unwrap() - 1);
+        later["denominator"] = json!(denominator);
+        reference["d2"].as_array_mut().unwrap().push(later);
+        reference["ordinaryGasCapacity"] = json!(capacity);
+        if rebind {
+            fee["binding"]["blockPolicySha256"] = json!(hex(&Sha256::digest(profile.unwrap())));
+        }
+        fee["binding"]["admissionBoundsSha256"] = json!(hex(&digest(
+            &json!({"fee": fee["bounds"], "peak": peak["bounds"]})
+        )));
+        peak["binding"] = fee["binding"].clone();
+        let release =
+            HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+                .unwrap();
+        let release = match profile {
+            Some(profile) => release.with_generation_profile(profile.to_vec()),
+            None => release,
+        };
+        let bridge = open_with(release);
+        let plan_error = bridge
+            .plan_return(&token, &payer, &payer, None)
+            .unwrap_err();
+        let burn_error = bridge.burn(&plan.return_id, &owner).unwrap_err();
+        for error in [plan_error, burn_error] {
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
+    }
+    let mut stripped = release(&world, &deployment, 90, None);
+    stripped.deployment_bound = None;
+    let mut options = holder_options(
+        &world,
+        store.clone(),
+        stripped,
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    options
+        .erc20_return_recovery
+        .as_mut()
+        .unwrap()
+        .backlog
+        .holder_window_ms = 1000;
+    let error = NativeBridgeV2::open(options)
+        .unwrap()
+        .burn(&plan.return_id, &owner)
+        .unwrap_err();
+    assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+    assert!(error.to_string().contains("lacks its bound D2 terms"));
+    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+
+    let matching_reservation =
+        br#"{"maxGas":184832739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
+    let (mut fee, mut peak) = (fee, peak);
+    fee["binding"]["blockPolicySha256"] = json!(hex(&Sha256::digest(matching_reservation)));
+    peak["binding"] = fee["binding"].clone();
+    let release =
+        HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
+            .unwrap()
+            .with_generation_profile(matching_reservation.to_vec());
+    let bridge = open_with(release);
+    let plan = bridge.plan_return(&token, &payer, &payer, None).unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    assert_eq!(owner.1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
     for wuct in [false, true] {
         let (world, deployment) = world(wuct);
@@ -563,7 +715,8 @@ fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
         let (fee, peak) = deployment_envelopes(&world, &deployment, 90, None, 0);
         let approved =
             HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
-                .unwrap();
+                .unwrap()
+                .with_generation_profile(GENERATION_PROFILE.to_vec());
         let bridge = open_with(approved);
         let plan = bridge.plan_return(&token, &payer, &payer, None).unwrap();
 
@@ -586,7 +739,8 @@ fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
                 &peak,
                 digest(&fee["binding"]),
             )
-            .unwrap();
+            .unwrap()
+            .with_generation_profile(GENERATION_PROFILE.to_vec());
             let bridge = open_with(foreign);
             let plan_error = bridge
                 .plan_return(&token, &payer, &payer, None)
@@ -817,7 +971,8 @@ fn legacy_holder_release_requires_an_authenticated_zero_spacing_before_the_first
     ] {
         let release =
             HolderReleaseAdmission::from_deployment_envelopes(&fee, &peak, digest(&fee["binding"]))
-                .unwrap();
+                .unwrap()
+                .with_generation_profile(GENERATION_PROFILE.to_vec());
         let mut opts = holder_options(
             &world,
             store.clone(),
@@ -2000,7 +2155,9 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             expected,
         )
         .is_err());
-        let release = HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap();
+        let release = HolderReleaseAdmission::from_deployment_release(&doc, expected)
+            .unwrap()
+            .with_generation_profile(GENERATION_PROFILE.to_vec());
         let mut opts = holder_options(
             &world,
             store.clone(),

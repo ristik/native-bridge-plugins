@@ -8,6 +8,6 @@
   "gas": 24000000,
   "maximumExposureWei": "55440024000000",
   "referenceBaseFeeWei": "1000000",
-  "ordinaryGasCapacity": 28000000,
+  "ordinaryGasCapacity": 60000000,
   "denominator": 8
 }

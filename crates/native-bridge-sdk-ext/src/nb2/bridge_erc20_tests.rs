@@ -2806,7 +2806,7 @@ fn deployment_bound_bids_match_the_published_example_and_preserve_the_replacemen
         "erc20Reference": {"block": 20, "blockHash": hex(&[3; 32]), "baseFeeWei": sample["referenceBaseFeeWei"],
             "throughBlock": 1599, "liveFeeWei": "0", "liveTipWei": "0",
             "ordinaryGasCapacity": sample["ordinaryGasCapacity"],
-            "d2": [{"throughBlock": 1599, "maxOrdinaryGas": 14000000, "floorWei": "1000000", "denominator": 8}]},
+            "d2": [{"throughBlock": 1599, "maxOrdinaryGas": 30000000, "floorWei": "1000000", "denominator": 8}]},
     });
     let peak = json!({
         "holderWindowMs": 1000, "observationAgeMs": 1000, "serviceHorizonMs": 5000,

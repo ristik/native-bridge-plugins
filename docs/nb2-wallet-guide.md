@@ -58,6 +58,8 @@ contract addresses and manifest. Read the chain ID and vault address from that m
     limits, the deployment block), the operating envelope, and the plug-in commit it was released with (`bridge.sources`). The chain ID is
     `package.chainId` (it is also `eth_chainId` and `/api/network`), and the vault is `deployment.fields.vault`.
   - `trust-base.bundle.cbor` and `trust-base.genesis.entryid`: the network's trust-base history and its pin.
+  - For new `d2-deployment-bound` burns, place the generation's original `network/b1-profile.json` beside `nb2-release.json` as `b1-profile.json`.
+    The wallet checks the exact file bytes against the approved admission binding's `blockPolicySha256`.
 
   ```sh
   R=https://pos.staging.unicity.network
