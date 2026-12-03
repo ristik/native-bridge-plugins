@@ -421,9 +421,10 @@ the exact saved bytes with the earlier packets.
 
 An in-window renewal inherits the burn's fee rule and stays within the signed
 deadline and release caps. Once a deployment-bound authorization has expired,
-a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and an
-explicit protocol-maximum ceiling. That authorization funds the remaining
-route with its new bid and preserves the exposure already recorded per nonce.
+a payer can authorize a rescue with `freshTerms` (Rust `fresh_terms`) and
+choose a base-fee ceiling, inclusion tip, replacement count and replacement fee cap.
+The wallet uses the same bid ladder under those bounds and preserves the exposure already
+recorded per nonce. The protocol-maximum fee rule applies to legacy burns.
 
 With a 2,000,000 wei/gas ceiling, a 100,000 wei/gas tip and one replacement,
 the first cap is 2,100,000 wei/gas. The maximum replacement is 2,310,001 wei/gas
@@ -506,13 +507,14 @@ requires explicit fresh payer terms. Wallets continue to reconcile
 certified payment evidence after a deadline expires.
 
 After the original payer authorization expires, explicit `freshTerms` may
-fund a rescue once payment and outstanding sends have been checked. The
-payer authorization for a full paced rescue includes `settlement.inclusionBlock`,
-`settlement.paidBlock`, and `settlement.expiresMs` as absolute limits. A paying
+fund a rescue once payment and outstanding sends have been checked. A paying
+renewal binds one `settlementNonce` into the payer authorization digest. A paced
+renewal also includes `settlement.inclusionBlock`, `settlement.paidBlock`, and
+`settlement.expiresMs` as absolute limits. A paying
 packet's first certified window must cover all three limits. The wallet
 refuses wider terms before preparing the paying packet. The accepted
 authorization keeps its absolute limits on every device. A resolved Complete
-backup carries the retained limits, and the receiving wallet still takes
+backup carries the retained deadlines and nonce. The receiving wallet takes
 payer consent from its explicit policy.
 
 An exact signed and journaled settlement can use fresh terms at the existing
@@ -520,10 +522,9 @@ unused nonce. The wallet verifies the prior bids and receipts and keeps the
 call unchanged. A replay uses the same signed bytes. A replacement changes
 only the fees.
 
-When the signed call is provably stale, whole-route consent must still cover its
-certified failure, catch-up, and certified payment. A separate `drain` renewal
-can authorize only the stale call and its certification. Checkpoint renewals
-and the final settlement use their own subsequent authorizations.
+When the signed call is provably stale, a `drain` renewal can authorize the stale
+call and its certification. Checkpoint renewals and the final settlement use
+their own subsequent authorizations.
 
 Rust relayers capture `certified_settlement_endpoint` before preparing the
 witnesses, call `bind_final_settlement` with that endpoint and the assembled

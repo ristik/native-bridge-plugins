@@ -125,7 +125,7 @@ function priceRemaining(r: ReturnRecord, gamma: Uint8Array, current: bigint): bi
 }
 
 test('TypeScript charges the shared journal for consumed Rust and legacy TypeScript renewal tags', async () => {
-  const { terms, tags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
+  const { terms, tags, freshSettlementTags, send, next } = JSON.parse(readFileSync(fixture('b1-renewal.json'), 'utf8'));
   const { record: burned } = JSON.parse(readFileSync(fixture('b1-ts-burn.json'), 'utf8'));
   const { chain, options } = await setup();
   const bridge = await NativeBridgeV2.open(options('B1 renewal interop'));
@@ -134,6 +134,12 @@ test('TypeScript charges the shared journal for consumed Rust and legacy TypeScr
   const caps = { gas: 21_000n, signedBytes: 512, calldataBytes: 256, maxNonce: BigInt(terms.maxNonce),
     maxFeePerGas: BigInt(terms.maxFeePerGas), maxPriorityFeePerGas: BigInt(terms.maxPriorityFeePerGas), feeBudget: BigInt(terms.feeBudget) };
   assert.deepEqual(b1PayerRenewalIds(renewal, caps), [tags.canonical, tags.legacyTsEmptyCheckpoint, tags.legacyRust]);
+  for (const [index, settlementNonce] of [7n, 8n].entries()) {
+    assert.deepEqual(b1PayerRenewalIds({ ...renewal, freshTerms: true, baseFeeCeilingWei: 5n,
+      inclusionTipWei: 1n, replacementFeeCapWei: 7n, settlementNonce,
+      settlement: { inclusionBlock: 118n, paidBlock: 119n, expiresMs: 1_700_000_190_000n } }, caps),
+    [freshSettlementTags[index]]);
+  }
   const raw = unhex(next);
   const { from, request } = decodeSignedTx(raw);
   const record: ReturnRecord = { ...burned, domain: hex(bridge.domain), sends: [] };

@@ -441,11 +441,20 @@ test({
       { ...omitted, throughBlock: omitted.throughBlock + 1n }, { ...omitted, expiresMs: omitted.expiresMs + 1n }]) {
       await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /outside the authenticated deployment fee policy/);
     }
-    const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: MAX_BASE_FEE, throughBlock: throughBlock + 10n };
+    const fresh = { ...omitted, freshTerms: true as const, baseFeeCeilingWei: ceiling,
+      inclusionTipWei: firstTip, replacementFeeCapWei: replacementFee, throughBlock: throughBlock + 10n };
     await assert.rejects(bridge.checkB1PayoutWindow(saved, true, fresh), /require an expired deployment-bound authorization/);
     head = throughBlock;
     await assert.rejects(bridge.checkB1PayoutWindow(saved, true, omitted), /require an expired deployment-bound authorization/);
     await bridge.checkB1PayoutWindow(saved, true, fresh);
+    for (const invalid of [{ ...fresh, baseFeeCeilingWei: MAX_BASE_FEE },
+      { ...fresh, inclusionTipWei: undefined }, { ...fresh, replacementFeeCapWei: undefined },
+      { ...fresh, replacementFeeCapWei: firstFee - 1n }]) {
+      await assert.rejects(bridge.checkB1PayoutWindow(saved, true, invalid), /require explicit market fee bounds/);
+    }
+    await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip }, fresh, loose);
+    await assert.rejects(bridge.checkErc20FeeWindow(saved, false, { ...loose, maxPriorityFeePerGas: firstTip }, fresh, loose),
+      { rule: 'CapacityPreflight' });
   }
   head = throughBlock - 1n;
   await bridge.checkErc20FeeWindow(saved, false, { maxFeePerGas: firstFee, maxPriorityFeePerGas: firstTip });

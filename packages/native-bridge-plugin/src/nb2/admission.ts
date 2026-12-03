@@ -291,13 +291,18 @@ export interface B1PayerRenewal {
   returnId: string;
   expiresMs: bigint;
   throughBlock: bigint;
-  firstTip: bigint;
-  /** Omit to inherit the authenticated burn's ceiling. */
+  /** The original inclusion tip for an in-window or legacy renewal. */
+  firstTip?: bigint;
+  /** Required for fresh terms. In-window renewals can inherit the authenticated ceiling. */
   baseFeeCeilingWei?: bigint;
-  /** Explicit protocol-maximum rescue after the deployment-bound authorization expires. */
+  inclusionTipWei?: bigint;
+  replacementFeeCapWei?: bigint;
+  /** Explicit market terms after the deployment-bound authorization expires. */
   freshTerms?: true;
   /** Absolute settlement limits for a paced rescue, through observable certified Paid. */
   settlement?: B1SettlementLimits;
+  /** The only transaction nonce authorized for a fresh settlement. */
+  settlementNonce?: bigint;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
   /** Authorize one proven-stale settlement anchored to a durable signed packet. */
@@ -307,12 +312,43 @@ export interface B1PayerRenewal {
 
 type B1PayerLimits = Omit<RecoveryLimits, 'chainId' | 'worstCaseEnvelope' | 'balance'>;
 
+function freshB1Fees(renewal: B1PayerRenewal) {
+  const { baseFeeCeilingWei: ceiling, inclusionTipWei: tip, replacementFeeCapWei: replacement,
+    maxReplacementsPerNonce: replacementLimit } = renewal;
+  const uint256 = (1n << 256n) - 1n;
+  if (typeof ceiling !== 'bigint' || ceiling < 1n || ceiling >= MAX_BASE_FEE ||
+      typeof tip !== 'bigint' || tip < 1n || ceiling + tip > uint256 ||
+      typeof replacement !== 'bigint' || replacement > uint256 ||
+      !boundedInt(replacementLimit, 0, 64) ||
+      (replacementLimit === 0 ? replacement !== 0n : replacement < ceiling + tip) ||
+      (renewal.firstTip !== undefined && renewal.firstTip !== tip)) {
+    fail('CapacityPreflight', 'fresh B1 terms require explicit market fee bounds');
+  }
+  const first = { maxFeePerGas: ceiling + tip, maxPriorityFeePerGas: tip };
+  const maxFee = replacementLimit === 0 ? first.maxFeePerGas : replacement;
+  return { ceiling, first, maxFee, replacementLimit };
+}
+
 /** Use the burn's fee rule for ordinary and recovery packets, including renewed authorizations. */
 export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal?: B1PayerRenewal, renewedCaps?: B1Bid) {
   const admission = plan.admission!;
+  if (renewal?.freshTerms) {
+    if (admission.baseFeeRule !== 'd2-deployment-bound') {
+      fail('CapacityPreflight', 'fresh market terms require a deployment-bound admission');
+    }
+    const { ceiling, first, maxFee, replacementLimit } = freshB1Fees(renewal);
+    const maxFeePerGas = renewedCaps && renewedCaps.maxFeePerGas < maxFee ? renewedCaps.maxFeePerGas : maxFee;
+    const maxPriorityFeePerGas = renewedCaps && renewedCaps.maxPriorityFeePerGas < maxFeePerGas
+      ? renewedCaps.maxPriorityFeePerGas : maxFeePerGas;
+    return { ceiling, first, replacementLimit, caps: { maxFeePerGas, maxPriorityFeePerGas } };
+  }
+  if (renewal && (typeof renewal.firstTip !== 'bigint' || renewal.firstTip < 0n ||
+      renewal.inclusionTipWei !== undefined || renewal.replacementFeeCapWei !== undefined)) {
+    fail('CapacityPreflight', 'invalid renewed B1 payer authorization');
+  }
   const original = { maxFeePerGas: BigInt(admission.firstFee), maxPriorityFeePerGas: BigInt(admission.firstTip) };
   const originalCaps = { maxFeePerGas: BigInt(plan.envelope!.maxFeePerGas), maxPriorityFeePerGas: BigInt(plan.envelope!.maxPriorityFeePerGas) };
-  const deployment = admission.baseFeeRule === 'd2-deployment-bound' && renewal?.freshTerms !== true;
+  const deployment = admission.baseFeeRule === 'd2-deployment-bound';
   const ceiling = renewal?.baseFeeCeilingWei ?? (deployment || !renewal ? original.maxFeePerGas - original.maxPriorityFeePerGas : MAX_BASE_FEE);
   const tip = renewal?.firstTip ?? original.maxPriorityFeePerGas;
   const caps = renewedCaps && !deployment ? renewedCaps : {
@@ -328,10 +364,12 @@ export function b1PayoutBid(plan: NonNullable<ReturnRecord['recovery']>, renewal
 function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
   return {
     returnId: renewal.returnId, expiresMs: String(renewal.expiresMs), throughBlock: String(renewal.throughBlock),
-    firstTip: String(renewal.firstTip), checkpointNonce: renewal.checkpointNonce?.toString(),
+    firstTip: renewal.firstTip?.toString(), checkpointNonce: renewal.checkpointNonce?.toString(),
+    inclusionTipWei: renewal.inclusionTipWei?.toString(), replacementFeeCapWei: renewal.replacementFeeCapWei?.toString(),
     drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
     freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
+    settlementNonce: renewal.settlementNonce?.toString(),
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -347,7 +385,8 @@ export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits):
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
   if (renewal.checkpointNonce === undefined && !renewal.drain && renewal.baseFeeCeilingWei === undefined &&
-      renewal.freshTerms === undefined && renewal.settlement === undefined) {
+      renewal.freshTerms === undefined && renewal.settlement === undefined && renewal.settlementNonce === undefined &&
+      renewal.inclusionTipWei === undefined && renewal.replacementFeeCapWei === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
       fields.maxPriorityFeePerGas, fields.maxNonce, fields.feeBudget, fields.maxReplacementsPerNonce];

@@ -128,26 +128,37 @@ Rust wallets should display `HolderAdmissionPrice.market_fee_disclosure`
 alongside the quote in the `show_holder_price` callback before asking the holder
 to sign.
 
-To complete an unpaid B1 burn after its holder window, supply updated payer limits and a
-`renewal` object in the same policy file. Use the existing `returnId` and decimal strings
-for `expiresMs` (absolute Unix milliseconds), `throughBlock` (execution block number),
-and `firstTip` (wei). Supply `maxReplacementsPerNonce` as a JSON integer. The wallet checks
-certified payment and reconciles the payer's outstanding nonces before using the renewed
-terms to fund the remaining work. The original signed burn and its admission quote stay in
-the private backup. If the remaining work exceeds one qualified window, include a decimal
-`checkpointNonce` in the renewal to authorize a Run or Advance at that nonce. Wait for the
-certified checkpoint before authorizing the next nonce. Use settlement terms for the final payout.
+To complete an unpaid deployment-bound B1 burn once its original fee authorization reaches
+its quoted block or time expiry, supply updated payer limits and a `renewal` object in the
+same policy file. Include the existing `returnId`,
+`freshTerms: true`, `expiresMs` (absolute Unix milliseconds), and `throughBlock` (execution
+block number). Choose `baseFeeCeilingWei`, `inclusionTipWei`, `maxReplacementsPerNonce`, and
+`replacementFeeCapWei` for current market conditions. Use decimal strings for the fee and
+deadline fields and a JSON integer for the replacement count. Set the replacement cap to
+`"0"` when authorizing zero replacements. In-window and legacy renewals still use `firstTip`.
 
-If a saved settlement blocks the first checkpoint and its endpoint is provably stale, use a
-renewal with `freshTerms: true`, an explicit `baseFeeCeilingWei` in wei, and a `drain` object.
+A ceiling of `"2000000"` and tip of `"100000"` start the bid at 2,100,000 wei/gas. For one
+replacement, a cap of `"2310001"` covers the first fee bump. The top-level fee and priority caps
+must also cover the intended bids. The wallet checks certified payment, outstanding nonces, the
+cumulative fee budget, and the payer's balance. It pauses payout signing and rebroadcasting
+when base fees exceed the payer's ceiling. The original signed burn and admission quote stay in
+the private backup.
+
+Use a decimal `checkpointNonce` to authorize a Run or Advance in its own renewal. Wait
+for the certified checkpoint before authorizing the next nonce. For a fresh payout, put the
+single authorized nonce in `renewal.settlementNonce` as a decimal string. The renewal allows
+fee-only replacements at that nonce. A certified mined failure consumes the nonce, so either
+device needs a new renewal to sign again.
+
+If a saved settlement blocks the first checkpoint and its endpoint is provably stale, use the
+same fresh market fee fields and include a `drain` object.
 Set `drain.nonce` to the saved nonce as a decimal string and `drain.txHash` to the exact signed
 transaction hash recorded in the journal. Set the fee caps and `feeBudget` for this call and
 include its certifying child block in `throughBlock` and `expiresMs`. Omit `checkpointNonce` and
-`settlement` from this renewal. The wallet verifies the saved packet and the current certified
-endpoint before replaying or replacing its fees. This call can spend gas to clear the nonce.
+`settlement` and `settlementNonce` from this renewal. The wallet verifies the saved packet and
+the current certified endpoint before replaying or replacing its fees. This call can spend gas to clear the nonce.
 Wait for its certified failure, then use a new `checkpointNonce` renewal for each checkpoint
-and fresh `settlement` limits for the paying packet. A whole-route renewal still needs enough
-time and blocks to certify payment after clearing that nonce.
+and fresh settlement terms with the paying packet's nonce.
 
 Rust recovery callers use `offer_holder_recovery` to recheck the settlement
 deadline before broadcasting the exact journaled packet. A mined settlement
@@ -190,17 +201,22 @@ nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb
   --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
 
-On a paced release, the relayer pays from its own funded account. After the
-original payer authorization expires, final payout requires
-`renewal.freshTerms: true` and explicit `settlement.inclusionBlock`,
-`settlement.paidBlock`, and `settlement.expiresMs` in the relayer's policy. A
-backup or a signed checkpoint alone conveys no settlement authority.
+On a paced release, the original payer retains final settlement authority during its
+authorization window. An explicit in-window renewal cannot authorize a different payer
+to settle. Once the original authorization expires, a separate relayer can use its own
+funded account and explicit fresh market terms. Include `settlementNonce` for the
+paying transaction. A paced paying renewal also includes `settlement.inclusionBlock`, `settlement.paidBlock`, and `settlement.expiresMs`. The payout
+still goes to the recipient named in the signed burn. A backup or signed checkpoint alone
+conveys no settlement authority. To price recovery from a restored Complete in Rust, set the
+local return record's `executionPayer` to the relayer's address and supply the relayer's fresh
+terms to `bind_final_settlement` and `holder_recovery_bid`.
 
 Repeat the same command if inclusion or certification is pending. Supply an alternate archive
 when a reader reports `EvidencePruned` and the backup lacks the needed proof. A certified backup
 can restore the burn and its Complete or Paid evidence with the certifier offline. Keep the journal
 when moving between routes. It records this payer's signed attempts and their fee reservations.
-A fresh relayer needs a policy that accounts for any fees it already spent.
+When authorizing a new settlement nonce, set a budget that accounts for any fees the payer
+already spent.
 
 ### Return journal reconciliation
 

@@ -396,7 +396,7 @@ impl ReturnRecord {
             .is_some_and(|plan| plan["admission"]["baseFeeRule"] == "d2-deployment-bound")
     }
 
-    fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
+    pub(crate) fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
         let first = self
             .sends
             .first()
