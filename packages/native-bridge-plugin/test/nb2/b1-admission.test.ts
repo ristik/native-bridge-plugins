@@ -289,13 +289,13 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
       /invalid paced settlement or certified tip policy/);
     const admitted = await plan();
     const height = chain.blocks.at(-2)!.header.number;
-    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 3n + BigInt(tipLag), paidBlock: height + 4n + BigInt(tipLag) });
+    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 10n, paidBlock: height + 11n });
     assert.equal(admitted.record.recovery?.finalInclusionMs, '65000');
     assert.equal(admitted.record.recovery?.admission?.finalArrivals, '1');
     const before = agg.calls;
     let signed = 0;
     const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
-    for (const spacing of [2, tipLag + 3, tipLag + 4]) {
+    for (const spacing of [2, tipLag + 4, tipLag + 5]) {
       const adjusted = structuredClone(strictOptions.pins.b1Admission!);
       adjusted.blockRate!.sealSpacingBlocks = spacing;
       adjusted.blockRate!.sealArrivals!.periodMs = (spacing - 1) * 1000;
@@ -309,10 +309,11 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
         ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: spacing, b1Admission: adjusted },
       });
       const quote = () => shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
-      if (spacing === tipLag + 4) {
+      if (spacing === tipLag + 5) {
         shortSpacing.evm.call = strict.evm.call;
         shortSpacing.evm.fees = strict.evm.fees;
-        assert.deepEqual((await quote()).price?.finalSettlement, admitted.price?.finalSettlement);
+        assert.deepEqual((await quote()).price?.finalSettlement,
+          { inclusionBlock: height + BigInt(spacing - 1), paidBlock: height + BigInt(spacing) });
       } else {
         const expected = { rule: 'CapacityPreflight', message: /no usable payout height/ };
         await assert.rejects(quote(), expected);
