@@ -30,6 +30,8 @@ use super::tokenops::fresh_mask;
 use super::util::{from_hex, to_hex};
 
 pub const JOURNAL_FORMAT: &str = "unicity-nb2-journal";
+/// Marks a release and a return whose only fee limit is the payer's durable budget.
+pub const B1_ADMISSION_SCHEMA: &str = "unicity-nb2-admission-v2";
 pub const JOURNAL_VERSION: u64 = 1;
 /// Replaces the name of a restored copy that lost its return and the attempts charged to that name.
 const LOST_HISTORY: &str = "lost-history";
@@ -393,10 +395,11 @@ pub struct ReturnRecord {
 }
 
 impl ReturnRecord {
-    pub(crate) fn has_deployment_fee_bound(&self) -> bool {
+    /// Only these returns keep every fee in the payer index that bounds their budget.
+    pub(crate) fn has_payer_budget(&self) -> bool {
         self.extra
             .get("recovery")
-            .is_some_and(|plan| plan["admission"]["baseFeeRule"] == "d2-deployment-bound")
+            .is_some_and(|plan| plan["admission"]["schema"] == B1_ADMISSION_SCHEMA)
     }
 
     pub(crate) fn execution_payer(&self) -> Result<Option<[u8; 20]>> {
@@ -992,7 +995,7 @@ impl Journal {
         record.require_execution_payer(&tx.from)?;
         let payer = payer_send_path(tx.request.chain_id, &tx.from, record);
         let fee = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
-        if record.has_deployment_fee_bound() {
+        if record.has_payer_budget() {
             if !self.payer_history_complete(&payer)? {
                 self.read_payer_fee_maxima(&payer)?;
                 self.complete_payer_history(&payer)?;
@@ -1014,6 +1017,15 @@ impl Journal {
                     "signed payer bid changed during retention",
                 );
             }
+            // Other returns of this payer see the nonce through this index.
+            let signer = to_hex(&tx.from);
+            self.retain_payer_maximum(
+                &format!(
+                    "nb2/sends-by-payer/v1/{}/{signer}/{}",
+                    tx.request.chain_id, tx.request.nonce
+                ),
+                &fee,
+            )?;
         }
         self.retain_payer_maximum(
             &format!("nb2/payer-fees/v1/{payer}/{}", tx.request.nonce),
@@ -1039,16 +1051,29 @@ impl Journal {
         )
     }
 
-    pub(crate) fn record_b1_fee_breach(
+    /// The highest execution block this journal has verified. Every later observation must match or extend it.
+    pub(crate) fn certified_head(&self) -> Result<Option<(String, u64, [u8; 32])>> {
+        let Some(raw) = self.store.get(&self.key("certified-head", None))? else {
+            return Ok(None);
+        };
+        let saved: Value =
+            serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
+        let number = undec64(saved["number"].as_str().unwrap_or(""))?;
+        let hash = unhex_n(saved["hash"].as_str().unwrap_or(""))?;
+        Ok(Some((raw, number, hash)))
+    }
+
+    pub(crate) fn put_certified_head(
         &self,
-        id: &str,
-        base_fee: &BigUint,
-        now_ms: u64,
-    ) -> Result<()> {
-        let key = format!("nb2/b1-fee-breach/v1/{}/{}", to_hex(&self.domain), &id[2..]);
-        let value = format!(r#"{{"baseFeeWei":"{base_fee}","observedAtMs":"{now_ms}"}}"#);
-        self.store.put_if(&key, None, &value)?;
-        Ok(())
+        previous: Option<&str>,
+        number: u64,
+        hash: &[u8; 32],
+    ) -> Result<bool> {
+        self.store.put_if(
+            &self.key("certified-head", None),
+            previous,
+            &format!(r#"{{"number":"{number}","hash":"{}"}}"#, hex(hash)),
+        )
     }
 
     fn retain_payer_nonce(&self, key: &str, nonce: u64) -> Result<()> {

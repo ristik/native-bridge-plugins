@@ -36,7 +36,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
   HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
-  DEFAULT_KEY_SCHEME, freshMask, hasHolderCommitmentBinding, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
+  B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, HOLDER_TERMS_SPECIFICATION, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -115,6 +115,10 @@ function nativeTestEnvelope(value: unknown): boolean {
       (binding as Record<string, unknown>).token == null && (binding as Record<string, unknown>).tokenRuntime == null);
 }
 
+/** Both versions of the terms mark a release that is not disposable. */
+const bindsHolderTerms = (specification: unknown): boolean =>
+  bindsSpecification(specification) || bindsSpecification(specification, DEADLINE_TERMS_SPECIFICATION);
+
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
 export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }, generationProfile?: Uint8Array,
   manifestSha256?: string, releaseSha256?: string): DeploymentPins {
@@ -127,35 +131,37 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   }
   const erc20 = release.pins.erc20 as { factory: string; factoryRuntimeHash: string; vaultInitcodeHash: string; recoveryInitcodeHash: string; activationTx: string; fundingQualified?: boolean;
     payoutLogs?: unknown } | undefined;
-  const fee = release.feeEnvelope as NonNullable<DeploymentPins['b1Admission']>['fee'];
-  const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
+  const envelope = release.admissionEnvelope as NonNullable<DeploymentPins['b1Admission']>['envelope'];
+  // Releases before the payer budget carried two envelopes. Their returns can still be read, and never count as disposable.
+  const envelopes = [envelope, release.feeEnvelope, release.peakWindowEnvelope] as ({ schema?: unknown; binding?: { specification?: unknown } } | undefined)[];
   const profile = release.profile as { specification?: unknown } | undefined;
   const deployment = release.deployment as { erc20?: unknown } | undefined;
   const provisional = release.status === 'testnet-provisional' && release.realValueAuthorized === false;
-  const needsAdmission = hasHolderCommitmentBinding(profile?.specification) || hasHolderCommitmentBinding(fee?.binding?.specification) ||
-    hasHolderCommitmentBinding(peak?.binding?.specification) || fee?.schema === 'unicity-nb2-fee-v1' ||
-    peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  const needsAdmission = bindsHolderTerms(profile?.specification) || release.realValueAuthorized === true ||
+    envelopes.some((item) => bindsHolderTerms(item?.binding?.specification) ||
+      ['unicity-nb2-fee-v1', 'unicity-nb2-peak-v1', B1_ADMISSION_SCHEMA].includes(item?.schema as string));
   const pinnedTest = releaseSha256 !== undefined && provisional && testValueFlags(release) &&
     release.admissionMode === undefined && release.erc20 === undefined && p.erc20 === undefined && deployment?.erc20 === undefined &&
-    nativeTestEnvelope(release.feeEnvelope) && nativeTestEnvelope(release.peakWindowEnvelope);
+    envelopes.every(nativeTestEnvelope);
   const qualifiedAdmission = needsAdmission && !pinnedTest;
   const disposableTestnet = pinnedTest || (!needsAdmission && provisional && release.admissionMode === undefined);
-  if (qualifiedAdmission && (!hasHolderCommitmentBinding(profile?.specification) ||
-      !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
-    throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
+  const present = envelopes.filter((item) => item !== undefined);
+  // A release with the earlier envelopes keeps its own terms. Its returns can be read, and nothing new is signed under it.
+  const terms = envelope === undefined ? DEADLINE_TERMS_SPECIFICATION : HOLDER_TERMS_SPECIFICATION;
+  if (qualifiedAdmission && (present.length === 0 ||
+      ![profile?.specification, ...present.map((item) => item?.binding?.specification)].every((bound) => bindsSpecification(bound, terms)))) {
+    throw new Nb2Error('CapacityPreflight', 'the release profile and envelope must bind the same holder terms');
   }
-  const blockRate = release.blockRate as NonNullable<DeploymentPins['b1Admission']>['blockRate'];
   const sealSpacingBlocks = p.sealSpacingBlocks;
   if (sealSpacingBlocks !== undefined &&
       (typeof sealSpacingBlocks !== 'number' || !Number.isSafeInteger(sealSpacingBlocks) || sealSpacingBlocks < 0)) {
     throw new Nb2Error('CapacityPreflight', 'invalid deployment sealSpacingBlocks pin');
   }
-  if (qualifiedAdmission && peak?.qualification === 'qualified' && sealSpacingBlocks !== undefined &&
-      sealSpacingBlocks !== (blockRate?.sealSpacingBlocks ?? 0)) {
-    throw new Nb2Error('CapacityPreflight', 'paced deployment and qualified settlement spacing differ');
+  if (qualifiedAdmission && envelope?.qualification === 'qualified' && sealSpacingBlocks !== envelope.binding.sealSpacingBlocks) {
+    throw new Nb2Error('CapacityPreflight', 'the deployment and the admission envelope have different seal spacing');
   }
   return {
-    ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, generationProfile, ...localB1Identity() } }
+    ...(qualifiedAdmission ? { b1Admission: { envelope, generationProfile, ...localB1Identity() } }
       : disposableTestnet ? { disposableTestnet: true } : {}),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
@@ -182,8 +188,6 @@ export interface Connection {
   trustBundle: string;
   trustPin: string;
   rpc: string;
-  certifiedTipRpc?: string;
-  certifiedTipPublicKey?: string;
   aggregator: string;
 }
 
@@ -194,20 +198,11 @@ export interface WalletConfig extends Connection {
 }
 
 /** A connection with the manifest's neighbours as defaults: the bundle and pin the manifest names, the gateway's /aggregator route, a sibling of the RPC path (the release names no aggregator URL). */
-export function connectionOf(o: { release: string; releaseSha256?: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string; certifiedTipRpc?: string; certifiedTipPublicKey?: string }): Connection {
+export function connectionOf(o: { release: string; releaseSha256?: string; rpc: string; trustBundle?: string; trustPin?: string; aggregator?: string }): Connection {
   const invalidRpc = 'Invalid RPC URL. Use an absolute HTTP or HTTPS URL for --rpc.';
   let rpcUrl: URL;
   try { rpcUrl = new URL(o.rpc); } catch { throw new Error(invalidRpc); }
   if (rpcUrl.protocol !== 'http:' && rpcUrl.protocol !== 'https:') throw new Error(invalidRpc);
-  if (o.certifiedTipRpc) {
-    const tip = new URL(o.certifiedTipRpc);
-    if (!['http:', 'https:'].includes(tip.protocol) || tip.href === rpcUrl.href) {
-      throw new Error('Use an independent HTTP or HTTPS RPC for --certified-tip-rpc');
-    }
-  }
-  if (o.certifiedTipPublicKey && !/^0x0[23][0-9a-f]{64}$/.test(o.certifiedTipPublicKey)) {
-    throw new Error('Use a lowercase hex compressed secp256k1 key for --certified-tip-key');
-  }
   const release = resolve(o.release);
   if (o.releaseSha256 !== undefined && !/^[0-9a-f]{64}$/.test(o.releaseSha256)) {
     throw new Error('Use 64 lowercase hex characters for --release-sha256');
@@ -220,8 +215,6 @@ export function connectionOf(o: { release: string; releaseSha256?: string; rpc: 
     trustBundle: resolve(o.trustBundle ?? join(here, m.trust?.bundle ?? 'trust-base.bundle.cbor')),
     trustPin: resolve(o.trustPin ?? join(here, 'trust-base.genesis.entryid')),
     rpc: o.rpc,
-    certifiedTipRpc: o.certifiedTipRpc,
-    certifiedTipPublicKey: o.certifiedTipPublicKey,
     aggregator: o.aggregator ?? `${rpcUrl.origin}/aggregator`,
   };
 }
@@ -446,8 +439,6 @@ export interface OpenOptions {
   wrapRpc?: (rpc: HttpJsonRpc) => JsonRpc;
   /** test seams: another RPC and aggregator than the connection's, and a gas model in place of the plug-in's default */
   rpc?: JsonRpc;
-  certifiedTipRpc?: JsonRpc;
-  certifiedTipPublicKey?: Uint8Array;
   aggregator?: Aggregator;
   trustSource?: ITrustBaseSource;
   gas?: GasModel;
@@ -606,10 +597,6 @@ export class Wallet {
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
     this.bridge = await NativeBridgeV2.open({
       pins: this.pins, trust: this.trust, rpc: opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http), aggregator: this.aggregator,
-      certifiedTipRpc: opts.certifiedTipRpc ?? (this.conn.certifiedTipRpc
-        ? new HttpJsonRpc(this.conn.certifiedTipRpc, { retries: 0, timeoutMs: 5000 }) : undefined),
-      certifiedTipPublicKey: opts.certifiedTipPublicKey ??
-        (this.conn.certifiedTipPublicKey ? unhex(this.conn.certifiedTipPublicKey) : undefined),
       journal: new FileJournalStore(join(this.dir, 'journal.json')),
       bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
       // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal

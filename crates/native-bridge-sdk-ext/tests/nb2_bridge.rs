@@ -63,7 +63,7 @@ fn sim_rule(w: &World, from: &[u8], data: &[u8]) -> Option<Rule> {
 }
 
 #[test]
-fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
+fn vault_state_is_proven_at_the_certified_head() {
     use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_bytes, c_uint};
     use native_bridge_sdk_ext::nb2::header::encode_header;
 
@@ -86,7 +86,7 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
                 "eth_getProof" => {
                     assert_eq!(
                         params[1],
-                        json!([0, 1, 2].map(|slot| hex0x(&u256_64(slot))))
+                        json!([0, 1, 2, 5].map(|slot| hex0x(&u256_64(slot))))
                     );
                     assert_eq!(
                         params[2],
@@ -102,7 +102,14 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
     let w = setup();
     let segment = 64;
     let runtime = he(&[&w.chain.vault_code]);
-    let (state_root, mut proof) = w.chain.holder_state(segment, 0, 0, [1; 32], &[0, 1, 2]);
+    let state = HolderState {
+        segment,
+        head: [1; 32],
+        ..Default::default()
+    };
+    let (state_root, mut proof) = w
+        .chain
+        .holder_state(&state, &w.chain.cfg.vault, &[0, 1, 2, 5]);
     proof["storageProof"].as_array_mut().unwrap().rotate_left(1);
     let mut parent = w.chain.with(|state| state.blocks[0].clone());
     parent.header.number = big(1);
@@ -133,15 +140,20 @@ fn holder_observation_authenticates_the_current_and_retained_vault_segment() {
         companion: json!({"status": "found", "companion": {"witnesses": [hex0x(&uc), hex0x(&technical)]}}),
         proof,
     }));
-    for height in [None, Some(1)] {
-        let (_, hash, observed) = reader
-            .certified_vault_segment(&w.chain.cfg, &w.root.trust, &runtime, height)
-            .unwrap();
-        assert_eq!((hash, observed), (parent.hash, segment));
+    let block = reader
+        .certified_execution_head(&w.chain.cfg, &w.root.trust)
+        .unwrap();
+    let vault = reader.vault_at(&w.chain.cfg, &block, &runtime, 0).unwrap();
+    assert_eq!(
+        (block.hash, vault.segment, vault.head, vault.last_seal),
+        (parent.hash, segment, [1; 32], None)
+    );
+    // Another runtime, or a seal height that contradicts the pinned spacing.
+    for (runtime, spacing) in [([8; 32], 0), (runtime, 11)] {
+        assert!(reader
+            .vault_at(&w.chain.cfg, &block, &runtime, spacing)
+            .is_err());
     }
-    assert!(reader
-        .certified_vault_segment(&w.chain.cfg, &w.root.trust, &[8; 32], None)
-        .is_err());
 }
 
 /// deposit, collect, mint.
@@ -783,7 +795,7 @@ fn deployed_quorum_refusal_is_retryable_until_seal_import() {
 }
 
 #[test]
-fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certified_payment() {
+fn a_qualified_return_from_before_the_payer_budget_only_reconciles_its_certified_payment() {
     struct CountSigner<'a>(&'a LocalKeySigner, AtomicUsize);
     impl EvmSigner for CountSigner<'_> {
         fn address(&self) -> [u8; 20] {
@@ -811,12 +823,11 @@ fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certifie
             })
         })
     })));
-    let admit = |rule: Option<&str>| {
+    let admit = |schema: Option<&str>| {
         let mut record = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
-        let mut admission = json!({"admittedAtMs": "0", "holderWindowMs": 1_000,
-            "feeWindow": {"expiresMs": u64::MAX.to_string(), "throughBlock": u64::MAX.to_string()}});
-        if let Some(rule) = rule {
-            admission["baseFeeRule"] = json!(rule);
+        let mut admission = json!({"baseFeeRule": "d2-deployment-bound"});
+        if let Some(schema) = schema {
+            admission["schema"] = json!(schema);
         }
         record.extra.insert(
             "recovery".into(),
@@ -826,17 +837,6 @@ fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certifie
     };
     let terms = B1PayerRenewal {
         return_id: id,
-        expires_ms: u64::MAX,
-        through_block: u64::MAX,
-        first_tip: big(1),
-        base_fee_ceiling_wei: None,
-        inclusion_tip_wei: None,
-        replacement_fee_cap_wei: None,
-        fresh_terms: false,
-        settlement: None,
-        settlement_nonce: None,
-        checkpoint_nonce: None,
-        drain: None,
         restored: None,
         max_fee_per_gas: big(15),
         max_priority_fee_per_gas: big(1),
@@ -849,12 +849,12 @@ fn a_qualified_return_without_deployment_bound_fees_only_reconciles_its_certifie
         let error = result.unwrap_err();
         assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
         assert!(
-            error.to_string().contains("predates deployment-bound fees"),
+            error.to_string().contains("predates the payer budget"),
             "{error}"
         );
     };
-    for rule in [None, Some("d2-protocol-maximum")] {
-        admit(rule);
+    for schema in [None, Some("unicity-nb2-admission-v1")] {
+        admit(schema);
         refused(x.b.submit_redeem(&id, &signer));
         refused(x.b.submit_redeem_with_renewal(&id, &signer, &terms));
     }

@@ -1,15 +1,14 @@
 # ERC20 B1 publisher fixture
 
-`erc20-b1-publisher.json` started as the output of bft-core's
+`erc20-b1-publisher.json` is the output of bft-core's
 `deploy/testnet/bridge/nb2/publish_admission.py` at commit
-`3f63b716197e1642e4242f3eadf3d0b8d5bba77f`. Its fee bounds were later replaced by
-hand with deployment-bound ones, and the fee evidence digest and
-`admissionBoundsSha256` were recomputed. The result passes `valid_fee` and matches
-`digest` in `admission_envelopes.py` at bft-core commit
-`0eac1eb26c9695a6fd5fa492464ad2eb18c11f9e`. The inputs use the protected WUCT
-smoke deployment as a template. The build indices and Gamma pins were derived
-for a synthetic deployment adopting the holder commitment. Gas, fee, arrival
-and supporting evidence inputs are test values. The Advance and settlement
+`7228e45e2` (ristik/bft-core#1453), from its candidate and qualification
+commands. Its SHA-256 is
+`c1a766322dc008e235734eb25cfb8ddc712e9ab2f2bf57cf0badb05b03914106`. The inputs
+start from the synthetic WUCT deployment in this fixture at commit `f6e81bb`.
+The build indices, Gamma pins and activation evidence were derived again with
+the v1.2 holder terms. Both funding flags are false. Gas bounds, call
+counts and supporting evidence inputs are test values. The Advance and settlement
 calldata caps fit a 26,489-byte predecessor and reject a 65,536-byte predecessor.
 
 The test checks the exact fixture bytes during staging, then enables funding

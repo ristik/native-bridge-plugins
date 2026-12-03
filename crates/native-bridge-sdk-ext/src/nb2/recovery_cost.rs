@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use num_bigint::BigUint;
 
 use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT};
+#[cfg(feature = "host")]
 use super::deposit::{decode_receipt_backing, encode_deposit_proof};
 use super::errors::{fail_d, Result, Rule};
 use super::recovery::RecoveryDeployment;
@@ -18,6 +19,7 @@ use super::verify::verify_held;
 const TX_BYTES: usize = 524_288;
 const CALLDATA_BYTES: usize = 393_216;
 const RECEIPT_BYTES: usize = 65_536;
+#[cfg(feature = "host")]
 pub(crate) const B1_RECEIPT_BYTES: usize = 26_489;
 const SPARSE: usize = 8_224;
 const SEAL_RESERVE: u64 = 500_000;
@@ -396,6 +398,166 @@ pub(crate) fn admitted_recovery_gas(
     })
 }
 
+/// The whole recovered route of a qualified return, with every call at its admitted gas limit.
+#[cfg(feature = "host")]
+pub(crate) struct QualifiedRoute {
+    pub run: Vec<RecoveryQuote>,
+    pub advance: RecoveryQuote,
+    pub settle: RecoveryQuote,
+}
+
+/// Refuse a held token outside the qualified lineage and receipt class. Returns its operation count after the burn.
+#[cfg(feature = "host")]
+pub(crate) fn check_qualified_lineage(token: &Token, erc20: bool) -> Result<usize> {
+    let splits = token.ancestors.len();
+    let recorded: usize = token.levels().map(|level| level.transfers.len()).sum();
+    let transfers = recorded.saturating_sub(splits); // each ancestor ends in its split transition
+    let operations = transfers + 2 * splits + 2;
+    if recorded < splits
+        || if erc20 {
+            operations > 32
+        } else {
+            transfers > 600 || splits > 20 || operations > 604
+        }
+    {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "lineage exceeds the qualified asset class",
+        );
+    }
+    let root = token.ancestors.first().unwrap_or(&token.part);
+    let Some(reason) = root
+        .mint
+        .justification
+        .as_deref()
+        .filter(|reason| reason.len() <= 26_571)
+    else {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "root receipt reason exceeds the qualified class",
+        );
+    };
+    let proof = decode_receipt_backing(reason)?.proof;
+    if encode_deposit_proof(&proof).len() > B1_RECEIPT_BYTES
+        || proof.header.len() > 637
+        || proof.uc.len() > 16_384
+        || proof.nodes.is_empty()
+        || proof.nodes.len() > 11
+        || proof.nodes.last().is_some_and(|node| node.len() > 4096)
+        || proof
+            .nodes
+            .iter()
+            .take(proof.nodes.len() - 1)
+            .any(|node| node.len() > 532)
+    {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "receipt proof exceeds the qualified class",
+        );
+    }
+    Ok(operations)
+}
+
+/// Price a return whose burn is not signed yet. A constrained cut can change page alignment at its successor, so
+/// the schedule with the fewest calls is chosen over all cuts.
+#[cfg(feature = "host")]
+pub(crate) fn quote_qualified_recovery(
+    held: &[u8],
+    token: &Token,
+    k: u64,
+    batch: usize,
+    calibration: &dyn RecoveryCalibration,
+    limits: &RecoveryLimits,
+    erc20: bool,
+) -> Result<QualifiedRoute> {
+    let (spans, n) = prospective_run_spans(held, token);
+    let quoted = |from, end| {
+        quote_run_cut(
+            &spans,
+            n,
+            from..end,
+            calibration,
+            limits,
+            erc20,
+            B1_RECEIPT_BYTES,
+        )
+    };
+    let count = spans.len();
+    let mut best: Vec<Option<(usize, RecoveryQuote)>> = (0..count).map(|_| None).collect();
+    for from in (0..count).rev() {
+        if quoted(from, from + 1).is_none() {
+            return fail_d(Rule::CapacityPreflight, "indivisible Run operation");
+        }
+        let last = count.min(from + if erc20 { 1 } else { 16 });
+        for end in (from + 1..=last).rev() {
+            let successor = if end == count {
+                0
+            } else {
+                match &best[end] {
+                    Some((calls, _)) => *calls,
+                    None => continue,
+                }
+            };
+            if best[from]
+                .as_ref()
+                .is_some_and(|(calls, _)| *calls <= successor + 1)
+            {
+                continue;
+            }
+            if let Some(quote) = quoted(from, end) {
+                best[from] = Some((successor + 1, quote));
+            }
+        }
+    }
+    let mut run = Vec::new();
+    let mut cursor = 0;
+    while let Some(Some((_, quote))) = best.get_mut(cursor).map(Option::take) {
+        cursor += quote.shape.operations;
+        run.push(quote);
+    }
+    if cursor != count || run.is_empty() {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "no complete Run schedule within the admitted limits",
+        );
+    }
+    let width = gap_proof_len(k);
+    let mut advance: Option<RecoveryQuote> = None;
+    for gaps in 1..=batch {
+        let Some(quote) = quote_range(
+            gap_shape(RecoveryEntry::AdvanceGaps, gaps, width, B1_RECEIPT_BYTES),
+            1,
+            calibration,
+            limits,
+            erc20,
+        ) else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "unqualified full or short Advance or settlement suffix",
+            );
+        };
+        if advance
+            .as_ref()
+            .map_or(true, |highest| quote.fee > highest.fee)
+        {
+            advance = Some(quote);
+        }
+    }
+    let settle =
+        quote_settlement_suffixes(batch, width, calibration, limits, erc20, B1_RECEIPT_BYTES);
+    let (Some(advance), Some(settle)) = (advance, settle) else {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "unqualified full or short Advance or settlement suffix",
+        );
+    };
+    Ok(QualifiedRoute {
+        run,
+        advance,
+        settle,
+    })
+}
+
 pub(crate) fn check_recovery_calibration(
     cfg: &Config,
     deployment: &RecoveryDeployment,
@@ -498,8 +660,6 @@ pub struct RecoveryBacklog {
     pub holder_window_ms: u64,
     pub holder_window_seals: u64,
     pub progress_window_ms: u64,
-    /// Full Advance batch qualified for the holder window, when one is bound.
-    pub advance_batch: Option<usize>,
 }
 
 /// Price the initial backlog or only the remaining work from an authenticated checkpoint.
@@ -640,12 +800,7 @@ pub fn erc20_signing_reserve(
             );
         };
         let retries = &fee * attempts;
-        let route = if backlog.holder_window_ms > 0 {
-            recovery_fee
-        } else {
-            recovery_fee.max(fee)
-        };
-        (route + retries, attempts)
+        (recovery_fee.max(fee) + retries, attempts)
     } else {
         (recovery_fee, 0)
     };
@@ -701,56 +856,6 @@ pub fn preflight_recovery_with_signing_bounds(
         return fail_d(Rule::CapacityPreflight, "unauthenticated signed start");
     }
     let (spans, n) = prospective_run_spans(held, &token);
-    let b1 = backlog.holder_window_ms > 0;
-    if b1 {
-        let splits = token.ancestors.len();
-        let transfers = token.part.transfers.len()
-            + token
-                .ancestors
-                .iter()
-                .map(|level| level.transfers.len())
-                .sum::<usize>();
-        if (erc20 && spans.len() > 32)
-            || (!erc20
-                && (transfers.saturating_sub(splits) > 600 || splits > 20 || spans.len() > 604))
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "lineage exceeds the qualified asset class",
-            );
-        }
-        let root = token.ancestors.first().unwrap_or(&token.part);
-        let reason = root
-            .mint
-            .justification
-            .as_deref()
-            .filter(|reason| reason.len() <= 26_571);
-        let Some(reason) = reason else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "root receipt reason exceeds the qualified class",
-            );
-        };
-        let proof = decode_receipt_backing(reason)?.proof;
-        if encode_deposit_proof(&proof).len() > B1_RECEIPT_BYTES
-            || proof.header.len() > 637
-            || proof.uc.len() > 16_384
-            || proof.nodes.is_empty()
-            || proof.nodes.len() > 11
-            || proof.nodes.last().is_some_and(|node| node.len() > 4096)
-            || proof
-                .nodes
-                .iter()
-                .take(proof.nodes.len() - 1)
-                .any(|node| node.len() > 532)
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "receipt proof exceeds the qualified class",
-            );
-        }
-    }
-    let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
     let quoted = |from, end| {
         quote_run_cut(
             &spans,
@@ -759,7 +864,7 @@ pub fn preflight_recovery_with_signing_bounds(
             ctx.calibration,
             ctx.limits,
             erc20,
-            receipt_bytes,
+            RECEIPT_BYTES,
         )
     };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
@@ -767,9 +872,8 @@ pub fn preflight_recovery_with_signing_bounds(
     }
     let mut run = Vec::new();
     let mut from = 0;
-    let max_cut = if b1 && erc20 { 1 } else { 16 };
     while from < spans.len() {
-        let (end, quote) = ((from + 1)..=(from + max_cut).min(spans.len()))
+        let (end, quote) = ((from + 1)..=(from + 16).min(spans.len()))
             .rev()
             .find_map(|end| quoted(from, end).map(|quote| (end, quote)))
             .unwrap();
@@ -791,7 +895,7 @@ pub fn preflight_recovery_with_signing_bounds(
     let width = gap_proof_len(cfg.k);
     let gap = |count| {
         quote_range(
-            gap_shape(RecoveryEntry::AdvanceGaps, count, width, receipt_bytes),
+            gap_shape(RecoveryEntry::AdvanceGaps, count, width, RECEIPT_BYTES),
             1,
             ctx.calibration,
             ctx.limits,
@@ -801,21 +905,7 @@ pub fn preflight_recovery_with_signing_bounds(
     if gap(1).is_none() {
         return fail_d(Rule::CapacityPreflight, "indivisible gap operation");
     }
-    let max_batch = if b1 {
-        let Some(batch) = backlog
-            .advance_batch
-            .filter(|batch| (1..=1024).contains(batch))
-        else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "missing the qualified Advance batch",
-            );
-        };
-        batch
-    } else {
-        need.min(1024) as usize
-    };
-    let Some((q, mut advance)) = (1..=max_batch)
+    let Some((q, advance)) = (1..=need.min(1024) as usize)
         .rev()
         .find_map(|q| gap(q).map(|quote| (q, quote)))
     else {
@@ -824,23 +914,10 @@ pub fn preflight_recovery_with_signing_bounds(
             "insufficient certified catch-up rate",
         );
     };
-    if b1 {
-        if q != max_batch || (erc20 && q != 3) {
-            return fail_d(Rule::CapacityPreflight, "unqualified full Advance");
-        }
-        for count in 1..q {
-            let Some(short) = gap(count) else {
-                return fail_d(Rule::CapacityPreflight, "unqualified short Advance");
-            };
-            if short.fee > advance.fee {
-                advance = short;
-            }
-        }
-    }
     let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
     let Some(settle) =
-        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20, receipt_bytes)
+        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20, RECEIPT_BYTES)
     else {
         return fail_d(Rule::CapacityPreflight, "unqualified settlement suffix");
     };
@@ -848,14 +925,7 @@ pub fn preflight_recovery_with_signing_bounds(
     for quote in &run {
         total_fee += &quote.fee;
     }
-    if erc20 && b1 {
-        if let Some((_, ordinary_fee)) =
-            ordinary.and_then(|bound| quote_erc20_call(bound.calldata_bytes, bound.gas, ctx.limits))
-        {
-            total_fee = total_fee.max(ordinary_fee);
-        }
-    }
-    let (total_fee, prior_attempts) = if erc20 || b1 {
+    let (total_fee, prior_attempts) = if erc20 {
         let Some(bounds) = bounds else {
             return fail_d(
                 Rule::CapacityPreflight,

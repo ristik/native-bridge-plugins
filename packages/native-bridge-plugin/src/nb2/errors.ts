@@ -21,7 +21,9 @@ export const RULES = {
 } as const;
 
 export const ERC20_RULES = ['BadCredit', 'ExcessDebit', 'InsufficientBacking', 'TokenCallFailed'] as const;
-export type Rule = (typeof RULES)[keyof typeof RULES][number] | typeof ERC20_RULES[number];
+/** The seal spacing check, added to the vault after section 14.5. */
+export const PACING_RULES = ['SealTooSoon'] as const;
+export type Rule = (typeof RULES)[keyof typeof RULES][number] | typeof ERC20_RULES[number] | typeof PACING_RULES[number];
 
 /** Every rule, in section 14 order. */
 export const ALL_RULES: readonly Rule[] = Object.values(RULES).flat() as Rule[];
@@ -100,6 +102,7 @@ export type WalletReason =
   | 'BadDeployment' // the vault's config(), chain ID or runtime code is not the pinned deployment
   | 'PolicyRequired' // the wallet has no payer policy (explicit limits) but the route needs one: enter it; nothing was read or signed
   | 'ReceiptLimit' // the payout's receipt would exceed the bridge-receipt limit (bft-core#1355): another recipient before the burn, or wait
+  | 'SealTooSoon' // the payout would close a segment before the vault admits its next seal: wait, then retry the same burn
   | 'BadInput'; // a caller argument outside the API's contract
 
 export class WalletError extends Error {
@@ -109,7 +112,14 @@ export class WalletError extends Error {
   }
 
   public get retryable(): boolean {
-    return this.reason === 'ImportLag' || this.reason === 'TrustSyncRequired';
+    return this.reason === 'ImportLag' || this.reason === 'TrustSyncRequired' || this.reason === 'SealTooSoon';
+  }
+}
+
+/** Nothing was signed. Retry once block `untilBlock` is certified. */
+export class SealTooSoonError extends WalletError {
+  public constructor(public readonly untilBlock: bigint) {
+    super('SealTooSoon', `this payout closes a segment and the vault admits its next seal from block ${untilBlock}. Wait for that block to be certified, then retry the same return`);
   }
 }
 

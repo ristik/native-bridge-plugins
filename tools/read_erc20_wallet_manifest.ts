@@ -2,18 +2,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { addressWord, redeemCalldataLength } from '../packages/native-bridge-plugin/src/nb2/abi.js';
-import { B1_RECEIPT_BYTES, B1_ROOT_REASON_BYTES, b1CalibrationDigest, boundedInt, forwardReserve, ordinaryProofs, qualifiedErc20Fees,
-  requireB1Envelopes, type FeeEnvelope } from '../packages/native-bridge-plugin/src/nb2/admission.js';
-import { otherBytes } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
+import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import { B1_RECEIPT_BYTES, B1_ROOT_REASON_BYTES, b1CalibrationDigest, boundedInt, forwardReserve,
+  requireB1Envelope } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { buildParams, configIdentities, decodeConfig, domainOf } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
-import { quoteB1RunSchedule, quoteErc20Call, quoteOrdinaryExecution, quoteRecovery, quoteRecoveryGap, quoteRunCut,
+import { quoteB1RunSchedule, quoteRecovery, quoteRecoveryGap, quoteRunCut,
   type RecoveryCalibration, type RecoveryLimits } from '../packages/native-bridge-plugin/src/nb2/recovery-cost.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
-import { capacityPreflight } from '../packages/native-bridge-plugin/src/nb2/rules.js';
-import { gapProofLen } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { hx, pinsOf, type Wallet } from '../wallet/core.js';
 import { verifyErc20Review } from '../wallet/erc20-qualification.js';
@@ -58,7 +55,7 @@ function checkRunRanges(calibration: RecoveryCalibration, limits: RecoveryLimits
   }
 }
 
-function readManifest(manifest: Wallet['release'], observed: bigint, batch: number) {
+function readManifest(manifest: Wallet['release'], observed: bigint) {
   const raw = manifest.pins;
   assert(raw && raw.build === 'production' && raw.stateReadOnly === false, 'production wallet pins require stateReadOnly=false');
   assert(raw.maxEncodedTxBytes === 131_072 || raw.maxEncodedTxBytes === 524_288, 'invalid production maxEncodedTxBytes');
@@ -96,16 +93,13 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   assert.deepEqual(cfg.vault, erc20Create2(pins.erc20.factory, tokenWord, pins.erc20.vaultInitcodeHash), 'vault CREATE2 address mismatch');
   assert.deepEqual(deployment.recovery, erc20Create2(pins.erc20.factory, HE(tokenWord), pins.erc20.recoveryInitcodeHash), 'recovery CREATE2 address mismatch');
 
-  const fee = pins.b1Admission?.fee;
-  const peak = pins.b1Admission?.peak;
-  assert(fee && peak, 'missing B1 fee and service envelopes');
-  const policy = requireB1Envelopes(fee, peak, pins.b1Admission?.blockRate);
-  assert(batch === 3 && policy.peak.maxRunCalls <= 32, 'unsupported ERC20 B1 recovery class');
-  assert.equal(batch, policy.peak.advanceBatch, 'B1 Advance batch differs from the qualified calls');
-  const policyBids = qualifiedErc20Fees(policy.fee);
+  const envelope = pins.b1Admission?.envelope;
+  assert(envelope, 'missing B1 admission envelope');
+  const bounds = requireB1Envelope(envelope);
+  assert(bounds.assetClass === 'erc20-exact', 'unsupported ERC20 B1 recovery class');
   const ordinaryRanges = readOrdinaryRanges(manifest) ?? [];
-  const { binding } = fee;
-  assert.deepEqual(binding, peak.binding, 'B1 fee and service binding mismatch');
+  assert(ordinaryRanges.length === 0, 'ERC20 returns use the recovered route only');
+  const { binding } = envelope;
   const bridge = manifest.bridge as { sources?: Record<string, string> } | undefined;
   assert(binding.walletRevision === bridge?.sources?.['native-bridge-plugins'] && /^[0-9a-f]{40}$/.test(binding.walletRevision), 'invalid wallet revision');
   assert.equal(binding.calibrationSha256, b1CalibrationDigest({ ranges: calibration.ranges, ordinaryRanges }), 'B1 calibration digest mismatch');
@@ -122,7 +116,7 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   const ingressGas = BigInt(ingress.gas);
   const limits: RecoveryLimits = { gas: pins.userGasLimit < ingressGas ? pins.userGasLimit : ingressGas,
     calldataBytes: ingress.calldataBytes, signedBytes: Math.min(Number(pins.maxEncodedTxBytes), ingress.signedBytes, ingress.peerSignedBytes),
-    chainId: cfg.chainId, maxNonce: 0n, ...policyBids.maximum,
+    chainId: cfg.chainId, maxNonce: 0n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n,
     balance: 0n, feeBudget: 0n, worstCaseEnvelope: true };
   checkRunRanges(calibration, limits);
   // Price a complete fresh mint and its prospective terminal burn using the production scheduler.
@@ -130,37 +124,18 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
   const end = rootEnd + MAX_TRANSFER_PAIR + 4;
   const spans = [{ start: 14, end: rootEnd, claims: 2 }, { start: rootEnd, end, claims: 1 }];
   quoteB1RunSchedule(spans.length, (from, to) => quoteRunCut(spans, from, to, end, calibration, limits, true, B1_RECEIPT_BYTES),
-    true, policy.peak.maxRunCalls);
+    true, bounds.maxRunCalls);
   for (const entry of ['advanceGaps', 'redeemRecovered'] as const) {
     const first = entry === 'advanceGaps' ? 1 : 0;
-    for (let gaps = first; gaps < first + policy.peak.advanceBatch; gaps++) {
+    for (let gaps = first; gaps < first + bounds.advanceBatch; gaps++) {
       const isolated = { ...calibration, ranges: calibration.ranges.filter((row) => row.max.entry === entry && row.max.gaps === gaps) };
       assert(quoteRecoveryGap(entry, gaps, cfg.K, isolated, limits, B1_RECEIPT_BYTES), `ERC20 wallet manifest cannot quote ${entry} ${gaps}`);
     }
   }
-  const ordinary = ordinaryRanges.map((range) => {
-    assert(range.execution > 0n && range.maxGaps <= 393_216n && range.maxEvidenceBytes <= 393_216, 'invalid ordinary gas range');
-    const shape = { evidenceBytes: range.maxEvidenceBytes, lineage: [], pendingTransactions: range.maxOperations, proofs: range.maxGaps, K: cfg.K };
-    const history = range.maxGaps === 0n ? 0 : 32 + Number(range.maxGaps) * gapProofLen(cfg.K);
-    const calldataBytes = redeemCalldataLength(range.maxEvidenceBytes, history);
-    const submittedGas = quoteOrdinaryExecution(shape, [range], pins.gasReserve, limits);
-    assert(submittedGas !== null, 'ERC20 wallet manifest cannot quote ordinary settlement');
-    const bid = quoteErc20Call(calldataBytes, submittedGas, limits);
-    assert(bid, 'ERC20 wallet manifest ordinary range exceeds wallet limits');
-    capacityPreflight({ lMax: pins.maxEncodedTxBytes, lT: BigInt(range.maxEvidenceBytes), lO: BigInt(otherBytes(range.maxEvidenceBytes)),
-      K: cfg.K, a: 0n, cObs: range.maxGaps, reserve: 0n, gasAt: () => submittedGas, userGasLimit: pins.userGasLimit });
-    return { calldataBytes, executionGas: range.execution, submittedGas, signedBytes: bid.signedBytes, maxGaps: range.maxGaps };
-  });
-  if (ordinary.length) {
-    const proofs = ordinaryProofs(observed, BigInt(policy.fee.ordinaryAttempts), policy.peak);
-    const submitted = quoteOrdinaryExecution({ evidenceBytes: end, lineage: [], pendingTransactions: 2, proofs, K: cfg.K }, ordinaryRanges, pins.gasReserve, limits);
-    const calldata = redeemCalldataLength(end, 32 + Number(proofs) * gapProofLen(cfg.K));
-    assert(proofs <= 1024n && submitted !== null && quoteErc20Call(calldata, submitted, limits), 'ERC20 wallet manifest ordinary ranges cannot cover preflight history');
-  }
-  const b1Reserve = forwardReserve(0n, observed, policy.peak.maxRunCalls, policy.fee, policy.peak);
+  const b1Reserve = forwardReserve(0n, observed, bounds.maxRunCalls, bounds);
   return {
-    fundingQualified: pins.erc20.fundingQualified, gasReserve: pins.gasReserve, userGasLimit: pins.userGasLimit,
-    feeEnvelope: fee, b1Reserve, peakBounds: peak.bounds, predecessorReceiptBytes: B1_RECEIPT_BYTES,
+    fundingQualified: pins.erc20.fundingQualified, userGasLimit: pins.userGasLimit,
+    admissionEnvelope: envelope, b1Reserve, predecessorReceiptBytes: B1_RECEIPT_BYTES,
     maxEncodedTxBytes: pins.maxEncodedTxBytes, returnReserveSegments: pins.returnReserveSegments,
     semanticProfileSha256: hx(cfg.semanticProfileHash).slice(2),
     deployment: { chainId: cfg.chainId, executionGenesis: hx(cfg.executionGenesis), rootPin: hx(cfg.rootGenesis),
@@ -168,7 +143,7 @@ function readManifest(manifest: Wallet['release'], observed: bigint, batch: numb
       vaultRuntimeHash: hx(pins.vaultRuntimeCodeHash), recoveryRuntimeHash: hx(deployment.runtimeHash),
       factory: hx(pins.erc20.factory), factoryRuntimeHash: hx(pins.erc20.factoryRuntimeHash), activationTx: hx(pins.erc20.activationTx),
       gammaSha256: createHash('sha256').update(pins.gamma).digest('hex') },
-    ranges: calibration.ranges, ordinary,
+    ranges: calibration.ranges,
   };
 }
 
@@ -178,8 +153,7 @@ try {
     verifyErc20Review(input.review, input.reviewers);
     process.stdout.write('{}');
   } else {
-    const manifest = process.argv[2] === '--fee-quote' ? qualifiedErc20Fees(input as NonNullable<FeeEnvelope['bounds']>) :
-      readManifest(input, BigInt(process.argv[2]), Number(process.argv[3]));
+    const manifest = readManifest(input, BigInt(process.argv[2]));
     process.stdout.write(JSON.stringify(manifest, (_, value) => typeof value === 'bigint' ? String(value) : value));
   }
 } catch (error) {

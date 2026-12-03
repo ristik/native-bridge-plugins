@@ -13,7 +13,7 @@ import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/t
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
-import { HOLDER_COMMITMENT_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
@@ -374,7 +374,7 @@ test('connectionOf gives a friendly error for invalid RPC URLs even with an expl
 });
 
 test('native test admission requires an exact release pin and only provisional native test value', () => {
-  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const specification = DEADLINE_TERMS_SPECIFICATION;
   const base = {
     status: 'testnet-provisional', realValueAuthorized: false, deployment: { fundingQualified: false },
     profile: { specification },
@@ -403,6 +403,34 @@ test('native test admission requires an exact release pin and only provisional n
 
   const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: `0x${'22'.repeat(32)}`,
     vaultInitcodeHash: `0x${'33'.repeat(32)}`, recoveryInitcodeHash: `0x${'44'.repeat(32)}`, activationTx: `0x${'55'.repeat(32)}` };
+  // A release with the payer-budget schema has the same terms in its profile and its envelope. The earlier terms go with the earlier envelopes.
+  const admissionEnvelope = { schema: B1_ADMISSION_SCHEMA, qualification: 'unqualified', bounds: null,
+    binding: { specification: HOLDER_TERMS_SPECIFICATION } };
+  const current = { profile: { specification: HOLDER_TERMS_SPECIFICATION }, feeEnvelope: undefined, peakWindowEnvelope: undefined, admissionEnvelope };
+  const write = (change: object) => {
+    const changed = JSON.stringify({ ...base, ...change });
+    writeFileSync(release, changed);
+    return digest(changed);
+  };
+  assert.equal(parse(write(current)).disposableTestnet, true);
+  assert.deepEqual(parse().b1Admission?.envelope, admissionEnvelope);
+  const conflicting = /the release profile and envelope must bind the same holder terms/;
+  const old = { ...admissionEnvelope, binding: { specification } };
+  for (const qualification of ['unqualified', 'qualified']) {
+    for (const change of [
+      { profile: { specification }, admissionEnvelope: { ...admissionEnvelope, qualification } },
+      { profile: { specification: { ...specification, ...HOLDER_TERMS_SPECIFICATION } }, admissionEnvelope: { ...admissionEnvelope, qualification } },
+      { profile: {}, admissionEnvelope: { ...admissionEnvelope, qualification } },
+      { admissionEnvelope: { ...old, qualification } },
+      { profile: { specification }, admissionEnvelope: { ...old, qualification } },
+      { feeEnvelope: base.feeEnvelope },
+    ]) {
+      write({ ...current, ...change });
+      assert.throws(() => parse(), conflicting);
+    }
+  }
+  write({ profile: { specification: HOLDER_TERMS_SPECIFICATION } });
+  assert.throws(() => parse(), conflicting);
   const refusals = {
     'nonprovisional release': { status: 'qualified' },
     'unmarked real value': { realValueAuthorized: undefined },
@@ -420,6 +448,9 @@ test('native test admission requires an exact release pin and only provisional n
     'runtime-only ERC20 binding': { peakWindowEnvelope: { ...base.peakWindowEnvelope,
       binding: { specification, tokenRuntime: erc20.factoryRuntimeHash } } },
     'qualified fee bounds': { feeEnvelope: { ...base.feeEnvelope, bounds: {} } },
+    'qualified admission envelope': { ...current, admissionEnvelope: { ...admissionEnvelope, qualification: 'qualified' } },
+    'qualified admission bounds': { ...current, admissionEnvelope: { ...admissionEnvelope, bounds: {} } },
+    'token-bound admission envelope': { ...current, admissionEnvelope: { ...admissionEnvelope, binding: { ...admissionEnvelope.binding, token: erc20.factory } } },
     'other admission mode': { admissionMode: 'paced-native-test-v1' },
   };
   for (const [label, change] of Object.entries(refusals)) {

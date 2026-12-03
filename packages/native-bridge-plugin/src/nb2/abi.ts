@@ -6,7 +6,7 @@ import { concat, eq, toHex } from '../bytes.js';
 import { ascii, beInt, u256 } from './cbor.js';
 import { HE } from './crypto.js';
 import { depositTopics, TOPIC } from './deposit.js';
-import { ALL_RULES, ERC20_RULES, isRetryableVerifierRefusal, type Rule } from './errors.js';
+import { ALL_RULES, ERC20_RULES, PACING_RULES, isRetryableVerifierRefusal, type Rule } from './errors.js';
 
 const sel = (sig: string): Uint8Array => HE(ascii(sig)).subarray(0, 4);
 
@@ -33,12 +33,13 @@ export const ERROR_SIGNATURES: Partial<Record<Rule, string>> = {
   VerifierRefused: 'VerifierRefused(bytes)',
   LiabilityUnderflow: 'LiabilityUnderflow(uint256,uint256)',
   BadConfig: 'BadConfig(uint256)',
+  SealTooSoon: 'SealTooSoon(uint256)',
 };
 
 export const signatureOf = (r: Rule): string => ERROR_SIGNATURES[r] ?? `${r}()`;
 export const selectorOf = (r: Rule): Uint8Array => sel(signatureOf(r));
 
-const BY_SELECTOR = new Map<string, Rule>([...ALL_RULES, ...ERC20_RULES].map((r) => [toHex(selectorOf(r)), r]));
+const BY_SELECTOR = new Map<string, Rule>([...ALL_RULES, ...ERC20_RULES, ...PACING_RULES].map((r) => [toHex(selectorOf(r)), r]));
 
 const pad32 = (b: Uint8Array): Uint8Array => concat(b, new Uint8Array((32 - (b.length % 32)) % 32));
 
@@ -138,7 +139,7 @@ export function decodeRevert(data: Uint8Array): DecodedError | null {
 export type RedeemAction =
   | 'reconcile' // AlreadyPaid: look for Paid(eta); the burn is (probably) paid
   | 'rebuild-history' // StaleEndpoint: two rollovers since the history was built; rebuild it, never change the burn
-  | 'wait' // FutureIndex: the vault has not reached a (cannot arise from section 12.2)
+  | 'wait' // FutureIndex: the vault has not reached a (cannot arise from section 12.2); SealTooSoon: the next seal is not admitted yet
   | 'repair-proof' // BadGapProof, ChainMismatch, BadHistoryLength: a wrong proof or start head, repairable without a new burn
   | 'retry-later' // a potentially transient verifier or payout refusal, or an out-of-gas
   | 'stop'; // the evidence or the deployment is refused: tell the user, do not resend
@@ -148,7 +149,7 @@ export function classifyRedeemError(e: DecodedError | null): RedeemAction {
   switch (e.rule) {
     case 'AlreadyPaid': return 'reconcile';
     case 'StaleEndpoint': return 'rebuild-history';
-    case 'FutureIndex': return 'wait';
+    case 'FutureIndex': case 'SealTooSoon': return 'wait';
     case 'BadGapProof': case 'ChainMismatch': case 'BadHistoryLength': return 'repair-proof';
     case 'PayoutFailed': case 'InsufficientBacking': case 'TokenCallFailed': case 'Reentrancy': return 'retry-later';
     case 'VerifierRefused': return isRetryableVerifierRefusal(e.inner?.rule) ? 'retry-later' : 'stop';

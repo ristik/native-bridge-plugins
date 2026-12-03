@@ -152,14 +152,14 @@ export class FakeAggregator implements Aggregator {
 
 interface Log { address: Uint8Array; topics: Uint8Array[]; data: Uint8Array }
 interface Rcpt { status: 0n | 1n; logs: Log[]; tx: Uint8Array; from: Uint8Array; revert: Uint8Array | null; gas: bigint; type: number }
-interface Block { header: Header; hash: Uint8Array; uc: Uint8Array | null; rootInput?: Uint8Array; receipts: Rcpt[]; raws: Uint8Array[]; slots: bigint[] }
+interface Block { header: Header; hash: Uint8Array; uc: Uint8Array | null; rootInput?: Uint8Array; receipts: Rcpt[]; raws: Uint8Array[]; slots: bigint[]; accounts: [Uint8Array, Uint8Array][] }
 
 function vaultStorage(slots: bigint[]): [Uint8Array, Uint8Array][] {
-  return slots.flatMap((value, i) => value === 0n ? [] : [[HE(u256(i)), rlpUintEnc(value)]]);
+  return Array.from(slots, (value = 0n) => value).flatMap((value, i) => value === 0n ? [] : [[HE(u256(i)), rlpUintEnc(value)]]);
 }
 
-function vaultAccount(address: Uint8Array, storageRoot: Uint8Array, code: Uint8Array): [Uint8Array, Uint8Array][] {
-  return [[HE(address), rlpList([rlpUintEnc(0), rlpUintEnc(0), rlpBytes(storageRoot), rlpBytes(HE(code))])]];
+function accountEntry(address: Uint8Array, nonce: bigint, balance: bigint, storageRoot: Uint8Array, code: Uint8Array): [Uint8Array, Uint8Array] {
+  return [HE(address), rlpList([rlpUintEnc(nonce), rlpUintEnc(balance), rlpBytes(storageRoot), rlpBytes(HE(code))])];
 }
 
 export interface Faults {
@@ -253,8 +253,17 @@ export class FakeChain implements JsonRpc {
     const slots = [(s.deposits << 200n) | (s.segment << 152n) | (s.population << 144n) | s.outstanding, 0n, 0n, 0n, 0n, this.lastSealHeight];
     slots[1 + Number(s.segment % 2n)] = beInt(s.head);
     slots[2 - Number(s.segment % 2n)] = beInt(s.previousHead);
+    const { current, previous } = this.vault.liveIds();
+    const K = Number(this.cfg.K);
+    for (const [ids, parity] of [[current, s.segment % 2n], [previous, 1n - s.segment % 2n]] as const) {
+      ids.forEach((id, i) => { slots[16 + Number(parity) * K + i] = beInt(id); });
+    }
     const storage = buildTrie(vaultStorage(slots), null);
-    const state = buildTrie(vaultAccount(this.cfg.vault, storage.root, this.vaultCode), null);
+    const accounts = [accountEntry(this.cfg.vault, 0n, 0n, storage.root, this.vaultCode)];
+    for (const a of new Set([...this.balances.keys(), ...this.nonces.keys()])) {
+      if (a !== toHex(this.cfg.vault)) accounts.push(accountEntry(fromHex(a)!, this.nonces.get(a) ?? 0n, this.balances.get(a) ?? 0n, EMPTY_TRIE_ROOT, this.code.get(a) ?? new Uint8Array()));
+    }
+    const state = buildTrie(accounts, null);
     const header: Header = {
       parentHash: n === 0n ? new Uint8Array(32) : this.blocks[Number(n) - 1].hash, ommersHash: EMPTY_UNCLE_HASH, beneficiary: new Uint8Array(20),
       // The production-shaped world deploys its vault after genesis, so Γ can bind block zero.
@@ -270,7 +279,7 @@ export class FakeChain implements JsonRpc {
       ? fixtureRootInput(parent.uc!, parent.hash) : undefined;
     if (rootInput) header.extraData = HU(rootInput);
     const hash = HE(encodeHeader(header));
-    this.blocks.push({ header, hash, uc: null, rootInput, receipts, raws, slots });
+    this.blocks.push({ header, hash, uc: null, rootInput, receipts, raws, slots, accounts });
   }
 
   /** The verifier inside the vault: the plug-in's own relation (the Solidity verifier is NB2-05's). */
@@ -407,11 +416,10 @@ export class FakeChain implements JsonRpc {
       }
       case 'eth_getProof': {
         const b = this.blocks.find((x) => h(x.hash) === p[2]?.blockHash);
-        if (!b || p[0] !== h(this.cfg.vault) || p[2]?.requireCanonical !== true) return null;
-        const storage = vaultStorage(b.slots);
-        const { root } = buildTrie(storage, null);
+        if (!b || p[2]?.requireCanonical !== true) return null;
+        const storage = p[0] === h(this.cfg.vault) ? vaultStorage(b.slots) : [];
         return {
-          accountProof: buildTrie(vaultAccount(this.cfg.vault, root, this.vaultCode), HE(this.cfg.vault)).path.map(h),
+          accountProof: buildTrie(b.accounts, HE(fromHex(p[0].slice(2))!)).path.map(h),
           storageProof: (p[1] as string[]).map((key) => ({ key, proof: buildTrie(storage, HE(u256(BigInt(key)))).path.map(h) })),
         };
       }

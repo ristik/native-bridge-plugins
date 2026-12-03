@@ -396,7 +396,17 @@ type PreHook =
     Box<dyn Fn(&str, &Value) -> Option<core::result::Result<Value, RpcError>> + Send + Sync>;
 type PostHook = Box<dyn Fn(&str, &Value, Value) -> Value + Send + Sync>;
 
-type HolderVaultState = (u64, u64, u64, [u8; 32]);
+/// The state a holder fixture proves at one block: the vault and every account with a nonce or a balance.
+#[derive(Clone, Default)]
+pub struct HolderState {
+    pub segment: u64,
+    pub population: u64,
+    pub last_seal: u64,
+    pub head: [u8; 32],
+    pub ids: Vec<[u8; 32]>,
+    pub accounts: BTreeMap<[u8; 20], (u64, BigUint)>,
+    pub codes: BTreeMap<[u8; 20], Vec<u8>>,
+}
 
 pub struct FakeChain {
     pub root: Arc<Root>,
@@ -409,7 +419,8 @@ pub struct FakeChain {
     /// Rewrite an answer of the chain.
     pub post: Mutex<Option<PostHook>>,
     pub holder_proofs: AtomicBool,
-    holder_segments: Mutex<HashMap<[u8; 32], HolderVaultState>>,
+    holder_segments: Mutex<HashMap<[u8; 32], HolderState>>,
+    holder_bodies: Mutex<HashMap<[u8; 32], Vec<Vec<u8>>>>,
     pub holder_last_seal: AtomicU64,
     pub holder_base_fee: AtomicU64,
 }
@@ -450,6 +461,7 @@ impl FakeChain {
             post: Mutex::new(None),
             holder_proofs: AtomicBool::new(false),
             holder_segments: Mutex::new(HashMap::new()),
+            holder_bodies: Mutex::new(HashMap::new()),
             holder_last_seal: AtomicU64::new(0),
             holder_base_fee: AtomicU64::new(7),
         };
@@ -578,51 +590,97 @@ impl FakeChain {
         c_arr_v(&input)
     }
 
+    /// The state root of `state`, and the proof of `address` with its storage `slots`.
     pub fn holder_state(
         &self,
-        segment: u64,
-        population: u64,
-        last_seal: u64,
-        head: [u8; 32],
+        state: &HolderState,
+        address: &[u8; 20],
         slots: &[u64],
     ) -> ([u8; 32], Value) {
-        let slot = he(&[&[0; 32]]);
-        let seal_slot = he(&[&u256_64(5)]);
-        let packed =
-            (BigUint::from(segment) << 152usize) + (BigUint::from(population) << 144usize) + 1u8;
-        let head_slot = he(&[&u256_64(1 + segment % 2)]);
+        let packed = (BigUint::from(state.segment) << 152usize)
+            + (BigUint::from(state.population) << 144usize)
+            + 1u8;
+        let word = |value: &[u8; 32]| rlp_uint_enc(&BigUint::from_bytes_be(value));
         let mut entries = vec![
-            (slot.to_vec(), rlp_uint_enc(&packed)),
+            (he(&[&[0; 32]]).to_vec(), rlp_uint_enc(&packed)),
             (
-                head_slot.to_vec(),
-                rlp_uint_enc(&BigUint::from_bytes_be(&head)),
+                he(&[&u256_64(1 + state.segment % 2)]).to_vec(),
+                word(&state.head),
             ),
         ];
-        if last_seal != 0 {
-            entries.push((seal_slot.to_vec(), rlp_u64_enc(last_seal)));
+        if state.last_seal != 0 {
+            entries.push((he(&[&u256_64(5)]).to_vec(), rlp_u64_enc(state.last_seal)));
+        }
+        let first = 16 + state.segment % 2 * self.cfg.k;
+        for (index, id) in state.ids.iter().enumerate() {
+            entries.push((he(&[&u256_64(first + index as u64)]).to_vec(), word(id)));
         }
         let (storage_root, _) = build_trie(&entries, None);
         let slots: Vec<_> = slots
             .iter()
             .map(|&index| {
-                let key = he(&[&u256_64(index)]);
-                let (_, proof) = build_trie(&entries, Some(&key));
+                let (_, proof) = build_trie(&entries, Some(&he(&[&u256_64(index)])));
                 json!({"key": q(index), "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() })
             })
             .collect();
-        let account = he(&[&self.cfg.vault]);
-        let account_rlp = rlp_list(&[
-            rlp_bytes(&[]),
-            rlp_bytes(&[]),
-            rlp_bytes(&storage_root),
-            rlp_bytes(&he(&[&self.vault_code])),
-        ]);
-        let (state_root, proof) = build_trie(&[(account.to_vec(), account_rlp)], Some(&account));
+        let account = |nonce: u64, balance: &BigUint, storage: &[u8; 32], code: &[u8; 32]| {
+            rlp_list(&[
+                rlp_u64_enc(nonce),
+                rlp_uint_enc(balance),
+                rlp_bytes(storage),
+                rlp_bytes(code),
+            ])
+        };
+        let mut accounts: Vec<_> = state
+            .accounts
+            .iter()
+            .map(|(address, (nonce, balance))| {
+                (
+                    he(&[address]).to_vec(),
+                    account(
+                        *nonce,
+                        balance,
+                        &empty_trie_root(),
+                        &he(&[state.codes.get(address).map_or(&[][..], |code| code)]),
+                    ),
+                )
+            })
+            .collect();
+        accounts.push((
+            he(&[&self.cfg.vault]).to_vec(),
+            account(
+                0,
+                &BigUint::default(),
+                &storage_root,
+                &he(&[&self.vault_code]),
+            ),
+        ));
+        let (state_root, proof) = build_trie(&accounts, Some(&he(&[address])));
         (
             state_root,
             json!({"accountProof": proof.iter().map(|p| h(p)).collect::<Vec<_>>(),
             "storageProof": slots}),
         )
+    }
+
+    fn holder_snapshot(&self, st: &ChainState) -> HolderState {
+        let vault = st.vault.state();
+        let mut accounts = BTreeMap::<[u8; 20], (u64, BigUint)>::new();
+        for (address, nonce) in &st.nonces {
+            accounts.entry(*address).or_default().0 = *nonce;
+        }
+        for (address, balance) in &st.balances {
+            accounts.entry(*address).or_default().1 = balance.clone();
+        }
+        HolderState {
+            segment: vault.segment,
+            population: vault.population,
+            last_seal: self.holder_last_seal.load(Ordering::SeqCst),
+            head: vault.head,
+            ids: st.vault.live_ids().0,
+            codes: st.code.clone().into_iter().collect(),
+            accounts,
+        }
     }
 
     fn mine_receipts(&self, st: &mut ChainState, raws: &[Vec<u8>], receipts: Vec<Rcpt>) {
@@ -670,8 +728,10 @@ impl FakeChain {
             state_pre.extend_from_slice(r);
             txs_pre.extend_from_slice(r);
         }
-        let last_seal = self.holder_last_seal.load(Ordering::SeqCst);
-        let vault = st.vault.state();
+        let holder = self
+            .holder_proofs
+            .load(Ordering::SeqCst)
+            .then(|| self.holder_snapshot(st));
         let mut header = Header {
             parent_hash: if n == 0 {
                 vec![0; 32]
@@ -680,14 +740,22 @@ impl FakeChain {
             },
             ommers_hash: empty_uncle_hash().to_vec(),
             beneficiary: vec![0; 20],
-            state_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                self.holder_state(vault.segment, vault.population, last_seal, vault.head, &[])
-                    .0
+            state_root: if let Some(state) = &holder {
+                self.holder_state(state, &self.cfg.vault, &[]).0
             } else {
                 sha(&state_pre)
             }
             .to_vec(),
-            transactions_root: sha(&txs_pre).to_vec(),
+            transactions_root: if holder.is_some() {
+                let entries: Vec<_> = raws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, raw)| (rlp_index_key(i as u64), raw.clone()))
+                    .collect();
+                build_trie(&entries, None).0.to_vec()
+            } else {
+                sha(&txs_pre).to_vec()
+            },
             receipts_root: root.to_vec(),
             logs_bloom: vec![0; 256],
             difficulty: BigUint::default(),
@@ -727,11 +795,12 @@ impl FakeChain {
             }
         }
         let hash = he(&[&encode_header(&header)]);
-        if self.holder_proofs.load(Ordering::SeqCst) {
-            self.holder_segments.lock().unwrap().insert(
-                hash,
-                (vault.segment, vault.population, last_seal, vault.head),
-            );
+        if let Some(state) = holder {
+            self.holder_segments.lock().unwrap().insert(hash, state);
+            self.holder_bodies
+                .lock()
+                .unwrap()
+                .insert(hash, raws.to_vec());
         }
         st.blocks.push(Block {
             header,
@@ -969,12 +1038,23 @@ impl FakeChain {
                 if p.as_array().map(|a| a.len()) != Some(2) || p[1] != json!(false) {
                     return Err(err(400, 0, "eth_getBlockByHash takes [hash, false]"));
                 }
-                Ok(st
+                let mut out = st
                     .blocks
                     .iter()
                     .find(|x| json!(h(&x.hash)) == p[0])
-                    .map_or(Value::Null, Self::header_json))
+                    .map_or(Value::Null, Self::header_json);
+                if let Some(raws) = self.holder_bodies.lock().unwrap().get(&arr(&unh(&p[0]))) {
+                    out["transactions"] = raws.iter().map(|raw| h(&he(&[raw]))).collect();
+                }
+                Ok(out)
             }
+            "eth_getRawTransactionByBlockHashAndIndex" => Ok(self
+                .holder_bodies
+                .lock()
+                .unwrap()
+                .get(&arr(&unh(&p[0])))
+                .and_then(|raws| raws.get(qn(&p[1]) as usize))
+                .map_or(Value::Null, |raw| json!(h(raw)))),
             "eth_getTransactionReceipt" => Ok(Self::find_tx(st, p[0].as_str().unwrap())
                 .map_or(Value::Null, |(b, i)| Self::receipt_json(&st.blocks[b], i))),
             "eth_getBlockReceipts" => Ok(st
@@ -1008,20 +1088,24 @@ impl FakeChain {
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
                 let slots: Vec<_> = p[1].as_array().unwrap().iter().map(qn).collect();
-                if !matches!(slots.as_slice(), [0, 1, 2] | [0, 1, 2, 5]) {
-                    return Err(err(400, 0, "unsupported vault proof slots"));
+                let address = arr(&unh(&p[0]));
+                let hash: [u8; 32] = arr(&unh(&p[2]["blockHash"]));
+                let states = self.holder_segments.lock().unwrap();
+                let Some(state) = states.get(&hash) else {
+                    return Err(err(200, -32000, "missing trie node"));
+                };
+                // These are the only shapes a public gateway has to admit.
+                let first = 16 + state.segment % 2 * self.cfg.k;
+                let live: Vec<_> = (first..first + state.population).collect();
+                let admitted = if address == self.cfg.vault {
+                    slots == [0, 1, 2, 5] || (!slots.is_empty() && slots == live)
+                } else {
+                    slots.is_empty()
+                };
+                if !admitted || p[2]["requireCanonical"] != true {
+                    return Err(err(400, 0, "unsupported state proof"));
                 }
-                let hash = arr(&unh(&p[2]["blockHash"]));
-                let (segment, population, last_seal, head) = self
-                    .holder_segments
-                    .lock()
-                    .unwrap()
-                    .get(&hash)
-                    .copied()
-                    .unwrap_or_default();
-                Ok(self
-                    .holder_state(segment, population, last_seal, head, &slots)
-                    .1)
+                Ok(self.holder_state(state, &address, &slots).1)
             }
             "eth_getLogs" => {
                 let f = &p[0];
@@ -1156,6 +1240,11 @@ impl FakeChain {
                 if Self::find_tx(st, &h(&he(&[&raw]))).is_some() || st.pool.contains(&raw) {
                     return Err(err(200, -32000, "already known"));
                 }
+                let tx = decode_signed_tx(&raw).unwrap();
+                st.pool.retain(|old| {
+                    let old = decode_signed_tx(old).unwrap();
+                    old.from != tx.from || old.request.nonce != tx.request.nonce
+                });
                 st.pool.push(raw.clone());
                 if st.auto_mine {
                     self.flush_locked(st);
