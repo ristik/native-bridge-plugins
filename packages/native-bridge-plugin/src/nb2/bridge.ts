@@ -1241,7 +1241,7 @@ export class NativeBridgeV2 {
   }
 
   public async preflightReceiptLimit(record: ReturnRecord, from: Uint8Array, request: TxRequest, retry: boolean,
-    persist = true): Promise<void> {
+    persist = true, nextBlock = false): Promise<void> {
     const key = this.receiptLimitKey(from, request);
     const known = record.receiptLimit;
     if (known && known.key === key && !retry) {
@@ -1249,7 +1249,7 @@ export class NativeBridgeV2 {
         + 'it is not retried unchanged');
     }
     try {
-      await this.evm.simulateSigned(from, request);
+      await this.evm.simulateSigned(from, request, nextBlock);
     } catch (e) {
       const limit = receiptLimitOf(e);
       if (limit === null) {

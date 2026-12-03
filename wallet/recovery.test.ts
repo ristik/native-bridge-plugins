@@ -763,8 +763,9 @@ test({
 });
 }
 
-for (const scenario of ['portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
+  'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
@@ -866,6 +867,82 @@ test({
     from = run.end;
   }
   assert.ok(prior);
+  if (scenario === 'next-block') {
+    const seal = BigInt(chain.blocks.length);
+    chain.lastSealHeight = seal;
+    await sealTestSegments(chain, holder, 1);
+    const { deposits, segment, outstanding, head, previousHead } = chain.vault.state();
+    const refill = Array.from({ length: Number(cfg.K - 1n) }, (_, i) => HE(u256(1000n + BigInt(i))));
+    chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
+    const sealed = chain.vault.events.find((event) => event.name === 'SegmentSealed')!;
+    const tree = GapTree.build(sealed.ids)!;
+    const gaps = [tree.prove(verdict.eta)!];
+    const startHead = unhex(rec.startHead);
+    const packet = await session.gaps('redeemRecovered', holder.trust, prior.receipt, { seq: prior.seq }, gaps, startHead);
+    const history = buildHistory([{ index: sealed.segment, before: sealed.before, after: sealed.after, z: sealed.ids, root: tree.root }],
+      verdict.eta, verdict.minSegment, segment, startHead).history;
+    chain.coldCall = async (vault, to, data) => {
+      if (!eq(to, cfg.vault)) return;
+      assert.deepEqual(data, packet.calldata);
+      vault.redeem(verdict.eta, verdict.minSegment, history, answer);
+      return [];
+    };
+    chain.simulateExact = true;
+
+    const eligible = seal + 11n;
+    const liveHead = () => chain.blocks.at(-1)!.header.number;
+    const heights: { state: bigint; simulated: bigint }[] = [];
+    const provider = holder.bridge.evm.rpc;
+    const call = provider.call.bind(provider);
+    t.mock.method(provider, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
+      const lastCertified = chain.blocks.at(-2)!;
+      if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+        return call<T>(method, [quantity(lastCertified.header.number), false]);
+      }
+      const tx = params[0] as { type?: string; to?: string; data?: string } | undefined;
+      if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(cfg.vault) && tx.data === hx(packet.calldata)) {
+        const tag = params[1];
+        const finalized = typeof tag === 'object';
+        const state = finalized ? lastCertified.header.number : tag === 'latest' ? liveHead() : BigInt(tag as string);
+        if (finalized) assert.deepEqual(tag, { blockHash: hx(lastCertified.hash), requireCanonical: true });
+        const block = params[3] as { number: string } | undefined;
+        if (block) {
+          assert.equal(params[2], null);
+          assert.deepEqual(block, { number: quantity(liveHead() + 1n) });
+        }
+        heights.push({ state, simulated: block ? BigInt(block.number) : state });
+        if (heights.at(-1)!.simulated < eligible) {
+          throw new RpcError(200, 3, `SealTooSoon(${eligible})`, selector('SealTooSoon(uint256)') + hx(u256(eligible)).slice(2));
+        }
+        return chain.call<T>(method, params);
+      }
+      return call<T>(method, params);
+    });
+    const sign = t.mock.method(holder.signer, 'signTransaction');
+    const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+    const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
+      assert.equal(liveHead(), seal + 10n);
+      // The next payload is already fixed. The submitted packet can enter its child.
+      await chain.mine([]);
+      return send(raw);
+    });
+    while (liveHead() < eligible - 2n) await chain.mine([]);
+    await assert.rejects(recoverStep(holder, rec, policy), /SealTooSoon/);
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(sent.mock.callCount(), 0);
+    await chain.mine([]);
+    const paid = await recoverStep(holder, rec, policy);
+    assert.equal(paid.state, 'paid');
+    assert.equal(sign.mock.callCount(), 1);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.deepEqual(heights.slice(-2), [
+      { state: eligible - 1n, simulated: eligible },
+      { state: eligible - 2n, simulated: eligible },
+    ]);
+    assert.equal(BigInt((await holder.bridge.evm.receipt(paid.txHash!))!.blockNumber), eligible + 1n);
+    assert.equal(liveHead(), eligible + 2n);
+    return;
+  }
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
     const blocks = stale ? 40n : 2n;

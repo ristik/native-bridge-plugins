@@ -649,10 +649,17 @@ export class EvmReader {
     return bytesOf(await this.rpc.call('eth_call', [{ to: hexOf(to), data: hexOf(data), ...(from ? { from: hexOf(from) } : {}), ...(gas === undefined ? {} : { gas: qty(gas) }) }, 'latest']), 'eth_call');
   }
 
-  /** Check imported authority and simulate the exact fee-bearing return at the same finalized block. */
+  private async simulationBlockParams(at: 'latest' | { blockHash: string; requireCanonical: true }, nextBlock: boolean): Promise<unknown[]> {
+    if (!nextBlock) return [at];
+    const head = await this.saneHead();
+    // Keep the selected state, including the finalized import, and change only the execution height.
+    return [at === 'latest' ? qty(head) : at, null, { number: qty(head + 1n) }];
+  }
+
+  /** Check imported authority and simulate the exact fee-bearing return against the same finalized state. */
   public async checkReturnImport(cfg: Config, epoch: bigint, tx?: {
     from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint;
-  }): Promise<void> {
+  }, nextBlock = false): Promise<void> {
     const [chain, genesis, finalized] = await Promise.all([
       this.chainId(),
       this.rpc.call<{ hash: string } | null>('eth_getBlockByNumber', ['0x0', false]),
@@ -664,7 +671,7 @@ export class EvmReader {
     if (!finalized || bytesOf(finalized.hash, 'finalized hash').length !== 32) {
       refuse('ImportLag', 'waiting for a finalized execution block');
     }
-    const at = { blockHash: finalized!.hash, requireCanonical: true };
+    const at = { blockHash: finalized!.hash, requireCanonical: true } as const;
     const registry = '0xff00000000000000000000000000000000000002';
     const slot = '0xefa6b7f0bacdcf81ddd8a710fb8420140ae07d47982dc167bb647c00d3f5f4fc';
     const tip = bytesOf(await this.rpc.call('eth_getStorageAt', [registry, slot, at]), 'B1 imported tip epoch');
@@ -679,7 +686,7 @@ export class EvmReader {
       };
       bytesOf(await this.rpc.call('eth_call', [{
         from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value), gas: qty(tx.gas), ...fees,
-      }, at]), 'finalized eth_call');
+      }, ...await this.simulationBlockParams(at, nextBlock)]), 'finalized eth_call');
     } catch (error) {
       const limit = receiptLimitOf(error);
       if (limit) {
@@ -832,11 +839,11 @@ export class EvmReader {
    * executor applies to the successful result (ureth's bridge-receipt limit, bft-core#1355). Errors are thrown as received.
    */
   public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
-    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<void> {
+    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, nextBlock = false): Promise<void> {
     // a pass is a well-formed hex result; anything else (null, a number, malformed hex) fails closed like any other bad answer
     bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
       value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
-      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, 'latest']), 'exact type-2 eth_call');
+      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, ...await this.simulationBlockParams('latest', nextBlock)]), 'exact type-2 eth_call');
   }
 
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */
