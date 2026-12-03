@@ -128,7 +128,7 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         revision = 'ab' * 20
         specification = {
             'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',
-            'docs/design/nb2-continuation-v1.1-holder-commitment.md': '67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504',
+            'docs/design/nb2-continuation-v1.2-holder-terms.md': 'c46cd260b0e9031244efa0406f4167457f8f4cb15ab4a3bdd955003c105005af',
         }
         binding = {'genesis': d['executionGenesis'], 'gammaSha256': '0x' + hashlib.sha256(self.gamma).hexdigest(),
                    'vaultRuntime': d['vaultRuntimeHash'], 'sealSpacingBlocks': 11, 'verifierRuntime': '0x73d8b6ff84a66d57b2c0ecf92d1ea33c8afa85b8c1d69e1f5cd8ee02eaaf38b0',
