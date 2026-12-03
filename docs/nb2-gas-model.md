@@ -343,7 +343,7 @@ model can provide a deposit bound for its active deployment.
 
 ## ERC20 continuation admission
 
-The owner approved the holder-commitment amendment on 2026-12-01.
+The owner approved the first holder-commitment amendment on 2026-12-01. The v1.2 holder terms replace it and have no deadlines.
 
 For the ERC20 release, the signing policy admits at most 16 operations in Start and eight in Resume. It retains 32 pages per Run, the 26,489-byte B1 predecessor receipt cap, and at most 1,024 gaps per call. The 393,216-byte calldata ceiling, 524,288-byte signed Type 2 envelope ceiling, and 24,000,000 submitted gas ceiling apply alongside tighter chain, node and payer limits. The eight-operation cap is an admission policy. The continuation wire still allows 16 operations in Resume.
 
@@ -391,7 +391,10 @@ calibration inputs for their original deployments.
 Production ERC20 funding uses the reference wallet. Rust continuation relayers use
 `holder_recovery_bid` with their journaled packets to price a fresh bid or a replacement. Retain
 each signed recovery packet in the payer journal before offering it to the network. A replay
-passes the exact saved bytes to `offer_holder_recovery` with the earlier packets.
+passes the exact saved bytes to `offer_holder_recovery` with the earlier packets. Both calls need
+every packet signed for the return, including those at lower nonces. A Run or Advance at a lower
+nonce must be covered by the indexed progress or have a certified failed receipt. Otherwise the
+call waits with `NotPending`.
 
 The checker uses the SDK's scheduler to quote a complete fresh mint and
 prospective burn within `maxRunCalls`, including opened pages, the mint's two
@@ -403,15 +406,17 @@ seals and arrivals through ordinary inclusion. The production manifest requires
 
 ### B1 release admission
 
-An adopting B1 release binds the base v1.1 specification and the standalone
-holder commitment amendment in `profile.specification` and in the admission
-envelope's binding. The TypeScript wallet checks these entries in the manifest. Rust SDK
+An adopting B1 release binds the base v1.1 specification and the v1.2 holder
+terms (`docs/design/nb2-continuation-v1.2-holder-terms.md`) in
+`profile.specification` and in the admission envelope's binding. The earlier
+amendment with deadlines doesn't admit a return. The TypeScript wallet checks these entries in the manifest. Rust SDK
 callers pass the independently verified entries in `BridgeOptions.release_specification`
 with their qualified recovery policy.
 
 The native class covers up to 600 transfers and 20
 splits, with at most 604 operations including the prospective burn. Its first
-recipient class is an undelegated EOA with a finalized nonzero nonce. The
+recipient class is an account without code that has already sent a transaction.
+The SDK proves both at the certified block before the burn is signed. The
 ERC20 class requires an approved immutable token runtime and exact payout
 behavior. It uses up to 32 single-operation Runs, three-gap Advances and
 recovered settlement tails of zero through two. The SDK checks all short
