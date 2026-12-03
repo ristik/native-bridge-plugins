@@ -1797,9 +1797,11 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         }
         failed = true;
         failedAt = BigInt(receipt.blockNumber);
-        await w.bridge.verifyWithTrust((trust) => reader.verifyFailedReceipt(tx, w.bridge.cfg, trust, receipt, archive));
+        const originalSettlement = pending.cut.kind === 'settle' && !policy?.renewal && !journal.renewals?.[hx(tx)]?.length;
+        await w.bridge.verifyRecoveryFailure(rec, candidate.raw, receipt, reader, archive, originalSettlement);
         return 'failed';
       } catch (e) {
+        if (e instanceof WalletError && e.reason === 'JournalConflict') throw e;
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
         if (e instanceof RpcError && e.retryable) throw e; // a transport failure is not an absence of evidence
         if (e instanceof ProofUnavailable && e.pruned || e instanceof Nb2Error && e.rule === 'EvidencePruned') {

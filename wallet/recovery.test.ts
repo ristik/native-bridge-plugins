@@ -765,9 +765,11 @@ test({
 });
 }
 
-for (const scenario of ['next-block', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'late-send', 'pacing-retry', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
+  'late-send': 'paced recovery explicitly refuses broadcast if the head reaches E after signing',
+  'pacing-retry': 'paced recovery pays once under the original terms after a certified SealTooSoon failure',
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
@@ -842,6 +844,9 @@ test({
   chain.fund(holder.signer.address, 10n ** 29n);
   const policy = { ...caps, maxFeePerGas: 2_000_001n, maxPriorityFeePerGas: 1n, feeBudget: 10n ** 29n,
     maxTransactionFee: 10n ** 28n, feeWindowMs: 120_000n };
+  if (scenario === 'pacing-retry') {
+    policy.feeBudget = (await planReturn(holder, 'coin', undefined, undefined, policy)).price!.totalFee;
+  }
   const file = join(dir, 'paced-burn.json');
   await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
   const [rec] = await holder.bridge.journal.returns();
@@ -870,13 +875,14 @@ test({
     from = run.end;
   }
   assert.ok(prior);
-  if (scenario === 'next-block') {
+  if (scenario === 'next-block' || scenario === 'late-send' || scenario === 'pacing-retry') {
     const seal = BigInt(chain.blocks.length);
     chain.lastSealHeight = seal;
     await sealTestSegments(chain, holder, 1);
     const { deposits, segment, outstanding, head, previousHead } = chain.vault.state();
     const refill = Array.from({ length: Number(cfg.K - 1n) }, (_, i) => HE(u256(1000n + BigInt(i))));
-    chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
+    const refillSegment = () => chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
+    if (scenario !== 'pacing-retry') refillSegment();
     const sealed = chain.vault.events.find((event) => event.name === 'SegmentSealed')!;
     const tree = GapTree.build(sealed.ids)!;
     const gaps = [tree.prove(verdict.eta)!];
@@ -884,15 +890,17 @@ test({
     const packet = await session.gaps('redeemRecovered', holder.trust, prior.receipt, { seq: prior.seq }, gaps, startHead);
     const history = buildHistory([{ index: sealed.segment, before: sealed.before, after: sealed.after, z: sealed.ids, root: tree.root }],
       verdict.eta, verdict.minSegment, segment, startHead).history;
+    const eligible = seal + 11n;
+    const tooSoon = () => new RpcError(200, 3, `SealTooSoon(${eligible})`, selector('SealTooSoon(uint256)') + hx(u256(eligible)).slice(2));
     chain.coldCall = async (vault, to, data) => {
       if (!eq(to, cfg.vault)) return;
       assert.deepEqual(data, packet.calldata);
+      if (!chain.simulating && vault.state().population === cfg.K - 1n && BigInt(chain.blocks.length) < eligible) throw tooSoon();
       vault.redeem(verdict.eta, verdict.minSegment, history, answer);
       return [];
     };
     chain.simulateExact = true;
 
-    const eligible = seal + 11n;
     const liveHead = () => chain.blocks.at(-1)!.header.number;
     const heights: { state: bigint; simulated: bigint }[] = [];
     const provider = holder.bridge.evm.rpc;
@@ -906,34 +914,71 @@ test({
       if (method === 'eth_call' && tx?.type === '0x2' && tx.to === hx(cfg.vault) && tx.data === hx(packet.calldata)) {
         const tag = params[1];
         const finalized = typeof tag === 'object';
-        const state = finalized ? lastCertified.header.number : tag === 'latest' ? liveHead() : BigInt(tag as string);
-        if (finalized) assert.deepEqual(tag, { blockHash: hx(lastCertified.hash), requireCanonical: true });
         const block = params[3] as { number: string } | undefined;
+        const base = finalized ? chain.blocks.find(({ hash }) => hx(hash) === (tag as { blockHash: string }).blockHash)! :
+          tag === 'latest' ? chain.blocks.at(-1)! : chain.blocks[Number(BigInt(tag as string))];
+        const state = base.header.number;
         if (block) {
+          if (finalized) assert.deepEqual(tag, { blockHash: hx(lastCertified.hash), requireCanonical: true });
           assert.equal(params[2], null);
           assert.deepEqual(block, { number: quantity(liveHead() + 1n) });
         }
         heights.push({ state, simulated: block ? BigInt(block.number) : state });
-        if (heights.at(-1)!.simulated < eligible) {
-          throw new RpcError(200, 3, `SealTooSoon(${eligible})`, selector('SealTooSoon(uint256)') + hx(u256(eligible)).slice(2));
-        }
+        const closing = scenario !== 'pacing-retry' || (base.slots[0] >> 144n & 255n) === cfg.K - 1n;
+        if (closing && heights.at(-1)!.simulated < eligible) throw tooSoon();
         return chain.call<T>(method, params);
       }
       return call<T>(method, params);
     });
-    const sign = t.mock.method(holder.signer, 'signTransaction');
+    const signTxRequest = holder.signer.signTransaction.bind(holder.signer);
+    const sign = t.mock.method(holder.signer, 'signTransaction', async (request: Parameters<typeof signTxRequest>[0]) => {
+      const signed = await signTxRequest(request);
+      if (scenario === 'late-send') await chain.mine([]);
+      return signed;
+    });
     const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+    const offered: Uint8Array[] = [];
     const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
-      assert.equal(liveHead(), seal + 10n);
+      const firstRetry = scenario === 'pacing-retry' && offered.length === 0;
+      assert.equal(liveHead(), scenario === 'pacing-retry' ? eligible - (firstRetry ? 3n : 0n) : seal + 10n);
+      offered.push(raw);
+      if (firstRetry) refillSegment();
       // The next payload is already fixed. The submitted packet can enter its child.
       await chain.mine([]);
       return send(raw);
     });
+    if (scenario === 'pacing-retry') {
+      while (liveHead() < eligible - 3n) await chain.mine([]);
+      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.population, 0n);
+      const failed = await recoverStep(holder, rec, policy);
+      assert.equal(failed.state, 'retry');
+      assert.equal(BigInt((await holder.bridge.evm.receipt(failed.txHash!))!.blockNumber), eligible - 1n);
+      assert.equal(liveHead(), eligible);
+      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.population, cfg.K - 1n);
+      const paid = await recoverStep(holder, rec, policy);
+      assert.equal(paid.state, 'paid');
+      assert.equal(BigInt((await holder.bridge.evm.receipt(paid.txHash!))!.blockNumber), eligible + 2n);
+      assert.equal(decodeSignedTx(offered[1]).request.nonce, decodeSignedTx(offered[0]).request.nonce + 1n);
+      assert.equal(decodeSignedTx(offered[1]).request.maxFeePerGas, decodeSignedTx(offered[0]).request.maxFeePerGas);
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 1);
+      return;
+    }
     while (liveHead() < eligible - 2n) await chain.mine([]);
     await assert.rejects(recoverStep(holder, rec, policy), /SealTooSoon/);
     assert.equal(sign.mock.callCount(), 0);
     assert.equal(sent.mock.callCount(), 0);
     await chain.mine([]);
+    if (scenario === 'late-send') {
+      await assert.rejects(recoverStep(holder, rec, policy), /last qualified settlement inclusion block has closed/);
+      assert.equal(liveHead(), eligible);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 0);
+      await chain.mine([]);
+      const late = await holder.bridge.certifiedSettlementEndpoint();
+      assert.equal(late!.population, cfg.K - 1n);
+      await assert.rejects(holder.bridge.bindFinalSettlement(rec, packet, late), /closing settlement cannot be placed/);
+      return;
+    }
     const paid = await recoverStep(holder, rec, policy);
     assert.equal(paid.state, 'paid');
     assert.equal(sign.mock.callCount(), 1);
@@ -948,7 +993,7 @@ test({
   }
   const rescue = (): PayerPolicy => {
     const height = chain.blocks.at(-2)!.header.number;
-    const blocks = stale ? 40n : 2n;
+    const blocks = stale ? 40n : 3n;
     return { ...policy, maxFeePerGas: (MAX_BASE_FEE + 2n) * 2n, maxPriorityFeePerGas: 2n, renewal: {
       returnId: rec.returnId, freshTerms: true, baseFeeCeilingWei: MAX_BASE_FEE, expiresMs: BigInt(now()) + 125_000n,
       throughBlock: height + 200n, firstTip: 1n, maxReplacementsPerNonce: 1,
@@ -1023,12 +1068,12 @@ test({
         drain = { ...terms, maxNonce: saved.request.nonce, maxFeePerGas: saved.request.maxFeePerGas,
           maxPriorityFeePerGas: saved.request.maxPriorityFeePerGas, feeBudget: saved.request.gas * saved.request.maxFeePerGas,
           renewal: { ...renewal!, settlement: undefined, baseFeeCeilingWei: 2_000_000n,
-            throughBlock: height + 3n, expiresMs: BigInt(now()) + 10_000n,
+            throughBlock: height + 4n, expiresMs: BigInt(now()) + 15_000n,
             drain: { nonce: saved.request.nonce, txHash: hx(saved.hash) } } };
         await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
           drain: { nonce: saved.request.nonce, txHash: hx(key('different persisted settlement')) } } }), /exact saved settlement/);
         await assert.rejects(recoverStep(reopened, rec, { ...drain, renewal: { ...drain.renewal!,
-          expiresMs: BigInt(now()) + 9_999n } }), /drain authorization does not cover certified failure/);
+          expiresMs: BigInt(now()) + 14_999n } }), /drain authorization does not cover certified failure/);
         await assert.rejects(recoverStep(reopened, rec, { ...drain, feeBudget: drain.feeBudget - 1n }),
           /exceeds the renewed B1 payer limits/);
         const policyFile = join(dir, 'drain-policy.json');
@@ -1074,13 +1119,13 @@ test({
       }
       const preparedAt = chain.blocks.at(-2)!.header.number;
       const final = tranches ? { ...terms, renewal: { ...rescue().renewal!, settlement: {
-        inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, expiresMs: BigInt(now()) + 15_000n,
+        inclusionBlock: preparedAt + 3n, paidBlock: preparedAt + 4n, expiresMs: BigInt(now()) + 15_000n,
       } } } : terms;
       sent.mock.mockImplementationOnce(async (raw: Uint8Array) => {
         const { request } = decodeSignedTx(raw);
         const preparedAt = chain.blocks.at(-2)!.header.number;
         assert.deepEqual(await reopened.bridge.checkFinalSettlement(rec.returnId, request.data, final.renewal),
-          { inclusionBlock: preparedAt + 2n, paidBlock: preparedAt + 3n, durationMs: 15_000n });
+          { inclusionBlock: preparedAt + 3n, paidBlock: preparedAt + 4n, durationMs: tranches ? 15_000n : 20_000n });
         return send(raw);
       });
       const paid = await recoverStep(reopened, rec, final);

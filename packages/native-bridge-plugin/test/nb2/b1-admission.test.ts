@@ -289,7 +289,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
       /invalid paced settlement or certified tip policy/);
     const admitted = await plan();
     const height = chain.blocks.at(-2)!.header.number;
-    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 2n, paidBlock: height + 3n });
+    assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 3n + BigInt(tipLag), paidBlock: height + 4n + BigInt(tipLag) });
     assert.equal(admitted.record.recovery?.finalInclusionMs, '65000');
     assert.equal(admitted.record.recovery?.admission?.finalArrivals, '1');
     const before = agg.calls;
@@ -336,7 +336,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     }, endpoint);
     const opened = await strict.checkFinalSettlement(id, calldata);
     assert.deepEqual(opened, { inclusionBlock, paidBlock, durationMs: 65_000n });
-    while (chain.blocks.at(-2)!.header.number < inclusionBlock - 1n - BigInt(tipLag)) await chain.mine([]);
+    while (chain.blocks.at(-1)!.header.number < inclusionBlock - 2n - BigInt(tipLag)) await chain.mine([]);
     assert.equal((await strict.checkFinalSettlement(id, calldata))?.inclusionBlock, inclusionBlock);
     await chain.mine([]);
     await assert.rejects(strict.checkFinalSettlement(id, calldata), /last qualified settlement inclusion block has closed/);

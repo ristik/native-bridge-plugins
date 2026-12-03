@@ -21,6 +21,7 @@ use super::config::Config;
 use super::crypto::{he, hu, verify_unlock_digest};
 use super::deposit::{encode_deposit_proof, topic, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
+use super::evm::DecodedTx;
 use super::header::{bind_header, encode_header, Header};
 use super::mpt::{build_trie, mpt_lookup, mpt_verify};
 use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_u64, rlp_uint, rlp_uint_enc};
@@ -38,6 +39,7 @@ pub(super) struct CertifiedVaultObservation {
     pub header: Header,
     pub hash: [u8; 32],
     pub segment: u64,
+    pub population: u64,
     pub last_seal: Option<u64>,
     pub head: Option<[u8; 32]>,
 }
@@ -732,6 +734,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         row(1)?;
         row(2)?;
         let packed = read_slot(0, row(0)?)?;
+        let population = to_u64(&((&packed >> 144usize) & BigUint::from(255u8)))
+            .filter(|&m| m < cfg.k)
+            .ok_or_else(invalid)?;
         let segment = (packed >> 152usize) & BigUint::from((1u64 << 48) - 1);
         let segment = to_u64(&segment).ok_or_else(invalid)?;
         let head = if read_head {
@@ -763,6 +768,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             header,
             hash,
             segment,
+            population,
             last_seal,
             head,
         })
@@ -908,6 +914,92 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             );
         }
         Ok(path)
+    }
+
+    /// Authenticate a failed receipt and the exact signed packet at the same certified index.
+    pub(super) fn verify_failed_transaction(
+        &self,
+        receipt: &ReceiptJson,
+        raw: &[u8],
+        header: &Header,
+        hash: &[u8; 32],
+    ) -> Result<()> {
+        let invalid = || {
+            super::errors::wallet_err(
+                WalletReason::ProviderFault,
+                "failed receipt is not for the certified transaction",
+            )
+        };
+        if qty64(&json!(receipt.status), "status")? != 0
+            || qty64(&json!(receipt.block_number), "blockNumber")? != header.number_u64()
+            || receipt.block_hash != hex0x(hash)
+            || receipt.transaction_hash != hex0x(&he(&[raw]))
+        {
+            return Err(invalid());
+        }
+        let idx = qty64(&json!(receipt.transaction_index), "transactionIndex")?;
+        let path = self.receipt_path(header, hash, idx)?;
+        if mpt_verify(&header.receipts_root, &rlp_index_key(idx), &path).map_err(|_| invalid())?
+            != encode_receipt_json(receipt)?
+        {
+            return Err(invalid());
+        }
+        let body = call(
+            &*self.rpc,
+            "eth_getBlockByHash",
+            json!([hex0x(hash), false]),
+        )?;
+        let transactions = body["transactions"].as_array().ok_or_else(invalid)?;
+        if transactions.len() as u64 > header.gas_limit / 21_000 + 16
+            || idx >= transactions.len() as u64
+        {
+            return Err(invalid());
+        }
+        let mut entries = Vec::with_capacity(transactions.len());
+        for (i, tx_hash) in transactions.iter().enumerate() {
+            let tx = bytes_of(
+                &call(
+                    &*self.rpc,
+                    "eth_getRawTransactionByBlockHashAndIndex",
+                    json!([hex0x(hash), qty(i as u64)]),
+                )?,
+                "raw transaction",
+            )?;
+            if tx_hash != &json!(hex0x(&he(&[&tx]))) || (i as u64 == idx && tx != raw) {
+                return Err(invalid());
+            }
+            entries.push((rlp_index_key(i as u64), tx));
+        }
+        if build_trie(&entries, None).0.as_slice() != header.transactions_root {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn replays_seal_too_soon(
+        &self,
+        tx: &DecodedTx,
+        block_hash: &[u8; 32],
+        eligible: u64,
+    ) -> Result<bool> {
+        let req = &tx.request;
+        let result = self.rpc.call("eth_call", json!([{
+            "type": "0x2", "from": hex0x(&tx.from), "to": hex0x(&req.to), "data": hex0x(&req.data),
+            "gas": qty(req.gas), "value": format!("0x{:x}", req.value),
+            "maxFeePerGas": format!("0x{:x}", req.max_fee_per_gas), "maxPriorityFeePerGas": format!("0x{:x}", req.max_priority_fee_per_gas)
+        }, {"blockHash": hex0x(block_hash), "requireCanonical": true}]));
+        match result {
+            Ok(_) => Ok(false),
+            Err(error) if error.code != 0 => {
+                let expected = [
+                    &he(&[b"SealTooSoon(uint256)"])[..4],
+                    &super::util::u256_64(eligible),
+                ]
+                .concat();
+                Ok(revert_data_of(&error).as_deref() == Some(&expected))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The DepositProof container for the first log of `tx_hash` emitted by `emitter` with `topic0`.

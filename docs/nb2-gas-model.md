@@ -483,11 +483,18 @@ and service availability. A current endpoint can tolerate the one seal that
 can intervene before inclusion.
 Immediately after a seal, those deadlines are 12 and 13 blocks away. Admission
 reserves `L + 2` blocks at the published wall-clock allowance per block since
-the final endpoint can be reached after catch-up. The certified endpoint and observation time used to prepare a settlement
-are retained against its exact calldata. Signing and fee-only replacements
-check that packet's deadlines and the authorization's original window. A
-refreshed terminal packet must also fit the original window. Wallets continue
-to reconcile certified payment evidence after a deadline expires.
+the final endpoint can be reached after catch-up. When spacing no longer sets
+the window, the quote also accounts for the live execution child and tip lag.
+The certified endpoint and observation time used to prepare a settlement
+are retained against its exact calldata. Wallets check the live head, maximum
+tip lag, and builder delay before signing and again before broadcasting. They
+refuse a closing packet when the certified segment population and seal spacing
+put it beyond the quoted window. A certified failure of the holder's own
+journaled settlement can open a new packet window when the exact call replays
+as `SealTooSoon` against matching certified pacing state. The failed nonce
+still counts toward the original payer budget, and the original fee caps and
+authorization expiry apply to the retry. Wallets continue to reconcile
+certified payment evidence after a deadline expires.
 
 After the original payer authorization expires, explicit `freshTerms` may
 fund a rescue once payment and outstanding sends have been checked. The
