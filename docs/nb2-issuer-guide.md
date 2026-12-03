@@ -11,15 +11,18 @@ From the wallet checkout, put the issuer’s EVM key in an environment variable,
 ```bash
 wallet=(node --import tsx wallet/nb2-wallet.ts)
 net=(--network "$ISSUER_NETWORK" --network-sha256 "$ISSUER_NETWORK_SHA256" --rpc "$RPC")
-"${wallet[@]}" issuer-deploy "${net[@]}" --signer-env ISSUER_KEY \
+fees=(--max-fee-per-gas "$FEE_CAP_WEI" --max-priority-fee-per-gas "$TIP_CAP_WEI" --max-total-fee "$TOTAL_FEE_CAP_WEI")
+"${wallet[@]}" issuer-deploy "${net[@]}" "${fees[@]}" --signer-env ISSUER_KEY \
   --template FixedSupplyToken --name 'Example Token' --symbol EXM \
   --holder "$ISSUER_HOLDER" --supply 1000000000000000000000
 ```
 
+Set the three fee ceilings in wei. Before signing, the wallet prints the proposed fee, tip and maximum total and refuses a bid that exceeds any ceiling.
+
 For `CappedMintToken`, also pass `--cap` in base units and `--minter` with the fixed mint authority’s address. Save the printed creation hash and token address. After certification, activate with the raw hex vault and recovery initcodes supplied by the operator.
 
 ```bash
-"${wallet[@]}" issuer-activate "${net[@]}" --signer-env ISSUER_KEY --token "$TOKEN" \
+"${wallet[@]}" issuer-activate "${net[@]}" "${fees[@]}" --signer-env ISSUER_KEY --token "$TOKEN" \
   --creation-tx "$CREATION_TX" --vault-initcode "$VAULT_INITCODE" --recovery-initcode "$RECOVERY_INITCODE"
 "${wallet[@]}" issuer-export "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX" > issuer-token.json
 ```
@@ -47,7 +50,7 @@ Fund the printed payer address with the issuer token and enough test UCT for fee
 
 Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. The issuer profile admits recovery settlement with zero ordinary attempts.
 
-After a restart, reopen the same wallet directory and run `status`, then repeat `redeem coin --recover --return-policy "$PAYER_POLICY"`. Keep the wallet journal, private backup and original wallet checkout. On a replacement journal, use the private return backup, the locally derived `issuer-deployment.json`, the original pinned network profile and the authorized payer. Use the restored-fee consent procedure in the [wallet guide](nb2-wallet-guide.md) when earlier payer attempts are missing.
+After a restart, reopen the same wallet directory and run `status`, then repeat `redeem coin --recover --return-policy "$PAYER_POLICY"`. Keep the wallet journal, private backup and original operator profile. A fresh burn requires the profile’s planner identifier to match the SDK. It can still recover a return signed under the original profile. On a replacement journal, use the private return backup, the locally derived `issuer-deployment.json`, the original pinned network profile and the authorized payer. Use the restored-fee consent procedure in the [wallet guide](nb2-wallet-guide.md) when earlier payer attempts are missing.
 
 ```bash
 "${wallet[@]}" --wallet ./relayer resume "$RETURN_BACKUP" "${net[@]}" \
@@ -56,6 +59,6 @@ After a restart, reopen the same wallet directory and run `status`, then repeat 
 
 ## Network profile for operators
 
-Use `schema: "unicity-nb2-issuer-network-v1"` and `realValueAuthorized: false`. Pin `receiptRule` to `0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94`. Use the verified rule-v2 deployment for `chainId`, `executionGenesis`, `rootGenesis`, `semanticProfileHash`, `factory`, `factoryRuntimeHash`, `factoryBlock`, `vaultInitcodeHash`, `recoveryInitcodeHash`, `emitterDigest` and `sealSpacingBlocks`. Encode `chainId` and `factoryBlock` as decimal strings and binary fields as lowercase `0x` hex. Set `blockProfileSha256` to the lowercase SHA-256 of the original `b1-profile.json`. Set `ingress` with the generation’s `gas`, `calldataBytes`, `signedBytes`, `peerSignedBytes` and `frameBytes` limits.
+Use `schema: "unicity-nb2-issuer-network-v1"` and `realValueAuthorized: false`. Pin `receiptRule` to `0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94`. Use the verified rule-v2 deployment for `chainId`, `executionGenesis`, `rootGenesis`, `semanticProfileHash`, `factory`, `factoryRuntimeHash`, `factoryBlock`, `vaultInitcodeHash`, `recoveryInitcodeHash`, `emitterDigest` and `sealSpacingBlocks`. Encode `chainId` and `factoryBlock` as decimal strings and binary fields as lowercase `0x` hex. Set `planner` to the identifier in the SDK used to measure the rows. Set `blockProfileSha256` to the lowercase SHA-256 of the original `b1-profile.json`. Set `ingress` with the generation’s `gas`, `calldataBytes`, `signedBytes`, `peerSignedBytes` and `frameBytes` limits.
 
 Map each measured template name to its B1 `bounds`, `ranges` and `payoutLogs` in `measurements`. Each recovery row carries `minReceiptBytes`, `max`, `execution`, `maxGas` and `maxSignedBytes`. Encode the two gas fields as decimal strings. The supported templates each emit a single token Transfer on payout. Measure the recovery route and the receipt envelope for each template on this generation before adding its entry. Distribute the profile digest through the network operator’s trusted channel.

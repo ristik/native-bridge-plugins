@@ -40,7 +40,7 @@ import {
 } from './core.js';
 import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
-import { issuerReader, localIssuerRelease } from './issuer.js';
+import { checkedIssuerFees, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
 function assetDisplay(w: Wallet): (amount: bigint | string) => string {
@@ -100,15 +100,15 @@ function checksumAddress(addr: Uint8Array): string {
   return '0x' + [...body].map((c, i) => parseInt(digest[i], 16) >= 8 ? c.toUpperCase() : c).join('');
 }
 
-async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer: LocalKeySigner, to: Uint8Array, data: Uint8Array) {
+async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer: LocalKeySigner, to: Uint8Array, data: Uint8Array, caps: IssuerFeeCaps) {
   const [nonce, fees, estimate] = await Promise.all([evm.nonce(signer.address), evm.fees(),
     evm.estimateGas({from: signer.address, to, data, value: 0n})]);
   if (!('gas' in estimate)) throw new Error(`issuer transaction simulation refused: ${estimate.message}`);
-  const maxPriorityFeePerGas = fees.priority > 0n ? fees.priority : 1n;
   const gas = (estimate.gas * 6n + 4n) / 5n;
   if (gas > BigInt(policy.ingress.gas) || data.length > policy.ingress.calldataBytes) throw new Error('issuer call exceeds the network ingress limits');
-  const signed = await signTx(signer, {chainId: policy.network.chainId, nonce, gas, to, data, value: 0n,
-    maxPriorityFeePerGas, maxFeePerGas: 2n * fees.baseFee + maxPriorityFeePerGas});
+  const { maxFeePerGas, maxPriorityFeePerGas, totalFee } = checkedIssuerFees(gas, fees.baseFee, fees.priority, caps);
+  say(`Signing issuer transaction with gas limit ${gas}, fee ${maxFeePerGas} wei/gas, tip ${maxPriorityFeePerGas} wei/gas and maximum total ${totalFee} wei.`);
+  const signed = await signTx(signer, {chainId: policy.network.chainId, nonce, gas, to, data, value: 0n, maxPriorityFeePerGas, maxFeePerGas});
   if (signed.raw.length > Math.min(policy.ingress.signedBytes, policy.ingress.peerSignedBytes, policy.ingress.frameBytes)) {
     throw new Error('signed issuer call exceeds the network ingress limits');
   }
@@ -130,6 +130,11 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     if (!value || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(value)) throw new Error('issuer signer environment variable must hold a 32-byte key');
     return new LocalKeySigner(unhex(value));
   };
+  const feeCaps = () => ({
+    maxFeePerGas: issuerUnits(required('--max-fee-per-gas')),
+    maxPriorityFeePerGas: issuerUnits(required('--max-priority-fee-per-gas')),
+    maxTotalFee: issuerUnits(required('--max-total-fee')),
+  });
   if (cmd === 'issuer-deploy') {
     const template = required('--template') as IssuerTemplate;
     const templates = JSON.parse(readFileSync(new URL('../protocol/issuer/templates-v1.json', import.meta.url), 'utf8')).templates;
@@ -141,7 +146,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const mint = template === 'CappedMintToken' ? {cap: issuerUnits(required('--cap')), minter: address(required('--minter'))} : undefined;
     const input = issuerInitcode(template, unhex(templates[template].initcode), {name, symbol, holder, initialSupply, mint});
     const payer = signer();
-    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input);
+    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, feeCaps());
     const deployed = HE(rlpList([rlpBytes(payer.address), rlpUintEnc(signed.nonce)])).subarray(12);
     say(`After certification, run issuer-activate with --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
     return;
@@ -159,7 +164,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const recoveryCode = template(required('--recovery-initcode'), n.recoveryInitcodeHash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
-    await issuerSend(env.evm, env.policy, signer(), n.factory, data);
+    await issuerSend(env.evm, env.policy, signer(), n.factory, data, feeCaps());
     say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}. Export after certification to find the original activation.`);
     return;
   }
@@ -173,7 +178,9 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     say(JSON.stringify(details, null, 2));
     return;
   }
-  const release = localIssuerRelease(tokenInfo, env.policy, profile);
+  localIssuerRelease(tokenInfo, env.policy, profile);
+  const release = {schema: 'unicity-nb2-issuer-wallet-v1', issuerProfileSha256: profile.sha256,
+    token: hx(tokenInfo.token), creationTx: hx(tokenInfo.creationTx), activationTx: hx(tokenInfo.activationTx)};
   mkdirSync(dir, {recursive: true, mode: 0o700});
   const file = resolve(join(dir, 'issuer-deployment.json'));
   const bytes = JSON.stringify(release, null, 2) + '\n';

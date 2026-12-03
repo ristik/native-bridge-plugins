@@ -35,7 +35,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
+  discoverIssuer, EvmReader, HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
   B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, HOLDER_TERMS_SPECIFICATION, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
@@ -45,7 +45,7 @@ import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/tok
 import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
-import { pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
+import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
@@ -451,8 +451,13 @@ export class Wallet {
   public bridge!: NativeBridgeV2;
   public trust!: TrustInput;
   public aggregator!: Aggregator;
-  public readonly pins: DeploymentPins;
-  public readonly release: Record<string, unknown> & { pins: Record<string, unknown> };
+  #pins!: DeploymentPins;
+  #release!: Record<string, unknown> & { pins: Record<string, unknown> };
+  #issuerLocator?: {token: Uint8Array; creationTx: Uint8Array; activationTx: Uint8Array};
+
+  public get pins() { return this.#pins; }
+  public get release() { return this.#release; }
+
   /**
    * A deliberate retry of a payout or recovery packet the bridge-receipt limit refused before (bft-core#1355): simulate the same
    * signed recipient's settlement again even if its inputs are unchanged (`--retry-receipt-limit`).
@@ -463,22 +468,18 @@ export class Wallet {
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {
     if (secret.length !== 32) throw new Error('the wallet secret is 32 bytes');
     const manifest = readFileSync(conn.release);
-    this.release = JSON.parse(manifest.toString('utf8'));
-    const profilePath = join(dirname(conn.release), 'b1-profile.json');
-    this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined,
-      conn.releaseSha256 === undefined ? undefined : toHex(sha256(manifest)), conn.releaseSha256);
-    if (this.pins.erc20 && conn.issuerProfile) {
-      if (this.release.issuerProfileSha256 !== conn.issuerProfile.sha256 || this.release.realValueAuthorized !== false) {
+    const file = JSON.parse(manifest.toString('utf8'));
+    if (conn.issuerProfile) {
+      if (file.schema !== 'unicity-nb2-issuer-wallet-v1' || file.issuerProfileSha256 !== conn.issuerProfile.sha256) {
         throw new Nb2Error('CapacityPreflight', 'issuer wallet does not match its pinned private network profile');
       }
-      const policy = readIssuerPolicy(conn.issuerProfile);
-      const { creationTx } = this.release.pins.erc20 as { creationTx: string };
-      this.pins.erc20.issuer = {policy, creationTx: pinnedBytes(creationTx, 32, 'creation transaction')};
-      const envelope = this.pins.b1Admission?.envelope;
-      if (!envelope) throw new Nb2Error('CapacityPreflight', 'issuer wallet lacks locally derived admission');
-      const { b1Admission } = this.pins;
-      Object.assign(b1Admission!, { walletRevision: policy.walletRevision, expectedBinding: this.release.issuerBinding,
-        generationProfile: policy.generationProfile });
+      this.#issuerLocator = {token: pinnedBytes(file.token, 20, 'token locator'),
+        creationTx: pinnedBytes(file.creationTx, 32, 'creation locator'), activationTx: pinnedBytes(file.activationTx, 32, 'activation locator')};
+    } else {
+      this.#release = file;
+      const profilePath = join(dirname(conn.release), 'b1-profile.json');
+      this.#pins = pinsOf(file, existsSync(profilePath) ? readFileSync(profilePath) : undefined,
+        conn.releaseSha256 === undefined ? undefined : toHex(sha256(manifest)), conn.releaseSha256);
     }
     const created = mkdirSync(join(dir, 'tokens'), { recursive: true, mode: 0o700 });
     if (created !== undefined) {
@@ -584,7 +585,7 @@ export class Wallet {
   }
 
   public async open(opts: OpenOptions = {}): Promise<this> {
-    if (this.pins.erc20 && !this.conn.issuerProfile && !opts.rpc) {
+    if (!this.#issuerLocator && this.pins.erc20 && !opts.rpc) {
       throw new Nb2Error('CapacityPreflight', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
     if (opts.lock ?? true) lockWallet(this.dir);
@@ -606,8 +607,23 @@ export class Wallet {
     this.source = opts.trustSource ?? new AggregatorClient(this.conn.aggregator);
     const http = new HttpJsonRpc(this.conn.rpc, { timeoutMs: 120_000 });
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
+    const rpc = opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http);
+    if (this.#issuerLocator && this.conn.issuerProfile) {
+      const policy = readIssuerPolicy(this.conn.issuerProfile);
+      const evm = new EvmReader(rpc);
+      const { token, creationTx, activationTx } = this.#issuerLocator;
+      const discover = (trust: TrustInput) => discoverIssuer(evm, trust, policy.network, token, {creationTx, activationTx});
+      const identity = await discover(this.trust).catch(async (error: unknown) => {
+        if (!isCertificationTrustPending(error)) throw error;
+        return discover(await this.refreshAuthority());
+      });
+      this.#release = localIssuerRelease(identity, policy, this.conn.issuerProfile);
+      this.#pins = pinsOf(this.#release, policy.generationProfile);
+      this.#pins.erc20!.issuer = {policy, creationTx};
+      Object.assign(this.#pins.b1Admission!, {walletRevision: policy.planner, expectedBinding: this.#release.issuerBinding});
+    }
     this.bridge = await NativeBridgeV2.open({
-      pins: this.pins, trust: this.trust, rpc: opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http), aggregator: this.aggregator,
+      pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
       journal: new FileJournalStore(join(this.dir, 'journal.json')),
       bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
       // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal

@@ -48,7 +48,9 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
-use super::issuer::{derive_issuer_admission, discover_issuer, IssuerActivation, IssuerLocators};
+use super::issuer::{
+    derive_issuer_admission, discover_issuer, IssuerActivation, IssuerLocators, ISSUER_PLANNER,
+};
 use super::journal::*;
 use super::recovery::{
     ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
@@ -2702,6 +2704,18 @@ impl NativeBridgeV2 {
         ordinary: Option<PreflightResult>,
         release: &HolderReleaseAdmission,
     ) -> Result<(bool, HolderAdmissionPrice)> {
+        if self
+            .pins
+            .erc20
+            .as_ref()
+            .and_then(|pins| pins.issuer.as_ref())
+            .is_some_and(|issuer| issuer.policy.planner != ISSUER_PLANNER)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "issuer measurements do not match this wallet planner",
+            );
+        }
         let policy = self.holder_policy()?;
         let bounds = &release.bounds;
         self.check_holder_release_deployment(release, &policy.deployment)?;

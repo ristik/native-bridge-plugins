@@ -9,6 +9,7 @@ use native_bridge_sdk_ext::nb2::issuer_template::{
     issuer_initcode, verify_issuer_creation, verify_issuer_initcode, IssuerTemplate,
 };
 use native_bridge_sdk_ext::nb2::journal::{hex, unhex};
+use native_bridge_sdk_ext::nb2::recovery_cost::{quote_erc20_call, RecoveryLimits};
 use native_bridge_sdk_ext::nb2::rlp::{rlp_bytes, rlp_decode, rlp_list, rlp_u64_enc};
 use num_bigint::BigUint;
 use serde_json::Value;
@@ -162,7 +163,7 @@ fn issuer_admission_matches_the_shared_binding_and_refuses_missing_rows() {
         emitter_digest: fixed(&a["emitterDigest"]),
         seal_spacing_blocks: a["sealSpacingBlocks"].as_u64().unwrap(),
         generation_profile: data(&a["generationProfile"]),
-        wallet_revision: a["walletRevision"].as_str().unwrap().into(),
+        planner: a["walletRevision"].as_str().unwrap().into(),
         capped_mint: None,
         fixed_supply: Some(IssuerMeasurement {
             bounds: a["measured"]["bounds"].clone(),
@@ -172,6 +173,29 @@ fn issuer_admission_matches_the_shared_binding_and_refuses_missing_rows() {
     };
     let admitted = derive_issuer_admission(&identity, &policy).unwrap();
     assert_eq!(hex(&admitted.binding), a["expectedBinding"]);
+    let boundary = &v["calldataBoundary"];
+    let network = boundary["network"].as_u64().unwrap() as usize;
+    let gas = boundary["gas"].as_u64().unwrap();
+    policy.ingress["calldataBytes"] = boundary["network"].clone();
+    let limited = derive_issuer_admission(&identity, &policy)
+        .unwrap()
+        .return_policy(RecoveryLimits {
+            chain_id: identity.config.chain_id,
+            calldata_bytes: boundary["payer"].as_u64().unwrap() as usize,
+            signed_bytes: 524_288,
+            gas: 24_000_000,
+            max_nonce: 100,
+            max_fee_per_gas: 10u8.into(),
+            max_priority_fee_per_gas: 1u8.into(),
+            max_transaction_fee: None,
+            balance: 0u8.into(),
+            fee_budget: 0u8.into(),
+        })
+        .limits;
+    assert_eq!(limited.calldata_bytes, network);
+    assert!(quote_erc20_call(network, gas, &limited).is_some());
+    assert!(quote_erc20_call(network + 1, gas, &limited).is_none());
+
     identity.template = IssuerTemplate::CappedMintToken;
     assert!(derive_issuer_admission(&identity, &policy)
         .err()

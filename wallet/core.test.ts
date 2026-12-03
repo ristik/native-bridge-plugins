@@ -15,12 +15,16 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
+import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { framedProof, successor, withSeal, withoutQuorum } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
+import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
+import { checkedIssuerFees } from './issuer.js';
+import { readRecoveryRelease } from './recovery.js';
 import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
@@ -521,4 +525,46 @@ test('ERC20 manifest build and issuer profile are checked before wallet creation
     await assert.rejects(send, reason);
   }
   assert.equal(sign.mock.callCount(), 0);
+});
+
+test('a reopened issuer wallet derives recovery even if its locator file adds forged release fields', async () => {
+  const {root, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
+  const {policy} = admissionFixture();
+  const dir = tmp();
+  const profile = join(dir, 'issuer-network.json');
+  const release = join(dir, 'issuer-deployment.json');
+  writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
+  writeFileSync(join(dir, 'trust-base.genesis.entryid'), hex(root.pin));
+  writeFileSync(join(dir, 'b1-profile.json'), policy.generationProfile);
+  const networkJson = JSON.stringify({...network, schema: 'unicity-nb2-issuer-network-v1', realValueAuthorized: false,
+    planner: policy.planner, emitterDigest: policy.emitterDigest, sealSpacingBlocks: policy.sealSpacingBlocks, ingress: policy.ingress,
+    blockProfileSha256: createHash('sha256').update(policy.generationProfile).digest('hex'), measurements: policy.measurements},
+    (_, value) => typeof value === 'bigint' ? value.toString() : value instanceof Uint8Array ? hex(value) : value);
+  writeFileSync(profile, networkJson);
+  const issuerProfile = {path: profile, sha256: createHash('sha256').update(networkJson).digest('hex')};
+  const locator = {schema: 'unicity-nb2-issuer-wallet-v1', issuerProfileSha256: issuerProfile.sha256,
+    token: hex(token), creationTx: hex(HE(creation)), activationTx: hex(activation.hash)};
+  const config = connectionOf({release: writeLocator(locator), rpc: 'http://127.0.0.1:9', issuerProfile});
+  async function open() {
+    return new Wallet(join(dir, 'wallet'), key('issuer wallet'), config).open({lock: false, rpc});
+  }
+  function writeLocator(value: object) {
+    writeFileSync(release, JSON.stringify(value));
+    return release;
+  }
+  const wallet = await open();
+  const calibration = readRecoveryRelease(wallet.release, wallet.pins.vaultRuntimeCodeHash, wallet.bridge.domain).calibration;
+  writeLocator({...locator, recovery: {ranges: []}, admissionEnvelope: {binding: {}}, pins: {}, issuerBinding: 'changed'});
+  const resumed = await open();
+  assert.equal(wallet.pins.b1Admission?.expectedBinding, resumed.pins.b1Admission?.expectedBinding);
+  assert.deepEqual(readRecoveryRelease(resumed.release, resumed.pins.vaultRuntimeCodeHash, resumed.bridge.domain).calibration, calibration);
+});
+
+test('issuer bids obey all three approved fee caps before signing', () => {
+  const caps = {maxFeePerGas: 21n, maxPriorityFeePerGas: 1n, maxTotalFee: 63n};
+  assert.deepEqual(checkedIssuerFees(3n, 10n, 1n, caps), {maxFeePerGas: 21n, maxPriorityFeePerGas: 1n, totalFee: 63n});
+  for (const [name, maximum] of Object.entries(caps)) {
+    assert.throws(() => checkedIssuerFees(3n, 10n, 1n, {...caps, [name]: maximum - 1n}), /issuer fee caps exceeded/);
+  }
+  assert.throws(() => checkedIssuerFees(3n, 10n, 1_000_000_000n, caps), /issuer fee caps exceeded/);
 });

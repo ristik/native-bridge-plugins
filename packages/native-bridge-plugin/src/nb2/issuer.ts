@@ -7,6 +7,8 @@ import { fail } from './errors.js';
 import type { IssuerConstructor, IssuerTemplate } from './issuer-template.js';
 import { B1_RECEIPT_BYTES, quoteRecovery, quoteRecoveryGapBatch, type RecoveryCalibrationRange } from './recovery-cost.js';
 
+/** Update this identifier when issuer recovery packet widths or planning change. */
+export const ISSUER_PLANNER = '9c7320609812b0bbcc482db49d64015d1631f8d5';
 export const RECEIPT_RULE_V2 = '0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94';
 
 /** A trusted network profile, independent of any issuer-supplied discovery data. */
@@ -41,7 +43,7 @@ export interface IssuerAdmissionPolicy {
   emitterDigest: string;
   sealSpacingBlocks: number;
   generationProfile: Uint8Array;
-  walletRevision: string;
+  planner: string;
   measurements: Partial<Record<IssuerTemplate, IssuerMeasurement>>;
 }
 
@@ -74,10 +76,10 @@ export function deriveIssuerAdmission(identity: IssuerIdentity, policy: IssuerAd
   if (!measured) return fail('CapacityPreflight', `issuer token: ${identity.template} has no measured limits for this network`);
   const { cfg, gamma, vaultRuntime, recovery, recoveryRuntime, token, tokenRuntime } = identity;
   const { bounds, ranges, payoutLogs } = structuredClone(measured);
-  const { ingress, walletRevision, emitterDigest, sealSpacingBlocks, generationProfile } = policy;
+  const { ingress, planner, emitterDigest, sealSpacingBlocks, generationProfile } = policy;
   if (!cfg.erc20 || !eq(cfg.executionGenesis, policy.network.executionGenesis) || cfg.chainId !== policy.network.chainId ||
       !eq(cfg.semanticProfileHash, policy.network.semanticProfileHash) || policy.network.receiptRule !== RECEIPT_RULE_V2 ||
-      bounds.assetClass !== 'erc20-exact' || bounds.ordinaryAttempts !== 0 || !/^[0-9a-f]{40}$/.test(walletRevision) ||
+      bounds.assetClass !== 'erc20-exact' || bounds.ordinaryAttempts !== 0 || !/^[0-9a-f]{40}$/.test(planner) ||
       !/^0x[0-9a-f]{64}$/.test(emitterDigest) || !Number.isSafeInteger(sealSpacingBlocks) || sealSpacingBlocks < 0 ||
       /^0x0+$/.test(emitterDigest) || !boundedInt(ingress.gas, 21_001, 24_000_000) ||
       !boundedInt(ingress.calldataBytes, 68, 393_216) || !boundedInt(ingress.signedBytes, 69, 524_288) ||
@@ -105,11 +107,11 @@ export function deriveIssuerAdmission(identity: IssuerIdentity, policy: IssuerAd
     profileSha256: hex(cfg.semanticProfileHash), specification: HOLDER_TERMS_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges, ordinaryRanges: [] }), admissionBoundsSha256: b1CalibrationDigest(bounds),
     blockPolicySha256: sha256Hex(generationProfile), receiptRule: RECEIPT_RULE_V2, emitterDigest, token: hex(token),
-    tokenRuntime: hex(tokenRuntime), walletRevision, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32', ingress,
+    tokenRuntime: hex(tokenRuntime), walletRevision: planner, receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32', ingress,
   };
   const envelope: AdmissionEnvelope = { schema: B1_ADMISSION_SCHEMA, qualification: 'qualified', binding, bounds };
   requireB1Envelope(envelope);
   checkGenerationProfile(binding, generationProfile);
   const deployment = { salt: cfg.erc20.generation, recovery, runtimeHash: recoveryRuntime, vaultRuntimeHash: vaultRuntime, pins: cfg.erc20.pins };
-  return { envelope, walletRevision, expectedBinding: b1CalibrationDigest(binding), generationProfile, deployment, calibration, payoutLogs };
+  return { envelope, walletRevision: planner, expectedBinding: b1CalibrationDigest(binding), generationProfile, deployment, calibration, payoutLogs };
 }

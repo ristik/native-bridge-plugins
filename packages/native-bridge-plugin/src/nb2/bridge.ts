@@ -29,7 +29,7 @@ import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './er
 import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { discoverIssuer } from './issuer-rpc.js';
-import { deriveIssuerAdmission, type IssuerIdentity } from './issuer.js';
+import { deriveIssuerAdmission, ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
 import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -1528,6 +1528,9 @@ export class NativeBridgeV2 {
 
   private async admitB1Return(record: ReturnRecord, amount: bigint, admission?: ReturnAdmission) {
     const pins = this.opts.pins;
+    if (pins.erc20?.issuer && pins.erc20.issuer.policy.planner !== ISSUER_PLANNER) {
+      fail('CapacityPreflight', 'issuer measurements do not match this wallet planner');
+    }
     const bounds = this.b1Bounds();
     const { binding } = pins.b1Admission!.envelope!;
     const input = admission?.b1 && structuredClone(admission.b1);

@@ -203,5 +203,10 @@
       ]
     },
     "expectedBinding": "0x3ba7c0e925201e6bd81dc10d7904a55004f877cd637eb4a2d4aabfa08c85daf1"
+  },
+  "calldataBoundary": {
+    "network": 140000,
+    "payer": 393216,
+    "gas": 4000000
   }
 }

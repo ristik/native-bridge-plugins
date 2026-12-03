@@ -27,6 +27,9 @@ use super::rpc::{EvmReader, JsonRpc};
 use super::trust::{bind_trust, TrustInput};
 use super::util::{arr, cat, hex0x, u256};
 
+/// Update this identifier when issuer recovery packet widths or planning change.
+pub const ISSUER_PLANNER: &str = "9c7320609812b0bbcc482db49d64015d1631f8d5";
+
 pub const RECEIPT_RULE_V2: &str =
     "0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94";
 
@@ -304,7 +307,7 @@ pub struct IssuerAdmissionPolicy {
     pub emitter_digest: [u8; 32],
     pub seal_spacing_blocks: u64,
     pub generation_profile: Vec<u8>,
-    pub wallet_revision: String,
+    pub planner: String,
     pub fixed_supply: Option<IssuerMeasurement>,
     pub capped_mint: Option<IssuerMeasurement>,
 }
@@ -315,12 +318,14 @@ pub struct IssuerAdmission {
     pub binding: [u8; 32],
     pub deployment: RecoveryDeployment,
     pub(crate) reserve_segments: u64,
+    calldata_bytes: usize,
     release: HolderReleaseAdmission,
     calibration: IssuerCalibration,
 }
 
 impl IssuerAdmission {
-    pub fn return_policy(self, limits: RecoveryLimits) -> Erc20ReturnRecovery {
+    pub fn return_policy(self, mut limits: RecoveryLimits) -> Erc20ReturnRecovery {
+        limits.calldata_bytes = limits.calldata_bytes.min(self.calldata_bytes);
         Erc20ReturnRecovery {
             deployment: self.deployment,
             calibration: Box::new(self.calibration),
@@ -437,9 +442,9 @@ pub fn derive_issuer_admission(
         || cfg.chain_id != policy.network.chain_id
         || cfg.semantic_profile_hash != policy.network.semantic_profile_hash
         || hex(&policy.network.receipt_rule) != RECEIPT_RULE_V2
-        || policy.wallet_revision.len() != 40
+        || policy.planner.len() != 40
         || !policy
-            .wallet_revision
+            .planner
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         || policy.emitter_digest == [0; 32]
@@ -492,7 +497,7 @@ pub fn derive_issuer_admission(
         "admissionBoundsSha256": hex(&release_json_digest(&measured.bounds)?),
         "blockPolicySha256": hex(&Sha256::digest(&policy.generation_profile)), "receiptRule": RECEIPT_RULE_V2,
         "emitterDigest": hex(&policy.emitter_digest), "token": hex(&erc20.token), "tokenRuntime": hex(&identity.token_runtime),
-        "walletRevision": policy.wallet_revision, "receiptCodec": "cancun-protected-4083",
+        "walletRevision": policy.planner, "receiptCodec": "cancun-protected-4083",
         "authorityCodec": "b1-16-128-65-256-32", "ingress": ingress,
     });
     let digest = release_json_digest(&binding)?;
@@ -536,6 +541,7 @@ pub fn derive_issuer_admission(
         envelope,
         binding: digest,
         reserve_segments,
+        calldata_bytes,
         deployment,
         release,
         calibration,

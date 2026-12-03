@@ -1,8 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/AggregatorClient.js';
 
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
@@ -30,7 +28,8 @@ export function readIssuerPolicy({path, sha256}: IssuerProfilePin): IssuerAdmiss
   const raw = readFileSync(path);
   if (createHash('sha256').update(raw).digest('hex') !== sha256) throw new Error('issuer network profile does not match the trusted digest');
   const p = JSON.parse(raw.toString('utf8'));
-  if (p.schema !== 'unicity-nb2-issuer-network-v1' || p.realValueAuthorized !== false || p.receiptRule !== RECEIPT_RULE_V2) {
+  if (p.schema !== 'unicity-nb2-issuer-network-v1' || p.realValueAuthorized !== false || p.receiptRule !== RECEIPT_RULE_V2 ||
+      typeof p.planner !== 'string' || !/^[0-9a-f]{40}$/.test(p.planner)) {
     throw new Error('expected a private issuer network with receipt rule v2');
   }
   const measurements: IssuerAdmissionPolicy['measurements'] = {};
@@ -48,8 +47,7 @@ export function readIssuerPolicy({path, sha256}: IssuerProfilePin): IssuerAdmiss
     factoryBlock: decimal(p.factoryBlock), vaultInitcodeHash: pinnedBytes(p.vaultInitcodeHash, 32, 'vault initcode'),
     recoveryInitcodeHash: pinnedBytes(p.recoveryInitcodeHash, 32, 'recovery initcode') }, generationProfile,
     emitterDigest: hex(pinnedBytes(p.emitterDigest, 32, 'emitter digest')), ingress: p.ingress, sealSpacingBlocks: p.sealSpacingBlocks,
-    // The local checkout identifies the wallet, independent of the issuer and its network resolver.
-    walletRevision: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8'}).trim(),
+    planner: p.planner,
     measurements };
 }
 
@@ -92,4 +90,20 @@ export function localIssuerRelease(identity: IssuerIdentity, policy: IssuerAdmis
     recovery: {salt: hex(deployment.salt), address: hex(deployment.recovery), runtimeHash: hex(deployment.runtimeHash), pins: hex(deployment.pins),
       ranges: calibration.ranges.map(r => ({ ...r, execution: r.execution.toString(), maxGas: r.maxGas?.toString() })), ordinaryRanges: []},
     issuerBinding: b1CalibrationDigest(envelope.binding) };
+}
+
+export interface IssuerFeeCaps {
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
+  maxTotalFee: bigint;
+}
+
+export function checkedIssuerFees(gas: bigint, baseFee: bigint, suggestedTip: bigint, caps: IssuerFeeCaps) {
+  const maxPriorityFeePerGas = suggestedTip > 0n ? suggestedTip : 1n;
+  const maxFeePerGas = 2n * baseFee + maxPriorityFeePerGas;
+  const totalFee = gas * maxFeePerGas;
+  if (maxFeePerGas > caps.maxFeePerGas || maxPriorityFeePerGas > caps.maxPriorityFeePerGas || totalFee > caps.maxTotalFee) {
+    throw new Error(`RPC suggests ${maxFeePerGas} wei/gas (${maxPriorityFeePerGas} tip), up to ${totalFee} wei total; issuer fee caps exceeded`);
+  }
+  return { maxFeePerGas, maxPriorityFeePerGas, totalFee };
 }
