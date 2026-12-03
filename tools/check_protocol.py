@@ -94,23 +94,18 @@ def check_erc20_release(digest, profile):
     qualified = release['fundingQualified']
     assert type(qualified) is bool, 'invalid ERC20 funding qualification flag'
     bounds = release['qualifiedBounds']
-    fields(bounds, {'calls', 'arrivals', 'inclusionAndFunding'}, 'qualifiedBounds')
+    fields(bounds, {'calls', 'admission'}, 'qualifiedBounds')
     complete = all(bound is not None for bound in bounds.values())
     assert not qualified or complete, 'ERC20 funding qualification requires all release bounds'
-    gas_reserve = 0
-    if manifest_bytes is not None:
-        assert complete, 'ERC20 wallet manifest requires complete release bounds'
-        raw_manifest = json.loads(manifest_bytes)
-        assert isinstance(raw_manifest, dict) and isinstance(raw_manifest.get('pins'), dict), 'missing ERC20 wallet manifest pins'
-        gas_reserve = decimal(raw_manifest['pins'].get('gasReserve'), 0, 2**256 - 1, 'manifest gas reserve')
+    assert manifest_bytes is None or complete, 'ERC20 wallet manifest requires complete release bounds'
     caps = release['admissionCaps']
     if any(bound is not None for bound in bounds.values()):
         deployment = release.get('deployment')
         check_erc20_deployment(deployment)
-        live_exposure = check_erc20_bounds(bounds, caps, int(deployment['chainId']), gas_reserve)
+        check_erc20_bounds(bounds, caps, int(deployment['chainId']))
     manifest = None
     if manifest_bytes is not None:
-        manifest = read_erc20_wallet_manifest(manifest_bytes, bounds['arrivals']['maxObservedBacklog'], bounds['calls']['advanceBatch'])
+        manifest = read_erc20_wallet_manifest(manifest_bytes, bounds['admission']['maxObservedBacklog'])
         check_erc20_wallet_manifest(manifest, release['deployment'], digest, bounds, caps)
     wallet_enabled = manifest is not None and manifest['fundingQualified'] is True
     if qualified or wallet_enabled or QUALIFIED_ERC20_EVIDENCE in evidence:
@@ -133,10 +128,8 @@ def check_erc20_release(digest, profile):
         support_paths = {item['path'] for item in support.values()}
         assert len(support_paths) == len(bounds), 'ERC20 qualification sections need distinct evidence'
         if wallet_enabled:
-            assert manifest['feeEnvelope']['bounds']['evidenceSha256'].removeprefix('0x') == support['inclusionAndFunding']['sha256'], (
-                'wallet fee envelope is missing its verified inclusion and funding evidence')
-            assert manifest['peakBounds']['evidenceSha256'].removeprefix('0x') == support['arrivals']['sha256'], (
-                'wallet peak window is missing its verified arrivals evidence')
+            assert manifest['admissionEnvelope']['bounds']['evidenceSha256'].removeprefix('0x') == support['admission']['sha256'], (
+                'wallet admission envelope is missing its verified evidence')
         for section, item in support.items():
             name = item['path']
             assert (evidence.get(name) == item['sha256'] and name in evidence
@@ -212,11 +205,12 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
     assert manifest['semanticProfileSha256'] == digest, 'ERC20 wallet manifest gamma semantic profile mismatch'
     for name, actual in manifest['deployment'].items():
         assert actual == deployment[name], f'ERC20 wallet manifest {name} mismatch'
-    arrivals, funding = bounds['arrivals'], bounds['inclusionAndFunding']
-    fee_envelope = manifest['feeEnvelope']
-    policy = fee_envelope['bounds']
-    assert all(policy.get(k) == v for k, v in fee_policy(funding).items()), 'ERC20 wallet fee envelope mismatch'
-    binding = fee_envelope['binding']
+    envelope, admission = manifest['admissionEnvelope'], bounds['admission']
+    policy = {key: value for key, value in admission.items() if key != 'maxObservedBacklog'}
+    policy.update(assetClass='erc20-exact', ordinaryAttempts=0, advanceBatch=bounds['calls']['advanceBatch'],
+                  evidenceSha256=envelope['bounds'].get('evidenceSha256'))
+    assert envelope['bounds'] == policy, 'ERC20 wallet admission envelope mismatch'
+    binding = envelope['binding']
     for manifest_key, release_key in {'genesis': 'executionGenesis', 'vaultRuntime': 'vaultRuntimeHash', 'recoveryRuntime': 'recoveryRuntimeHash',
                                       'recoveryPins': 'pins', 'token': 'token', 'tokenRuntime': 'tokenRuntimeHash',
                                       'emitterDigest': 'emitterDigest'}.items():
@@ -231,11 +225,11 @@ def check_erc20_wallet_manifest(manifest, deployment, digest, bounds, caps):
         minimum = max(row[field] for rows in envelopes.values() for row in rows)
         decimal(manifest[name], minimum, caps[field], f'manifest {name}')
     assert manifest['returnReserveSegments'] == str(caps['reserveSegments']), 'ERC20 wallet manifest segment reserve mismatch'
-    check_erc20_manifest_ranges(manifest, envelopes, caps, arrivals['maxObservedBacklog'] + caps['reserveSegments'])
+    check_erc20_manifest_ranges(manifest, envelopes, caps)
 
 
-def check_erc20_manifest_ranges(manifest, envelopes, caps, ordinary_need):
-    expected = {(entry, i): row for entry, rows in envelopes.items() if entry != 'ordinary' for i, row in enumerate(rows)}
+def check_erc20_manifest_ranges(manifest, envelopes, caps):
+    expected = {(entry, i): row for entry, rows in envelopes.items() for i, row in enumerate(rows)}
     covered = set()
     for entry in manifest['ranges']:
         fields(entry, {'minReceiptBytes', 'max', 'execution', 'maxGas', 'maxSignedBytes'} if 'maxGas' in entry else {'minReceiptBytes', 'max', 'execution'},
@@ -282,18 +276,17 @@ def erc20_envelope_bytes(chain_id, calldata, gas):
     return 1 + prefix(body) + body
 
 
-def check_erc20_calls(calls, caps, chain_id, gas_reserve):
+def check_erc20_calls(calls, caps, chain_id):
     fields(calls, {'maxStartOperations', 'maxResumeOperations', 'advanceBatch', 'envelopes'}, 'calls')
     start = uint(calls['maxStartOperations'], 1, caps['startOperations'], 'Start operation cap')
     resume = uint(calls['maxResumeOperations'], 1, caps['resumeOperations'], 'Resume operation cap')
     batch = uint(calls['advanceBatch'], 1, caps['maxGapsPerCall'], 'advance batch')
     envelopes = calls['envelopes']
-    fields(envelopes, {'start', 'resume', 'advanceGaps', 'redeemRecovered', 'ordinary'}, 'envelopes')
+    fields(envelopes, {'start', 'resume', 'advanceGaps', 'redeemRecovered'}, 'envelopes')
     lengths = {'start': start, 'resume': resume, 'advanceGaps': batch, 'redeemRecovered': batch}
     for entry in envelopes:
         rows = envelopes[entry]
-        expected = lengths.get(entry, batch)
-        assert isinstance(rows, list) and (len(rows) == expected or entry == 'ordinary' and not rows), f'incomplete ERC20 {entry} envelope'
+        assert isinstance(rows, list) and len(rows) == lengths[entry], f'incomplete ERC20 {entry} envelope'
         for row in rows:
             fields(row, {'calldataBytes', 'signedBytes', 'executionGas', 'submittedGas'}, f'{entry} call')
             calldata = uint(row['calldataBytes'], 68, caps['calldataBytes'], f'{entry} calldata')
@@ -304,50 +297,17 @@ def check_erc20_calls(calls, caps, chain_id, gas_reserve):
             uint(row['signedBytes'], erc20_envelope_bytes(chain_id, calldata, gas), caps['signedBytes'], f'{entry} signed bytes')
 
 
-D2_BASE_FEE_CEILING = 2_000_000
-# The archived, certified ERC20 run spans 1,579 blocks from first signing reference through payout.
-ERC20_MIN_FEE_BLOCKS = 1_579
-B1_FEE_EXECUTION = '8cdc106ea4beb8c5f60950dcfe9dcdbe51a360ce'
-
-
-
-
-def check_erc20_bounds(bounds, caps, chain_id, gas_reserve):
-    calls, arrivals, funding = (bounds[k] for k in ('calls', 'arrivals', 'inclusionAndFunding'))
+def check_erc20_bounds(bounds, caps, chain_id):
+    calls, admission = bounds['calls'], bounds['admission']
     if calls is not None:
-        check_erc20_calls(calls, caps, chain_id, gas_reserve)
-    maximum = 2**64 - 1
-    if arrivals is not None:
-        names = {'maxObservedBacklog', 'peakSeals', 'elapsedMs', 'receiptP99Ms',
-                 'advanceWindowMs', 'finalInclusionMs', 'qualifiedForMs'}
-        fields(arrivals, names | {'sealCurve'}, 'arrivals')
-        for name in names:
-            uint(arrivals[name], int(name.endswith('Ms')), maximum, name)
-        curve = arrivals['sealCurve']
-        fields(curve, {'burst', 'periodMs', 'perPeriod'}, 'seal arrival curve')
-        for name in curve:
-            uint(curve[name], int(name == 'periodMs'), 2**53 - 1, name)
-        assert arrivals['peakSeals'] <= seals_in_window(curve, arrivals['elapsedMs']), 'seal arrival curve undercounts observed seals'
-        assert arrivals['advanceWindowMs'] >= arrivals['receiptP99Ms'], 'ERC20 advance window is below p99'
-    live_exposure = 0
-    if funding is not None:
-        names = {'maxRunCalls', 'maxNonce', 'startingNonce', 'feeWindowMs', 'progressWindowMs',
-                 'ordinaryAttempts', 'ordinaryInclusionMs', 'maxReplacementsPerNonce'}
-        money = {'maximumFeePerGas', 'priorityFeePerGas', 'maximumPriorityFeePerGas', 'freeBalance', 'authorizedBudget'}
-        fields(funding, names | money | {'feeHorizon'}, 'inclusion and funding')
-        for name in names:
-            uint(funding[name], int(name in {'maxRunCalls', 'feeWindowMs', 'progressWindowMs'}), maximum, name)
-        for name in money:
-            decimal(funding[name], int(name != 'priorityFeePerGas'), 2**256 - 1, name)
-        assert int(funding['priorityFeePerGas']) <= int(funding['maximumFeePerGas']), 'ERC20 tip exceeds fee ceiling'
-        assert funding['startingNonce'] <= funding['maxNonce'], 'invalid ERC20 nonce window'
-        assert funding['ordinaryAttempts'] * funding['ordinaryInclusionMs'] <= funding['progressWindowMs'], 'ERC20 ordinary attempts exceed progress window'
-        assert (funding['ordinaryAttempts'] == 0) == (funding['ordinaryInclusionMs'] == 0), 'invalid ERC20 ordinary inclusion window'
-        live_exposure = check_fee_horizon(funding, caps)
-    return live_exposure
-
-
-
+        check_erc20_calls(calls, caps, chain_id)
+    if admission is not None:
+        # The wallet's admission envelope has its own exact limits. The payer chooses the fees and the budget.
+        limits = {'maxRunCalls': (1, 32), 'reserveSegments': (1, 1024), 'settlementRetries': (0, 64), 'maxCalls': (1, 2**53 - 1),
+                  'maxReplacementsPerNonce': (0, 64), 'maxObservedBacklog': (0, 2**53 - 1)}
+        fields(admission, limits.keys(), 'admission')
+        for name, (minimum, maximum) in limits.items():
+            uint(admission[name], minimum, maximum, name)
 
 
 def main():

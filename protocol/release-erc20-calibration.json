@@ -17,8 +17,7 @@
   },
   "qualifiedBounds": {
     "calls": null,
-    "arrivals": null,
-    "inclusionAndFunding": null
+    "admission": null
   },
   "evidence": {
     "protocol/calibration/erc20-1349-native.json": "e88029a9f0772cd8dba6a370483d261d2b6c46d1c58c1ad130e515cc1088a826",
