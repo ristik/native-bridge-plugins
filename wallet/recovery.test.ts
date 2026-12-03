@@ -222,7 +222,10 @@ test('paced native test manifest gates, live windows and payment after backup re
     ['deployed spacing', (doc) => { doc.deployment.sealSpacing = 10; }],
     ['constructor spacing', (doc) => { doc.deployment.contracts.vault.constructorArgs = pinned.deployment.contracts.vault.constructorArgs.replace('b', 'a'); }],
     ['block rate absent', (doc) => { delete doc.blockRate; }],
-    ['reported spacing', (doc) => { doc.blockRate.sealSpacingBlocks = 10; }],
+    ['reported spacing', (doc) => {
+      doc.blockRate.sealSpacingBlocks = 10;
+      doc.blockRate.sealArrivals.periodMs = 9000;
+    }],
     ['interval missing', (doc) => { delete doc.blockRate.certifiedBlockInterval; }],
     ['interval unknown', (doc) => { doc.blockRate.certifiedBlockInterval.policy = 'v9'; }],
     ['minimum interval', (doc) => {
