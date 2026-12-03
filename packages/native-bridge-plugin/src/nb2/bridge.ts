@@ -28,7 +28,8 @@ import {
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
 import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
-import { deriveIssuerAdmission, discoverIssuer, type IssuerIdentity } from './issuer.js';
+import { discoverIssuer } from './issuer-rpc.js';
+import { deriveIssuerAdmission, type IssuerIdentity } from './issuer.js';
 import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -505,6 +506,8 @@ export class NativeBridgeV2 {
         b1CalibrationDigest(pins.payoutLogs ?? []) !== b1CalibrationDigest(admission.payoutLogs)) {
       return refuse('BadDeployment', 'issuer token: wallet deployment or admission differs from the certified template');
     }
+    this.opts.pins.b1Admission = { envelope: admission.envelope, walletRevision: admission.walletRevision,
+      expectedBinding: admission.expectedBinding, generationProfile: admission.generationProfile };
     this.#issuer = { name: identity.name, symbol: identity.symbol, decimals: identity.decimals };
   }
 

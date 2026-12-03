@@ -6,12 +6,13 @@ import { concat, eq, toHex } from '../../src/bytes.js';
 import { addressWord } from '../../src/nb2/abi.js';
 import { ERC20_PROFILE_HASH, NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { beInt, u256 } from '../../src/nb2/cbor.js';
-import { configIdentities, decodeConfig, domainOf, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
+import { configIdentities, decodeConfig, domainOf, encodeConfig, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
 import { erc20Create2 } from '../../src/nb2/erc20.js';
 import { decodeSignedTx, LocalKeySigner, signTx } from '../../src/nb2/evm.js';
-import { deriveIssuerAdmission, discoverIssuer, RECEIPT_RULE_V2, type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerNetwork } from '../../src/nb2/issuer.js';
+import { discoverIssuer } from '../../src/nb2/issuer-rpc.js';
+import { deriveIssuerAdmission, RECEIPT_RULE_V2, type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerNetwork } from '../../src/nb2/issuer.js';
 import { issuerDisplay, issuerInitcode, verifyIssuerCreation, verifyIssuerInitcode, type IssuerTemplate } from '../../src/nb2/issuer-template.js';
 import { rlpBytes, rlpDecode, rlpList, rlpUintEnc } from '../../src/nb2/rlp.js';
 
@@ -153,7 +154,8 @@ test('address-only import authenticates the creation, activation and both regist
   const network: IssuerNetwork = {chainId: cfg.chainId, executionGenesis: cfg.executionGenesis, rootGenesis: cfg.rootGenesis,
     semanticProfileHash: cfg.semanticProfileHash, receiptRule: RECEIPT_RULE_V2, factory, factoryRuntimeHash: HE(factoryCode), factoryBlock: 1n,
     vaultInitcodeHash, recoveryInitcodeHash};
-  const gammaReturn = '0x' + toHex(concat(u256(32), u256(chain.gamma.length), chain.gamma, new Uint8Array((32 - chain.gamma.length % 32) % 32)));
+  const gammaResult = (gamma: Uint8Array) => '0x' + toHex(concat(u256(32), u256(gamma.length), gamma, new Uint8Array((32 - gamma.length % 32) % 32)));
+  const gammaReturn = gammaResult(chain.gamma);
   const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]) => {
     if (method === 'eth_call') return gammaReturn as T;
     return chain.call<T>(method, params);
@@ -171,6 +173,10 @@ test('address-only import authenticates the creation, activation and both regist
   await assert.rejects(discoverIssuer(evm, root.trust, network, token, {creationTx: activation.hash}), /log|receipt/i);
   await assert.rejects(discoverIssuer(evm, root.trust, network, token, {activationTx: HE(creation)}), /log|receipt/i);
 
+  const wrongGamma = gammaResult(encodeConfig({...cfg, Qmax: cfg.Qmax - 1n}));
+  const forgedConfig: JsonRpc = { call: async <T>(method: string, params: unknown[]) =>
+    method === 'eth_call' ? wrongGamma as T : rpc.call<T>(method, params) };
+  await assert.rejects(discoverIssuer(new EvmReader(forgedConfig), root.trust, network, token), /pair or domain/);
   let finalized = '0x1';
   const lagging: JsonRpc = { call: async <T>(method: string, params: unknown[]) =>
     method === 'eth_getBlockByNumber' && params[0] === 'finalized' ? {number: finalized} as T : rpc.call<T>(method, params) };

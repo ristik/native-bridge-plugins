@@ -16,6 +16,9 @@ test('nb2 sources outside the adapters contain no network or filesystem capabili
   for (const f of files) {
     const text = readFileSync(path.join(SRC, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     for (const b of banned) assert.ok(!text.includes(b), `${f} mentions ${b}`);
-    for (const a of ['./rpc.js', './aggregator.js']) if (f !== 'bridge.ts') assert.ok(!text.includes(`from '${a}'`), `${f} imports the adapter ${a}`);
+    for (const a of ['./rpc.js', './aggregator.js', './issuer-rpc.js']) {
+      if (f === 'bridge.ts' || (f === 'issuer-rpc.ts' && a === './rpc.js')) continue;
+      assert.ok(!text.includes(`from '${a}'`), `${f} imports the adapter ${a}`);
+    }
   }
 });
