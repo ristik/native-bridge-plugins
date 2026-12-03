@@ -51,6 +51,7 @@ The public testnet runs at `https://pos.staging.unicity.network`. For each run, 
 to identify the live generation. A regeneration changes the chain ID,
 contract addresses and manifest. Read the chain ID and vault address from that manifest and check its chain ID and genesis hash against
 `https://pos.staging.unicity.network/api/network`. The wallet's installation check refuses a mismatch.
+The current generation is `tn-public-regen9` (EVM chain ID `1480579750`). Test value only.
 
 - **The deployment's public files**, under `https://pos.staging.unicity.network/release/` (a bft-core testnet package publishes them from
   `GENERATION/bridge/nb2/public/`; `SHA256SUMS` there lists every file):
@@ -71,8 +72,8 @@ contract addresses and manifest. Read the chain ID and vault address from that m
 - **The deployment's public endpoints.** The JSON-RPC gateway is `https://pos.staging.unicity.network/rpc` and the aggregator is
   `https://pos.staging.unicity.network/aggregator`. `init` derives the aggregator from the RPC URL's origin (`<origin>/aggregator`); pass
   `--aggregator URL` only when your deployment serves it elsewhere.
-- **A checkout of this repository**, with Node 22 or later. For Regen9 backup recovery, use the
-  [Regen9 restore instructions](#restore-a-regen9-browser-backup). For other releases, use the commit the manifest names:
+- **A checkout of this repository**, with Node 22 or later. For Regen9, use [the pinned setup below](#connect-the-cli-to-regen9).
+  To restore a browser backup, use the [Regen9 restore instructions](#restore-a-regen9-browser-backup). For other releases, use the commit the manifest names:
 
   ```sh
   git clone https://github.com/ristik/native-bridge-plugins && cd native-bridge-plugins
@@ -88,6 +89,34 @@ Every command is `npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...`, writ
 
 For provisional native test releases with the holder-commitment profile, pass `--release-sha256 HEX` to `init` or `resume`.
 `init` saves the pin in `config.json` for later commands. Older provisional test releases keep their existing admission behavior.
+
+### Connect the CLI to Regen9
+
+These commands verify the downloaded release against the published SHA-256 and create a fresh test wallet.
+Confirm the checksum against the [demo repository README](https://github.com/ristik/unicity-pos-demo#readme) or the checksum shown on the [demo page](https://pos.staging.unicity.network/demo/).
+
+```bash
+set -euo pipefail
+SITE=https://pos.staging.unicity.network
+REGEN9_RELEASE_SHA256=be8f3c83137ed1826b6c764ff3278efc769723b5e94a42ce1bcef76bfa4db4cd
+REGEN9_TRUST_PIN=0x0364eddff994f5cd4a7c4cfeac16342bfcfaeb9bbdc75522f6810a506d4ae12d
+git clone https://github.com/ristik/native-bridge-plugins.git regen9-cli
+cd regen9-cli
+git checkout cc446b580118567f6786629a357bcf82433cf04a
+npm ci
+mkdir -p release
+for f in nb2-release.json trust-base.bundle.cbor; do
+  curl -fsS "$SITE/release/$f" -o "release/$f"
+done
+printf '%s  release/nb2-release.json\n' "$REGEN9_RELEASE_SHA256" | shasum -a 256 -c -
+printf '%s\n' "$REGEN9_TRUST_PIN" > release/regen9-utb.pin
+npx tsx wallet/nb2-wallet.ts --wallet ./regen9-wallet init \
+  --release release/nb2-release.json --release-sha256 "$REGEN9_RELEASE_SHA256" \
+  --trust-pin release/regen9-utb.pin --rpc "$SITE/rpc"
+```
+
+Fund the printed address at the [Regen9 faucet](https://pos.staging.unicity.network/faucet/).
+Keep `--wallet ./regen9-wallet` on later commands so they use the saved pins.
 
 ### Restore a Regen9 browser backup
 
@@ -360,8 +389,8 @@ settle the same redemption ID.
 
 The historical walkthrough ran on generation `tn-public-20261128` on 2026-11-26, from a clean checkout with a fresh wallet and public
 URLs. Its transaction hashes and output are recorded in [`nb2-public-testnet-transcript.md`](nb2-public-testnet-transcript.md).
-When following these steps, download the current release first. The public deployment uses a production-build vault, so one thing differs
-from the lane transcript below:
+For Regen9, start with [the pinned setup](#connect-the-cli-to-regen9). It runs `init` with the required release digest and saves both pins. Continue from `address` with the same wallet directory.
+The public deployment uses a production-build vault, so one thing differs from the lane transcript below:
 
 - **`plan-return`, `burn` and `redeem` need a payer policy** (`--return-policy FILE`): the production build refuses to plan a return without
   explicit payer limits (`CapacityPreflight: explicit payer limits are required`). Use `pins.userGasLimit`, `limits.maxEncodedTxBytes.value`
@@ -382,11 +411,9 @@ from the lane transcript below:
   }
   ```
 
-```sh
-RPC=https://pos.staging.unicity.network/rpc
-nb2-wallet init --release $REL/nb2-release.json --rpc $RPC   # makes a new secret in the wallet directory
-# to use an existing funded key instead: export NB2_KEY=<64 hex digits> and add --key-env NB2_KEY (the transcript did this)
-nb2-wallet address                       # fund the printed EVM address with UCT, then run it again
+```bash
+nb2-wallet() { npx tsx wallet/nb2-wallet.ts --wallet ./regen9-wallet "$@"; }
+nb2-wallet address                       # fund the printed EVM address with test UCT
 nb2-wallet deposit coin 0.1
 nb2-wallet mint coin                     # retries CompanionUnknown until the next certificate: minutes, not seconds
 nb2-wallet split coin keep=0.06 back=0.04
@@ -761,7 +788,7 @@ segments of history at 72,852 / 126,393 / 661,926 gas, and the sealing return (t
 
 ## Limits
 
-**Bridge receipt limit.** Regen8 enforces `bridge-receipt-limit-v1` from genesis. A transaction that emits a protected event from a vault or recovery emitter must fit its entire canonical receipt, including extra logs, within 4,083 bytes. The emitter table is committed in genesis at `0xff000000000000000000000000000000000000e1`. [Genesis activation](https://github.com/ristik/bft-core/pull/1391) · [Execution enforcement](https://github.com/ristik/ureth/pull/125)
+**Bridge receipt limit.** Regen9 enforces `bridge-receipt-limit-v1` from genesis. A transaction that emits a protected event from a vault or recovery emitter must fit its entire canonical receipt, including extra logs, within 4,083 bytes. The emitter table is committed in genesis at `0xff000000000000000000000000000000000000e1`. [Genesis activation](https://github.com/ristik/bft-core/pull/1391) · [Execution enforcement](https://github.com/ristik/ureth/pull/125)
 
 **Known limitation on unrestricted host chains.** A deposit with a receipt above the verifier's proof limits cannot be recovered offline. For an oversized shared segment seal, the continuation wallet can reconstruct the history from archived segment IDs and authenticate it against a certified vault head. A separate remedy for unrestricted host chains remains open. [bft-core #1355](https://github.com/ristik/bft-core/issues/1355)
 
