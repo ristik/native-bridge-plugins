@@ -478,21 +478,27 @@ For a certified endpoint at H, both wallets authenticate the vault state and
 the last seal height S. The first possible new seal is
 `E = max(H + 1, S + L)`, or `H + 1` before the first seal. When spacing
 controls the window, the quoted deadlines are `E + 1` for inclusion and
-`E + 2` for observing certified Paid. At spacing 11, before the first seal
-or once `S + L < H + 1`, the quoted deadlines are `H + 3 + d` and
-`H + 4 + d`, respectively, where d is the maximum tip lag in blocks. This
-accounts for the live execution child and the builder cutoff. Admission
-requires `L ≥ d + 4`, which leaves one block between the idle inclusion
-deadline and the second-seal cap. Meeting the quoted deadlines depends on
-competitive bids and service availability. A current endpoint can tolerate
-the one seal that can intervene before inclusion.
+`E + 2` for observing certified Paid. Before the first seal or when
+`S + L ≤ H + 1`, a current-segment packet instead has quoted deadlines of
+`H + L − 1` for inclusion and `H + L` for certified Paid. Its time limit
+is the observation time plus L maximum certified block intervals. Tighter
+payer limits apply. Admission requires `L ≥ d + 5`, where d is the maximum
+tip lag in blocks. This leaves room for one block to arrive during preparation.
+New paced burns authorize this rule through `settlementWindowVersion: 1` in
+the signed admission. Releases at the previous `L = d + 4` boundary can
+still be reopened for existing burns. Older burns keep any retained packet
+deadline. Without a retained legacy window, a paying packet requires fresh
+payer terms. Meeting the quoted deadlines depends on competitive bids and
+service availability.
 
 Immediately after a seal, the quoted deadlines are 12 and 13 blocks away at
 spacing 11. Admission reserves `L + 2` blocks at the published wall-clock
 allowance per block since the final endpoint can be reached after catch-up.
 The certified endpoint and observation time used to prepare a settlement
-are retained against its exact calldata. Wallets check the live head, maximum
-tip lag, and builder delay before signing and again before broadcasting. They
+are retained with the exact calldata, payer, nonce, and deadlines on first
+preparation. Wallets check the certified anchor, live head, maximum tip lag,
+and builder delay before signing and again before broadcasting. A
+previous-segment packet must land before the next possible seal. They
 refuse a closing packet when the certified segment population and seal spacing
 put it beyond the quoted window. A mined failure keeps the original window and
 charges the failed nonce to the original payer budget. A new settlement nonce
@@ -503,10 +509,11 @@ After the original payer authorization expires, explicit `freshTerms` may
 fund a rescue once payment and outstanding sends have been checked. The
 payer authorization for a full paced rescue includes `settlement.inclusionBlock`,
 `settlement.paidBlock`, and `settlement.expiresMs` as absolute limits. A paying
-packet must also satisfy the limits of the certified endpoint used to build it.
-The same authorization keeps its absolute limits on
-every device. A resolved Complete backup carries the retained limits, and
-the receiving wallet still takes payer consent from its explicit policy.
+packet's first certified window must cover all three limits. The wallet
+refuses wider terms before preparing the paying packet. The accepted
+authorization keeps its absolute limits on every device. A resolved Complete
+backup carries the retained limits, and the receiving wallet still takes
+payer consent from its explicit policy.
 
 An exact signed and journaled settlement can use fresh terms at the existing
 unused nonce. The wallet verifies the prior bids and receipts and keeps the

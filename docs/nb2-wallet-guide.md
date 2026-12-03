@@ -118,8 +118,9 @@ share a total fee budget in the local return journal. Use a dedicated payer acco
 this flow is active.
 
 Your return competes with other EVM transactions at market fees. The pre-burn
-quote reserves funds for the stated block horizon and base-fee ceiling. Higher
-fees can delay payout. If the base fee exceeds the ceiling, the wallet pauses
+quote reserves funds for the horizon in `feeWindow.blocks` at the quoted
+base-fee ceiling. The 73-call campaign route quoted 1,560 blocks. Higher fees
+can delay payout. If the base fee exceeds the ceiling, the wallet pauses
 payout signing and rebroadcasting while it checks for certified payment. You can
 wait for fees to fall or explicitly fund new terms after the quote expires.
 
@@ -188,6 +189,12 @@ the holder's signed burn.
 nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb2-release.json \
   --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
+
+On a paced release, the relayer pays from its own funded account. After the
+original payer authorization expires, final payout requires
+`renewal.freshTerms: true` and explicit `settlement.inclusionBlock`,
+`settlement.paidBlock`, and `settlement.expiresMs` in the relayer's policy. A
+backup or a signed checkpoint alone conveys no settlement authority.
 
 Repeat the same command if inclusion or certification is pending. Supply an alternate archive
 when a reader reports `EvidencePruned` and the backup lacks the needed proof. A certified backup

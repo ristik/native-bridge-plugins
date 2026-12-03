@@ -1284,7 +1284,7 @@ function checkRecoverySettlement(w: Wallet, rec: ReturnRecord, request: TxReques
       const packet = parseRecoverySend(raw);
       if (!journal?.renewals?.[hx(packet.hash)]?.length) yield packet.raw;
     }
-  });
+  }, w.signer.address);
 }
 
 async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, raw: Uint8Array, policy?: PayerPolicy,
@@ -1506,7 +1506,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         return { packet, gaps, price: quoteRecovery(packet.shape, release.calibration, limits) };
       };
       let settlement;
-      const certified = await w.bridge.certifiedSettlementEndpoint();
+      const prepared = await w.bridge.preparedFinalSettlement(rec.returnId, renewal);
+      const observation = prepared ? undefined : await w.bridge.certifiedSettlementEndpoint();
+      const certified = prepared ?? observation;
       try {
         const { segment } = certified ?? await w.bridge.evm.vaultState(w.bridge.cfg.vault);
         if (segment - start <= batch) {
@@ -1515,6 +1517,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         }
       } catch (e) {
         if (definitiveArchiveError(e)) throw e;
+      }
+      if (prepared && !settlement?.price) {
+        throw new Nb2Error('CapacityPreflight', 'restore the exact prepared settlement within its funded limits');
       }
       const authenticated = settlement?.price ? undefined : await checkpointHistory(w, rec, s, archive, start, head, Number(batch));
       if (authenticated && authenticated.endpoint - start >= batch) {
@@ -1526,7 +1531,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       } else {
         const { packet, gaps, price } = authenticated ? await settle(authenticated.gaps) : settlement!;
         cut = { kind: 'settle', gaps: gaps.map(hx) };
-        if (price) await w.bridge.bindFinalSettlement(rec, packet, certified, renewal, w.signer.address);
+        if (price && !prepared) await w.bridge.bindFinalSettlement(rec, packet, observation, renewal, w.signer.address);
         ({ calldata, requiredSignerEpoch } = packet);
         quote = price;
         to = w.bridge.cfg.vault;
@@ -1672,7 +1677,7 @@ async function recoveryHandoffSchedule(w: Wallet, rec: ReturnRecord, release: Re
   const checkpoint = renewal?.checkpointNonce;
   const drain = renewal?.drain;
   const single = checkpoint !== undefined || !!drain;
-  const terms = policy && (renewal || drainFirst) ? recoveryPayerPolicy(rec, policy) : undefined;
+  const terms = policy && (renewal || drainFirst || isPacedSettlement(w, request)) ? recoveryPayerPolicy(rec, policy) : undefined;
   const caps = { ...admittedRecoveryLimits(w, rec), ...terms };
   const bid = b1PayoutBid(plan, renewal, caps).caps.maxFeePerGas;
   const isSettle = eq(request.to, w.bridge.cfg.vault);
@@ -1730,6 +1735,9 @@ async function authorizeRecoveryReplay(w: Wallet, rec: ReturnRecord, release: Re
   const prior = journal.renewals?.[hx(hash)];
   if (!policy?.renewal) {
     if (prior?.length) throw new Nb2Error('CapacityPreflight', 'this saved payout requires renewed B1 payer authorization');
+    if (policy && isPacedSettlement(w, request)) {
+      checkB1RenewedPayout(request, raw.length, recoveryPayerPolicy(rec, policy));
+    }
     return recoveryHandoffSchedule(w, rec, release, journal, cursor, from, request, policy, drainFirst);
   }
   checkB1RenewedPayout(request, raw.length, policy);

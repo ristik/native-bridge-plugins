@@ -13,6 +13,7 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
+export const IDLE_SETTLEMENT_WINDOW_VERSION = 1;
 export const MAX_BASE_FEE = 1n << 62n;
 export const RETURN_MARKET_FEES = 'Your return competes with other EVM transactions at market fees. Higher fees can delay payout.';
 const D2_BASE_FEE_CEILING = 2_000_000n;
@@ -475,9 +476,8 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   const finalSettlement = { sealSpacingBlocks: spacing, ...final,
     tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
-  const { ready, beforeSecondSeal } = idleSettlementBounds(0n, finalSettlement);
-  // The idle window must leave a block of slack beyond the earliest handoff.
-  if (ready >= beforeSecondSeal) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
+  // Older releases may be reopened at their minimum spacing.
+  requireSettlementSlack(finalSettlement, 0n);
   return { fee: f, peak: { ...p, finalSettlement } };
 }
 
@@ -564,24 +564,25 @@ export function settlementHeights(height: bigint, lastSeal: bigint | undefined, 
   return { inclusionBlock: earliest + BigInt(terms.inclusionBlocksAfterEligibility ?? 1), paidBlock: earliest + BigInt(terms.paidBlocksAfterEligibility ?? 2) };
 }
 
-function idleSettlementBounds(height: bigint, terms: FinalSettlement) {
-  // The certified observation already has an execution child at height + 1.
-  const live = height + 1n + BigInt(terms.tipMaxLagBlocks);
-  const ready = settlementHeights(live, undefined, terms).inclusionBlock;
-  // The packet tolerates one intervening seal and must land before the second can arrive.
-  const endpoint = settlementHeights(height, undefined, terms);
-  const beforeSecondSeal = endpoint.inclusionBlock + BigInt(terms.sealSpacingBlocks - terms.inclusionBlocksAfterEligibility - 1);
-  return { ready, beforeSecondSeal };
+export function requireSettlementSlack(terms: FinalSettlement, preparationBlocks: bigint): void {
+  const { inclusionBlock } = settlementPacketHeights(0n, undefined, terms);
+  const earliest = 1n + preparationBlocks + BigInt(terms.tipMaxLagBlocks) + settlementLandingLag(terms);
+  if (earliest > inclusionBlock) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
 }
 
-/** Use the sampled execution child once spacing no longer determines placement. */
+export function settlementLandingLag(terms: FinalSettlement): bigint {
+  // Builders fix the next payload before a bid at the observed head.
+  return 1n + BigInt(terms.inclusionBlocksAfterEligibility);
+}
+
+/** Fix a window for a current-segment packet at its certified construction height. */
 export function settlementPacketHeights(height: bigint, lastSeal: bigint | undefined, terms: FinalSettlement) {
-  if (lastSeal !== undefined && lastSeal + BigInt(terms.sealSpacingBlocks) >= height + 1n) {
+  if (lastSeal !== undefined && lastSeal + BigInt(terms.sealSpacingBlocks) > height + 1n) {
     return settlementHeights(height, lastSeal, terms);
   }
-  const { ready, beforeSecondSeal } = idleSettlementBounds(height, terms);
-  const inclusionBlock = ready < beforeSecondSeal ? ready : beforeSecondSeal;
-  return { inclusionBlock, paidBlock: inclusionBlock + BigInt(terms.paidBlocksAfterEligibility - terms.inclusionBlocksAfterEligibility) };
+  // With the first seal at height + 1, the second is at height + spacing + 1 or later.
+  const paidBlock = height + BigInt(terms.sealSpacingBlocks);
+  return { inclusionBlock: paidBlock - 1n, paidBlock };
 }
 
 function finalSettlementReserve(peak: B1PeakBounds) {
