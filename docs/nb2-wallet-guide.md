@@ -227,7 +227,7 @@ the new limits, and the budget counts everything already spent or signed in this
 "renewal": { "returnId": "0x<return ID>", "maxReplacementsPerNonce": 2 }
 ```
 
-Before every payout signature, and again before the broadcast, the wallet proves these facts at one
+Immediately before every payout signature, and again before the broadcast, the wallet proves these facts at one
 certified block:
 
 - The payer's nonce is the one the transaction uses. A retry therefore waits until the earlier
@@ -241,12 +241,9 @@ certified block:
 The wallet verifies blocks and authority changes from the pinned trust base. It saves the highest
 certified block and refuses an answer that goes back behind it. It waits when evidence is missing.
 
-A later certified block must descend from the saved one. The wallet reads the header of every block
-in between and checks the parent links, in saved steps of 64 blocks. A day away is about 34,560
-headers at 2.5 seconds a block. That takes about 30 minutes at a gateway limit of 20 requests a
-second, and a few minutes with your own node. An interrupted check continues where it stopped.
-One SDK call checks at most 4,096 blocks, then reports `CatchingUp`. Repeat the call to continue. The
-CLI repeats it for you.
+The chain has one finalized execution history, so a later certified block descends from the saved
+one. The wallet checks the parent links over up to 32 blocks. After a longer absence it continues
+from the newest certified block and needs none of the headers in between.
 
 The reader must serve `eth_getProof` by block hash for the vault's head slots, the vault's live ID
 slots and the payer account. If the primary RPC doesn't, include one that does in `archives`.
@@ -742,7 +739,6 @@ The table says what each error means and what your wallet does when it reaches y
 | `BadDeployment` | `NativeBridgeV2.open` (the installation check) | the RPC serves another chain, the vault's `config()` is not the pinned Γ, or its runtime code hash is not the pinned one | stop: the manifest and the node are not the same deployment (a reset network, a wrong URL or a stale manifest). Send nothing. |
 | `TrustInput` | `NativeBridgeV2.open` | the required trust history is missing, stale or mismatched | use the authenticated bundle and genesis pin, and synchronize with the configured live UTB source |
 | `BadInput` | any call | an argument outside the API's contract (a malformed key or address, a zero amount, a split with one output, a `k_w` that is not 32 bytes) | fix the call; nothing happened |
-| `CatchingUp` | payouts of qualified returns | the wallet has linked 4,096 blocks to its last verified one and is still behind the chain | retry at once; it continues from the saved block. The CLI does this itself |
 | `NotPending` | mint, collectDepositProof, burn, buildRedeem, planReturn | the step doesn't apply to the record's state: minting a deposit that has not landed, burning or redeeming out of order, planning a part that is already burned | run the step the journal is at (`status`); not retryable as is |
 | `JournalNotPersisted` | submitDeposit | the plan or its backup is not durable | write and back up, then retry; nothing was sent |
 | `JournalConflict` | any journaled step | another process advanced the same record | reload; the record that won is the truth. Run one writer per journal. |

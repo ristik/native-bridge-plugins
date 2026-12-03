@@ -540,8 +540,6 @@ test('replayed, truncated and conflicting RPC answers make the wallet wait witho
   await refuses(rpcOn(older), { reason: 'ProviderFault', message: /conflicting certified execution heads/ });
   await older.mine([]);
   await refuses(rpcOn(older), { reason: 'ProviderFault', message: /does not extend the highest verified block/ });
-  for (let i = 0; i < 100; i++) await older.mine([]);
-  await refuses(rpcOn(older), { reason: 'ProviderFault', message: /does not extend the highest verified block/ });
 
   const rpc = rpcOn(chain);
   const altered = (change: (method: string, params: unknown[], answer: any) => unknown): JsonRpc => ({
@@ -636,7 +634,7 @@ test('a forged seal cannot report the return as paid, and an honest archive sett
   assert.equal(paidEvents(), 1);
 });
 
-for (const overtaken of ['while signing', 'before a replay', 'in the unsigned vault view'] as const) test(
+for (const overtaken of ['while the caller admits it', 'while signing', 'before a replay', 'in the unsigned vault view'] as const) test(
   `an ordinary payout overtaken ${overtaken} is never broadcast with a history the vault refuses`, { timeout: 120_000 }, async (t) => {
     const { open, chain, cfg, rec, main, policy, rpcOn, paidEvents } = await burned(t, { ordinary: true, maxReplacementsPerNonce: 3, settlementRetries: 4 });
     const script = chain.coldCall!;
@@ -664,7 +662,15 @@ for (const overtaken of ['while signing', 'before a replay', 'in the unsigned va
     const sign = w.signer.signTransaction.bind(w.signer);
     const signer = t.mock.method(w.signer, 'signTransaction', sign);
     const sent = t.mock.method(w.bridge.evm, 'sendRaw');
-    if (overtaken === 'while signing') {
+    if (overtaken === 'while the caller admits it') {
+      const options = ordinaryPayout(w, rec, policy);
+      await assert.rejects(w.bridge.submitRedeem(id, w.signer, { ...options, admit: async (...args) => {
+        await options.admit!(...args);
+        await sealOthers(chain, sealer, 2);
+      } }), { rule: 'StaleEndpoint', message: /does not carry the certified vault history/ });
+      assert.equal(signer.mock.callCount(), 0, 'the payer never sees an overtaken packet');
+      assert.equal((await w.bridge.journal.holderFeeMaxima(rec, cfg.chainId, w.signer.address, false)).size, 0);
+    } else if (overtaken === 'while signing') {
       signer.mock.mockImplementationOnce(async (request: Parameters<typeof sign>[0]) => {
         const raw = await sign(request);
         await sealOthers(chain, sealer, 2);
@@ -689,7 +695,7 @@ for (const overtaken of ['while signing', 'before a replay', 'in the unsigned va
     assert.equal(sent.mock.callCount(), 1);
     const nonces = signer.mock.calls.map((call) => call.arguments[0].nonce);
     assert.equal(new Set(nonces).size, 1, 'a rebuilt payout keeps its nonce');
-    assert.equal(nonces.length, view ? 1 : 2);
+    assert.equal(nonces.length, view || overtaken === 'while the caller admits it' ? 1 : 2);
     assert.equal(paidEvents(), 1);
   });
 
@@ -1173,19 +1179,17 @@ for (const mixed of [false, true]) test(mixed ? 'an ordinary payout after a fail
   assert.deepEqual(replay.mock.calls[0].arguments[0], send.mock.calls[0].arguments[0]);
 });
 
-test('after a peer Complete, the wallet rebids its exact lower Run and reads every signed hash', { timeout: 120_000 }, async (t) => {
-  const { holder: relay, open, chain, rec, file, policy, dir, paidEvents } = await burned(t, { maxReplacementsPerNonce: 1, settlementRetries: 4 });
-  const offer = t.mock.method(relay.bridge.evm, 'sendRaw');
-  offer.mock.mockImplementationOnce(throttled('interrupted send'));
-  assert.equal((await recoverStep(relay, rec, policy)).state, 'pending');
-  const original = decodeSignedTx(offer.mock.calls[0].arguments[0]);
+test('after a peer Complete, the wallet restarts after a long gap, rebids its exact lower Run and reads every signed hash', { timeout: 120_000 }, async (t) => {
+  const { holder, open, chain, rec, file, policy, dir, rpcOn, paidEvents } = await burned(t, { maxReplacementsPerNonce: 1, settlementRetries: 4 });
+  const first = t.mock.method(holder.bridge.evm, 'sendRaw');
+  first.mock.mockImplementationOnce(throttled('interrupted send'));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  const original = decodeSignedTx(first.mock.calls[0].arguments[0]);
   // An earlier SDK version could sign on a copied journal. Its saved packet needs consent before it is offered again.
-  await relay.bridge.journal.markRestored(rec.returnId as `0x${string}`);
-  const unapproved = async () => {
-    await assert.rejects(recoverStep(relay, rec, policy), /restored without the return's earlier attempts/);
-    assert.equal(offer.mock.callCount(), 1);
-  };
-  await unapproved();
+  await holder.bridge.journal.markRestored(rec.returnId as `0x${string}`);
+  const unapproved = (w: Wallet) => assert.rejects(recoverStep(w, rec, policy), /restored without the return's earlier attempts/);
+  await unapproved(holder);
+  assert.equal(first.mock.callCount(), 1);
   const peer = await open('peer-device');
   chain.fund(peer.signer.address, 10n ** 18n);
   // The route spends only a certified balance.
@@ -1194,23 +1198,37 @@ test('after a peer Complete, the wallet rebids its exact lower Run and reads eve
   assert.equal((await recoverStep(peer, peerRecord, await restoredTerms(peer, peerRecord, policy))).state, 'checkpoint');
   const portable = join(dir, 'peer-complete.json');
   await publishReturnBackup(peer, peerRecord, portable);
-  await restoreReturn(relay, portable, policy);
+  await restoreReturn(holder, portable, policy);
+
+  // The wallet comes back much later, and its RPC no longer serves the headers in between.
+  const { number: verified } = (await holder.bridge.journal.certifiedHead())!;
+  const left = chain.blocks.length;
+  for (let i = 0; i < 100; i++) await chain.mine([]);
+  const back = chain.blocks.length;
+  const rpc = rpcOn(chain);
+  const relay = await open('holder', { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const answer = await rpc.call<{ number?: string } | null>(method, params);
+    const number = /^eth_getBlockBy/.test(method) ? Number(answer?.number ?? 0) : 0;
+    return (number >= left && number < back - 2 ? null : answer) as T;
+  } });
+  const offer = t.mock.method(relay.bridge.evm, 'sendRaw');
   const market = relay.bridge.evm.fees.bind(relay.bridge.evm);
   const tip = t.mock.method(relay.bridge.evm, 'fees', async () => ({ ...await market(), priority: 2n }));
   const sign = t.mock.method(relay.signer, 'signTransaction');
   // The saved bid is now too low, so this would sign a replacement.
-  await unapproved();
-  assert.equal(sign.mock.callCount(), 0);
+  await unapproved(relay);
+  assert.equal(sign.mock.callCount() + offer.mock.callCount(), 0);
   const terms = await restoredTerms(relay, rec, policy, 'unknown');
   const reads = t.mock.method(relay.bridge.evm, 'receipt');
   offer.mock.mockImplementationOnce(throttled('interrupted replacement'));
   assert.equal((await recoverStep(relay, rec, terms)).state, 'pending');
-  const replacement = decodeSignedTx(offer.mock.calls[1].arguments[0]);
+  const replacement = decodeSignedTx(offer.mock.calls[0].arguments[0]);
   assert.deepEqual(replacement.request, { ...original.request, maxFeePerGas: replacementBid(original.request.maxFeePerGas),
     maxPriorityFeePerGas: replacementBid(original.request.maxPriorityFeePerGas) });
   tip.mock.restore();
   assert.equal((await recoverStep(relay, rec, terms)).state, 'pending');
-  assert.deepEqual(offer.mock.calls[2].arguments[0], offer.mock.calls[1].arguments[0]);
+  assert.deepEqual(offer.mock.calls[1].arguments[0], offer.mock.calls[0].arguments[0]);
+  assert.ok((await relay.bridge.journal.certifiedHead())!.number >= verified + 100n);
   assert.equal(sign.mock.callCount(), 1, 'the interrupted replacement is replayed without another signature');
   for (const hash of [original.hash, replacement.hash]) assert.ok(reads.mock.calls.some((call) => eq(call.arguments[0], hash)));
   assert.equal((await recoverStep(relay, rec, terms)).state, 'paid');

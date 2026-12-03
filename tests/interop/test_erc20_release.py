@@ -347,6 +347,13 @@ const result = (() => { ''' + operation + ''' })(); process.stdout.write(result.
         manifest['feeEnvelope'] = {**envelope, 'schema': 'unicity-nb2-fee-v1'}
         manifest['peakWindowEnvelope'] = {**envelope, 'schema': 'unicity-nb2-peak-v1'}
         self.pin_qualification(manifest=manifest, published=True)
+        with self.assertRaisesRegex(AssertionError, 'must bind the same holder terms'):
+            self.check()
+        earlier = {'docs/design/nb2-continuation-v1.1.md': '0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b',
+                   'docs/design/nb2-continuation-v1.1-holder-commitment.md': '67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504'}
+        for bound in (manifest['profile'], manifest['feeEnvelope']['binding'], manifest['peakWindowEnvelope']['binding']):
+            bound['specification'] = earlier
+        self.pin_qualification(manifest=manifest, published=True)
         with self.assertRaisesRegex(AssertionError, 'missing B1 admission envelope|qualified recovery release is required'):
             self.check()
 

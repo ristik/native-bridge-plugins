@@ -36,7 +36,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
   HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
-  B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
+  B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, HOLDER_TERMS_SPECIFICATION, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -115,7 +115,7 @@ function nativeTestEnvelope(value: unknown): boolean {
       (binding as Record<string, unknown>).token == null && (binding as Record<string, unknown>).tokenRuntime == null);
 }
 
-/** A release under the earlier terms still opens, so that its returns can be read. New returns and payouts refuse it. */
+/** Both versions of the terms mark a release that is not disposable. */
 const bindsHolderTerms = (specification: unknown): boolean =>
   bindsSpecification(specification) || bindsSpecification(specification, DEADLINE_TERMS_SPECIFICATION);
 
@@ -146,9 +146,11 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   const qualifiedAdmission = needsAdmission && !pinnedTest;
   const disposableTestnet = pinnedTest || (!needsAdmission && provisional && release.admissionMode === undefined);
   const present = envelopes.filter((item) => item !== undefined);
-  if (qualifiedAdmission && (!bindsHolderTerms(profile?.specification) || present.length === 0 ||
-      !present.every((item) => bindsHolderTerms(item?.binding?.specification)))) {
-    throw new Nb2Error('CapacityPreflight', 'the release profile and envelope must bind the holder terms');
+  // A release with the earlier envelopes keeps its own terms. Its returns can be read, and nothing new is signed under it.
+  const terms = envelope === undefined ? DEADLINE_TERMS_SPECIFICATION : HOLDER_TERMS_SPECIFICATION;
+  if (qualifiedAdmission && (present.length === 0 ||
+      ![profile?.specification, ...present.map((item) => item?.binding?.specification)].every((bound) => bindsSpecification(bound, terms)))) {
+    throw new Nb2Error('CapacityPreflight', 'the release profile and envelope must bind the same holder terms');
   }
   const sealSpacingBlocks = p.sealSpacingBlocks;
   if (sealSpacingBlocks !== undefined &&
@@ -753,17 +755,6 @@ export async function transportRetry<T>(f: () => Promise<T>, note: (reason: stri
   }
 }
 
-/** F again while the wallet verifies the blocks since its last use. Every call saves its progress, so nothing is waited out or limited. */
-export async function catchUp<T>(f: () => Promise<T>, note: (reason: string) => void = () => undefined): Promise<T> {
-  for (;;) {
-    try { return await f(); }
-    catch (e) {
-      if (!(e instanceof WalletError && e.reason === 'CatchingUp')) throw e;
-      note(e.message);
-    }
-  }
-}
-
 /**
  * F again while it refuses with a reason in WHICH, up to TRIES times; NOTE is told the first time and every tenth. A retryable transport
  * error is waited out separately (`transportRetry`, its own budget) unless TRANSPORT is false, and never counts as a refusal.
@@ -771,7 +762,7 @@ export async function catchUp<T>(f: () => Promise<T>, note: (reason: string) => 
 export async function retry<T>(f: () => Promise<T>, note: (reason: string) => void = () => undefined, tries = 120, ms = 2_000, which = RETRYABLE, transport = true): Promise<T> {
   for (let i = 0; ; i++) {
     try {
-      return await catchUp(() => transport ? transportRetry(f, note) : f(), note);
+      return await (transport ? transportRetry(f, note) : f());
     } catch (e) {
       const reason = reasonOf(e);
       if (i >= tries || !which.includes(reason)) throw e;
@@ -1004,7 +995,7 @@ export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_00
       if (performance.now() >= deadline) throw new RegistryLagExpired(label, lastRefusal);
     }
     try {
-      r = await catchUp(() => transportRetry(() => redeemOrdinary(w, rec, policy), note), note);
+      r = await transportRetry(() => redeemOrdinary(w, rec, policy), note);
       break;
     } catch (e) {
       if (!isRegistryLag(e)) throw e;
@@ -1018,7 +1009,7 @@ export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_00
   for (let i = 0; r.state === 'pending' && i < polls; i++) {
     await sleep(pollMs);
     const txHash = r.txHash;
-    r = await catchUp(() => transportRetry(() => pollOrdinaryPayout(w, rec, txHash, policy), note), note);
+    r = await transportRetry(() => pollOrdinaryPayout(w, rec, txHash, policy), note);
   }
   if (r.state === 'paid') w.update(label, { note: 'paid' });
   return r;

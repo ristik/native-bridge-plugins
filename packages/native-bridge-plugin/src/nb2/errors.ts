@@ -102,7 +102,6 @@ export type WalletReason =
   | 'BadDeployment' // the vault's config(), chain ID or runtime code is not the pinned deployment
   | 'PolicyRequired' // the wallet has no payer policy (explicit limits) but the route needs one: enter it; nothing was read or signed
   | 'ReceiptLimit' // the payout's receipt would exceed the bridge-receipt limit (bft-core#1355): another recipient before the burn, or wait
-  | 'CatchingUp' // the link to the last verified block is checked in steps: retry at once to continue from the saved block
   | 'SealTooSoon' // the payout would close a segment before the vault admits its next seal: wait, then retry the same burn
   | 'BadInput'; // a caller argument outside the API's contract
 
@@ -113,7 +112,7 @@ export class WalletError extends Error {
   }
 
   public get retryable(): boolean {
-    return this.reason === 'ImportLag' || this.reason === 'TrustSyncRequired' || this.reason === 'CatchingUp' || this.reason === 'SealTooSoon';
+    return this.reason === 'ImportLag' || this.reason === 'TrustSyncRequired' || this.reason === 'SealTooSoon';
   }
 }
 

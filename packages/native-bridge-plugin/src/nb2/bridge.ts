@@ -85,11 +85,8 @@ export interface B1PayoutTerms {
   archives?: readonly EvmReader[];
 }
 
-/** Headers linked to the saved head before the next certified block is saved. */
-const HEAD_BATCH = 64n;
-/** Headers linked in one call. A wallet further behind repeats the call. */
-const HEAD_WALK = 4_096n;
-const HEAD_READS = 8;
+/** Blocks over which a new certified head is also linked to the saved one by its parent hashes. */
+const CERTIFIED_HEAD_WALK = 32n;
 /** The longest history one ordinary settlement can carry. */
 const ORDINARY_GAPS = 1_024n;
 
@@ -1666,29 +1663,18 @@ export class NativeBridgeV2 {
   }
 
   /**
-   * Authenticate this reader's newest certified block from the trust pin. It must extend the highest one this journal has verified. A
-   * block behind that one is a replay or a lagging node, so the caller waits. After a long absence each certified step is saved, so an
-   * interrupted or repeated call continues from there.
+   * Authenticate this reader's newest certified block from the trust pin. A block behind the highest one this journal has verified
+   * is a replay or a lagging node, so the caller waits.
    */
   public async certifiedHead(reader = this.evm): Promise<CertifiedBlock> {
-    for (let walked = 0n; ; walked += HEAD_BATCH) {
-      const block = await this.retryingTrust((trust) => reader.certifiedExecutionHead(this.cfg, trust));
-      const saved = await this.journal.certifiedHead();
-      if (!saved || block.header.number <= saved.number + HEAD_BATCH) {
-        await this.retainCertifiedHead(block, reader);
-        return block;
-      }
-      if (walked >= HEAD_WALK) {
-        refuse('CatchingUp', `verified the chain up to block ${saved.number} of ${block.header.number}. Retry to continue from there`);
-      }
-      const next = saved.number + HEAD_BATCH;
-      await this.retainCertifiedHead(await this.retryingTrust((trust) => reader.certifiedExecutionAt(this.cfg, trust, next)), reader);
-    }
+    const block = await this.retryingTrust((trust) => reader.certifiedExecutionHead(this.cfg, trust));
+    await this.retainCertifiedHead(block, reader);
+    return block;
   }
 
   /**
-   * Durably raise the highest verified head to `block`, which must match or extend it. Over at most one batch the parent hashes have to
-   * lead back to the saved block. Only a test release may jump further.
+   * Durably raise the highest verified head to `block`, which must match or extend it. The chain has one finalized execution history, so
+   * any higher certified block descends from the saved one. The parent links are only checked over a short distance.
    */
   public async retainCertifiedHead(block: CertifiedBlock, reader = this.evm): Promise<void> {
     for (;;) {
@@ -1698,33 +1684,22 @@ export class NativeBridgeV2 {
         if (ahead < 0n) {
           refuse('EvidenceMissing', `certified execution head is behind the highest verified block ${saved.number}. Wait for this RPC to catch up or use another`);
         }
-        if (ahead <= HEAD_BATCH) await this.checkAncestry(saved, block, reader);
-        else if (!this.opts.pins.disposableTestnet) refuse('CatchingUp', 'the new head is too far from the highest verified block to be saved at once');
+        if (ahead <= CERTIFIED_HEAD_WALK) {
+          let { hash } = block;
+          let { header } = block;
+          while (header.number > saved.number) {
+            hash = header.parentHash;
+            if (header.number === saved.number + 1n) break;
+            const parent = await reader.headerByHash(hash);
+            if (parent.header.number !== header.number - 1n) refuse('ProviderFault', 'certified execution ancestry is inconsistent');
+            ({ header } = parent);
+          }
+          if (!eq(hash, saved.hash)) refuse('ProviderFault', 'conflicting certified execution heads: the new head does not extend the highest verified block');
+        }
         if (ahead === 0n) return;
       }
       if (await this.journal.putCertifiedHead(saved?.raw ?? null, block.header.number, block.hash)) return;
     }
-  }
-
-  private async checkAncestry(saved: { number: bigint; hash: Uint8Array }, block: CertifiedBlock, reader: EvmReader): Promise<void> {
-    const headers: CertifiedBlock[] = [];
-    let next = saved.number + 1n;
-    await Promise.all(Array.from({ length: HEAD_READS }, async () => {
-      while (next < block.header.number) {
-        const number = next++;
-        headers[Number(number - saved.number) - 1] = await reader.headerByNumber(number) ??
-          refuse('EvidenceMissing', `the RPC does not serve the header of block ${number}`);
-      }
-    }));
-    if (block.header.number > saved.number) headers.push(block);
-    let { hash } = saved;
-    for (const child of headers) {
-      if (!eq(child.header.parentHash, hash)) {
-        refuse('ProviderFault', 'conflicting certified execution heads: the new head does not extend the highest verified block');
-      }
-      ({ hash } = child);
-    }
-    if (!eq(hash, block.hash)) refuse('ProviderFault', 'conflicting certified execution heads at the highest verified block');
   }
 
   /** Vault state, payer nonce and payer balance at one certified block. */
@@ -2478,6 +2453,8 @@ export class NativeBridgeV2 {
           if (qualified) {
             const schedule = await this.b1PayoutSchedule(fresh, signer.address, request.nonce, terms);
             await this.checkOrdinaryBudget(fresh, signer.address, request, 0, state!.balance, renewal, renewedLimits, schedule);
+            // Pricing, simulation and the caller's hook took time. The payer is only asked for a packet that can still pay.
+            await this.checkB1Payout(fresh, signer.address, { nonce: request.nonce, to: this.cfg.vault, bid: request, ordinary: request.data }, terms);
             await this.journal.reservePayerFee(fresh, signer.address, request);
           }
         }, replace, state && { ...this.payoutCaps(fresh, terms), market: state.market, nonce: state.nonce });

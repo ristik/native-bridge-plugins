@@ -48,7 +48,6 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
-use super::header::Header;
 use super::journal::*;
 use super::recovery::{
     ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
@@ -225,12 +224,8 @@ impl B1PayerRenewal {
 const FEE_ONLY_REPLACEMENT: &str =
     "payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding";
 const D2_ORDINARY_CAPACITY: u64 = 60_000_000;
-/// Headers linked to the saved head before the next certified block is saved.
-const HEAD_BATCH: u64 = 64;
-/// Headers linked in one call. A wallet further behind repeats the call.
-const HEAD_WALK: u64 = 4_096;
-#[cfg(not(target_arch = "wasm32"))]
-const HEAD_READS: usize = 8;
+/// Blocks over which a new certified head is also linked to the saved one by its parent hashes.
+const CERTIFIED_HEAD_WALK: u64 = 32;
 /// The longest history one ordinary settlement can carry.
 const ORDINARY_GAPS: u64 = 1_024;
 pub const RETURN_MARKET_FEES: &str =
@@ -2939,39 +2934,17 @@ impl NativeBridgeV2 {
         Ok(self.holder_policy()?.release().expect("a qualified policy"))
     }
 
-    /// Authenticate this RPC's newest certified block from the trust pin. It must extend the highest one this journal has
-    /// verified. A block behind that one is a replay or a lagging node, so the caller waits. After a long absence each certified
-    /// step is saved, so an interrupted or repeated call continues from there.
+    /// Authenticate this RPC's newest certified block from the trust pin. A block behind the highest one this journal has
+    /// verified is a replay or a lagging node, so the caller waits.
     fn certified_head(&self) -> Result<CertifiedBlock> {
-        let mut walked = 0;
-        loop {
-            let block =
-                self.retrying_trust(|trust| self.evm.certified_execution_head(&self.cfg, trust))?;
-            let height = block.header.number_u64();
-            let next = match self.journal.certified_head()? {
-                Some((_, saved, _)) if height > saved + HEAD_BATCH => saved + HEAD_BATCH,
-                _ => {
-                    self.retain_certified_head(&block)?;
-                    return Ok(block);
-                }
-            };
-            if walked >= HEAD_WALK {
-                return refuse(
-                    WalletReason::CatchingUp,
-                    format!(
-                        "verified the chain up to block {} of {height}. Retry to continue from there",
-                        next - HEAD_BATCH
-                    ),
-                );
-            }
-            let (header, hash) = self
-                .retrying_trust(|trust| self.evm.certified_execution_at(&self.cfg, trust, next))?;
-            self.retain_certified_head(&CertifiedBlock { header, hash })?;
-            walked += HEAD_BATCH;
-        }
+        let block =
+            self.retrying_trust(|trust| self.evm.certified_execution_head(&self.cfg, trust))?;
+        self.retain_certified_head(&block)?;
+        Ok(block)
     }
 
-    /// Durably raise the highest verified head to `block`, whose parent hashes have to lead back to it within one batch.
+    /// Durably raise the highest verified head to `block`, which must match or extend it. The chain has one finalized execution
+    /// history, so any higher certified block descends from the saved one. The parent links are only checked over a short distance.
     fn retain_certified_head(&self, block: &CertifiedBlock) -> Result<()> {
         let height = block.header.number_u64();
         loop {
@@ -2983,20 +2956,29 @@ impl NativeBridgeV2 {
                         format!("certified execution head is behind the highest verified block {number}. Wait for this RPC to catch up or use another"),
                     );
                 };
-                let mut hash = saved_hash.to_vec();
-                for (header, child) in self.headers_between(*number, height)? {
-                    if header.parent_hash != hash {
-                        return Self::conflicting_heads();
+                if ahead <= CERTIFIED_HEAD_WALK {
+                    let mut hash = block.hash.to_vec();
+                    let mut parent = block.header.parent_hash.clone();
+                    for at in (*number..height).rev() {
+                        hash = parent;
+                        if at == *number {
+                            break;
+                        }
+                        let (header, _) = self.evm.header_by_hash(&hash)?;
+                        if header.number_u64() != at {
+                            return refuse(
+                                WalletReason::ProviderFault,
+                                "certified execution ancestry is inconsistent",
+                            );
+                        }
+                        parent = header.parent_hash;
                     }
-                    hash = child.to_vec();
-                }
-                let link = if ahead == 0 {
-                    &block.hash[..]
-                } else {
-                    &block.header.parent_hash[..]
-                };
-                if link != hash {
-                    return Self::conflicting_heads();
+                    if hash != saved_hash {
+                        return refuse(
+                            WalletReason::ProviderFault,
+                            "conflicting certified execution heads: the new head does not extend the highest verified block",
+                        );
+                    }
                 }
                 if ahead == 0 {
                     return Ok(());
@@ -3010,43 +2992,6 @@ impl NativeBridgeV2 {
                 return Ok(());
             }
         }
-    }
-
-    fn conflicting_heads<T>() -> Result<T> {
-        refuse(
-            WalletReason::ProviderFault,
-            "conflicting certified execution heads: the new head does not extend the highest verified block",
-        )
-    }
-
-    /// The headers strictly between two heights, in order.
-    fn headers_between(&self, from: u64, to: u64) -> Result<Vec<(Header, [u8; 32])>> {
-        let read = |number: &u64| {
-            self.evm
-                .header_by_number(*number)?
-                .filter(|(header, _)| header.number_u64() == *number)
-                .ok_or_else(|| {
-                    super::errors::wallet_err(
-                        WalletReason::EvidenceMissing,
-                        format!("the RPC does not serve the header of block {number}"),
-                    )
-                })
-        };
-        let numbers: Vec<_> = (from + 1..to).collect();
-        #[cfg(target_arch = "wasm32")]
-        return numbers.iter().map(read).collect();
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = numbers
-                .chunks(numbers.len().div_ceil(HEAD_READS).max(1))
-                .map(|part| scope.spawn(move || part.iter().map(read).collect::<Result<Vec<_>>>()))
-                .collect();
-            let mut headers = Vec::with_capacity(numbers.len());
-            for worker in workers {
-                headers.extend(worker.join().expect("header reads")?);
-            }
-            Ok(headers)
-        })
     }
 
     /// Vault state, payer nonce and payer balance at one certified block. Nodes keep recent proofs only, so every proof is read
@@ -4919,6 +4864,7 @@ impl NativeBridgeV2 {
             }
             Err(error) => return Err(error),
         };
+        self.check_earlier_checkpoints(record, &payer, request.nonce, &earlier)?;
         let mut packet = request.clone();
         let bid = replay.map(|_| {
             (
@@ -4937,7 +4883,6 @@ impl NativeBridgeV2 {
         let state = self
             .check_b1_payout(record, &payer, call, renewal)?
             .expect("a qualified admission");
-        self.check_earlier_checkpoints(record, &payer, request.nonce, &earlier)?;
         if replay.is_none() {
             (packet.max_fee_per_gas, packet.max_priority_fee_per_gas) =
                 Self::payout_caps(plan, renewal)?.bid(&state.market, &bids)?;
@@ -5570,6 +5515,19 @@ impl NativeBridgeV2 {
         if let Some(state) = state {
             let payer = signer.address();
             self.check_ordinary_attempt(record, &payer, request, state, renewal)?;
+            // Pricing and simulation took time. The payer is only asked for a packet that can still pay.
+            let call = PayoutCall {
+                nonce: request.nonce,
+                to: &request.to,
+                bid: Some((
+                    request.max_fee_per_gas.clone(),
+                    request.max_priority_fee_per_gas.clone(),
+                )),
+                endpoint: None,
+                ordinary: Some(&request.data),
+                replaceable: signed_at(record, request.nonce),
+            };
+            self.check_b1_payout(record, &payer, call, renewal)?;
             self.journal.reserve_payer_fee(record, &payer, request)?;
         }
         if state.is_some() || self.cfg.erc20.is_none() {

@@ -13,11 +13,10 @@ import { ascii, u256 } from '../../src/nb2/cbor.js';
 import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
 import { Journal, MemoryJournalStore, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
-import { WalletError } from '../../src/nb2/errors.js';
+import { fail } from '../../src/nb2/errors.js';
 import { signTx } from '../../src/nb2/evm.js';
 import { encodeHeader, type Header } from '../../src/nb2/header.js';
 import { HE } from '../../src/nb2/crypto.js';
-import { RpcError } from '../../src/nb2/rpc.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
 import { GapTree, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
@@ -420,9 +419,9 @@ test('only the journal that signed the burn counts as complete, and each copy ha
   assert.match((await original.restoredJournal(3n, record))!, /^0x[0-9a-f]{64}$/);
 });
 
-test('the certified head links a long absence in saved steps and refuses a conflicting history at any distance', async () => {
+test('a restart after a long gap saves the verified head without its ancestors, and a short gap checks its parents', async () => {
   const { opts } = await minted();
-  const open = async () => NativeBridgeV2.open(opts);
+  const open = () => NativeBridgeV2.open(opts);
   const first = await (await open()).certifiedHead();
   type Block = { header: Header; hash: Uint8Array };
   const extend = (from: Block, count: number, seed: number): Block[] => {
@@ -433,59 +432,61 @@ test('the certified head links a long absence in saved steps and refuses a confl
     }
     return blocks;
   };
-  // A day offline is 34,560 blocks of 2.5 seconds.
-  const days = 34_560;
-  const honest = extend(first, days, 1);
-  const reads = { headers: 0, certificates: 0, active: 0, peak: 0, failAt: -1 };
-  const connect = async (blocks: Block[]) => {
+  let reads = 0;
+  const connect = async (blocks: Block[], pruned = false) => {
     const bridge = await open();
-    const at = (number: bigint) => blocks[Number(number - first.header.number)];
     Object.assign(bridge.evm, {
       certifiedExecutionHead: async () => blocks.at(-1)!,
-      certifiedExecutionAt: async (_cfg: unknown, _trust: unknown, number: bigint) => { reads.certificates++; return at(number); },
-      headerByNumber: async (number: bigint) => {
-        if (++reads.headers === reads.failAt) throw new RpcError(429, 0, 'rate limited');
-        reads.peak = Math.max(reads.peak, ++reads.active);
-        await Promise.resolve();
-        reads.active--;
-        return at(number) ?? null;
+      headerByHash: async (hash: Uint8Array) => {
+        reads++;
+        return (pruned ? undefined : blocks.find((block) => eq(block.hash, hash))) ?? fail('EvidencePruned', 'no such header');
       },
     });
     return bridge;
   };
   const saved = async () => (await (await open()).journal.certifiedHead())!;
-  reads.failAt = 1_000;
-  await assert.rejects((await connect(honest)).certifiedHead(), { status: 429 });
-  let reached = await saved();
-  assert.equal(reached.number - first.header.number, 15n * 64n, 'every complete step before the interruption is kept');
+  const conflict = { reason: 'ProviderFault', message: /conflicting certified execution heads/ };
+  const before = first.header.number;
 
-  // Every distance from one block to far beyond a step has to lead back to the saved block.
-  const distance = Number(reached.number - first.header.number);
-  for (const ahead of [0, 1, 33, 64, 65, 5_000]) {
-    const fork = extend(honest[distance - 1], ahead + 1, 2);
-    await assert.rejects((await connect([...honest.slice(0, distance - 1), ...fork])).certifiedHead(), { reason: 'ProviderFault', message: /conflicting certified execution heads/ });
-  }
-  const gap = [...honest];
-  delete gap[distance + 70];
-  await assert.rejects((await connect(gap)).certifiedHead(), { reason: 'EvidenceMissing', message: /does not serve the header/ });
-  assert.equal((await saved()).number, reached.number + 64n, 'missing evidence keeps the last verified head');
+  const other = { header: { ...first.header, extraData: Uint8Array.of(9) }, hash: new Uint8Array(32).fill(9) };
+  for (const ahead of [0, 1, 32]) await assert.rejects((await connect(extend(other, ahead, 2))).certifiedHead(), conflict);
+  await assert.rejects((await connect(extend(first, 32, 1), true)).certifiedHead(), { rule: 'EvidencePruned' });
+  assert.equal((await saved()).number, before, 'a refused head is never saved');
+  const near = extend(first, 32, 1);
+  await (await connect(near)).certifiedHead();
+  assert.deepEqual((await saved()).hash, near.at(-1)!.hash);
 
-  let calls = 0;
-  reads.headers = reads.certificates = 0;
-  reads.failAt = -1;
-  for (;; calls++) {
-    try {
-      assert.deepEqual((await (await connect(honest)).certifiedHead()).hash, honest.at(-1)!.hash);
-      break;
-    } catch (error) {
-      assert.ok(error instanceof WalletError && error.reason === 'CatchingUp' && error.retryable, String(error));
-      const next = await saved();
-      assert.equal(next.number - reached.number >= 4_096n, true);
-      reached = next;
-    }
+  // One day offline at 2.5 seconds a block. The RPC serves none of the headers in between.
+  reads = 0;
+  const gap = extend({ header: { ...near.at(-1)!.header, number: before + 34_000n }, hash: new Uint8Array(32).fill(7) }, 40, 1);
+  for (const blocks of [gap.slice(0, 2), gap]) {
+    assert.equal((await (await connect(blocks, true)).certifiedHead()).hash, blocks.at(-1)!.hash);
+    assert.deepEqual((await saved()).hash, blocks.at(-1)!.hash);
   }
-  assert.equal(calls, Math.floor((days - distance - 64) / 4_096));
-  assert.ok(reads.headers <= days && reads.certificates <= days / 64, 'every block is read once');
-  assert.ok(reads.peak > 1 && reads.peak <= 8);
-  assert.deepEqual((await saved()).hash, honest.at(-1)!.hash);
+  assert.equal(reads, 0);
+  await assert.rejects((await connect(gap.slice(0, 2))).certifiedHead(), { reason: 'EvidenceMissing', message: /behind the highest verified block/ });
+
+  // Another process moves the head while this one saves. The new distance decides.
+  const tip = extend(gap.at(-1)!, 40, 1);
+  const race = async (winner: Block) => {
+    const bridge = await connect(tip);
+    const put = bridge.journal.putCertifiedHead.bind(bridge.journal);
+    let raced = false;
+    bridge.journal.putCertifiedHead = async (previous, number, hash) => {
+      if (!raced) {
+        raced = true;
+        assert.ok(await put(previous, winner.header.number, winner.hash));
+      }
+      return put(previous, number, hash);
+    };
+    return bridge;
+  };
+  const restore = async () => {
+    const { journal } = await open();
+    assert.ok(await journal.putCertifiedHead((await journal.certifiedHead())!.raw, gap.at(-1)!.header.number, gap.at(-1)!.hash));
+  };
+  await assert.rejects((await race({ ...tip[20], hash: new Uint8Array(32).fill(6) })).certifiedHead(), conflict);
+  await restore();
+  await (await race(tip[20])).certifiedHead();
+  assert.deepEqual((await saved()).hash, tip.at(-1)!.hash);
 });

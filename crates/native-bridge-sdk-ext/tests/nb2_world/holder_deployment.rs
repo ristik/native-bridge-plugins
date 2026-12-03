@@ -1375,6 +1375,11 @@ fn a_superseded_run_can_only_be_rebid_or_replayed() {
     route.receipts.push(holder.accept(&peer_tx, &event));
     route.index(&bridge);
 
+    // The wallet comes back much later, and its RPC no longer serves the headers in between.
+    let left = holder.certified();
+    let chain = &holder.world.chain;
+    chain.with(|state| (0..100).for_each(|_| chain.mine(state, vec![])));
+    prune_headers(chain, left + 1, holder.certified());
     let bridge = holder.open();
     let terms = holder.terms(&id);
     assert!(bridge
@@ -1599,16 +1604,18 @@ fn an_early_closing_payout_waits_for_the_admitted_height() {
         holder.world.cfg.vault,
         route.gaps(GapEntry::Redeem, 1).0,
     );
+    let kept = route.signed_before(nonce);
+    let kept: Vec<_> = kept.iter().map(Vec::as_slice).collect();
     while holder.certified() + 1 < until {
         early(refused(
-            holder.open().holder_recovery_bid(&id, &settle, &[], None),
+            holder.open().holder_recovery_bid(&id, &settle, &kept, None),
             Rule::SealTooSoon,
             "closes a segment",
         ));
         holder.world.chain.mine_empty();
     }
     early(refused(
-        holder.open().holder_recovery_bid(&id, &settle, &[], None),
+        holder.open().holder_recovery_bid(&id, &settle, &kept, None),
         Rule::SealTooSoon,
         "closes a segment",
     ));
@@ -2153,7 +2160,7 @@ fn approve_every_redeem(chain: &Arc<FakeChain>, vault: Option<ModelState>) {
 /// Only the certified state shows that the vault moved on. The overtaken history is never offered, and its nonce pays the rebuilt one.
 #[test]
 fn an_overtaken_ordinary_payout_is_rebuilt_at_its_nonce() {
-    for overtaken in ["signing", "replay", "view"] {
+    for overtaken in ["simulation", "signing", "replay", "view"] {
         let holder = Holder::new(false);
         let (id, record) = holder.burned();
         let route = Route::new(&holder, id, record);
@@ -2168,6 +2175,28 @@ fn an_overtaken_ordinary_payout_is_rebuilt_at_its_nonce() {
             holder.seal(&eta, false);
         });
         match overtaken {
+            "simulation" => {
+                // The vault moves on after the certified state was read, while the packet is simulated.
+                let approve = chain.pre.lock().unwrap().take().unwrap();
+                let (moving, moved) = (chain.clone(), AtomicUsize::new(0));
+                let redeem = hex0x(&selector::redeem());
+                chain.set_pre(Some(Box::new(move |method, params| {
+                    let data = params[0]["data"].as_str().unwrap_or("");
+                    if data.starts_with(&redeem) && moved.fetch_add(1, Ordering::SeqCst) == 0 {
+                        seal_segment(&moving, None);
+                        seal_segment(&moving, None);
+                    }
+                    approve(method, params)
+                })));
+                refused(
+                    holder.open().submit_redeem(&id, &calm),
+                    Rule::StaleEndpoint,
+                    "does not carry the certified vault history",
+                );
+                assert_eq!(calm.count(), 0);
+                let reserved = holder.store.list("nb2/payer-reservations/v1/").unwrap();
+                assert_eq!(reserved, Vec::<String>::new());
+            }
             "signing" => {
                 refused(
                     holder.open().submit_redeem(&id, &slow),
@@ -2201,7 +2230,11 @@ fn an_overtaken_ordinary_payout_is_rebuilt_at_its_nonce() {
         let record = holder.open().journal.ret(&hex(&id)).unwrap().unwrap();
         assert_eq!(
             record.sends.len(),
-            if overtaken == "view" { 1 } else { 2 },
+            if matches!(overtaken, "signing" | "replay") {
+                2
+            } else {
+                1
+            },
             "{overtaken}"
         );
         assert!(record.sends.iter().all(|send| send.nonce == "1"));
@@ -2299,72 +2332,68 @@ fn a_checkpoint_without_a_certified_result_is_never_paid_for_twice() {
     assert_eq!(route.paid_count(), 1);
 }
 
-/// After a long absence the wallet links every block since its last verified one, and keeps its progress.
+/// Serve none of the headers strictly between two heights, like an RPC that keeps only recent blocks.
+fn prune_headers(chain: &FakeChain, after: u64, before: u64) {
+    chain.set_post(Some(Box::new(move |method, _, answer| {
+        let number = answer["number"]
+            .as_str()
+            .filter(|_| method.starts_with("eth_getBlockBy"))
+            .and_then(|number| u64::from_str_radix(&number[2..], 16).ok());
+        if number.is_some_and(|number| number > after && number < before) {
+            return Value::Null;
+        }
+        answer
+    })));
+}
+
+/// The chain has one finalized history, so a restart after a long gap needs no header in between. A short gap checks its parents.
 #[test]
-fn a_long_absence_is_verified_in_saved_steps() {
+fn a_restart_after_a_long_gap_saves_the_verified_head() {
     let holder = Holder::new(false);
     let (id, record) = holder.burned();
     let route = Route::new(&holder, id, record);
     let chain = &holder.world.chain;
-    holder
-        .open()
-        .holder_recovery_bid(&id, &route.run_request(1), &[], None)
-        .unwrap();
-    let key = format!("nb2/v1/{}/certified-head", &hex(&holder.open().domain)[2..]);
-    let saved = || -> (u64, String) {
-        let raw: Value = serde_json::from_str(&holder.store.get(&key).unwrap().unwrap()).unwrap();
-        (
-            raw["number"].as_str().unwrap().parse().unwrap(),
-            raw["hash"].as_str().unwrap().into(),
-        )
-    };
-    let set_saved = |number: u64, hash: &str| {
-        let old = holder.store.get(&key).unwrap();
-        let value = json!({"number": number.to_string(), "hash": hash}).to_string();
-        assert!(holder.store.put_if(&key, old.as_deref(), &value).unwrap());
-    };
-    let (start, hash) = saved();
-    // The limit of one call, and a few steps more.
-    let blocks = 4_096 + 64 * 3 + 5;
-    chain.with(|state| (0..blocks).for_each(|_| chain.mine(state, vec![])));
     let bid = || {
         holder
             .open()
             .holder_recovery_bid(&id, &route.run_request(1), &[], None)
     };
+    bid().unwrap();
+    let key = format!("nb2/v1/{}/certified-head", &hex(&holder.open().domain)[2..]);
+    let saved = || -> u64 {
+        let raw: Value = serde_json::from_str(&holder.store.get(&key).unwrap().unwrap()).unwrap();
+        raw["number"].as_str().unwrap().parse().unwrap()
+    };
+    let start = saved();
+    chain.with(|state| (0..32).for_each(|_| chain.mine(state, vec![])));
+    assert_eq!(holder.certified(), start + 32);
+    prune_headers(chain, start, start + 32);
+    assert!(bid().is_err());
+    assert_eq!(saved(), start);
+    chain.set_post(None);
 
-    // A history that does not contain the saved block is refused at any distance.
-    for ahead in [1, 33, 64, 65, 1_000] {
+    let honest = holder.store.get(&key).unwrap();
+    for ahead in [0, 1, 32] {
         let number = holder.certified() - ahead;
-        set_saved(number, &hex(&[5; 32]));
+        let other = json!({"number": number.to_string(), "hash": hex(&[5; 32])}).to_string();
+        let old = holder.store.get(&key).unwrap();
+        assert!(holder.store.put_if(&key, old.as_deref(), &other).unwrap());
         waits(
             bid(),
             WalletReason::ProviderFault,
-            "does not extend the highest verified block",
+            "conflicting certified execution heads",
         );
-        assert_eq!(saved(), (number, hex(&[5; 32])));
+        assert_eq!(holder.store.get(&key).unwrap(), Some(other.clone()));
+        assert!(holder
+            .store
+            .put_if(&key, Some(&other), honest.as_deref().unwrap())
+            .unwrap());
     }
-    set_saved(start, &hash);
-    let missing = start + 64 * 2 + 9;
-    chain.set_post(Some(Box::new(move |method, params, answer| {
-        if method == "eth_getBlockByNumber" && params[0] == format!("0x{missing:x}") {
-            return Value::Null;
-        }
-        answer
-    })));
-    waits(
-        bid(),
-        WalletReason::EvidenceMissing,
-        &format!("does not serve the header of block {missing}"),
-    );
-    assert_eq!(saved().0, start + 64 * 2);
-    chain.set_post(None);
-    let error = bid().unwrap_err();
-    assert_eq!(error.reason(), Some(WalletReason::CatchingUp), "{error}");
-    assert!(error.retryable());
-    assert_eq!(saved().0, start + 64 * 2 + 4_096);
+
+    chain.with(|state| (0..1_000).for_each(|_| chain.mine(state, vec![])));
+    prune_headers(chain, start, holder.certified());
     bid().unwrap();
-    assert_eq!(saved().0, holder.certified());
+    assert_eq!(saved(), holder.certified());
 }
 
 /// Seals that only agree with themselves say nothing about the payment.

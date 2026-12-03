@@ -28,7 +28,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 
 import { ERC20_DEPOSIT_RISKS, ERC20_RETURN_RISKS, Nb2Error, readErc20Metadata, RETURN_MARKET_FEES, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import {
-  RegistryLagExpired, Wallet, burn, catchUp, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
+  RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
 } from './core.js';
 import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
@@ -111,7 +111,7 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
   const consent = restoredFeeConsent(policy);
   if (consent) say(consent);
   for (;;) {
-    const result = await catchUp(() => resumePayout(w, rec, policy, ordinary, cold), say);
+    const result = await resumePayout(w, rec, policy, ordinary, cold);
     if (result.state === 'paid') {
       say(`paid ${formatAmount(rec.amount)} to ${rec.recipient} in block ${result.blockNumber}, tx ${hx(result.txHash)}`);
       return;

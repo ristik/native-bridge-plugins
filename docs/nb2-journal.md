@@ -259,7 +259,7 @@ The order covers a send mined between two reads, and backends of a load-balanced
 
 Both SDKs store the highest certified execution block of a qualified release under
 `nb2/v1/<D>/certified-head` as `{"number":"<dec>","hash":"0x…"}`. The value only moves
-forward, by compare-and-swap. A lower head is missing evidence. A higher head must
-lead back to the saved hash through the parent hash of every block between them. The SDK
-checks this in steps of at most 64 blocks and saves the certified block at the end of each step.
-An interrupted check therefore continues from the last saved block.
+forward, by compare-and-swap. A lower head is missing evidence. A head up to 32 blocks
+higher must lead back to the saved hash through its parents. A head further ahead is saved
+directly once its certificate verifies from the trust pin. This assumes that the chain has one
+finalized execution history, so every later certified block descends from the saved one.
