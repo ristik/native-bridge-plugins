@@ -19,7 +19,7 @@ use native_bridge_sdk_ext::nb2::errors::{Error, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{decode_signed_tx, sign_tx, EvmSigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
 use native_bridge_sdk_ext::nb2::header::bind_header;
-use native_bridge_sdk_ext::nb2::journal::{hex, unhex, JournalStore, ReturnRecord};
+use native_bridge_sdk_ext::nb2::journal::{b1_burn_mask, hex, unhex, JournalStore, ReturnRecord};
 use native_bridge_sdk_ext::nb2::mpt::mpt_verify;
 use native_bridge_sdk_ext::nb2::recovery::{
     recovery_generation, recovery_rpc_source, GapCursor, GapEntry, GapPacket, GapPredecessor,
@@ -34,14 +34,19 @@ use native_bridge_sdk_ext::nb2::rpc::{encode_receipt_json, qty, EvmReader, JsonR
 use native_bridge_sdk_ext::nb2::segment::{
     encode_history, gap_proof_len, next_head, segment_sealed_data, GapTree,
 };
-use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
+use native_bridge_sdk_ext::nb2::token::{
+    burn_predicate, signature_predicate, value_data, MintTx, TransferTx,
+};
 use native_bridge_sdk_ext::nb2::tokenops::{
-    certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
+    append_transfer, certify_checked, local_owner, mint_request, token_of_mint, transfer_request,
+    LocalOwner, OwnerSigner,
 };
 use native_bridge_sdk_ext::nb2::trust::verify_evm_uc;
 use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::{RecipientBehaviour, VaultEvent, VerifierAnswer};
-use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
+use native_bridge_sdk_ext::nb2::verify::{
+    encode_return_data, evidence_of, verdict_abi, verify_return, ReturnData,
+};
 use num_bigint::BigUint;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -2089,18 +2094,103 @@ impl JsonRpc for TipRpc {
     }
 }
 
+fn certify_legacy_paced_burn(
+    world: &World,
+    bridge: &NativeBridgeV2,
+    mut record: ReturnRecord,
+    owner: &dyn OwnerSigner,
+    payer: &[u8; 20],
+) {
+    // Sign the old quote itself so the regression reaches version enforcement.
+    let admission = record.extra["recovery"]["admission"]
+        .as_object_mut()
+        .unwrap();
+    assert_eq!(admission.remove("settlementWindowVersion"), Some(json!(1)));
+    let height: u64 = admission["block"].as_str().unwrap().parse().unwrap();
+    admission.insert(
+        "finalSettlement".into(),
+        json!({
+            "inclusionBlock": (height + 3).to_string(),
+            "paidBlock": (height + 4).to_string(),
+        }),
+    );
+    record
+        .extra
+        .insert("b1Opening".into(), json!(hex(&key("legacy burn opening"))));
+    let source = unhex(&record.source).unwrap();
+    let data = encode_return_data(&ReturnData {
+        d: bridge.domain,
+        asset: world.cfg.asset,
+        recipient: arr(&unhex(&record.recipient).unwrap()),
+        amount: record.amount.parse().unwrap(),
+        min_index: record.a.parse().unwrap(),
+    });
+    let request = transfer_request(
+        &source,
+        owner,
+        &TransferTx {
+            recipient: burn_predicate(&hu(&[&data])),
+            mask: b1_burn_mask(&record).unwrap().to_vec(),
+            data: Some(data),
+            deadline: None,
+        },
+    )
+    .unwrap();
+    let proof = certify_checked(&*world.agg, &request.cd).unwrap();
+    let burned = append_transfer(&source, &request.tx, &proof).unwrap();
+    let verdict = verify_return(
+        &world.chain.gamma,
+        &evidence_of(&burned),
+        &world.root.trust,
+        &production_params(),
+    )
+    .unwrap();
+    record.burn_tx = Some(hex(&request.tx));
+    record.burn_request = Some(hex(&request.cd));
+    record.burned = Some(hex(&burned));
+    record.eta = Some(hex(&verdict.eta));
+    record.status = "burned".into();
+    bridge.journal.put_return(&record).unwrap();
+    let claim = format!(
+        "nb2/v1/{}/return/{}#sign:{}",
+        &hex(&bridge.domain)[2..],
+        &record.return_id[2..],
+        hex(&key("legacy payer claim"))
+    );
+    let payer_key = format!(
+        "nb2/b1-payer/v1/{}/{}",
+        world.cfg.chain_id,
+        &hex(payer)[2..]
+    );
+    let previous = bridge.journal.store.get(&payer_key).unwrap();
+    assert!(bridge
+        .journal
+        .store
+        .put_if(&payer_key, previous.as_deref(), &claim)
+        .unwrap());
+}
+
 #[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
-    for (wuct, policy_lag, uncovered, failed_settlement, idle_boundary, funding_height) in [
-        (false, 0, 1, true, false, None),
-        (false, 0, 2, false, false, None),
-        (true, 0, 16, false, false, None),
-        (true, 0, 120, false, false, None),
-        (true, 1, 0, false, false, None),
-        (false, 0, 0, false, true, None),
-        (false, 1, 0, false, true, None),
-        (false, 0, 0, false, false, Some(630)),
-        (true, 0, 0, false, false, Some(811)),
+    for (
+        wuct,
+        policy_lag,
+        uncovered,
+        failed_settlement,
+        idle_boundary,
+        funding_height,
+        legacy_burn,
+    ) in [
+        (false, 0, 0, false, false, None, true),
+        (false, 0, 1, true, false, None, false),
+        (false, 0, 2, false, false, None, false),
+        (true, 0, 16, false, false, None, false),
+        (true, 0, 120, false, false, None, false),
+        (true, 1, 0, false, false, None, false),
+        (false, 0, 0, false, true, None, false),
+        (false, 1, 0, false, true, None, false),
+        (false, 0, 0, false, false, Some(630), false),
+        (true, 0, 0, false, false, Some(811), false),
     ] {
         let spacing = if idle_boundary { policy_lag + 5 } else { 11 };
         let tranches = uncovered == 120;
@@ -2192,6 +2282,34 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     HolderReleaseAdmission::from_deployment_release(&adjusted, digest(&binding));
                 if short == policy_lag + 5 {
                     assert!(result.is_ok());
+                } else if short == policy_lag + 4 {
+                    let mut options = holder_options(
+                        &world,
+                        World::store(),
+                        result
+                            .unwrap()
+                            .with_generation_profile(GENERATION_PROFILE.to_vec()),
+                        &deployment,
+                        0,
+                        &clock_offset,
+                    );
+                    options.pins.seal_spacing_blocks = Some(short);
+                    options.certified_tip_public_key = Some(tip_public_key);
+                    options.certified_tip_rpc = Some(Arc::new(TipRpc {
+                        chain: world.chain.clone(),
+                        signing_key: tip_key,
+                        policy_lag,
+                        gap: Arc::new(AtomicU64::new(2)),
+                        after_one_read: Arc::new(AtomicU64::new(u64::MAX)),
+                        valid_until: Arc::new(AtomicU64::new(u64::MAX)),
+                    }));
+                    let reopened = NativeBridgeV2::open(options).unwrap();
+                    assert!(reopened.certified_settlement_endpoint().unwrap().is_some());
+                    let error = reopened
+                        .plan_return(&token, &payer.address(), &payer.address(), None)
+                        .unwrap_err();
+                    assert!(error.to_string().contains("no usable payout height"));
+                    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
                 } else {
                     let error = result.err().unwrap();
                     assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
@@ -2315,7 +2433,17 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     .unwrap(),
             );
         }
-        bridge.burn(&admitted.return_id, &owner).unwrap();
+        if legacy_burn {
+            certify_legacy_paced_burn(
+                &world,
+                &bridge,
+                admitted.record.clone(),
+                &owner,
+                &payer.address(),
+            );
+        } else {
+            bridge.burn(&admitted.return_id, &owner).unwrap();
+        }
         assert_eq!(owner.1.load(Ordering::SeqCst), 1);
 
         primary_head.store(0, Ordering::SeqCst);
@@ -2356,6 +2484,66 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             bridge
                 .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                 .unwrap();
+
+            if legacy_burn {
+                let mut options = holder_options(
+                    &world,
+                    store.clone(),
+                    HolderReleaseAdmission::from_deployment_release(&doc, expected).unwrap(),
+                    &deployment,
+                    0,
+                    &clock_offset,
+                );
+                options.certified_tip_rpc = tip_rpc.clone();
+                options.certified_tip_public_key = Some(tip_public_key);
+                let reopened = NativeBridgeV2::open(options).unwrap();
+                let endpoint = reopened.certified_settlement_endpoint().unwrap().unwrap();
+                let height = reader.block_number().unwrap() - 1;
+                let packet = session
+                    .gaps(
+                        GapEntry::Redeem,
+                        trust,
+                        &GapPredecessor {
+                            seq: receipts.len() as u64,
+                            receipt: receipts.last().unwrap(),
+                            cursor: None,
+                        },
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+                let window_key = format!(
+                    "nb2/v1/{}/settlement-window/{}",
+                    &hex(&bridge.domain)[2..],
+                    &hex(&admitted.return_id)[2..]
+                );
+                assert!(store.get(&window_key).unwrap().is_none());
+                world.chain.mine_empty();
+                assert_eq!(reader.block_number().unwrap(), height + 2);
+                // The old packet would have missed its H+3 inclusion limit.
+                let signer = CountPayer(&payer, AtomicUsize::new(0));
+                request.to = world.cfg.vault;
+                request.data = packet.calldata.clone();
+                let result = reopened
+                    .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
+                    .and_then(|_| {
+                        reopened.holder_recovery_bid(
+                            &admitted.return_id,
+                            &request,
+                            &[],
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                    .and_then(|_| sign_tx(&signer, &request));
+                assert!(result.err().unwrap().to_string().contains(
+                    "lacks an authorized idle settlement window; fresh payer terms are required"
+                ));
+                assert_eq!(signer.1.load(Ordering::SeqCst), 0);
+                assert!(store.get(&window_key).unwrap().is_none());
+                continue;
+            }
 
             if idle_boundary || funding_height.is_some() {
                 let predecessor = GapPredecessor {
@@ -2954,6 +3142,33 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .chain
                 .set_balance(&payer.address(), renewal.fee_budget.clone());
             let rescue_endpoint = bridge.certified_settlement_endpoint().unwrap().unwrap();
+            let accepted = renewal.settlement.unwrap();
+            for oversized in [
+                B1SettlementLimits {
+                    inclusion_block: head + 11,
+                    paid_block: head + 12,
+                    ..accepted
+                },
+                B1SettlementLimits {
+                    expires_ms: wall + 120_000 + 55_001,
+                    ..accepted
+                },
+            ] {
+                let terms = B1PayerRenewal {
+                    settlement: Some(oversized),
+                    ..renewal.clone()
+                };
+                assert!(bridge
+                    .bind_final_settlement(
+                        &admitted.return_id,
+                        &packet,
+                        &rescue_endpoint,
+                        Some(&terms)
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("rescue settlement limits exceed the certified packet window"));
+            }
             let pending = sign_tx(&payer, &settlement).unwrap();
             world.chain.with(|state| state.pool.push(pending.raw));
             assert!(bridge
@@ -3027,6 +3242,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 }
             });
             assert!(wall + 122_000 < renewal.expires_ms);
+            assert!(wall + 122_000 < renewal.settlement.unwrap().expires_ms);
             let newer = portable.certified_settlement_endpoint().unwrap().unwrap();
             if !wuct {
                 assert!(portable
@@ -3542,17 +3758,23 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             }
             let refreshed = reopened.certified_settlement_endpoint().unwrap().unwrap();
             let prepared_at = reader.block_number().unwrap() - 1;
+            let now = world
+                .chain
+                .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000)
+                + 120_000;
             if tranches {
-                let now = world
-                    .chain
-                    .with(|state| state.blocks[state.blocks.len() - 2].header.timestamp * 1000)
-                    + 120_000;
                 renewal.through_block = prepared_at + 50;
                 renewal.expires_ms = now + 30_000;
                 renewal.settlement = Some(B1SettlementLimits {
                     inclusion_block: prepared_at + 3,
                     paid_block: prepared_at + 4,
                     expires_ms: now + 15_000,
+                });
+            } else {
+                renewal.settlement = Some(B1SettlementLimits {
+                    inclusion_block: prepared_at + spacing - 1,
+                    paid_block: prepared_at + spacing,
+                    expires_ms: now + spacing * 5000,
                 });
             }
             let prior = GapPredecessor {

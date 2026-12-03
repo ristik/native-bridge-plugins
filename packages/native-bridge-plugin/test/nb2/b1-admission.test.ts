@@ -292,6 +292,7 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     assert.deepEqual(admitted.price?.finalSettlement, { inclusionBlock: height + 10n, paidBlock: height + 11n });
     assert.equal(admitted.record.recovery?.finalInclusionMs, '65000');
     assert.equal(admitted.record.recovery?.admission?.finalArrivals, '1');
+    assert.equal(admitted.record.recovery?.admission?.settlementWindowVersion, 1);
     const before = agg.calls;
     let signed = 0;
     const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
@@ -309,6 +310,10 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
         ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: spacing, b1Admission: adjusted },
       });
       const quote = () => shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } });
+      if (spacing === tipLag + 4) {
+        const endpoint = (await shortSpacing.certifiedSettlementEndpoint())!;
+        assert.equal(endpoint.block.header.number, height);
+      }
       if (spacing === tipLag + 5) {
         shortSpacing.evm.call = strict.evm.call;
         shortSpacing.evm.fees = strict.evm.fees;

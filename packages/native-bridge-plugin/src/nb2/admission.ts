@@ -13,6 +13,7 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
+export const IDLE_SETTLEMENT_WINDOW_VERSION = 1;
 export const MAX_BASE_FEE = 1n << 62n;
 export const RETURN_MARKET_FEES = 'Your return competes with other EVM transactions at market fees. Higher fees can delay payout.';
 const D2_BASE_FEE_CEILING = 2_000_000n;
@@ -475,10 +476,8 @@ export function requireB1Envelopes(fee: FeeEnvelope | undefined, peak: PeakWindo
   }
   const finalSettlement = { sealSpacingBlocks: spacing, ...final,
     tipSourcePolicySha256: source.tipSourcePolicySha256, tipMaxLagBlocks: source.maxTipLagBlocks };
-  const { inclusionBlock } = settlementPacketHeights(0n, undefined, finalSettlement);
-  // One execution child and one block during preparation, plus tip and builder lag.
-  const earliest = 2n + BigInt(source.maxTipLagBlocks) + settlementLandingLag(finalSettlement);
-  if (earliest > inclusionBlock) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
+  // Older releases may be reopened at their minimum spacing.
+  requireSettlementSlack(finalSettlement, 0n);
   return { fee: f, peak: { ...p, finalSettlement } };
 }
 
@@ -563,6 +562,12 @@ export function settlementHeights(height: bigint, lastSeal: bigint | undefined, 
   const spaced = lastSeal === undefined ? next : lastSeal + BigInt(terms.sealSpacingBlocks);
   const earliest = next > spaced ? next : spaced;
   return { inclusionBlock: earliest + BigInt(terms.inclusionBlocksAfterEligibility ?? 1), paidBlock: earliest + BigInt(terms.paidBlocksAfterEligibility ?? 2) };
+}
+
+export function requireSettlementSlack(terms: FinalSettlement, preparationBlocks: bigint): void {
+  const { inclusionBlock } = settlementPacketHeights(0n, undefined, terms);
+  const earliest = 1n + preparationBlocks + BigInt(terms.tipMaxLagBlocks) + settlementLandingLag(terms);
+  if (earliest > inclusionBlock) fail('CapacityPreflight', 'paced settlement policy has no usable payout height');
 }
 
 export function settlementLandingLag(terms: FinalSettlement): bigint {

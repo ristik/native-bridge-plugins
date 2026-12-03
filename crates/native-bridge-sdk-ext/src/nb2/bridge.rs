@@ -299,6 +299,8 @@ pub struct D2DeploymentBound {
     backlog: RecoveryBacklog,
 }
 
+const IDLE_SETTLEMENT_WINDOW_VERSION: u64 = 1;
+
 #[derive(Clone, Copy)]
 struct FinalSettlement {
     spacing: u64,
@@ -331,6 +333,17 @@ impl FinalSettlement {
                 Nb2Error::with_detail(Rule::CapacityPreflight, "settlement height overflow")
             })?;
         Ok((earliest + self.inclusion_after_eligibility, paid))
+    }
+
+    fn require_preparation_slack(self, preparation_blocks: u64) -> Result<()> {
+        let (inclusion, _) = self.packet_heights(0, None)?;
+        if 1 + preparation_blocks + self.tip_lag + self.landing_lag() > inclusion {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "paced settlement policy has no usable payout height",
+            );
+        }
+        Ok(())
     }
 
     fn packet_heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
@@ -730,14 +743,8 @@ impl HolderReleaseAdmission {
                 tip_policy_digest,
                 tip_lag,
             };
-            let (inclusion, _) = final_settlement.packet_heights(0, None)?;
-            // One execution child and one block during preparation, plus tip and builder lag.
-            if 2 + tip_lag + final_settlement.landing_lag() > inclusion {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "paced settlement policy has no usable payout height",
-                );
-            }
+            // Older releases may be reopened at their minimum spacing.
+            final_settlement.require_preparation_slack(0)?;
             Some(final_settlement)
         } else {
             None
@@ -3148,6 +3155,9 @@ impl NativeBridgeV2 {
             .transpose()?;
         if let Some(release) = release {
             self.check_holder_release_deployment(release, &quote.deployment)?;
+            if let Some(terms) = self.final_settlement_terms() {
+                terms.require_preparation_slack(1)?;
+            }
         }
         self.verify_return_recovery_deployment(&quote.deployment)?;
         self.check_erc20_bid(&quote.limits)?;
@@ -3261,6 +3271,7 @@ impl NativeBridgeV2 {
             *observed = segment;
             let number = header.number_u64();
             if let Some(terms) = terms {
+                admission["settlementWindowVersion"] = json!(IDLE_SETTLEMENT_WINDOW_VERSION);
                 let (inclusion, paid) = terms.packet_heights(number, last_seal)?;
                 admission["finalSettlement"] =
                     json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid) });
@@ -3824,6 +3835,14 @@ impl NativeBridgeV2 {
                 "another settlement call requires fresh payer terms",
             );
         }
+        // Legacy packets keep the deadlines already bound to their exact calldata.
+        if rescue.is_none()
+            && retained
+                .as_ref()
+                .is_none_or(|packet| packet["callHash"].is_string())
+        {
+            self.require_idle_settlement_burn(record)?;
+        }
         let (mut inclusion, mut paid) =
             terms.packet_heights(height, endpoint.observation.last_seal)?;
         if drain.is_none() && segment != endpoint.segment() {
@@ -3874,17 +3893,27 @@ impl NativeBridgeV2 {
         let rescue_key = format!("{key}/rescue");
         if let Some(rescue) = rescue {
             self.check_b1_payout_window_with_progress(record, renewal, true, None, None)?;
-            if drain.is_none()
-                && (self.settlement_live_head(endpoint, terms)? + u128::from(terms.landing_lag())
-                    > u128::from(inclusion.min(rescue.inclusion_block))
+            if drain.is_none() {
+                if rescue.inclusion_block > inclusion
+                    || rescue.paid_block > paid
+                    || u128::from(rescue.expires_ms) > expiry
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "rescue settlement limits exceed the certified packet window",
+                    );
+                }
+                if self.settlement_live_head(endpoint, terms)? + u128::from(terms.landing_lag())
+                    > u128::from(rescue.inclusion_block)
                     || u128::from(self.now_ms())
                         + u128::from(terms.landing_lag() + 1) * u128::from(terms.max_interval_ms)
-                        > expiry.min(u128::from(rescue.expires_ms)))
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "the last qualified settlement inclusion block has closed",
-                );
+                        > u128::from(rescue.expires_ms)
+                {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "the last qualified settlement inclusion block has closed",
+                    );
+                }
             }
             let eta = unhex(record.eta.as_deref().unwrap_or(""))?;
             if self.find_paid_receipt(record, &eta)?.is_some() {
@@ -3932,14 +3961,9 @@ impl NativeBridgeV2 {
                 return fail_d(Rule::CapacityPreflight, "settlement deadline is unavailable on this journal; fresh payer consent is required after expiry");
             }
         }
-        let mut bound = if let Some(limits) = rescue.filter(|_| drain.is_some()) {
+        let mut bound = if let Some(limits) = rescue {
             limits.fields()
         } else {
-            if let Some(limits) = rescue {
-                inclusion = inclusion.min(limits.inclusion_block);
-                paid = paid.min(limits.paid_block);
-                expiry = expiry.min(u128::from(limits.expires_ms));
-            }
             json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)})
         };
         let nonce = if let Some((nonce, _)) = replacing {
@@ -3967,7 +3991,7 @@ impl NativeBridgeV2 {
                 "settlement window changed during preparation",
             );
         }
-        if let Some(limits) = rescue.filter(|_| drain_scope.is_none()) {
+        if let Some(limits) = rescue.filter(|_| drain.is_none()) {
             let saved = self.journal.store.get(&rescue_key)?;
             self.journal.store.put_if(
                 &rescue_key,
@@ -4081,6 +4105,9 @@ impl NativeBridgeV2 {
                 "settlement packet has no retained certified endpoint",
             )
         })?;
+        if !awaiting_paid && rescue.is_none() && packet["callHash"].is_string() {
+            self.require_idle_settlement_burn(&self.return_record(return_id)?)?;
+        }
         if let Some((payer, nonce)) = payer_nonce {
             if packet["payer"]
                 .as_str()
@@ -4358,6 +4385,15 @@ impl NativeBridgeV2 {
                 return Ok((key, next));
             }
         }
+    }
+
+    fn require_idle_settlement_burn(&self, record: &ReturnRecord) -> Result<()> {
+        let admission = &record.extra["recovery"]["admission"];
+        self.check_holder_burn_commitment(record, admission, self.holder_release()?)?;
+        if admission["settlementWindowVersion"].as_u64() != Some(IDLE_SETTLEMENT_WINDOW_VERSION) {
+            return fail_d(Rule::CapacityPreflight, "this burn lacks an authorized idle settlement window; fresh payer terms are required");
+        }
+        Ok(())
     }
 
     fn check_holder_burn_commitment(

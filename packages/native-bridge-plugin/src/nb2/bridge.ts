@@ -14,7 +14,7 @@
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
 import { arrivals, B1_RECEIPT_BYTES, b1BaseFeeCeiling, b1BurnMask, b1CalibrationDigest, b1SettlementFields, b1PayoutBid, b1PayerRenewalId, b1PayerRenewalIds, b1RecoveryBid, boundedInt, boundedWei, checkB1Lineage, checkB1Receipt, checkB1RenewedPayout, checkD2GenerationProfile, decodeB1Held, forwardReserve, settlementHeights, MAX_BASE_FEE, ordinaryProofs, qualifiedB1Fees, quoteB1BidCeiling, type B1Bid, type B1PayerRenewal,
-  requireB1Envelopes, RETURN_MARKET_FEES, settlementLandingLag, settlementPacketHeights, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
+  requireB1Envelopes, requireSettlementSlack, IDLE_SETTLEMENT_WINDOW_VERSION, RETURN_MARKET_FEES, settlementLandingLag, settlementPacketHeights, wholePathPrice, type AdmissionPrice, type B1PayoutSchedule, type B1SettlementLimits, type BlockRate, type FeeEnvelope, type PeakWindowEnvelope } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
 import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
@@ -1496,6 +1496,7 @@ export class NativeBridgeV2 {
   private async admitB1Return(record: ReturnRecord, amount: bigint, admission?: ReturnAdmission) {
     const pins = this.opts.pins;
     const { fee, peak } = this.b1Envelopes();
+    if (peak.finalSettlement) requireSettlementSlack(peak.finalSettlement, 1n);
     const binding = pins.b1Admission!.fee!.binding;
     const peakBinding = pins.b1Admission!.peak!.binding;
     const input = admission?.b1 && structuredClone(admission.b1);
@@ -1665,7 +1666,8 @@ export class NativeBridgeV2 {
         ...(deploymentBound ? { baseFeeRule: 'd2-deployment-bound' as const, startingNonce: dec(funds.nonce) } : {}),
         admittedAtMs: dec(admittedAt), block: dec(certified.header.number), blockHash: hex(certified.hash), binding: pins.b1Admission!.expectedBinding!,
         holderWindowMs: peak.holderWindowMs, advanceArrivals: dec(arrivals(peak.arrivals, BigInt(peak.advanceMs))), finalArrivals: dec(reserve.finalArrivals), feeWindow,
-        ...(price.finalSettlement && { finalSettlement: { inclusionBlock: dec(price.finalSettlement.inclusionBlock), paidBlock: dec(price.finalSettlement.paidBlock) } }) },
+        ...(price.finalSettlement && { settlementWindowVersion: IDLE_SETTLEMENT_WINDOW_VERSION,
+          finalSettlement: { inclusionBlock: dec(price.finalSettlement.inclusionBlock), paidBlock: dec(price.finalSettlement.paidBlock) } }) },
       observed: dec(c), progressEnd: dec(reserve.progressEnd), receiptP99Ms: dec(BigInt(peak.advanceMs)),
       finalInclusionMs: dec(reserve.final), qualifiedForMs: dec(BigInt(peak.serviceHorizonMs)),
       envelope: { gas: dec(limits.gas), signedBytes: limits.signedBytes, calldataBytes: limits.calldataBytes, maxNonce: dec(limits.maxNonce),
@@ -1918,6 +1920,21 @@ export class NativeBridgeV2 {
     });
   }
 
+  private checkB1BurnCommitment(record: ReturnRecord): void {
+    const terminal = record.burned && decodeToken(unhex(record.burned)).transfersRaw.at(-1);
+    if (!terminal || hex(terminal) !== record.burnTx || !eq(parseTransfer(terminal).mask, b1BurnMask(record)) ||
+        record.recovery?.admission?.binding !== this.opts.pins.b1Admission?.expectedBinding) {
+      fail('CapacityPreflight', 'B1 payer terms are outside the authenticated deployment fee policy');
+    }
+  }
+
+  private requireIdleSettlementBurn(record: ReturnRecord): void {
+    this.checkB1BurnCommitment(record);
+    if (record.recovery?.admission?.settlementWindowVersion !== IDLE_SETTLEMENT_WINDOW_VERSION) {
+      fail('CapacityPreflight', 'this burn lacks an authorized idle settlement window; fresh payer terms are required');
+    }
+  }
+
   private async retainFinalSettlement(record: ReturnRecord, calldata: Uint8Array, endpoint: SettlementObservation, segment: bigint,
     payer: Uint8Array, renewal?: B1PayerRenewal, replacing?: { nonce: bigint; hashes: Uint8Array[] }) {
     const terms = this.b1Envelopes().peak.finalSettlement!;
@@ -1936,6 +1953,8 @@ export class NativeBridgeV2 {
         (await this.journal.store.list(scope + '/')).some((path) => /^[0-9a-f]{64}$/.test(path.slice(scope.length + 1)))))) {
       fail('CapacityPreflight', 'another settlement call requires fresh payer terms');
     }
+    // Legacy packets keep the deadlines already bound to their exact calldata.
+    if (!rescue && (!retained || retained.callHash !== undefined)) this.requireIdleSettlementBurn(record);
     const min = (a: bigint, b: bigint) => a < b ? a : b;
     let { inclusionBlock, paidBlock } = settlementPacketHeights(height, endpoint.lastSeal, terms);
     if (drain === undefined && segment !== endpoint.segment) {
@@ -1971,10 +1990,13 @@ export class NativeBridgeV2 {
     if (rescue) {
       await this.checkB1PayoutWindow(record, true, renewal);
       if (drain === undefined) {
+        if (rescue.inclusionBlock > inclusionBlock || rescue.paidBlock > paidBlock || rescue.expiresMs > expiresMs) {
+          fail('CapacityPreflight', 'rescue settlement limits exceed the certified packet window');
+        }
         const live = await this.evm.saneHead();
         const head = live > endpoint.tip.height ? live : endpoint.tip.height;
-        if (head + BigInt(terms.tipMaxLagBlocks) + settlementLandingLag(terms) > min(inclusionBlock, rescue.inclusionBlock) ||
-            BigInt(this.now()) + (settlementLandingLag(terms) + 1n) * interval > min(expiresMs, rescue.expiresMs)) {
+        if (head + BigInt(terms.tipMaxLagBlocks) + settlementLandingLag(terms) > rescue.inclusionBlock ||
+            BigInt(this.now()) + (settlementLandingLag(terms) + 1n) * interval > rescue.expiresMs) {
           fail('CapacityPreflight', 'the last qualified settlement inclusion block has closed');
         }
       }
@@ -1988,10 +2010,7 @@ export class NativeBridgeV2 {
         fail('CapacityPreflight', 'settlement deadline is unavailable on this journal; fresh payer consent is required after expiry');
       }
     }
-    const deadline = !rescue ? { inclusionBlock, paidBlock, expiresMs } : drain !== undefined ? rescue : {
-      inclusionBlock: min(inclusionBlock, rescue.inclusionBlock), paidBlock: min(paidBlock, rescue.paidBlock),
-      expiresMs: min(expiresMs, rescue.expiresMs),
-    };
+    const deadline = rescue ?? { inclusionBlock, paidBlock, expiresMs };
     const nonce = replacing?.nonce ?? await this.evm.nonce(payer, 'latest');
     const bound: SettlementPacketWindow = {
       ...b1SettlementFields(deadline), callHash: hex(HE(calldata)), payer: hex(payer), nonce: dec(nonce),
@@ -2001,7 +2020,7 @@ export class NativeBridgeV2 {
     if (!await this.journal.store.putIf(scope, null, JSON.stringify(bound))) {
       refuse('JournalConflict', 'settlement window changed during preparation');
     }
-    if (authorized && !renewal?.drain) {
+    if (authorized && drain === undefined) {
       const rescueKey = key + '/rescue';
       const saved = await this.journal.store.get(rescueKey);
       await this.journal.store.putIf(rescueKey, saved, JSON.stringify(authorized));
@@ -2037,6 +2056,11 @@ export class NativeBridgeV2 {
     const raw = authorized ? JSON.stringify(authorized) : await this.journal.store.get(key);
     if (raw === null || !packet) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
     const window = JSON.parse(raw) as SettlementWindow & { nonce?: string };
+    if (!awaitingPaid && !authorized && packet.callHash !== undefined) {
+      const record = await this.journal.ret(returnId);
+      if (!record) fail('CapacityPreflight', 'settlement window has no authenticated burn');
+      this.requireIdleSettlementBurn(record);
+    }
     if (!awaitingPaid && nonce !== undefined) {
       const retained = packet.nonce ?? (!authorized ? window.nonce ?? (earlier && await this.originalSettlementNonce(returnId, earlier())) : undefined);
       if (retained === undefined) {
@@ -2190,9 +2214,8 @@ export class NativeBridgeV2 {
     if (deployment) {
       const pins = this.opts.pins.b1Admission!;
       const { ceiling } = b1PayoutBid(record.recovery!, renewal);
-      const terminal = record.burned && decodeToken(unhex(record.burned)).transfersRaw.at(-1);
-      if (!window || !terminal || hex(terminal) !== record.burnTx || !eq(parseTransfer(terminal).mask, b1BurnMask(record)) ||
-        admission.binding !== pins.expectedBinding || b1CalibrationDigest(pins.fee!.binding) !== pins.expectedBinding ||
+      this.checkB1BurnCommitment(record);
+      if (!window || b1CalibrationDigest(pins.fee!.binding) !== pins.expectedBinding ||
         fee.baseFeeRule !== admission.baseFeeRule ||
         undec(admission.firstTip) !== boundedWei(fee.inclusionTipWei, 1n) ||
         undec(admission.firstFee) - undec(admission.firstTip) !== b1BaseFeeCeiling(fee) ||

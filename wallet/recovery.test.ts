@@ -1,5 +1,6 @@
-import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE } from '../packages/native-bridge-plugin/src/nb2/admission.js';
+import { b1CalibrationDigest, HOLDER_COMMITMENT_SPECIFICATION, MAX_BASE_FEE, type AdmissionPrice } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import type { ReturnAdmission } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -765,11 +766,12 @@ test({
 });
 }
 
-for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'idle-boundary-d0', 'idle-boundary-d1', 'funded-native', 'funded-wuct', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'legacy-unprepared', 'idle-boundary-d0', 'idle-boundary-d1', 'funded-native', 'funded-wuct', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
   'late-send': 'paced recovery explicitly refuses broadcast if the head reaches E after signing',
   'failed-settlement': 'paced recovery refuses another original-terms signature after a different mined failure, including a reopened base-version journal',
+  'legacy-unprepared': 'paced recovery refuses a new window for an unversioned burn after its original cutoff',
   'idle-boundary-d0': 'paced recovery broadcasts before the first seal at the minimum spacing with zero tip lag',
   'idle-boundary-d1': 'paced recovery broadcasts before the first seal at the minimum spacing with one-block tip lag',
   'funded-native': 'paced recovery resumes the exactly funded native idle packet from 630 to 632',
@@ -860,7 +862,26 @@ test({
     if (fundingHeight !== undefined) chain.balances.set(hx(holder.signer.address).slice(2), policy.feeBudget);
   }
   const file = join(dir, 'paced-burn.json');
-  await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
+  if (scenario === 'legacy-unprepared') {
+    // Produce a certified burn whose signed admission uses the pre-upgrade quote.
+    const bridge = holder.bridge as unknown as {
+      admitB1Return(record: ReturnRecord, amount: bigint, input?: ReturnAdmission): Promise<{ price: AdmissionPrice }>;
+    };
+    const admit = bridge.admitB1Return.bind(bridge);
+    const legacy = t.mock.method(bridge, 'admitB1Return', async (...args: Parameters<typeof admit>) => {
+      const result = await admit(...args);
+      const admission = args[0].recovery!.admission!;
+      delete admission.settlementWindowVersion;
+      const height = BigInt(admission.block);
+      result.price.finalSettlement = { inclusionBlock: height + 3n, paidBlock: height + 4n };
+      admission.finalSettlement = { inclusionBlock: String(height + 3n), paidBlock: String(height + 4n) };
+      return result;
+    });
+    await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
+    legacy.mock.restore();
+  } else {
+    await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
+  }
   const [rec] = await holder.bridge.journal.returns();
   const evidence = evidenceOf(unhex(rec.burned!));
   const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(holder.trust, async () => {}), PRODUCTION_PARAMS, deployment);
@@ -887,6 +908,32 @@ test({
     from = run.end;
   }
   assert.ok(prior);
+  if (scenario === 'legacy-unprepared') {
+    const reopened = await open('holder', rpc, tip);
+    const [old] = await reopened.bridge.journal.returns();
+    assert.equal(old.recovery!.admission!.settlementWindowVersion, undefined);
+    assert.ok(BigInt(now()) < BigInt(old.recovery!.admission!.feeWindow!.expiresMs));
+    const key = `nb2/v1/${hx(reopened.bridge.domain).slice(2)}/settlement-window/${old.returnId.slice(2)}`;
+    assert.equal(await reopened.bridge.journal.store.get(key), null);
+    chain.coldCall = payWithoutGaps;
+    chain.simulateExact = true;
+    const signer = t.mock.method(reopened.signer, 'signTransaction');
+    const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
+    const bind = reopened.bridge.bindFinalSettlement.bind(reopened.bridge);
+    t.mock.method(reopened.bridge, 'bindFinalSettlement', async (...args: Parameters<typeof bind>) => {
+      const built = args[2]!.block.header.number;
+      await chain.mine([]);
+      assert.equal(chain.blocks.at(-1)!.header.number, built + 2n);
+      // The certified build height allowed inclusion only through H+3 in the old wallet.
+      return bind(...args);
+    });
+    await assert.rejects(recoverStep(reopened, old, policy),
+      /lacks an authorized idle settlement window; fresh payer terms are required/);
+    assert.equal(signer.mock.callCount(), 0);
+    assert.equal(sent.mock.callCount(), 0);
+    assert.equal(await reopened.bridge.journal.store.get(key), null);
+    return;
+  }
   if (fundingHeight !== undefined) {
     chain.coldCall = payWithoutGaps;
     chain.simulateExact = true;
@@ -1285,9 +1332,11 @@ test({
         predecessor = { seq: predecessor.seq + 1n, cursor: { next: advance.next, head: advance.head! } };
       }
       const preparedAt = chain.blocks.at(-2)!.header.number;
-      const final = tranches ? { ...terms, renewal: { ...rescue().renewal!, settlement: {
+      const final = { ...terms, renewal: { ...rescue().renewal!, settlement: tranches ? {
         inclusionBlock: preparedAt + 3n, paidBlock: preparedAt + 4n, expiresMs: BigInt(now()) + 15_000n,
-      } } } : terms;
+      } : {
+        inclusionBlock: preparedAt + 10n, paidBlock: preparedAt + 11n, expiresMs: BigInt(now()) + 55_000n,
+      } } };
       sent.mock.mockImplementationOnce(async (raw: Uint8Array) => {
         const { request } = decodeSignedTx(raw);
         const preparedAt = chain.blocks.at(-2)!.header.number;
@@ -1348,6 +1397,16 @@ test({
   await assert.rejects(recoverStep(holder, rec, rescue()), /require an expired deployment-bound authorization/);
   clockOffset = 120_000;
   const first = rescue();
+  const freshHead = chain.blocks.at(-2)!.header.number;
+  for (const settlement of [
+    { ...first.renewal!.settlement!, inclusionBlock: freshHead + 11n, paidBlock: freshHead + 12n },
+    { ...first.renewal!.settlement!, expiresMs: BigInt(now()) + 55_001n },
+  ]) {
+    await assert.rejects(recoverStep(holder, rec, { ...first, renewal: { ...first.renewal!, settlement } }),
+      /rescue settlement limits exceed the certified packet window/);
+    assert.equal(await holder.bridge.retainedSettlementRescue(rec.returnId), undefined);
+    assert.equal(sign.mock.callCount(), 0);
+  }
   const stopped = t.mock.method(holder.bridge, 'preflightReceiptLimit', async () => { throw new Error('stop before rescue signature'); });
   await assert.rejects(recoverStep(holder, rec, first), /stop before rescue signature/);
   stopped.mock.restore();
@@ -1359,6 +1418,9 @@ test({
   await chain.mine([]);
   await chain.mine([]);
   assert.ok(BigInt(now()) < first.renewal!.expiresMs);
+  assert.ok(BigInt(now()) < first.renewal!.settlement!.expiresMs);
+  await assert.rejects(recoverStep(holder, rec, first), /last qualified settlement inclusion block has closed/);
+  assert.equal(sign.mock.callCount(), 0);
   const consentFile = join(dir, 'first-rescue-policy.json');
   writeFileSync(consentFile, JSON.stringify(first, (_key, value) => typeof value === 'bigint' ? String(value) : value));
   const carried = readPayerPolicy(consentFile);
