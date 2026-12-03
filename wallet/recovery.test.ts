@@ -205,8 +205,12 @@ async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, 
   }
 }
 
-for (const scenario of ['original', 'renewed', 'ordinary', 'deployment-bound', 'deployment-recovery', 'tranches', 'peer', 'stale-bid'] as const) {
+for (const scenario of ['original', 'renewed', 'ordinary', 'deployment-bound', 'deployment-recovery', 'tranches', 'peer', 'stale-bid',
+  'lost-before-signing', 'lost-after-signing', 'lost-after-broadcast'] as const) {
 test({
+  'lost-before-signing': 'a restore made while the original device was about to sign stays within the approved fee budget',
+  'lost-after-signing': 'a restore that omits a signed Run which lands later stays within the approved fee budget',
+  'lost-after-broadcast': 'a restore that omits a mined failed Run stays within the approved fee budget',
   original: 'B1 late second-device restore pays at the original balance and nonce caps',
   renewed: 'B1 refuses expired holder terms and pays the same burn exactly once after renewal',
   tranches: 'B1 recovers a suffix one call beyond its window in successive payer tranches',
@@ -219,7 +223,8 @@ test({
   const cumulative = scenario === 'deployment-recovery';
   const staleBid = scenario === 'stale-bid';
   const ordinary = scenario === 'ordinary' || scenario === 'deployment-bound' || cumulative;
-  const deploymentBound = scenario === 'deployment-bound' || cumulative || staleBid;
+  const lost = scenario.startsWith('lost-');
+  const deploymentBound = scenario === 'deployment-bound' || cumulative || staleBid || lost;
   const { open, chain, cfg, dir, deployment, manifest, rpc } = await setup(t, ordinary, true);
   const doc = JSON.parse(readFileSync(manifest, 'utf8'));
   const q = 64;
@@ -259,9 +264,9 @@ test({
         floorWei: String(ceiling), denominator: sample.denominator }] };
   }
   doc.peakWindowEnvelope = { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
-    evidenceSha256: word, holderWindowMs: cumulative ? 128_000 : 128_001,
+    evidenceSha256: word, holderWindowMs: cumulative ? 128_000 : lost ? 160_000 : 128_001,
     observationAgeMs: cumulative ? 200_000 : 2000, serviceHorizonMs: 200_000,
-    arrivals: { burst: 0, periodMs: 2001, perPeriod: cumulative ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
+    arrivals: { burst: 0, periodMs: lost ? 2600 : 2001, perPeriod: cumulative ? 0 : 1 }, restoreMs: 0, burnMs: 1, importMs: 0, ordinaryMs: ordinary ? 1 : 0,
     runMs: 1, advanceMs: 1, finalMs: 1, refreshMs: 0, maxRunCalls: 32, advanceBatch: q } };
   if (deploymentBound) binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: doc.feeEnvelope.bounds, peak: doc.peakWindowEnvelope.bounds });
   doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
@@ -272,7 +277,7 @@ test({
     maxPriorityFeePerGas: canReplace ? replacementBid(tip) : tip, maxTransactionFee: 10n ** 28n, feeBudget: 10n ** 29n, feeWindowMs: 200_000n };
   const proposed = await planReturn(holder, 'coin', undefined, undefined, policy);
   const nonce = await holder.bridge.evm.nonce(holder.signer.address);
-  const original = { ...policy, feeBudget: proposed.price!.totalFee, maxNonce: nonce + proposed.price!.calls - 1n };
+  const original = { ...policy, feeBudget: proposed.price!.totalFee, maxNonce: lost ? policy.maxNonce : nonce + proposed.price!.calls - 1n };
   const file = join(dir, 'b1-private.json');
   const { eta } = await burn(holder, 'coin', undefined, undefined, original, file, () => undefined);
   if (!ordinary) {
@@ -295,6 +300,39 @@ test({
   });
   let clockOffset = scenario === 'renewed' ? 1000 : 0;
   const clock = () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 + clockOffset;
+  // The backup predates this attempt, so a second device cannot know about its nonce or fee.
+  const exposure = new Map<bigint, bigint>();
+  const authorize = (raw: Uint8Array) => {
+    const { request } = decodeSignedTx(raw);
+    const fee = request.gas * request.maxFeePerGas;
+    if (fee > (exposure.get(request.nonce) ?? 0n)) exposure.set(request.nonce, fee);
+  };
+  const authorized = () => [...exposure.values()].reduce((sum, fee) => sum + fee, 0n);
+  let unseen: Uint8Array | undefined;
+  if (lost) {
+    const first = (await holder.bridge.journal.returns())[0];
+    chain.coldCall = async (_vault, to) => {
+      if (!eq(to, deployment.recovery)) return;
+      if (!chain.simulating) throw new Nb2Error('PayoutFailed');
+      return [];
+    };
+    const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+    // Spend on failed Runs while the original journal still funds the rest of the route.
+    const failures = 5;
+    for (let i = 0; i < failures; i++) assert.equal((await recoverStep(holder, first, original)).state, 'retry');
+    for (const call of sent.mock.calls) authorize(call.arguments[0]);
+    if (scenario === 'lost-before-signing') {
+      const sign = t.mock.method(holder.signer, 'signTransaction', async () => { throw new Error('interrupted before signing'); });
+      await assert.rejects(recoverStep(holder, first, original), /interrupted before signing/);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), failures);
+    } else {
+      if (scenario === 'lost-after-signing') sent.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'interrupted after signing'); });
+      assert.equal((await recoverStep(holder, first, original)).state, scenario === 'lost-after-signing' ? 'pending' : 'retry');
+      unseen = sent.mock.calls.at(-1)!.arguments[0];
+      authorize(unseen);
+    }
+  }
   const relay = await open('late-device', ordinary || cumulative ? rpc : primary, { seed: key('holder'), now: clock });
   chain.fund(relay.signer.address, scenario === 'tranches' ? policy.feeBudget : original.feeBudget);
   tampered.pending.recovery.admission.admittedAtMs = '1';
@@ -421,6 +459,15 @@ test({
     return;
   }
   let terms: PayerPolicy = original;
+  if (lost) {
+    if (scenario === 'lost-after-signing') await chain.call('eth_sendRawTransaction', [hx(unseen!)]);
+    const sign = relay.signer.signTransaction.bind(relay.signer);
+    t.mock.method(relay.signer, 'signTransaction', async (request: Parameters<typeof sign>[0]) => {
+      const raw = await sign(request);
+      authorize(raw);
+      return raw;
+    });
+  }
   if (scenario === 'tranches') {
     // At 128 seals, the qualified curve budgets one Run, three Advances and settlement.
     assert.equal(proposed.price!.calls, 4n);
@@ -767,6 +814,7 @@ test({
   }
   output = await recoverStep(relay, restored, terms);
   assert.equal(output.state, 'paid');
+  if (lost) assert.ok(authorized() <= original.feeBudget, `authorized ${authorized()} wei of the approved ${original.feeBudget}`);
   const paid = (await relay.bridge.journal.ret(restored.returnId))!;
   assert.deepEqual(unhex(paid.eta!), eta);
   assert.deepEqual(paid.recovery, restored.recovery);
