@@ -46,6 +46,13 @@ pub struct CertifiedVault {
     pub last_seal: Option<u64>,
 }
 
+/// An account proven at one certified block. One that does not exist has no code hash.
+pub struct CertifiedAccount {
+    pub nonce: u64,
+    pub balance: BigUint,
+    pub code_hash: Option<Vec<u8>>,
+}
+
 struct AccountProof {
     nonce: u64,
     balance: BigUint,
@@ -696,10 +703,23 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         })
     }
 
-    /// The payer's nonce and balance at a certified block.
-    pub fn account_at(&self, block: &CertifiedBlock, address: &[u8; 20]) -> Result<(u64, BigUint)> {
-        let account = self.proof_at(block, address, &[])?;
-        Ok((account.nonce, account.balance))
+    /// An account's nonce, balance and code hash at a certified block.
+    pub fn account_at(
+        &self,
+        block: &CertifiedBlock,
+        address: &[u8; 20],
+    ) -> Result<CertifiedAccount> {
+        let AccountProof {
+            nonce,
+            balance,
+            code_hash,
+            ..
+        } = self.proof_at(block, address, &[])?;
+        Ok(CertifiedAccount {
+            nonce,
+            balance,
+            code_hash,
+        })
     }
 
     /// Open certified vault storage, including the last seal height required by the deployment's seal spacing.
@@ -903,6 +923,80 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             );
         }
         Ok(path)
+    }
+
+    /// Verify that `tx_hash` failed: its receipt and the transaction itself are in the same certified block.
+    pub(super) fn verify_failed_receipt(
+        &self,
+        cfg: &Config,
+        trust: &TrustInput,
+        tx_hash: &[u8; 32],
+        receipt: &ReceiptJson,
+    ) -> Result<()> {
+        let invalid = |what: &str| super::errors::wallet_err(WalletReason::ProviderFault, what);
+        if qty64(&json!(receipt.status), "status")? != 0 {
+            return Err(invalid("expected a failed receipt"));
+        }
+        let hash = fixed_of(&json!(receipt.block_hash), 32, "blockHash")?;
+        let (header, raw) = self.header_by_hash(&hash)?;
+        let certificate = self.certificate_of_mode(&header, &hash, true, None)?;
+        let uc = verify_evm_uc(trust, &certificate, cfg)?;
+        bind_header(
+            &raw,
+            uc.input_record.block_hash.as_deref(),
+            uc.input_record.hash.as_deref(),
+        )?;
+        let index = qty64(&json!(receipt.transaction_index), "transactionIndex")?;
+        let key = rlp_index_key(index);
+        let path = self.receipt_path(&header, &hash, index)?;
+        let leaf = mpt_lookup(&header.receipts_root, &key, &path)
+            .map_err(|_| invalid("invalid receipt path"))?;
+        if leaf != Some(encode_receipt_json(receipt)?) {
+            return Err(invalid(
+                "the failed receipt is not committed in the certified block",
+            ));
+        }
+        // A receipt does not name its transaction, so the whole block body has to hash to the certified root.
+        let body = call(
+            &*self.rpc,
+            "eth_getBlockByHash",
+            json!([hex0x(&hash), false]),
+        )?;
+        let Some(transactions) = body["transactions"].as_array() else {
+            return fail_d(
+                Rule::EvidencePruned,
+                "the certified block body is unavailable",
+            );
+        };
+        if transactions.len() as u64 > header.gas_limit / 21_000 + 16 {
+            return Err(invalid("the block body has too many transactions"));
+        }
+        let mut entries = Vec::with_capacity(transactions.len());
+        for at in 0..transactions.len() as u64 {
+            let wire = call(
+                &*self.rpc,
+                "eth_getRawTransactionByBlockHashAndIndex",
+                json!([hex0x(&hash), qty(at)]),
+            )?;
+            if wire.is_null() || wire == "0x" {
+                return fail_d(
+                    Rule::EvidencePruned,
+                    "an exact transaction in the certified block is unavailable",
+                );
+            }
+            entries.push((rlp_index_key(at), bytes_of(&wire, "raw transaction")?));
+        }
+        let (root, _) = build_trie(&entries, None);
+        let found = usize::try_from(index)
+            .ok()
+            .and_then(|index| entries.get(index))
+            .is_some_and(|(_, raw)| he(&[raw]) == *tx_hash);
+        if root.as_slice() != header.transactions_root.as_slice() || !found {
+            return Err(invalid(
+                "the failed transaction is not committed in the certified block",
+            ));
+        }
+        Ok(())
     }
 
     /// The DepositProof container for the first log of `tx_hash` emitted by `emitter` with `topic0`.

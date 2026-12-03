@@ -646,19 +646,29 @@ fn erc20_caps_and_funding_limits_are_inclusive() {
 
 #[test]
 fn shared_funded_holder_window_matches_typescript_admission_and_restore() {
-    let mut specification = HOLDER_COMMITMENT_SPECIFICATION
+    let mut specification = HOLDER_TERMS_SPECIFICATION
         .into_iter()
         .map(|(path, hash)| (path.to_owned(), hash.to_owned()))
         .collect::<BTreeMap<_, _>>();
-    assert!(!holder_commitment_binding(None).unwrap());
-    assert!(holder_commitment_binding(Some(&specification)).unwrap());
-    let (path, hash) = HOLDER_COMMITMENT_SPECIFICATION[1];
+    assert!(!holder_terms_binding(None).unwrap());
+    assert!(holder_terms_binding(Some(&specification)).unwrap());
+    let (path, hash) = HOLDER_TERMS_SPECIFICATION[1];
     specification.remove(path);
-    assert!(holder_commitment_binding(Some(&specification)).is_err());
-    specification.insert(path.into(), "9".repeat(64));
-    assert!(holder_commitment_binding(Some(&specification)).is_err());
+    assert!(holder_terms_binding(Some(&specification)).is_err());
+    // The earlier amendment with its deadlines does not admit a return, alone or beside the new terms.
+    let earlier = "docs/design/nb2-continuation-v1.1-holder-commitment.md";
+    specification.insert(
+        earlier.into(),
+        "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504".into(),
+    );
+    assert!(holder_terms_binding(Some(&specification)).is_err());
     specification.insert(path.into(), hash.into());
-    assert!(holder_commitment_binding(Some(&specification)).unwrap());
+    assert!(holder_terms_binding(Some(&specification)).is_err());
+    specification.remove(earlier);
+    specification.insert(path.into(), "9".repeat(64));
+    assert!(holder_terms_binding(Some(&specification)).is_err());
+    specification.insert(path.into(), hash.into());
+    assert!(holder_terms_binding(Some(&specification)).unwrap());
     let v: Value = serde_json::from_str(include_str!(
         "../../../../tests/erc20-admission/funded-window.json"
     ))

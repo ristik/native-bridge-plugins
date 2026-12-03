@@ -405,6 +405,7 @@ pub struct HolderState {
     pub head: [u8; 32],
     pub ids: Vec<[u8; 32]>,
     pub accounts: BTreeMap<[u8; 20], (u64, BigUint)>,
+    pub codes: BTreeMap<[u8; 20], Vec<u8>>,
 }
 
 pub struct FakeChain {
@@ -419,6 +420,7 @@ pub struct FakeChain {
     pub post: Mutex<Option<PostHook>>,
     pub holder_proofs: AtomicBool,
     holder_segments: Mutex<HashMap<[u8; 32], HolderState>>,
+    holder_bodies: Mutex<HashMap<[u8; 32], Vec<Vec<u8>>>>,
     pub holder_last_seal: AtomicU64,
     pub holder_base_fee: AtomicU64,
 }
@@ -459,6 +461,7 @@ impl FakeChain {
             post: Mutex::new(None),
             holder_proofs: AtomicBool::new(false),
             holder_segments: Mutex::new(HashMap::new()),
+            holder_bodies: Mutex::new(HashMap::new()),
             holder_last_seal: AtomicU64::new(0),
             holder_base_fee: AtomicU64::new(7),
         };
@@ -634,7 +637,12 @@ impl FakeChain {
             .map(|(address, (nonce, balance))| {
                 (
                     he(&[address]).to_vec(),
-                    account(*nonce, balance, &empty_trie_root(), &he(&[&[]])),
+                    account(
+                        *nonce,
+                        balance,
+                        &empty_trie_root(),
+                        &he(&[state.codes.get(address).map_or(&[][..], |code| code)]),
+                    ),
                 )
             })
             .collect();
@@ -670,6 +678,7 @@ impl FakeChain {
             last_seal: self.holder_last_seal.load(Ordering::SeqCst),
             head: vault.head,
             ids: st.vault.live_ids().0,
+            codes: st.code.clone().into_iter().collect(),
             accounts,
         }
     }
@@ -737,7 +746,16 @@ impl FakeChain {
                 sha(&state_pre)
             }
             .to_vec(),
-            transactions_root: sha(&txs_pre).to_vec(),
+            transactions_root: if holder.is_some() {
+                let entries: Vec<_> = raws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, raw)| (rlp_index_key(i as u64), raw.clone()))
+                    .collect();
+                build_trie(&entries, None).0.to_vec()
+            } else {
+                sha(&txs_pre).to_vec()
+            },
             receipts_root: root.to_vec(),
             logs_bloom: vec![0; 256],
             difficulty: BigUint::default(),
@@ -779,6 +797,10 @@ impl FakeChain {
         let hash = he(&[&encode_header(&header)]);
         if let Some(state) = holder {
             self.holder_segments.lock().unwrap().insert(hash, state);
+            self.holder_bodies
+                .lock()
+                .unwrap()
+                .insert(hash, raws.to_vec());
         }
         st.blocks.push(Block {
             header,
@@ -1016,12 +1038,23 @@ impl FakeChain {
                 if p.as_array().map(|a| a.len()) != Some(2) || p[1] != json!(false) {
                     return Err(err(400, 0, "eth_getBlockByHash takes [hash, false]"));
                 }
-                Ok(st
+                let mut out = st
                     .blocks
                     .iter()
                     .find(|x| json!(h(&x.hash)) == p[0])
-                    .map_or(Value::Null, Self::header_json))
+                    .map_or(Value::Null, Self::header_json);
+                if let Some(raws) = self.holder_bodies.lock().unwrap().get(&arr(&unh(&p[0]))) {
+                    out["transactions"] = raws.iter().map(|raw| h(&he(&[raw]))).collect();
+                }
+                Ok(out)
             }
+            "eth_getRawTransactionByBlockHashAndIndex" => Ok(self
+                .holder_bodies
+                .lock()
+                .unwrap()
+                .get(&arr(&unh(&p[0])))
+                .and_then(|raws| raws.get(qn(&p[1]) as usize))
+                .map_or(Value::Null, |raw| json!(h(raw)))),
             "eth_getTransactionReceipt" => Ok(Self::find_tx(st, p[0].as_str().unwrap())
                 .map_or(Value::Null, |(b, i)| Self::receipt_json(&st.blocks[b], i))),
             "eth_getBlockReceipts" => Ok(st

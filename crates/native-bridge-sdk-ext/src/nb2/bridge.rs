@@ -48,6 +48,7 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
+use super::header::Header;
 use super::journal::*;
 use super::recovery::{
     ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
@@ -224,8 +225,14 @@ impl B1PayerRenewal {
 const FEE_ONLY_REPLACEMENT: &str =
     "payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding";
 const D2_ORDINARY_CAPACITY: u64 = 60_000_000;
-/// Blocks over which a new certified head is also linked to the saved one by its parent hashes.
-const CERTIFIED_HEAD_WALK: u64 = 32;
+/// Headers linked to the saved head before the next certified block is saved.
+const HEAD_BATCH: u64 = 64;
+/// Headers linked in one call. A wallet further behind repeats the call.
+const HEAD_WALK: u64 = 4_096;
+#[cfg(not(target_arch = "wasm32"))]
+const HEAD_READS: usize = 8;
+/// The longest history one ordinary settlement can carry.
+const ORDINARY_GAPS: u64 = 1_024;
 pub const RETURN_MARKET_FEES: &str =
     "Your return competes with other EVM transactions at market fees. Higher fees can delay payout.";
 
@@ -284,7 +291,7 @@ impl HolderReleaseAdmission {
             );
         }
         let specification = serde_json::from_value(binding["specification"].clone()).ok();
-        if !holder_commitment_binding(specification.as_ref())? {
+        if !holder_terms_binding(specification.as_ref())? {
             return Err(invalid().into());
         }
         let erc20 = match bounds["assetClass"].as_str() {
@@ -468,6 +475,7 @@ struct CertifiedPayerState {
     live: Vec<[u8; 32]>,
     nonce: u64,
     balance: BigUint,
+    code_hash: Option<Vec<u8>>,
 }
 
 struct PayoutState {
@@ -475,6 +483,16 @@ struct PayoutState {
     segment: u64,
     balance: BigUint,
     market: Market,
+    /// The sealed segments from the signed start to the certified head, when they fit in an ordinary settlement.
+    sealed: Option<Arc<Vec<Segment>>>,
+}
+
+/// Sealed history already proven free of a return.
+#[derive(Clone)]
+struct UnpaidHistory {
+    segment: u64,
+    head: [u8; 32],
+    sealed: Option<Arc<Vec<Segment>>>,
 }
 
 struct PayoutCall<'a> {
@@ -483,6 +501,8 @@ struct PayoutCall<'a> {
     bid: Option<B1Bid>,
     /// The last sealed segment a recovered settlement covers. The vault accepts its current segment and the one before.
     endpoint: Option<u64>,
+    /// The exact calldata of an ordinary settlement. It must carry the certified history up to one of those two segments.
+    ordinary: Option<&'a [u8]>,
     /// This return already has a signed packet at the nonce, so it can be replaced.
     replaceable: bool,
 }
@@ -508,29 +528,30 @@ pub struct RestoredHolderPrice {
     pub total_fee: BigUint,
 }
 
-pub const HOLDER_COMMITMENT_SPECIFICATION: [(&str, &str); 2] = [
+/// The wire specification and the holder terms every qualified admission binds.
+pub const HOLDER_TERMS_SPECIFICATION: [(&str, &str); 2] = [
     (
         "docs/design/nb2-continuation-v1.1.md",
         "0ea101251ae133ddb4b24e68b84dec7a6d0cdb725a347d996946cab403187c6b",
     ),
     (
-        "docs/design/nb2-continuation-v1.1-holder-commitment.md",
-        "67a60baf36aef059991ce2dea86a9d7054b2c90472efe84f69f2165712833504",
+        "docs/design/nb2-continuation-v1.2-holder-terms.md",
+        "c46cd260b0e9031244efa0406f4167457f8f4cb15ab4a3bdd955003c105005af",
     ),
 ];
 
-fn holder_commitment_binding(specification: Option<&BTreeMap<String, String>>) -> Result<bool> {
+fn holder_terms_binding(specification: Option<&BTreeMap<String, String>>) -> Result<bool> {
     let Some(specification) = specification else {
         return Ok(false);
     };
-    if specification.len() != HOLDER_COMMITMENT_SPECIFICATION.len()
-        || HOLDER_COMMITMENT_SPECIFICATION
+    if specification.len() != HOLDER_TERMS_SPECIFICATION.len()
+        || HOLDER_TERMS_SPECIFICATION
             .into_iter()
             .any(|(path, hash)| specification.get(path).map(String::as_str) != Some(hash))
     {
         return fail_d(
             Rule::CapacityPreflight,
-            "release does not bind the approved holder commitment and base v1.1 specification",
+            "release does not bind the v1.2 holder terms and the base v1.1 specification",
         );
     }
     Ok(true)
@@ -839,8 +860,10 @@ pub struct NativeBridgeV2 {
     gas_fits: Mutex<Option<bool>>,
     erc20_return_recovery: Option<Erc20ReturnRecovery>,
     holder_commitment: bool,
-    /// Sealed history already proven free of each return, as the next segment and the head before it. It only ever grows.
-    unpaid_history: Mutex<HashMap<String, (u64, [u8; 32])>>,
+    /// Sealed history already proven free of each return. It only ever grows.
+    unpaid_history: Mutex<HashMap<String, UnpaidHistory>>,
+    /// Transactions whose certified failure this process has verified.
+    certified_failures: Mutex<BTreeSet<[u8; 32]>>,
     show_holder_price: Option<Callback<HolderAdmissionPrice, Result<()>>>,
     backup_holder_return: Option<Callback<ReturnRecord, Result<()>>>,
     unsafe_test_trust: bool,
@@ -848,7 +871,7 @@ pub struct NativeBridgeV2 {
 
 impl NativeBridgeV2 {
     fn construct(o: BridgeOptions) -> Result<Self> {
-        let holder_commitment = holder_commitment_binding(o.release_specification.as_ref())?;
+        let holder_commitment = holder_terms_binding(o.release_specification.as_ref())?;
         let cfg = decode_config(&o.pins.gamma, &build_params(o.pins.build))?;
         if let Some(policy) = &o.erc20_return_recovery {
             if policy.release().is_some() != holder_commitment {
@@ -919,6 +942,7 @@ impl NativeBridgeV2 {
             erc20_return_recovery: o.erc20_return_recovery,
             holder_commitment,
             unpaid_history: Mutex::new(HashMap::new()),
+            certified_failures: Mutex::new(BTreeSet::new()),
             show_holder_price: o.show_holder_price,
             backup_holder_return: o.backup_holder_return,
             unsafe_test_trust: o.unsafe_test_trust,
@@ -2545,16 +2569,6 @@ impl NativeBridgeV2 {
         payer: &[u8],
     ) -> Result<(u64, Option<PreflightResult>, Option<HolderAdmissionPrice>)> {
         self.require_erc20_qualification()?;
-        if self.holder_commitment
-            && self.cfg.erc20.is_none()
-            && (!self.evm.code(recipient)?.is_empty()
-                || self.evm.nonce(recipient, "finalized")? == 0)
-        {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "native holder returns require a finalized externally owned recipient",
-            );
-        }
         let (mut observed, ordinary) = match self.preflight(source, amount, recipient, a, payer) {
             Ok((observed, preflight)) => (observed, Some(preflight)),
             Err(error)
@@ -2632,6 +2646,23 @@ impl NativeBridgeV2 {
         let token = decode_token(source)?;
         let operations = check_qualified_lineage(&token, bounds.erc20)?;
         let state = self.certified_payer_state(payer)?;
+        if !bounds.erc20 {
+            // Once an account has sent a transaction it can never hold contract code.
+            let recipient = unhex_n::<20>(&record.recipient)?;
+            let other;
+            let (nonce, code_hash) = if recipient == *payer {
+                (state.nonce, &state.code_hash)
+            } else {
+                other = self.evm.account_at(&state.block, &recipient)?;
+                (other.nonce, &other.code_hash)
+            };
+            if nonce == 0 || code_hash.as_deref() != Some(&he(&[])[..]) {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "the recipient is outside the qualified native class: it must be an account without code that has already sent a transaction",
+                );
+            }
+        }
         let segment = state.vault.segment;
         if segment < a
             || (a == 0 && segment != 0)
@@ -2760,6 +2791,7 @@ impl NativeBridgeV2 {
             market_fee_disclosure: format!(
                 "{RETURN_MARKET_FEES} This quote reserves {total_fee} wei for {} transactions at no more than {} wei/gas. \
                  Above that cap, or once the reserve is used, the wallet pauses. Wait for fees to fall, or raise the cap or the budget. \
+                 Fees can use up this budget while the principal is still in the vault. It stays there for this return until the return is paid. \
                  The payout has no deadline, and other returns can delay it.",
                 reserve.calls, limits.max_fee_per_gas
             ),
@@ -2907,16 +2939,39 @@ impl NativeBridgeV2 {
         Ok(self.holder_policy()?.release().expect("a qualified policy"))
     }
 
-    /// Authenticate this RPC's newest certified block from the trust pin. A block behind the highest one this journal has
-    /// verified is a replay or a lagging node, so the caller waits.
+    /// Authenticate this RPC's newest certified block from the trust pin. It must extend the highest one this journal has
+    /// verified. A block behind that one is a replay or a lagging node, so the caller waits. After a long absence each certified
+    /// step is saved, so an interrupted or repeated call continues from there.
     fn certified_head(&self) -> Result<CertifiedBlock> {
-        let block =
-            self.retrying_trust(|trust| self.evm.certified_execution_head(&self.cfg, trust))?;
-        self.retain_certified_head(&block)?;
-        Ok(block)
+        let mut walked = 0;
+        loop {
+            let block =
+                self.retrying_trust(|trust| self.evm.certified_execution_head(&self.cfg, trust))?;
+            let height = block.header.number_u64();
+            let next = match self.journal.certified_head()? {
+                Some((_, saved, _)) if height > saved + HEAD_BATCH => saved + HEAD_BATCH,
+                _ => {
+                    self.retain_certified_head(&block)?;
+                    return Ok(block);
+                }
+            };
+            if walked >= HEAD_WALK {
+                return refuse(
+                    WalletReason::CatchingUp,
+                    format!(
+                        "verified the chain up to block {} of {height}. Retry to continue from there",
+                        next - HEAD_BATCH
+                    ),
+                );
+            }
+            let (header, hash) = self
+                .retrying_trust(|trust| self.evm.certified_execution_at(&self.cfg, trust, next))?;
+            self.retain_certified_head(&CertifiedBlock { header, hash })?;
+            walked += HEAD_BATCH;
+        }
     }
 
-    /// Durably raise the highest verified head to `block`, which must match or extend it.
+    /// Durably raise the highest verified head to `block`, whose parent hashes have to lead back to it within one batch.
     fn retain_certified_head(&self, block: &CertifiedBlock) -> Result<()> {
         let height = block.header.number_u64();
         loop {
@@ -2928,30 +2983,20 @@ impl NativeBridgeV2 {
                         format!("certified execution head is behind the highest verified block {number}. Wait for this RPC to catch up or use another"),
                     );
                 };
-                // Certified blocks are final. Over a short distance, the parent hashes also have to lead back to the saved block.
-                if ahead <= CERTIFIED_HEAD_WALK {
-                    let mut hash = block.hash.to_vec();
-                    let mut parent = block.header.parent_hash.clone();
-                    for at in (*number..height).rev() {
-                        hash = parent;
-                        if at == *number {
-                            break;
-                        }
-                        let (header, _) = self.evm.header_by_hash(&hash)?;
-                        if header.number_u64() != at {
-                            return refuse(
-                                WalletReason::ProviderFault,
-                                "certified execution ancestry is inconsistent",
-                            );
-                        }
-                        parent = header.parent_hash;
+                let mut hash = saved_hash.to_vec();
+                for (header, child) in self.headers_between(*number, height)? {
+                    if header.parent_hash != hash {
+                        return Self::conflicting_heads();
                     }
-                    if hash != saved_hash {
-                        return refuse(
-                            WalletReason::ProviderFault,
-                            "conflicting certified execution heads: the new head does not extend the highest verified block",
-                        );
-                    }
+                    hash = child.to_vec();
+                }
+                let link = if ahead == 0 {
+                    &block.hash[..]
+                } else {
+                    &block.header.parent_hash[..]
+                };
+                if link != hash {
+                    return Self::conflicting_heads();
                 }
                 if ahead == 0 {
                     return Ok(());
@@ -2967,6 +3012,43 @@ impl NativeBridgeV2 {
         }
     }
 
+    fn conflicting_heads<T>() -> Result<T> {
+        refuse(
+            WalletReason::ProviderFault,
+            "conflicting certified execution heads: the new head does not extend the highest verified block",
+        )
+    }
+
+    /// The headers strictly between two heights, in order.
+    fn headers_between(&self, from: u64, to: u64) -> Result<Vec<(Header, [u8; 32])>> {
+        let read = |number: &u64| {
+            self.evm
+                .header_by_number(*number)?
+                .filter(|(header, _)| header.number_u64() == *number)
+                .ok_or_else(|| {
+                    super::errors::wallet_err(
+                        WalletReason::EvidenceMissing,
+                        format!("the RPC does not serve the header of block {number}"),
+                    )
+                })
+        };
+        let numbers: Vec<_> = (from + 1..to).collect();
+        #[cfg(target_arch = "wasm32")]
+        return numbers.iter().map(read).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = numbers
+                .chunks(numbers.len().div_ceil(HEAD_READS).max(1))
+                .map(|part| scope.spawn(move || part.iter().map(read).collect::<Result<Vec<_>>>()))
+                .collect();
+            let mut headers = Vec::with_capacity(numbers.len());
+            for worker in workers {
+                headers.extend(worker.join().expect("header reads")?);
+            }
+            Ok(headers)
+        })
+    }
+
     /// Vault state, payer nonce and payer balance at one certified block. Nodes keep recent proofs only, so every proof is read
     /// before the slower sealed history.
     fn certified_payer_state(&self, payer: &[u8; 20]) -> Result<CertifiedPayerState> {
@@ -2978,13 +3060,14 @@ impl NativeBridgeV2 {
             self.pins.seal_spacing_blocks.unwrap_or(0),
         )?;
         let live = self.evm.vault_ids_at(&self.cfg, &block, &vault)?;
-        let (nonce, balance) = self.evm.account_at(&block, payer)?;
+        let account = self.evm.account_at(&block, payer)?;
         Ok(CertifiedPayerState {
             block,
             vault,
             live,
-            nonce,
-            balance,
+            nonce: account.nonce,
+            balance: account.balance,
+            code_hash: account.code_hash,
         })
     }
 
@@ -2996,8 +3079,13 @@ impl NativeBridgeV2 {
     }
 
     /// Prove that the return is unpaid at the block `state` was read from: every sealed segment from its signed start folds to
-    /// the proven vault head without its identifier, and so do the live slots. Missing logs mean wait.
-    fn prove_unpaid(&self, record: &ReturnRecord, state: &CertifiedPayerState) -> Result<()> {
+    /// the proven vault head without its identifier, and so do the live slots. Missing logs mean wait. Returns the sealed
+    /// segments when an ordinary settlement could carry them.
+    fn prove_unpaid(
+        &self,
+        record: &ReturnRecord,
+        state: &CertifiedPayerState,
+    ) -> Result<Option<Arc<Vec<Segment>>>> {
         let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
         let paid = |place: String| {
             refuse(
@@ -3014,11 +3102,20 @@ impl NativeBridgeV2 {
             .lock()
             .expect("unpaid history")
             .get(&record.return_id)
-            .copied()
-            .filter(|(segment, _)| *segment <= target);
-        let (start, mut head) = match cached {
+            .filter(|known| known.segment <= target)
+            .cloned();
+        let a = undec64(&record.a)?;
+        let UnpaidHistory {
+            segment: start,
+            mut head,
+            sealed,
+        } = match cached {
             Some(known) => known,
-            None => (undec64(&record.a)?, unhex_n(&record.start_head)?),
+            None => UnpaidHistory {
+                segment: a,
+                head: unhex_n(&record.start_head)?,
+                sealed: Some(Default::default()),
+            },
         };
         if start > target {
             return refuse(
@@ -3033,6 +3130,7 @@ impl NativeBridgeV2 {
                 .segment_logs(&self.cfg.vault, undec64(&record.from_block)?, start, target)?
         };
         let mut segment = start;
+        let mut added = Vec::with_capacity(logs.len());
         for log in logs {
             if topic_index(&log.topics[1]) != segment {
                 return refuse(
@@ -3041,10 +3139,8 @@ impl NativeBridgeV2 {
                 );
             }
             let seal = check_segment_log(&self.domain, self.cfg.k, segment, &head, &log.data)?;
-            if seal.z.contains(&eta) {
-                return paid(format!("sealed segment {segment}"));
-            }
             head = seal.after;
+            added.push(seal);
             segment += 1;
         }
         if segment != target {
@@ -3059,14 +3155,57 @@ impl NativeBridgeV2 {
                 "sealed vault history does not fold to the certified head",
             );
         }
-        self.unpaid_history
-            .lock()
-            .expect("unpaid history")
-            .insert(record.return_id.clone(), (target, head));
+        // Only logs that fold to the certified head can say that the return is paid.
+        if let Some(seal) = added.iter().find(|seal| seal.z.contains(&eta)) {
+            return paid(format!("sealed segment {}", seal.index));
+        }
+        let sealed = match sealed.filter(|_| target - a <= ORDINARY_GAPS) {
+            Some(known) if added.is_empty() => Some(known),
+            Some(known) => Some(Arc::new([&known[..], &added[..]].concat())),
+            None => None,
+        };
+        self.unpaid_history.lock().expect("unpaid history").insert(
+            record.return_id.clone(),
+            UnpaidHistory {
+                segment: target,
+                head,
+                sealed: sealed.clone(),
+            },
+        );
         if state.live.contains(&eta) {
             return paid("the open segment".into());
         }
-        Ok(())
+        Ok(sealed)
+    }
+
+    /// The vault accepts a history up to its current segment or the one before. A seal may follow the certified block.
+    fn check_ordinary_history(
+        &self,
+        record: &ReturnRecord,
+        segment: u64,
+        sealed: Option<&[Segment]>,
+        calldata: &[u8],
+    ) -> Result<()> {
+        let a = undec64(&record.a)?;
+        let eta = unhex_n::<32>(record.eta.as_deref().unwrap_or(""))?;
+        let start_head = unhex(&record.start_head)?;
+        let burned = unhex(record.burned.as_deref().unwrap_or(""))?;
+        let evidence = evidence_of(&burned);
+        for endpoint in [Some(segment), segment.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter(|endpoint| *endpoint >= a)
+        {
+            let Some(sealed) = sealed else { break };
+            let history = build_history(sealed, &eta, a, endpoint, &start_head)?.history;
+            if redeem_calldata(&evidence, &eta, a, &history) == calldata {
+                return Ok(());
+            }
+        }
+        fail_d(
+            Rule::StaleEndpoint,
+            "this settlement does not carry the certified vault history. Retry to rebuild it for the same return",
+        )
     }
 
     /// The caps the payer authorized at the burn, or the renewed ones.
@@ -3152,8 +3291,16 @@ impl NativeBridgeV2 {
             );
         }
         self.check_payer_nonce(payer, call.nonce, call.replaceable)?;
-        self.prove_unpaid(record, &state)?;
+        let sealed = self.prove_unpaid(record, &state)?;
         let vault = &state.vault;
+        if let Some(calldata) = call.ordinary {
+            self.check_ordinary_history(
+                record,
+                vault.segment,
+                sealed.as_ref().map(|sealed| &sealed[..]),
+                calldata,
+            )?;
+        }
         if call
             .endpoint
             .is_some_and(|endpoint| endpoint + 1 < vault.segment)
@@ -3184,6 +3331,7 @@ impl NativeBridgeV2 {
             segment: vault.segment,
             balance: state.balance,
             market,
+            sealed,
         }))
     }
 
@@ -3874,11 +4022,58 @@ impl NativeBridgeV2 {
     /// does not fit.
     pub fn build_redeem(&self, return_id: &[u8; 32]) -> Result<RedeemTx> {
         self.locked(&format!("return/{}", hex(return_id)), || {
-            self.build_redeem_inner(return_id)
+            self.build_redeem_inner(return_id, None)
         })
     }
 
-    fn build_redeem_inner(&self, return_id: &[u8; 32]) -> Result<RedeemTx> {
+    /// The segment the vault reports, and the sealed history that folds to its head.
+    fn vault_history(&self, rec: &ReturnRecord) -> Result<(u64, Arc<Vec<Segment>>)> {
+        let a = undec64(&rec.a)?;
+        let start_head = unhex_n::<32>(&rec.start_head)?;
+        for _ in 0..3 {
+            let st = self.evm.vault_state(&self.cfg.vault)?;
+            if st.segment < a {
+                return refuse(
+                    WalletReason::NotPending,
+                    format!(
+                        "the vault is at segment {}, below the burn index {a}: wait (FutureIndex)",
+                        st.segment
+                    ),
+                );
+            }
+            let logs =
+                self.evm
+                    .segment_logs(&self.cfg.vault, undec64(&rec.from_block)?, a, st.segment)?;
+            let mut sealed: Vec<Segment> = Vec::new();
+            let mut before = start_head;
+            for l in &logs {
+                let s = check_segment_log(
+                    &self.domain,
+                    self.cfg.k,
+                    topic_index(&l.topics[1]),
+                    &before,
+                    &l.data,
+                )?;
+                before = s.after;
+                sealed.push(s);
+            }
+            if before == st.head {
+                return Ok((st.segment, Arc::new(sealed)));
+            }
+            // the chain moved between the reads, or the provider is inconsistent: read again
+        }
+        refuse(
+            WalletReason::ProviderFault,
+            "the served segment logs do not fold to the vault's current head",
+        )
+    }
+
+    /// With a certified state, the calldata depends on nothing the RPC can choose.
+    fn build_redeem_inner(
+        &self,
+        return_id: &[u8; 32],
+        certified: Option<&PayoutState>,
+    ) -> Result<RedeemTx> {
         let rec = self.return_record(return_id)?;
         if rec.status != "burned" && rec.status != "submitted" {
             return refuse(
@@ -3893,51 +4088,26 @@ impl NativeBridgeV2 {
         let start_head = unhex(&rec.start_head)?;
         let mut attempt = 0;
         loop {
-            let st = self.evm.vault_state(&self.cfg.vault)?;
-            if st.segment < a {
-                return refuse(
-                    WalletReason::NotPending,
-                    format!(
-                        "the vault is at segment {}, below the burn index {a}: wait (FutureIndex)",
-                        st.segment
-                    ),
-                );
-            }
-            let logs =
-                self.evm
-                    .segment_logs(&self.cfg.vault, undec64(&rec.from_block)?, a, st.segment)?;
-            let mut segs: Vec<Segment> = Vec::new();
-            let mut before = start_head.clone();
-            for l in &logs {
-                let s = check_segment_log(
-                    &self.domain,
-                    self.cfg.k,
-                    topic_index(&l.topics[1]),
-                    &before,
-                    &l.data,
-                )?;
-                before = s.after.to_vec();
-                segs.push(s);
-            }
-            if before != st.head {
-                // the chain moved between the reads, or the provider is inconsistent: read again once
-                if attempt < 2 {
-                    attempt += 1;
-                    continue;
-                }
-                return refuse(
-                    WalletReason::ProviderFault,
-                    "the served segment logs do not fold to the vault's current head",
-                );
-            }
-            let h = build_history(&segs, &eta, a, st.segment, &start_head)?;
+            let (segment, sealed) = match certified {
+                None => self.vault_history(&rec)?,
+                Some(state) => match &state.sealed {
+                    Some(sealed) => (state.segment, sealed.clone()),
+                    None => {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "the sealed history is too long for an ordinary settlement. Use the recovery route",
+                        )
+                    }
+                },
+            };
+            let h = build_history(&sealed, &eta, a, segment, &start_head)?;
             if let Some(j) = h.paid {
                 return refuse(
                     WalletReason::AlreadyPaid,
                     format!("the redemption ID is in sealed segment {j}: reconcile"),
                 );
             }
-            let p = st.segment - a;
+            let p = segment - a;
             let calldata = redeem_calldata(&evidence, &eta, a, &h.history);
             let l_o = other_bytes(evidence.len()) as u64;
             let lineage = lineage_of(&decode_token(&burned)?);
@@ -3967,7 +4137,8 @@ impl NativeBridgeV2 {
                 Estimate::Revert { data, .. } => {
                     let e = decode_revert(data.as_deref().unwrap_or(&[]));
                     let action = classify_redeem_error(e.as_ref());
-                    if action == RedeemAction::RebuildHistory && attempt < 2 {
+                    if action == RedeemAction::RebuildHistory && certified.is_none() && attempt < 2
+                    {
                         attempt += 1;
                         continue;
                     }
@@ -4004,7 +4175,7 @@ impl NativeBridgeV2 {
                 calldata,
                 gas_limit,
                 p,
-                endpoint: st.segment,
+                endpoint: segment,
                 history: h.history,
                 eta,
                 claimed_start: a,
@@ -4173,7 +4344,21 @@ impl NativeBridgeV2 {
         let mut gas_bump = 1u64;
         for _ in 0..4 {
             let mut fresh = self.return_record(return_id)?;
-            let rtx = match self.build_redeem_inner(return_id) {
+            let payer = signer.address();
+            let nonce = match &expired {
+                Some((old, _)) => old.request.nonce,
+                None => self.evm.nonce(&payer, "pending")?,
+            };
+            let call = PayoutCall {
+                nonce,
+                to: &self.cfg.vault,
+                bid: None,
+                endpoint: None,
+                ordinary: None,
+                replaceable: signed_at(&fresh, nonce),
+            };
+            let state = self.check_b1_payout(&fresh, &payer, call, renewal)?;
+            let rtx = match self.build_redeem_inner(return_id, state.as_ref()) {
                 Err(e) if e.rule().is_some_and(|r| r.rule == Rule::VerifierRefused) => {
                     self.check_ordinary_import(&fresh, None)?;
                     return Err(e);
@@ -4181,13 +4366,9 @@ impl NativeBridgeV2 {
                 other => other?,
             };
             let gas = (rtx.gas_limit.saturating_mul(gas_bump)).min(self.pins.user_gas_limit);
-            let payer = signer.address();
             let mut proposed = TxRequest {
                 chain_id: self.cfg.chain_id,
-                nonce: match &expired {
-                    Some((old, _)) => old.request.nonce,
-                    None => self.evm.nonce(&payer, "pending")?,
-                },
+                nonce,
                 to: self.cfg.vault,
                 value: BigUint::default(),
                 data: rtx.calldata.clone(),
@@ -4195,14 +4376,6 @@ impl NativeBridgeV2 {
                 max_fee_per_gas: BigUint::default(),
                 max_priority_fee_per_gas: BigUint::default(),
             };
-            let call = PayoutCall {
-                nonce: proposed.nonce,
-                to: &self.cfg.vault,
-                bid: None,
-                endpoint: None,
-                replaceable: signed_at(&fresh, proposed.nonce),
-            };
-            let state = self.check_b1_payout(&fresh, &payer, call, renewal)?;
             let request = if let Some(state) = &state {
                 let prior = self.ordinary_bid_history(&fresh, &payer, &proposed)?;
                 let caps = Self::payout_caps(&fresh.extra["recovery"], renewal)?;
@@ -4282,6 +4455,7 @@ impl NativeBridgeV2 {
                     tx.request.max_priority_fee_per_gas.clone(),
                 )),
                 endpoint: None,
+                ordinary: Some(&tx.request.data),
                 replaceable: true,
             };
             self.check_b1_payout(&fresh, &payer, call, renewal)?;
@@ -4672,10 +4846,13 @@ impl NativeBridgeV2 {
             self.cfg.erc20.is_some(),
         )?;
         let mut packets = BTreeMap::new();
+        let mut earlier = BTreeMap::new();
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
             if tx.from == payer && tx.request.nonce == request.nonce {
                 packets.insert(tx.hash, tx.request);
+            } else if tx.from == payer {
+                earlier.insert(tx.hash, tx.request);
             }
         }
         for raw in earlier_packets {
@@ -4704,6 +4881,8 @@ impl NativeBridgeV2 {
                     ),
                 );
                 packets.insert(tx.hash, tx.request);
+            } else {
+                earlier.insert(tx.hash, tx.request);
             }
         }
         if bids.keys().any(|hash| !packets.contains_key(hash)) {
@@ -4752,17 +4931,111 @@ impl NativeBridgeV2 {
             to: &request.to,
             bid,
             endpoint,
+            ordinary: None,
             replaceable: !packets.is_empty(),
         };
         let state = self
             .check_b1_payout(record, &payer, call, renewal)?
             .expect("a qualified admission");
+        self.check_earlier_checkpoints(record, &payer, request.nonce, &earlier)?;
         if replay.is_none() {
             (packet.max_fee_per_gas, packet.max_priority_fee_per_gas) =
                 Self::payout_caps(plan, renewal)?.bid(&state.market, &bids)?;
         }
         self.check_holder_fee_budget(record, &payer, &packet, renewal, exposure, &state, lower)?;
         Ok(packet)
+    }
+
+    /// Certified nonces do not say what their transactions did. A Run or Advance signed at an earlier nonce has to be behind the
+    /// indexed progress or have a certified failed receipt, or the same step could be paid for twice. The unpaid return already
+    /// covers earlier settlements.
+    fn check_earlier_checkpoints(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8; 20],
+        nonce: u64,
+        earlier: &BTreeMap<[u8; 32], TxRequest>,
+    ) -> Result<()> {
+        let signed = self.journal.signed_fee_maxima(
+            record,
+            self.cfg.chain_id,
+            payer,
+            self.cfg.erc20.is_some(),
+        )?;
+        for (&at, _) in signed.range(..nonce) {
+            let bids = self.holder_payer_bids(record, payer, at)?;
+            if bids.keys().any(|hash| !earlier.contains_key(hash)) {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    format!(
+                        "supply every signed packet of this return, including those at nonce {at}"
+                    ),
+                );
+            }
+        }
+        let mut open = BTreeMap::<&[u8], bool>::new();
+        let mut waiting = BTreeMap::<u64, bool>::new();
+        for request in earlier
+            .values()
+            .filter(|request| request.nonce < nonce && request.to != self.cfg.vault)
+        {
+            let next = match open.get(&request.data[..]) {
+                Some(next) => *next,
+                None => {
+                    let next = match self.check_holder_checkpoint(record, &request.data) {
+                        Ok(_) => true,
+                        Err(error)
+                            if error
+                                .rule()
+                                .is_some_and(|rule| rule.rule == Rule::CapacityPreflight) =>
+                        {
+                            false
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    open.insert(&request.data, next);
+                    next
+                }
+            };
+            *waiting.entry(request.nonce).or_default() |= next;
+        }
+        for at in waiting
+            .into_iter()
+            .filter_map(|(at, next)| next.then_some(at))
+        {
+            let mut failed = false;
+            for hash in earlier
+                .iter()
+                .filter_map(|(hash, request)| (request.nonce == at).then_some(hash))
+            {
+                failed = failed || self.certified_failure(hash)?;
+            }
+            if !failed {
+                return refuse(
+                    WalletReason::NotPending,
+                    format!(
+                        "the checkpoint signed at nonce {at} has no certified result yet. Index its progress or wait for its receipt"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn certified_failure(&self, hash: &[u8; 32]) -> Result<bool> {
+        let known = || self.certified_failures.lock().expect("certified failures");
+        if known().contains(hash) {
+            return Ok(true);
+        }
+        let Some(receipt) = self.evm.receipt(hash)?.filter(|receipt| !receipt.success()) else {
+            return Ok(false);
+        };
+        self.retrying_trust(|trust| {
+            self.evm
+                .verify_failed_receipt(&self.cfg, trust, hash, &receipt)
+        })?;
+        known().insert(*hash);
+        Ok(true)
     }
 
     /// Bind calldata to this return's session at its finalized checkpoint. Returns the segment a settlement proves through.
@@ -4792,9 +5065,8 @@ impl NativeBridgeV2 {
         let from_block = undec64(&record.from_block)?;
         // The archived seals from the packet's start through the segment count read with the
         // archive head from certified vault storage, never the last log a listing returned.
-        let archive = |start: u64, trust: &TrustInput| -> Result<ArchivedSeals> {
-            let block = self.evm.certified_execution_head(&self.cfg, trust)?;
-            self.retain_certified_head(&block)?;
+        let archive = |start: u64, _: &TrustInput| -> Result<ArchivedSeals> {
+            let block = self.certified_head()?;
             let vault = self.evm.vault_at(
                 &self.cfg,
                 &block,
@@ -5747,9 +6019,21 @@ impl NativeBridgeV2 {
                     to: &tx.request.to,
                     bid: None,
                     endpoint: None,
+                    ordinary: Some(&tx.request.data),
                     replaceable: true,
                 };
-                if let Some(state) = self.check_b1_payout(rec, &tx.from, call, renewal)? {
+                let state = match self.check_b1_payout(rec, &tx.from, call, renewal) {
+                    Err(error)
+                        if !seen
+                            && error
+                                .rule()
+                                .is_some_and(|rule| rule.rule == Rule::StaleEndpoint) =>
+                    {
+                        return Ok(Landed::Replace(Box::new(tx), true));
+                    }
+                    state => state?,
+                };
+                if let Some(state) = state {
                     let bid = &tx.request;
                     if !seen
                         && (bid.max_priority_fee_per_gas < state.market.priority

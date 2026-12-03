@@ -190,6 +190,8 @@ pub enum WalletReason {
     InsufficientFunds,
     /// The vault's config(), chain ID or runtime code is not the pinned deployment.
     BadDeployment,
+    /// The link to the last verified block is checked in steps: retry at once to continue from the saved block.
+    CatchingUp,
     /// A caller argument outside the API's contract.
     BadInput,
 }
@@ -215,6 +217,7 @@ impl WalletReason {
             WalletReason::Reverted => "Reverted",
             WalletReason::InsufficientFunds => "InsufficientFunds",
             WalletReason::BadDeployment => "BadDeployment",
+            WalletReason::CatchingUp => "CatchingUp",
             WalletReason::BadInput => "BadInput",
         }
     }
@@ -275,7 +278,11 @@ impl Error {
         matches!(self, Error::Rule(e) if e.retryable())
             || matches!(
                 self.reason(),
-                Some(WalletReason::ImportLag | WalletReason::TrustSyncRequired)
+                Some(
+                    WalletReason::ImportLag
+                        | WalletReason::TrustSyncRequired
+                        | WalletReason::CatchingUp
+                )
             )
     }
 }

@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use native_bridge_sdk_ext::nb2::abi::address_word;
+use native_bridge_sdk_ext::nb2::abi::{address_word, selector};
 use native_bridge_sdk_ext::nb2::bridge::{
     B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
     Erc20ReturnRecovery, HolderAdmissionPrice, HolderReleaseAdmission, NativeBridgeV2,
-    RestoredConsent, ReturnAdmission, HOLDER_COMMITMENT_SPECIFICATION, RETURN_MARKET_FEES,
+    RestoredConsent, ReturnAdmission, HOLDER_TERMS_SPECIFICATION, RETURN_MARKET_FEES,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, production_params, Build, Erc20Config,
@@ -39,7 +39,7 @@ use native_bridge_sdk_ext::nb2::tokenops::{
     certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
 };
 use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
-use native_bridge_sdk_ext::nb2::vaultmodel::{RecipientBehaviour, VerifierAnswer};
+use native_bridge_sdk_ext::nb2::vaultmodel::{ModelState, RecipientBehaviour, VerifierAnswer};
 use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
 use num_bigint::BigUint;
 use serde_json::{json, Value};
@@ -450,7 +450,7 @@ impl Holder {
                 "reserveSegments": 4, "settlementRetries": 1, "maxCalls": 80, "maxReplacementsPerNonce": 2,
             },
             "binding": {
-                "specification": HOLDER_COMMITMENT_SPECIFICATION.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+                "specification": HOLDER_TERMS_SPECIFICATION.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
                 "genesis": hex(&world.cfg.execution_genesis),
                 "gammaSha256": hex(&Sha256::digest(&world.pins.gamma)),
                 "vaultRuntime": hex(&world.pins.vault_runtime_code_hash),
@@ -490,7 +490,7 @@ impl Holder {
             Ok(())
         }));
         opts.release_specification = Some(
-            HOLDER_COMMITMENT_SPECIFICATION
+            HOLDER_TERMS_SPECIFICATION
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
@@ -736,6 +736,8 @@ struct Route<'a> {
     /// The segment and head covered by the last Advance.
     cursor: Option<(u64, [u8; 32])>,
     batches: Vec<Vec<Vec<u8>>>,
+    /// Every packet signed for this return, as the wallet has to keep them.
+    signed: Mutex<Vec<Vec<u8>>>,
 }
 
 impl<'a> Route<'a> {
@@ -755,6 +757,7 @@ impl<'a> Route<'a> {
             cuts,
             cursor: None,
             batches: vec![],
+            signed: Default::default(),
         }
     }
 
@@ -820,6 +823,12 @@ impl<'a> Route<'a> {
             .unwrap();
     }
 
+    fn signed_before(&self, nonce: u64) -> Vec<Vec<u8>> {
+        let mut kept = self.signed.lock().unwrap().clone();
+        kept.retain(|raw| decode_signed_tx(raw).unwrap().request.nonce < nonce);
+        kept
+    }
+
     /// Price, sign and retain one packet.
     fn sign(
         &self,
@@ -828,9 +837,16 @@ impl<'a> Route<'a> {
         earlier: &[&[u8]],
         terms: Option<&B1PayerRenewal>,
     ) -> Result<SignedTx> {
+        let kept = self.signed_before(request.nonce);
+        let history: Vec<_> = kept
+            .iter()
+            .map(Vec::as_slice)
+            .chain(earlier.iter().copied())
+            .collect();
         (request.max_fee_per_gas, request.max_priority_fee_per_gas) =
-            bridge.holder_recovery_bid(&self.id, &request, earlier, terms)?;
+            bridge.holder_recovery_bid(&self.id, &request, &history, terms)?;
         let signed = sign_tx(&self.holder.payer, &request)?;
+        self.signed.lock().unwrap().push(signed.raw.clone());
         bridge
             .journal
             .retain_payer_send(&self.record, &signed.raw)?;
@@ -1052,6 +1068,9 @@ fn a_burn_checks_the_release_deployment_and_market_before_signing() {
         assert_eq!(price.estimated_fee, &price.total_fee / FEE_CAP * 8u8);
         assert_eq!((price.reserve_segments, price.settlement_retries), (4, 1));
         assert!(price.market_fee_disclosure.starts_with(RETURN_MARKET_FEES));
+        assert!(price
+            .market_fee_disclosure
+            .contains("Fees can use up this budget while the principal is still in the vault."));
         assert!(price.market_fee_disclosure.contains("no deadline"));
         let plan = &record.extra["recovery"];
         assert_eq!(plan["admission"]["schema"], "unicity-nb2-admission-v2");
@@ -1260,17 +1279,19 @@ fn a_recovered_return_pauses_continues_and_pays_once() {
         let stale = route
             .sign(&bridge, settle(&route, 2), &[], Some(&terms))
             .unwrap();
+        let kept = route.signed_before(nonce);
+        let kept: Vec<_> = kept.iter().map(Vec::as_slice).collect();
         assert!(bridge
-            .offer_holder_recovery(&id, &stale.raw, &[], Some(&terms))
+            .offer_holder_recovery(&id, &stale.raw, &kept, Some(&terms))
             .unwrap());
         holder.seal(&eta, false);
         let sent = holder.sends();
         assert!(bridge
-            .offer_holder_recovery(&id, &stale.raw, &[], Some(&terms))
+            .offer_holder_recovery(&id, &stale.raw, &kept, Some(&terms))
             .is_ok());
         holder.seal(&eta, false);
         refused(
-            bridge.offer_holder_recovery(&id, &stale.raw, &[], Some(&terms)),
+            bridge.offer_holder_recovery(&id, &stale.raw, &kept, Some(&terms)),
             Rule::StaleEndpoint,
             "Retry to rebuild it for the same return",
         );
@@ -1849,14 +1870,19 @@ fn check_copied_journal(retained: bool) {
     assert_eq!(reader.receipt(&signed.hash).unwrap().unwrap().status, "0x0");
     assert_eq!(reader.nonce(&relay.address(), "latest").unwrap(), 1);
     request.nonce = 1;
-    lacks(&first, &request, &terms, "remaining route");
+    let kept: &[&[u8]] = if retained { &[&signed.raw] } else { &[] };
+    let next = |terms: &B1PayerRenewal| first.holder_recovery_bid(&id, &request, kept, Some(terms));
+    let short = |terms: &B1PayerRenewal| {
+        refused(next(terms), Rule::CapacityPreflight, "remaining route");
+    };
+    short(&terms);
     // Another authorization does not reset the budget of this copy.
     terms.max_nonce -= 1;
-    lacks(&first, &request, &terms, "remaining route");
+    short(&terms);
     terms.fee_budget = &budget + &spent - 1u8;
-    lacks(&first, &request, &terms, "remaining route");
+    short(&terms);
     terms.fee_budget += 1u8;
-    bid(&first, &request, &terms).unwrap();
+    next(&terms).unwrap();
 
     // The payer claim can survive although the return and its later attempts are gone.
     let claim_key = format!(
@@ -2095,4 +2121,348 @@ fn an_ordinary_payout_after_a_failed_run_stays_within_one_fee_budget() {
     assert!(emptied.restored_consent(&id).is_err());
     assert_eq!(emptied.reconcile(&id).unwrap().state(), "paid");
     assert_eq!(emptied.restored_consent(&id).unwrap(), None);
+}
+
+/// Answer like an RPC whose simulations and unsigned vault reads all agree with an old history.
+fn approve_every_redeem(chain: &Arc<FakeChain>, vault: Option<ModelState>) {
+    let redeem = hex0x(&sel("redeem(bytes,bytes32,uint64,bytes)"));
+    let state = hex0x(&selector::state());
+    let vault = vault.map(|s| {
+        let words = [
+            u256_64(s.deposits).as_slice(),
+            &u256_64(s.segment),
+            &u256_64(s.population),
+            &u256(&s.outstanding),
+            &s.head,
+            &s.previous_head,
+        ]
+        .concat();
+        json!(hex0x(&words))
+    });
+    *chain.pre.lock().unwrap() = Some(Box::new(move |method, params| {
+        let data = params[0]["data"].as_str().unwrap_or("");
+        match method {
+            "eth_call" if data.starts_with(&redeem) => Some(Ok(json!("0x"))),
+            "eth_estimateGas" if data.starts_with(&redeem) => Some(Ok(json!("0x1d4c0"))),
+            "eth_call" if data == state => vault.clone().map(Ok),
+            _ => None,
+        }
+    }));
+}
+
+/// Only the certified state shows that the vault moved on. The overtaken history is never offered, and its nonce pays the rebuilt one.
+#[test]
+fn an_overtaken_ordinary_payout_is_rebuilt_at_its_nonce() {
+    for overtaken in ["signing", "replay", "view"] {
+        let holder = Holder::new(false);
+        let (id, record) = holder.burned();
+        let route = Route::new(&holder, id, record);
+        let eta = route.eta();
+        let chain = &holder.world.chain;
+        holder.seal(&eta, false);
+        let old = chain.with(|state| state.vault.state());
+        approve_every_redeem(chain, (overtaken == "view").then_some(old));
+        let calm = SlowPayer::new(&holder.payer, || ());
+        let slow = SlowPayer::new(&holder.payer, || {
+            holder.seal(&eta, false);
+            holder.seal(&eta, false);
+        });
+        match overtaken {
+            "signing" => {
+                refused(
+                    holder.open().submit_redeem(&id, &slow),
+                    Rule::StaleEndpoint,
+                    "does not carry the certified vault history",
+                );
+            }
+            "replay" => {
+                // The packet is signed and kept, and fees rise before it goes out.
+                let spike = SlowPayer::new(&holder.payer, || {
+                    chain.holder_base_fee.store(FEE_CAP, Ordering::SeqCst);
+                    chain.mine_empty();
+                    chain.mine_empty();
+                });
+                assert!(holder.open().submit_redeem(&id, &spike).is_err());
+                chain.holder_base_fee.store(7, Ordering::SeqCst);
+                holder.seal(&eta, false);
+                holder.seal(&eta, false);
+                assert_eq!(holder.open().reconcile(&id).unwrap().state(), "pending");
+            }
+            _ => {
+                holder.seal(&eta, false);
+                holder.seal(&eta, false);
+            }
+        }
+        assert_eq!(holder.sends(), 0, "{overtaken}");
+        assert_eq!(
+            holder.open().submit_redeem(&id, &calm).unwrap().state(),
+            "paid"
+        );
+        let record = holder.open().journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(
+            record.sends.len(),
+            if overtaken == "view" { 1 } else { 2 },
+            "{overtaken}"
+        );
+        assert!(record.sends.iter().all(|send| send.nonce == "1"));
+        assert_eq!(
+            (calm.count(), holder.sends(), route.paid_count()),
+            (1, 1, 1)
+        );
+    }
+}
+
+/// A used nonce does not say what its transaction did. The route waits for the certified result of its own checkpoint.
+#[test]
+fn a_checkpoint_without_a_certified_result_is_never_paid_for_twice() {
+    let holder = Holder::new(false);
+    let (id, record) = holder.burned();
+    let mut route = Route::new(&holder, id, record);
+    let chain = &holder.world.chain;
+    chain.with(|state| state.auto_mine = false);
+    let terms = holder.terms(&id);
+    let event = route.run().1;
+    let mine = route
+        .sign(&holder.open(), route.run_request(1), &[], None)
+        .unwrap();
+    chain.mine_holder_failure(mine.raw.clone(), vec![]);
+    refused(
+        holder
+            .open()
+            .holder_recovery_bid(&id, &route.run_request(2), &[], Some(&terms)),
+        Rule::CapacityPreflight,
+        "supply every signed packet of this return, including those at nonce 1",
+    );
+
+    // A failure counts with its receipt and its transaction, both committed in the certified block.
+    let hidden = hex(&mine.hash);
+    for (field, value) in [
+        ("status", json!("0x1")),
+        ("cumulativeGasUsed", json!("0x1")),
+    ] {
+        let hash = hidden.clone();
+        chain.set_post(Some(Box::new(move |method, params, mut answer| {
+            if method == "eth_getTransactionReceipt" && params[0] == hash {
+                answer[field] = value.clone();
+            }
+            answer
+        })));
+        assert!(route
+            .sign(&holder.open(), route.run_request(2), &[], Some(&terms))
+            .is_err());
+    }
+    chain.set_post(Some(Box::new(|method, _, answer| {
+        if method == "eth_getRawTransactionByBlockHashAndIndex" {
+            return Value::Null;
+        }
+        answer
+    })));
+    assert!(route
+        .sign(&holder.open(), route.run_request(2), &[], Some(&terms))
+        .is_err());
+    chain.set_post(None);
+    let mine = route
+        .sign(&holder.open(), route.run_request(2), &[], Some(&terms))
+        .unwrap();
+
+    // The second Run succeeds. Neither a hidden receipt nor an unindexed success allows another one.
+    let hash = hex(&mine.hash);
+    let receipt = holder.accept(&mine, &event);
+    for hide in [true, false] {
+        let hash = hash.clone();
+        chain.set_post(Some(Box::new(move |method, params, answer| {
+            if hide && method == "eth_getTransactionReceipt" && params[0] == hash {
+                return Value::Null;
+            }
+            answer
+        })));
+        waits(
+            route.sign(&holder.open(), route.run_request(3), &[], Some(&terms)),
+            WalletReason::NotPending,
+            "signed at nonce 2 has no certified result yet",
+        );
+    }
+    assert_eq!(route.signed.lock().unwrap().len(), 2);
+    route.receipts.push(receipt);
+    route.index(&holder.open());
+    let nonce = route.finish_runs(3, Some(&terms));
+    let request = holder.request(
+        nonce,
+        holder.world.cfg.vault,
+        route.gaps(GapEntry::Redeem, 0).0,
+    );
+    let signed = route
+        .sign(&holder.open(), request, &[], Some(&terms))
+        .unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
+}
+
+/// After a long absence the wallet links every block since its last verified one, and keeps its progress.
+#[test]
+fn a_long_absence_is_verified_in_saved_steps() {
+    let holder = Holder::new(false);
+    let (id, record) = holder.burned();
+    let route = Route::new(&holder, id, record);
+    let chain = &holder.world.chain;
+    holder
+        .open()
+        .holder_recovery_bid(&id, &route.run_request(1), &[], None)
+        .unwrap();
+    let key = format!("nb2/v1/{}/certified-head", &hex(&holder.open().domain)[2..]);
+    let saved = || -> (u64, String) {
+        let raw: Value = serde_json::from_str(&holder.store.get(&key).unwrap().unwrap()).unwrap();
+        (
+            raw["number"].as_str().unwrap().parse().unwrap(),
+            raw["hash"].as_str().unwrap().into(),
+        )
+    };
+    let set_saved = |number: u64, hash: &str| {
+        let old = holder.store.get(&key).unwrap();
+        let value = json!({"number": number.to_string(), "hash": hash}).to_string();
+        assert!(holder.store.put_if(&key, old.as_deref(), &value).unwrap());
+    };
+    let (start, hash) = saved();
+    // The limit of one call, and a few steps more.
+    let blocks = 4_096 + 64 * 3 + 5;
+    chain.with(|state| (0..blocks).for_each(|_| chain.mine(state, vec![])));
+    let bid = || {
+        holder
+            .open()
+            .holder_recovery_bid(&id, &route.run_request(1), &[], None)
+    };
+
+    // A history that does not contain the saved block is refused at any distance.
+    for ahead in [1, 33, 64, 65, 1_000] {
+        let number = holder.certified() - ahead;
+        set_saved(number, &hex(&[5; 32]));
+        waits(
+            bid(),
+            WalletReason::ProviderFault,
+            "does not extend the highest verified block",
+        );
+        assert_eq!(saved(), (number, hex(&[5; 32])));
+    }
+    set_saved(start, &hash);
+    let missing = start + 64 * 2 + 9;
+    chain.set_post(Some(Box::new(move |method, params, answer| {
+        if method == "eth_getBlockByNumber" && params[0] == format!("0x{missing:x}") {
+            return Value::Null;
+        }
+        answer
+    })));
+    waits(
+        bid(),
+        WalletReason::EvidenceMissing,
+        &format!("does not serve the header of block {missing}"),
+    );
+    assert_eq!(saved().0, start + 64 * 2);
+    chain.set_post(None);
+    let error = bid().unwrap_err();
+    assert_eq!(error.reason(), Some(WalletReason::CatchingUp), "{error}");
+    assert!(error.retryable());
+    assert_eq!(saved().0, start + 64 * 2 + 4_096);
+    bid().unwrap();
+    assert_eq!(saved().0, holder.certified());
+}
+
+/// Seals that only agree with themselves say nothing about the payment.
+#[test]
+fn a_forged_seal_cannot_report_the_return_as_paid() {
+    let holder = Holder::new(false);
+    let (id, record) = holder.burned();
+    let route = Route::new(&holder, id, record);
+    let eta = route.eta();
+    holder.seal(&eta, false);
+    let chain = &holder.world.chain;
+    let (domain, k) = (chain.domain(), chain.cfg.k);
+    chain.set_post(Some(Box::new(move |method, params, mut answer| {
+        if method == "eth_getLogs"
+            && params[0]["topics"][0] == json!(hex0x(&topic::segment_sealed()))
+        {
+            for log in answer.as_array_mut().unwrap() {
+                let data = unhex(log["data"].as_str().unwrap()).unwrap();
+                let before: [u8; 32] = arr(&data[..32]);
+                let mut ids: Vec<_> = (1..k).map(u256_64).chain([eta]).collect();
+                ids.sort();
+                let after = next_head(&domain, 0, &before, &GapTree::build(&ids).unwrap().root());
+                log["data"] = json!(hex0x(&segment_sealed_data(&before, &after, &ids)));
+            }
+        }
+        answer
+    })));
+    waits(
+        holder
+            .open()
+            .holder_recovery_bid(&id, &route.run_request(1), &[], None),
+        WalletReason::ProviderFault,
+        "does not fold to the certified head",
+    );
+    chain.set_post(None);
+    let payer = SlowPayer::new(&holder.payer, || ());
+    assert_eq!(
+        holder.open().submit_redeem(&id, &payer).unwrap().state(),
+        "paid"
+    );
+}
+
+/// The certified state decides whether the recipient can hold code, whatever the RPC says about it.
+#[test]
+fn a_native_burn_proves_that_its_recipient_has_no_code() {
+    let holder = Holder::new(false);
+    let chain = &holder.world.chain;
+    let (contract, unused, other) = ([0x41; 20], [0x42; 20], [0x43; 20]);
+    chain.with(|state| {
+        state.nonces.insert(contract, 1);
+        state.nonces.insert(other, 1);
+        state.code.insert(contract, vec![0x60]);
+    });
+    chain.fund(&unused, 1u8.into());
+    chain.mine_empty();
+    chain.mine_empty();
+    let address = hex0x(&contract);
+    chain.set_post(Some(Box::new(move |method, params, answer| {
+        let recipient = params[0]
+            .as_str()
+            .is_some_and(|a| a == address || a == hex0x(&unused));
+        match method {
+            "eth_getCode" if recipient => json!("0x"),
+            "eth_getTransactionCount" if recipient => json!("0x1"),
+            _ => answer,
+        }
+    })));
+    let plan = |recipient: &[u8; 20]| {
+        holder
+            .open()
+            .plan_return(&holder.token, recipient, &holder.payer.address(), None)
+    };
+    for recipient in [contract, unused, [0x44; 20]] {
+        refused(
+            plan(&recipient),
+            Rule::CapacityPreflight,
+            "an account without code that has already sent a transaction",
+        );
+    }
+    assert!(plan(&other).is_ok());
+    assert_eq!(holder.owner.1.load(Ordering::SeqCst), 0);
+}
+
+/// A restored copy reads a certified payment without the consent it needs to sign or broadcast.
+#[test]
+fn a_restored_copy_finds_a_certified_payment_without_consent() {
+    let holder = Holder::new(false);
+    let (id, record) = holder.burned();
+    let copy = holder.open_at(World::store());
+    copy.journal.restore_return(&record).unwrap();
+    let payer = SlowPayer::new(&holder.payer, || ());
+    refused(
+        copy.submit_redeem(&id, &payer),
+        Rule::CapacityPreflight,
+        "restored without the return's earlier attempts",
+    );
+    let paid = holder.open().submit_redeem(&id, &payer).unwrap();
+    assert_eq!(paid.state(), "paid");
+    assert_eq!(copy.reconcile(&id).unwrap().state(), "paid");
+    assert_eq!((payer.count(), holder.sends()), (1, 1));
 }
