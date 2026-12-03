@@ -5454,6 +5454,16 @@ impl NativeBridgeV2 {
         self.check_b1_payout_window_with_progress(record, renewal, false, None, None)
     }
 
+    /// Bind a held qualified return to the account that signed `raw`, a payout packet for this deployment already
+    /// kept with [`Journal::retain_payer_send`]. A return never changes its execution payer.
+    pub fn bind_execution_payer(&self, return_id: &[u8; 32], raw: &[u8]) -> Result<()> {
+        let id = hex(return_id);
+        self.locked(&format!("return/{id}"), || {
+            self.journal
+                .bind_execution_payer(self.cfg.chain_id, &id, raw)
+        })
+    }
+
     /// What the payer must accept before an unpaid return can spend from this journal: its name and the most
     /// the burn's own authorization could spend elsewhere. `None` when the journal holds every attempt.
     /// Renewals approved elsewhere are unknown here.

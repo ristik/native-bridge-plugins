@@ -311,7 +311,8 @@ SDK callers read the journal name and original total with `restoredConsent` in T
 from a backup with `journal.restore_return`. It marks the journal as restored before the record can
 be used, and it never replaces a return the journal already holds. There is no public way to write a
 return record directly. A caller that signs recovery payouts keeps each packet with
-`journal.retain_payer_send` and can then record its payer with `journal.bind_execution_payer`.
+`journal.retain_payer_send` and can then record its payer with the bridge's `bind_execution_payer`,
+which accepts only such a retained packet for this deployment's chain.
 
 A wallet directory can keep a journal name although the return and the fees charged to that name are
 gone. Importing the backup there only serves to read a certified payment. The wallet refuses to sign or

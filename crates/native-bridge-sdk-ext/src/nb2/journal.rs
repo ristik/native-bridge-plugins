@@ -807,7 +807,7 @@ impl Journal {
     }
 
     /// Crate-private, because a plain write can't tell that signed attempts are missing. Callers import a backup
-    /// with [`Journal::restore_return`] and record their payer with [`Journal::bind_execution_payer`].
+    /// with [`Journal::restore_return`] and record their payer with `NativeBridgeV2::bind_execution_payer`.
     pub(crate) fn put_return(&self, r: &ReturnRecord) -> Result<()> {
         self.write(
             &self.key("return", Some(r.return_id.get(2..).unwrap_or(""))),
@@ -815,9 +815,8 @@ impl Journal {
         )
     }
 
-    /// Bind a held return to the account that signed `raw`, a payout packet already kept with
-    /// [`Journal::retain_payer_send`]. A return never changes its execution payer.
-    pub fn bind_execution_payer(&self, id: &str, raw: &[u8]) -> Result<()> {
+    /// `chain_id` is the authenticated deployment's, never the packet's own.
+    pub(crate) fn bind_execution_payer(&self, chain_id: u64, id: &str, raw: &[u8]) -> Result<()> {
         let Some(mut record) = self.ret_for_update(id)? else {
             return refuse(
                 WalletReason::NotPending,
@@ -825,7 +824,26 @@ impl Journal {
             );
         };
         let tx = decode_signed_tx(raw).map_err(Error::Other)?;
-        self.require_indexed_payer_send(tx.request.chain_id, &record, raw, None)?;
+        if tx.request.chain_id != chain_id {
+            return refuse(
+                WalletReason::BadInput,
+                "signed payer packet belongs to another chain",
+            );
+        }
+        // The stored maxima alone would also fit another packet at the same nonce.
+        let bid = format!(
+            "nb2/payer-bids/v1/{}/{}/{}",
+            payer_send_path(chain_id, &tx.from, &record),
+            tx.request.nonce,
+            to_hex(&tx.hash)
+        );
+        if self.store.get(&bid)?.is_none() {
+            return refuse(
+                WalletReason::BadInput,
+                "this journal has not retained that signed payout packet for this return",
+            );
+        }
+        self.require_indexed_payer_send(chain_id, &record, raw, None)?;
         record
             .extra
             .insert("executionPayer".into(), Value::String(hex(&tx.from)));

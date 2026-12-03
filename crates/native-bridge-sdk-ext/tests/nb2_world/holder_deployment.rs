@@ -4131,7 +4131,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                 TxRequest {
                     max_fee_per_gas: replacement.max_fee_per_gas.clone(),
                     max_priority_fee_per_gas: replacement.max_priority_fee_per_gas.clone(),
-                    ..old
+                    ..old.clone()
                 }
             );
             assert_eq!(count_payer.1.load(Ordering::SeqCst), 2);
@@ -4381,9 +4381,35 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     assert!(copied.put_if(&key, previous.as_deref(), &value).unwrap());
                 }
                 assert!(earlier > BigUint::default());
+                // Only the exact retained packet on this deployment's chain can bind the payer.
+                let held = portable.journal.ret(&hex(&admitted.return_id)).unwrap();
+                let unbound = |raw: &[u8], message: &str| {
+                    let error = portable
+                        .bind_execution_payer(&admitted.return_id, raw)
+                        .unwrap_err();
+                    assert_eq!(error.reason(), Some(WalletReason::BadInput));
+                    assert!(error.to_string().contains(message), "{error}");
+                    assert_eq!(
+                        portable.journal.ret(&hex(&admitted.return_id)).unwrap(),
+                        held
+                    );
+                };
+                let mut unindexed = old.clone();
+                unindexed.gas -= 1;
+                unbound(
+                    &sign_tx(&payer, &unindexed).unwrap().raw,
+                    "has not retained that signed payout packet",
+                );
+                let mut foreign = old.clone();
+                foreign.chain_id += 1;
+                let foreign = sign_tx(&payer, &foreign).unwrap();
                 portable
                     .journal
-                    .bind_execution_payer(&hex(&admitted.return_id), &original.raw)
+                    .retain_payer_send(held.as_ref().unwrap(), &foreign.raw)
+                    .unwrap();
+                unbound(&foreign.raw, "belongs to another chain");
+                portable
+                    .bind_execution_payer(&admitted.return_id, &original.raw)
                     .unwrap();
                 let (journal, _) = portable
                     .restored_consent(&admitted.return_id)
