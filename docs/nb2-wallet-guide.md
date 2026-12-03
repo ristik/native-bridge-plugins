@@ -85,6 +85,11 @@ contract addresses and manifest. Read the chain ID and vault address from that m
 Every command is `npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...`, written `nb2-wallet` below. The wallet directory defaults to
 `./nb2-wallet`. It holds an **unencrypted** secret: this is a test wallet.
 
+For native test releases such as Regen9, pass `--release-sha256 HEX` to `init` or `resume` using the independently pinned digest
+of `nb2-release.json` from your configuration or trusted release bundle. Use 64 lowercase hex characters. `init` saves the pin in
+`config.json` for later commands. A fresh relayer supplies it to `resume` alongside the private backup and payer policy.
+Only an exact provisional native test release with false real-value and funding flags can select disposable test admission.
+
 ### Receive and inspect return headroom
 
 Give the sender the compressed Unicity owner key printed by `address`. Import the resulting

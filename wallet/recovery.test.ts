@@ -15,7 +15,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  CERTIFICATION_DEPTH, EvmReader, GapTree, Journal, NativeBridgeV2, Nb2Error, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf, foldHistory,
+  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf, foldHistory,
   evidenceOf, firstOwnerOf, nextHead, quoteRecovery, quoteRecoveryGapBatch, quoteScheduledRecoveryFee, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryCalibration, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -35,12 +35,13 @@ const gas: GasModel = { name: 'fixture without ordinary admission', depositGasLi
 const selector = (name: string) => hx(HE(ascii(name)).subarray(0, 4));
 const generationProfile = readFileSync(new URL('../tests/nb2-journal/b1-profile.json', import.meta.url));
 
-async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false) {
+async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false, importedTip = false) {
   const dir = mkdtempSync(join(tmpdir(), 'nb2-recovery-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = await makeRoot(1);
   const code = ascii('simulated ordinary');
   const cfg: Config = { ...makeConfig(root, production ? 64n : 4n, production ? 16n : 2n), verifierCodeHash: HE(code) };
+  if (importedTip) cfg.semanticProfileHash = unhex(IMPORTED_TIP_PROFILE_HASH);
   const factory = key('WUCT factory').slice(0, 20);
   const token = key('WUCT token').slice(0, 20);
   const vaultInitcodeHash = key('WUCT vault template');
@@ -2374,6 +2375,75 @@ test('ordinary signing re-prices the reserve against the newest bid inside the p
   const exact = { ...policy, feeBudget: policy.feeBudget + 1n };
   await w.bridge.burn(p.returnId, w.owner(0), { ...walletAdmission(w, exact), recover: undefined });
   assert.equal(aggregator.calls, before + 1);
+});
+
+test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a cold backup', async (t) => {
+  const { chain, cfg, dir, deployment, manifest, rpc, aggregator } = await setup(t, false, true, false, true);
+  const release = JSON.parse(readFileSync(manifest, 'utf8'));
+  const specification = HOLDER_COMMITMENT_SPECIFICATION;
+  const envelope = { qualification: 'unqualified', bounds: null, binding: { specification } };
+  const raw = Buffer.from(JSON.stringify({ ...release, status: 'testnet-provisional', realValueAuthorized: false,
+    bridge: { sources: { 'native-bridge-plugins': 'f153a9914c12d12382bef8de5a6da62908b86a3c' } },
+    deployment: { fundingQualified: false }, profile: { specification }, feeEnvelope: envelope, peakWindowEnvelope: envelope,
+    pins: { ...release.pins, sealSpacingBlocks: 11 } }));
+  writeFileSync(manifest, raw);
+  const connection = { release: manifest, rpc: 'http://127.0.0.1:9' };
+  const conn = connectionOf({ ...connection, releaseSha256: hx(sha256(raw)).slice(2) });
+  const trustSource: ITrustBaseSource = {
+    async getTrustBasePage({ fromEpoch }) {
+      return encodeTrustBaseResponse({ effectiveEnd: 1n, endEntryId: null, entries: [], fromEpoch,
+        network: cfg.network, nextEpoch: null, status: BigInt(TrustBaseStatus.NOT_YET_AVAILABLE) });
+    },
+  };
+  const open = (name: string, c = conn) => new Wallet(join(dir, name), key(name), c).open({ lock: false,
+    wrapRpc: () => rpc, aggregator, trustSource, gas, now: () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 });
+  const holder = await open('holder');
+  const backup = join(dir, 'browser-return.private.json');
+  await burn(holder, 'coin', undefined, undefined, caps, backup);
+  const exported = JSON.parse(readFileSync(backup, 'utf8'));
+  assert.equal(exported.recover, true);
+  assert.equal(exported.pending.status, 'burn-requested');
+  assert.equal(exported.pending.b1Opening, undefined);
+  assert.equal(exported.terminal, undefined);
+  assert.deepEqual(exported.pending.sends, []);
+
+  const relay = await open('fresh CLI device');
+  const unpinned = await open('unpinned CLI device', connectionOf(connection));
+  assert.ok(unpinned.pins.b1Admission);
+  assert.equal(relay.pins.disposableTestnet, true);
+  assert.equal(relay.pins.b1Admission, undefined);
+  chain.fund(relay.signer.address, 10n ** 18n);
+  const restored = await restoreReturn(relay, backup, caps);
+  assert.equal(restored.burnRequest, exported.pending.burnRequest);
+  assert.ok(restored.recovery && restored.burned);
+  assert.notEqual(hx(relay.signer.address), restored.recipient);
+
+  const evidence = evidenceOf(unhex(restored.burned));
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(relay.trust, async () => {}), PRODUCTION_PARAMS, deployment);
+  const verdict = await verifyReturn(chain.gamma, evidence, relay.trust, PRODUCTION_PARAMS);
+  const run = await session.run(0, session.operationCount, relay.trust);
+  let runHash: Uint8Array | undefined;
+  chain.coldCall = async (vault, to, data) => {
+    if (eq(to, deployment.recovery)) {
+      assert.deepEqual(data, run.calldata);
+      return [{ address: to, topics: run.event.topics, data: run.event.data }];
+    }
+    if (eq(to, cfg.vault) && hx(data.subarray(0, 4)) === selector('redeemRecovered(bytes)')) {
+      const prior = await recoveryRpcSource(new EvmReader(rpc), runHash!)(deployment.recovery, run.event);
+      const settle = await session.gaps('redeemRecovered', relay.trust, prior, { seq: 1n }, []);
+      assert.deepEqual(data, settle.calldata);
+      vault.redeem(verdict.eta, verdict.minSegment, new Uint8Array(), { ret: verdictAbi(verdict) });
+      return [];
+    }
+  };
+  const checkpoint = await resumePayout(relay, restored, caps, false, true);
+  assert.equal(checkpoint.state, 'checkpoint');
+  if (checkpoint.state !== 'checkpoint') assert.fail('expected a certified Run');
+  runHash = checkpoint.txHash;
+  assert.equal((await resumePayout(relay, restored, caps, false, true)).state, 'paid');
+  assert.ok((await relay.bridge.journal.ret(restored.returnId))?.paid?.receipt);
+  const paid = chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta));
+  assert.equal(paid.length, 1);
 });
 
 test('a private backup made before submission restores the exact signed burn without the holder key', async (t) => {
