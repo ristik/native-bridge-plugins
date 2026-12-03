@@ -417,6 +417,8 @@ test('native test admission requires an exact release pin and only provisional n
     'qualified fee envelope': { feeEnvelope: { ...base.feeEnvelope, qualification: 'qualified' } },
     'qualified peak envelope': { peakWindowEnvelope: { ...base.peakWindowEnvelope, status: 'qualified' } },
     'token-bound fee envelope': { feeEnvelope: { ...base.feeEnvelope, binding: { specification, token: erc20.factory } } },
+    'runtime-only ERC20 binding': { peakWindowEnvelope: { ...base.peakWindowEnvelope,
+      binding: { specification, tokenRuntime: erc20.factoryRuntimeHash } } },
     'qualified fee bounds': { feeEnvelope: { ...base.feeEnvelope, bounds: {} } },
     'other admission mode': { admissionMode: 'paced-native-test-v1' },
   };
@@ -428,6 +430,13 @@ test('native test admission requires an exact release pin and only provisional n
     assert.equal(pins.disposableTestnet, undefined, label);
     assert.ok(pins.b1Admission, label);
   }
+  const legacy = { pins: base.pins, status: 'testnet-provisional', realValueAuthorized: false };
+  writeFileSync(release, JSON.stringify(legacy));
+  assert.equal(parse().disposableTestnet, true, 'older provisional releases retain unpinned test admission');
+  assert.equal(parse().b1Admission, undefined);
+  writeFileSync(release, JSON.stringify({ ...legacy, status: 'unreviewed' }));
+  assert.equal(parse().disposableTestnet, undefined);
+  assert.equal(parse().b1Admission, undefined);
 });
 
 test('the release loader keeps a qualified ERC20 release\'s payout log policy (bft-core#1355)', () => {

@@ -71,7 +71,8 @@ contract addresses and manifest. Read the chain ID and vault address from that m
 - **The deployment's public endpoints.** The JSON-RPC gateway is `https://pos.staging.unicity.network/rpc` and the aggregator is
   `https://pos.staging.unicity.network/aggregator`. `init` derives the aggregator from the RPC URL's origin (`<origin>/aggregator`); pass
   `--aggregator URL` only when your deployment serves it elsewhere.
-- **A checkout of this repository** at the commit the manifest names, with Node 22 or later:
+- **A checkout of this repository**, with Node 22 or later. For Regen9 backup recovery, use the
+  [Regen9 restore instructions](#restore-a-regen9-browser-backup). For other releases, use the commit the manifest names:
 
   ```sh
   git clone https://github.com/ristik/native-bridge-plugins && cd native-bridge-plugins
@@ -85,10 +86,43 @@ contract addresses and manifest. Read the chain ID and vault address from that m
 Every command is `npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...`, written `nb2-wallet` below. The wallet directory defaults to
 `./nb2-wallet`. It holds an **unencrypted** secret: this is a test wallet.
 
-For native test releases such as Regen9, pass `--release-sha256 HEX` to `init` or `resume` using the independently pinned digest
-of `nb2-release.json` from your configuration or trusted release bundle. Use 64 lowercase hex characters. `init` saves the pin in
-`config.json` for later commands. A fresh relayer supplies it to `resume` alongside the private backup and payer policy.
-Only an exact provisional native test release with false real-value and funding flags can select disposable test admission.
+For provisional native test releases with the holder-commitment profile, pass `--release-sha256 HEX` to `init` or `resume`.
+`init` saves the pin in `config.json` for later commands. Older provisional test releases keep their existing admission behavior.
+
+### Restore a Regen9 browser backup
+
+Use the merge commit of [native-bridge-plugins #126](https://github.com/ristik/native-bridge-plugins/pull/126) for the CLI.
+The Regen9 manifest names `f153a9914` in `bridge.sources`, which is compatible with that CLI. Set `REGEN9_RELEASE_SHA256`
+to the 64 lowercase hex characters published on the demo page and confirmed in the demo repository README or the release
+announcement. The manifest's neighboring `SHA256SUMS` is a download check. The independently published digest is the pin.
+
+Put `nb2-return.private.json`, `nb2-release.json`, `trust-base.bundle.cbor`, `trust-base.genesis.entryid`, and your
+`relay-payer.json` in `~/Downloads`. Use the [payer policy example](#walkthrough-on-the-public-testnet) to set limits for that
+payer. Set `RELAY_PAYER` to the private key for your funded Regen9 test UCT payer. The payout goes to the recipient named in the backup.
+
+```sh
+(
+  set -e
+  : "${REGEN9_RELEASE_SHA256:?Set the independently published Regen9 release digest}"
+  : "${RELAY_PAYER:?Set the funded Regen9 payer key}"
+  export RELAY_PAYER
+  CLI_REV=$(curl -fsS https://api.github.com/repos/ristik/native-bridge-plugins/pulls/126 | node -e '
+    const pr = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+    if (!pr.merged || !pr.merge_commit_sha) throw new Error("PR #126 has not merged yet")
+    console.log(pr.merge_commit_sha)
+  ')
+  git clone https://github.com/ristik/native-bridge-plugins.git
+  cd native-bridge-plugins
+  git checkout "$CLI_REV"
+  npm ci
+  npx tsx wallet/nb2-wallet.ts --wallet "$HOME/regen9-restore" resume "$HOME/Downloads/nb2-return.private.json" \
+    --release "$HOME/Downloads/nb2-release.json" --release-sha256 "$REGEN9_RELEASE_SHA256" \
+    --rpc https://pos.staging.unicity.network/rpc --payer-env RELAY_PAYER \
+    --return-policy "$HOME/Downloads/relay-payer.json" --recover
+)
+```
+
+Reuse the same wallet directory when repeating `resume` while the payment is awaiting certification.
 
 ### Receive and inspect return headroom
 

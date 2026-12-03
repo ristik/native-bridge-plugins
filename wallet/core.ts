@@ -128,12 +128,15 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   const peak = release.peakWindowEnvelope as NonNullable<DeploymentPins['b1Admission']>['peak'];
   const profile = release.profile as { specification?: unknown } | undefined;
   const deployment = release.deployment as { erc20?: unknown } | undefined;
-  const disposableTestnet = /^[0-9a-f]{64}$/.test(releaseSha256) && manifestSha256 === releaseSha256 &&
-    release.status === 'testnet-provisional' && release.realValueAuthorized === false && testValueFlags(release) &&
+  const provisional = release.status === 'testnet-provisional' && release.realValueAuthorized === false;
+  const needsAdmission = hasHolderCommitmentBinding(profile?.specification) || hasHolderCommitmentBinding(fee?.binding?.specification) ||
+    hasHolderCommitmentBinding(peak?.binding?.specification) || fee?.schema === 'unicity-nb2-fee-v1' ||
+    peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true;
+  const pinnedTest = /^[0-9a-f]{64}$/.test(releaseSha256) && manifestSha256 === releaseSha256 && provisional && testValueFlags(release) &&
     release.admissionMode === undefined && release.erc20 === undefined && p.erc20 === undefined && deployment?.erc20 === undefined &&
     nativeTestEnvelope(release.feeEnvelope) && nativeTestEnvelope(release.peakWindowEnvelope);
-  const qualifiedAdmission = !disposableTestnet && (hasHolderCommitmentBinding(profile?.specification) || fee?.schema === 'unicity-nb2-fee-v1'
-    || peak?.schema === 'unicity-nb2-peak-v1' || release.realValueAuthorized === true);
+  const qualifiedAdmission = needsAdmission && !pinnedTest;
+  const disposableTestnet = pinnedTest || (!needsAdmission && provisional && release.admissionMode === undefined);
   if (qualifiedAdmission && (!hasHolderCommitmentBinding(profile?.specification) ||
       !hasHolderCommitmentBinding(fee?.binding?.specification) || !hasHolderCommitmentBinding(peak?.binding?.specification))) {
     throw new Nb2Error('CapacityPreflight', 'the release profile and envelopes must bind the approved holder commitment');
