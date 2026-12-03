@@ -199,8 +199,9 @@ Numbers are unsigned decimal strings, with the replacement count as a JSON
 integer and an absent transaction cap as an empty string. In-window and legacy
 terms include `firstTip`. Fresh market terms include `freshTerms: true`,
 `baseFeeCeilingWei`, `inclusionTipWei` and `replacementFeeCapWei`.
-A paced paying renewal includes the absolute deadlines in `settlement`. A checkpoint
-authorization also contains its `checkpointNonce` as a decimal string. A drain
+A fresh paying renewal includes its `settlementNonce` as a decimal string. A paced paying
+renewal also includes the absolute deadlines in `settlement`. A checkpoint
+authorization contains its `checkpointNonce` as a decimal string. A drain
 authorization includes the `drain` object with its decimal `nonce` and signed
 `txHash`.
 

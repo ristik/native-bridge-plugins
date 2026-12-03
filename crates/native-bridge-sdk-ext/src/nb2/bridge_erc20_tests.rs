@@ -3048,6 +3048,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         replacement_fee_cap_wei: None,
         fresh_terms: false,
         settlement: None,
+        settlement_nonce: None,
         checkpoint_nonce: None,
         drain: None,
         max_fee_per_gas: amount("maxFeePerGas"),
@@ -3062,6 +3063,25 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         .map(|name| fixture["tags"][name].as_str().unwrap().to_string())
         .collect();
     assert_eq!(renewal.journal_ids(), tags);
+    for (index, nonce) in [7, 8].into_iter().enumerate() {
+        let fresh = B1PayerRenewal {
+            fresh_terms: true,
+            base_fee_ceiling_wei: Some(5),
+            inclusion_tip_wei: Some(1u8.into()),
+            replacement_fee_cap_wei: Some(7u8.into()),
+            settlement_nonce: Some(nonce),
+            settlement: Some(B1SettlementLimits {
+                inclusion_block: 118,
+                paid_block: 119,
+                expires_ms: 1_700_000_190_000,
+            }),
+            ..renewal.clone()
+        };
+        assert_eq!(
+            fresh.journal_ids(),
+            [fixture["freshSettlementTags"][index].as_str().unwrap()]
+        );
+    }
     let next = decode_signed_tx(&bytes(&fixture["next"])).unwrap();
     assert_eq!(bridge.cfg.chain_id, next.request.chain_id);
     assert_eq!(

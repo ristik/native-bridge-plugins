@@ -150,6 +150,21 @@ impl B1SettlementLimits {
         json!({"inclusionBlock": dec(self.inclusion_block), "paidBlock": dec(self.paid_block), "expiresMs": dec(self.expires_ms)})
     }
 }
+#[derive(Clone, Copy)]
+struct SettlementRescue {
+    limits: B1SettlementLimits,
+    nonce: Option<u64>,
+}
+
+impl SettlementRescue {
+    fn fields(self) -> serde_json::Value {
+        let mut fields = self.limits.fields();
+        if let Some(nonce) = self.nonce {
+            fields["settlementNonce"] = json!(dec(nonce));
+        }
+        fields
+    }
+}
 /// One stale settlement, anchored to its exact signed journal entry.
 #[derive(Clone, Copy)]
 pub struct B1Drain {
@@ -172,6 +187,8 @@ pub struct B1PayerRenewal {
     /// Explicit market terms after the deployment-bound authorization expires.
     pub fresh_terms: bool,
     pub settlement: Option<B1SettlementLimits>,
+    /// The only transaction nonce authorized for a fresh settlement.
+    pub settlement_nonce: Option<u64>,
     pub checkpoint_nonce: Option<u64>,
     pub drain: Option<B1Drain>,
     pub max_fee_per_gas: BigUint,
@@ -229,6 +246,23 @@ impl B1PayerRenewal {
         Ok(self.max_fee_per_gas.clone())
     }
 
+    fn check_settlement_nonce(&self, nonce: u64, settlement: bool) -> Result<()> {
+        if !self.fresh_terms || self.drain.is_some() || self.checkpoint_nonce.is_some() {
+            return Ok(());
+        }
+        match self.settlement_nonce {
+            None if settlement => fail_d(
+                Rule::CapacityPreflight,
+                "fresh settlement requires an explicitly authorized nonce",
+            ),
+            Some(expected) if !settlement || expected != nonce => fail_d(
+                Rule::CapacityPreflight,
+                "another settlement nonce requires fresh payer terms",
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn journal_fields(&self) -> BTreeMap<&'static str, serde_json::Value> {
         let mut fields = BTreeMap::from([
             ("returnId", json!(hex(&self.return_id))),
@@ -273,6 +307,9 @@ impl B1PayerRenewal {
         if let Some(settlement) = self.settlement {
             fields.insert("settlement", settlement.fields());
         }
+        if let Some(nonce) = self.settlement_nonce {
+            fields.insert("settlementNonce", json!(dec(nonce)));
+        }
         if let Some(nonce) = self.checkpoint_nonce {
             fields.insert("checkpointNonce", json!(dec(nonce)));
         }
@@ -297,6 +334,7 @@ impl B1PayerRenewal {
             || self.replacement_fee_cap_wei.is_some()
             || self.fresh_terms
             || self.settlement.is_some()
+            || self.settlement_nonce.is_some()
             || self.checkpoint_nonce.is_some()
             || self.drain.is_some()
         {
@@ -444,11 +482,14 @@ impl SettlementEndpoint {
     }
 }
 
-fn settlement_scope(key: &str, rescue: B1SettlementLimits, drain: Option<B1Drain>) -> String {
+fn settlement_scope(key: &str, rescue: SettlementRescue, drain: Option<B1Drain>) -> String {
     let mut scope = format!(
         "{key}/rescue-{}-{}-{}",
-        rescue.inclusion_block, rescue.paid_block, rescue.expires_ms
+        rescue.limits.inclusion_block, rescue.limits.paid_block, rescue.limits.expires_ms
     );
+    if let Some(nonce) = rescue.nonce {
+        scope.push_str(&format!("-nonce-{nonce}"));
+    }
     if let Some(drain) = drain {
         scope.push('-');
         scope.push_str(&hex(&drain.tx_hash));
@@ -3664,7 +3705,7 @@ impl NativeBridgeV2 {
         &self,
         key: &str,
         calldata: &[u8],
-        rescue: Option<B1SettlementLimits>,
+        rescue: Option<SettlementRescue>,
         drain: Option<B1Drain>,
         nonce: Option<u64>,
     ) -> Result<Option<serde_json::Value>> {
@@ -3689,15 +3730,18 @@ impl NativeBridgeV2 {
         read(&format!("{legacy}/{}{suffix}", &call_hash[2..]))
     }
 
-    fn rescue_settlement(renewal: Option<&B1PayerRenewal>) -> Result<Option<B1SettlementLimits>> {
+    fn rescue_settlement(renewal: Option<&B1PayerRenewal>) -> Result<Option<SettlementRescue>> {
         let Some(renewal) = renewal.filter(|terms| terms.fresh_terms) else {
             return Ok(None);
         };
         if renewal.drain.is_some() {
-            return Ok(Some(B1SettlementLimits {
-                inclusion_block: renewal.through_block.saturating_sub(1),
-                paid_block: renewal.through_block,
-                expires_ms: renewal.expires_ms,
+            return Ok(Some(SettlementRescue {
+                limits: B1SettlementLimits {
+                    inclusion_block: renewal.through_block.saturating_sub(1),
+                    paid_block: renewal.through_block,
+                    expires_ms: renewal.expires_ms,
+                },
+                nonce: None,
             }));
         }
         if renewal.checkpoint_nonce.is_some() && renewal.settlement.is_none() {
@@ -3710,7 +3754,19 @@ impl NativeBridgeV2 {
         }).ok_or_else(|| Nb2Error::with_detail(
             Rule::CapacityPreflight, "paced rescue requires absolute settlement limits within its payer authorization",
         ))?;
-        Ok(Some(limits))
+        let nonce = renewal
+            .settlement_nonce
+            .filter(|_| renewal.checkpoint_nonce.is_none())
+            .ok_or_else(|| {
+                Nb2Error::with_detail(
+                    Rule::CapacityPreflight,
+                    "fresh settlement requires an explicitly authorized nonce",
+                )
+            })?;
+        Ok(Some(SettlementRescue {
+            limits,
+            nonce: Some(nonce),
+        }))
     }
 
     /// Retain the certified observation for these exact settlement bytes. Call after constructing
@@ -3872,6 +3928,14 @@ impl NativeBridgeV2 {
         let rescue = Self::rescue_settlement(renewal)?;
         let key = self.settlement_key(&return_id);
         let payer = Self::holder_recovery_payer(record, renewal)?;
+        let nonce = if let Some((nonce, _)) = replacing {
+            nonce
+        } else {
+            self.evm.nonce(&payer, "latest")?
+        };
+        if let Some(terms) = renewal {
+            terms.check_settlement_nonce(nonce, true)?;
+        }
         let drain_scope = renewal.and_then(|terms| terms.drain);
         // An explicitly authorized drain binds a separate, already-signed nonce.
         let drain = replacing
@@ -3949,7 +4013,7 @@ impl NativeBridgeV2 {
             let limit = if let Some(retained) = &retained {
                 undec64(retained["inclusionBlock"].as_str().unwrap_or(""))?
             } else {
-                rescue.map_or(inclusion, |limits| limits.inclusion_block)
+                rescue.map_or(inclusion, |rescue| rescue.limits.inclusion_block)
             };
             self.check_closing_settlement(endpoint, terms, inclusion.min(limit))?;
         }
@@ -3967,6 +4031,7 @@ impl NativeBridgeV2 {
         }
         let rescue_key = format!("{key}/rescue");
         if let Some(rescue) = rescue {
+            let rescue = rescue.limits;
             self.check_b1_payout_window_with_progress(record, renewal, true, None, None)?;
             if drain.is_none() {
                 if rescue.inclusion_block > inclusion
@@ -4040,11 +4105,6 @@ impl NativeBridgeV2 {
             limits.fields()
         } else {
             json!({"inclusionBlock": dec(inclusion), "paidBlock": dec(paid), "expiresMs": dec(expiry)})
-        };
-        let nonce = if let Some((nonce, _)) = replacing {
-            nonce
-        } else {
-            self.evm.nonce(&payer, "latest")?
         };
         bound["callHash"] = json!(hex(&he(&[calldata])));
         bound["payer"] = json!(hex(&payer));
@@ -4159,10 +4219,16 @@ impl NativeBridgeV2 {
             let base = key.clone() + "/rescue";
             if self.journal.store.get(&base)?.is_some() {
                 let limits = read(&base)?;
-                let saved = B1SettlementLimits {
-                    inclusion_block: undec64(limits["inclusionBlock"].as_str().unwrap_or(""))?,
-                    paid_block: undec64(limits["paidBlock"].as_str().unwrap_or(""))?,
-                    expires_ms: undec64(limits["expiresMs"].as_str().unwrap_or(""))?,
+                let saved = SettlementRescue {
+                    limits: B1SettlementLimits {
+                        inclusion_block: undec64(limits["inclusionBlock"].as_str().unwrap_or(""))?,
+                        paid_block: undec64(limits["paidBlock"].as_str().unwrap_or(""))?,
+                        expires_ms: undec64(limits["expiresMs"].as_str().unwrap_or(""))?,
+                    },
+                    nonce: limits["settlementNonce"]
+                        .as_str()
+                        .map(undec64)
+                        .transpose()?,
                 };
                 if let Some(retained) = lookup(Some(saved))? {
                     rescue = Some(saved);
@@ -5479,6 +5545,16 @@ impl NativeBridgeV2 {
         if admission.is_none() && renewal.is_none() {
             return Ok(());
         }
+        if let Some(terms) = renewal {
+            if terms.settlement_nonce.is_some()
+                && (!terms.fresh_terms || terms.drain.is_some() || terms.checkpoint_nonce.is_some())
+            {
+                return fail_d(Rule::CapacityPreflight, "invalid renewed settlement nonce");
+            }
+            if let Some(request) = packet {
+                terms.check_settlement_nonce(request.nonce, request.to == self.cfg.vault)?;
+            }
+        }
         if self.final_settlement_terms().is_some() {
             Self::rescue_settlement(renewal)?;
         }
@@ -6293,6 +6369,9 @@ impl NativeBridgeV2 {
             );
         }
         let payer = Self::holder_recovery_payer(&record, renewal)?;
+        if let Some(terms) = renewal {
+            terms.check_settlement_nonce(request.nonce, request.to == self.cfg.vault)?;
+        }
         if request.chain_id != self.cfg.chain_id
             || self.evm.nonce(&payer, "latest")? != request.nonce
         {

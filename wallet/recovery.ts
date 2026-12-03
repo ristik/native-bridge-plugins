@@ -61,11 +61,13 @@ export function readPayerPolicy(path: string): PayerPolicy {
     throw new Error('invalid renewed B1 payer fee terms');
   }
   if (r?.drain !== undefined && (!r.drain || typeof r.drain.txHash !== 'string' || !/^0x[0-9a-f]{64}$/.test(r.drain.txHash) ||
-      r.freshTerms !== true || r.checkpointNonce !== undefined || r.settlement !== undefined || r.baseFeeCeilingWei === undefined)) {
+      r.freshTerms !== true || r.checkpointNonce !== undefined || r.settlement !== undefined || r.settlementNonce !== undefined ||
+      r.baseFeeCeilingWei === undefined)) {
     throw new Error('invalid drain authorization');
   }
   const renewal = r === undefined ? undefined : { returnId: r.returnId, expiresMs: uint(r.expiresMs), throughBlock: uint(r.throughBlock),
     freshTerms: r.freshTerms,
+    settlementNonce: r.settlementNonce === undefined ? undefined : uint(r.settlementNonce),
     drain: r.drain && { nonce: uint(r.drain.nonce), txHash: r.drain.txHash },
     settlement: r.settlement === undefined ? undefined : {
       inclusionBlock: uint(r.settlement?.inclusionBlock), paidBlock: uint(r.settlement?.paidBlock), expiresMs: uint(r.settlement?.expiresMs),
@@ -667,7 +669,7 @@ function checkpointGas(w: Wallet, release: ReleaseRecovery, record: ReturnRecord
 
 type Cut = { kind: 'run'; count: number } | { kind: 'advance'; gaps: string[] } | { kind: 'settle'; gaps: string[] };
 interface Location { txHash: string; blockNumber: string; blockHash: string; txIndex: string; logIndex: string; proof: string }
-interface PortableComplete { seq: string; location: Location; settlement?: ReturnType<typeof b1SettlementFields> }
+interface PortableComplete { seq: string; location: Location; settlement?: ReturnType<typeof b1SettlementFields> & { settlementNonce?: string } }
 interface RecoveryJournal {
   version: 1;
   /** A packet the bridge-receipt limit refused (bft-core#1355): the digest of its exact simulated inputs, kept across resume. */

@@ -301,6 +301,8 @@ export interface B1PayerRenewal {
   freshTerms?: true;
   /** Absolute settlement limits for a paced rescue, through observable certified Paid. */
   settlement?: B1SettlementLimits;
+  /** The only transaction nonce authorized for a fresh settlement. */
+  settlementNonce?: bigint;
   /** Authorize one checkpoint at this nonce, including bounded replacements of its packet. */
   checkpointNonce?: bigint;
   /** Authorize one proven-stale settlement anchored to a durable signed packet. */
@@ -367,6 +369,7 @@ function b1PayerRenewalFields(renewal: B1PayerRenewal, caps: B1PayerLimits) {
     drain: renewal.drain && { nonce: String(renewal.drain.nonce), txHash: renewal.drain.txHash },
     baseFeeCeilingWei: renewal.baseFeeCeilingWei?.toString(),
     freshTerms: renewal.freshTerms, settlement: renewal.settlement && b1SettlementFields(renewal.settlement),
+    settlementNonce: renewal.settlementNonce?.toString(),
     maxReplacementsPerNonce: renewal.maxReplacementsPerNonce, maxNonce: String(caps.maxNonce),
     maxFeePerGas: String(caps.maxFeePerGas), maxPriorityFeePerGas: String(caps.maxPriorityFeePerGas),
     feeBudget: String(caps.feeBudget), maxTransactionFee: String(caps.maxTransactionFee ?? ''),
@@ -382,7 +385,7 @@ export function b1PayerRenewalIds(renewal: B1PayerRenewal, caps: B1PayerLimits):
   const fields = b1PayerRenewalFields(renewal, caps);
   const ids = [b1CalibrationDigest(fields)];
   if (renewal.checkpointNonce === undefined && !renewal.drain && renewal.baseFeeCeilingWei === undefined &&
-      renewal.freshTerms === undefined && renewal.settlement === undefined &&
+      renewal.freshTerms === undefined && renewal.settlement === undefined && renewal.settlementNonce === undefined &&
       renewal.inclusionTipWei === undefined && renewal.replacementFeeCapWei === undefined) {
     ids.push(b1CalibrationDigest({ ...fields, checkpointNonce: '' }));
     const legacyRust = [fields.returnId, fields.expiresMs, fields.throughBlock, fields.firstTip, fields.maxFeePerGas,
