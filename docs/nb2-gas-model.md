@@ -476,9 +476,11 @@ period. The fee block curve covers that unseen block in its burst.
 
 For a certified endpoint at H, both wallets authenticate the vault state and
 the last seal height S. The first possible new seal is
-`E = max(H + 1, S + L)`, or `H + 1` before the first seal. Successful
-settlement is due by `E + 1` and observable certified Paid by `E + 2`. A
-current endpoint can tolerate the one seal that can intervene before inclusion.
+`E = max(H + 1, S + L)`, or `H + 1` before the first seal. The quoted
+deadline for inclusion is `E + 1`, and the quoted deadline for observing
+certified Paid is `E + 2`. Meeting these deadlines depends on competitive bids
+and service availability. A current endpoint can tolerate the one seal that
+can intervene before inclusion.
 Immediately after a seal, those deadlines are 12 and 13 blocks away. Admission
 reserves `L + 2` blocks at the published wall-clock allowance per block since
 the final endpoint can be reached after catch-up. The certified endpoint and observation time used to prepare a settlement
