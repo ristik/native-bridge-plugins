@@ -100,29 +100,40 @@ Put `nb2-return.private.json`, `nb2-release.json`, `trust-base.bundle.cbor`, `tr
 `relay-payer.json` in `~/Downloads`. Use the [payer policy example](#walkthrough-on-the-public-testnet) to set limits for that
 payer. Set `RELAY_PAYER` to the private key for your funded Regen9 test UCT payer. The payout goes to the recipient named in the backup.
 
+#### Set up once
+
+```sh
+(
+  set -e
+  CLI_REV=$(curl -fsS https://api.github.com/repos/ristik/native-bridge-plugins/pulls/126 | node -e '
+    const pr = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+    if (!pr.merged || !pr.merge_commit_sha) throw new Error("PR #126 has not merged yet")
+    console.log(pr.merge_commit_sha)
+  ')
+  git clone https://github.com/ristik/native-bridge-plugins.git "$HOME/regen9-cli"
+  cd "$HOME/regen9-cli"
+  git checkout "$CLI_REV"
+  npm ci
+)
+```
+
+#### Run and repeat this command until it says `paid`
+
+Two or three repeats are normal while the checkpoint and payout await certification. Keep the same wallet directory when repeating the command.
+
 ```sh
 (
   set -e
   : "${REGEN9_RELEASE_SHA256:?Set the independently published Regen9 release digest}"
   : "${RELAY_PAYER:?Set the funded Regen9 payer key}"
   export RELAY_PAYER
-  CLI_REV=$(curl -fsS https://api.github.com/repos/ristik/native-bridge-plugins/pulls/126 | node -e '
-    const pr = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-    if (!pr.merged || !pr.merge_commit_sha) throw new Error("PR #126 has not merged yet")
-    console.log(pr.merge_commit_sha)
-  ')
-  git clone https://github.com/ristik/native-bridge-plugins.git
-  cd native-bridge-plugins
-  git checkout "$CLI_REV"
-  npm ci
+  cd "$HOME/regen9-cli"
   npx tsx wallet/nb2-wallet.ts --wallet "$HOME/regen9-restore" resume "$HOME/Downloads/nb2-return.private.json" \
     --release "$HOME/Downloads/nb2-release.json" --release-sha256 "$REGEN9_RELEASE_SHA256" \
     --rpc https://pos.staging.unicity.network/rpc --payer-env RELAY_PAYER \
     --return-policy "$HOME/Downloads/relay-payer.json" --recover
 )
 ```
-
-Reuse the same wallet directory when repeating `resume` while the payment is awaiting certification.
 
 ### Receive and inspect return headroom
 
