@@ -1416,6 +1416,9 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
   const first = await reconcileForPayout(w, rec, 'recovery', policy);
   if (first.result.state !== 'not-paid') return first.result;
   rec = first.record;
+  if (w.bridge.admissionMode && !rec.recovery?.admission?.mode) {
+    throw new Nb2Error('CapacityPreflight', 'paced test payout requires the original test admission');
+  }
   if (policy.renewal && !rec.recovery?.admission) throw new Nb2Error('CapacityPreflight', 'renewal requires an original B1 admission');
   if (!rec.recovery && !hasPeerComplete(w, rec)) rec = await qualifyExistingRecovery(w, rec, policy);
   const release = recoveryRelease(w);

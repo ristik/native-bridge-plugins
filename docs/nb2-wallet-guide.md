@@ -234,7 +234,8 @@ SHA-256 and their vendored wallet revision to
 `bridge.admissionMode`, `bridge.pacedSettlement` and
 `PACED_NATIVE_TEST_DISCLOSURE` let the wallet select the continuation path and
 show the test-value disclosure. Use the existing B1 continuation checks before
-signing and broadcasting. Pass zero ordinary attempts and a durable backup and
+signing and broadcasting. Pass the `market` flag from `b1PayoutBid` to
+`b1RecoveryBid` when pricing a continuation packet. Pass zero ordinary attempts and a durable backup and
 quote callback at burn. The original signed payer and limits apply on restore.
 
 The wallet uses current market bids within the payer's limits. The quote is a

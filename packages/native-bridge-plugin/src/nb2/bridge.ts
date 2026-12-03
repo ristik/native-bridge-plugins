@@ -2820,6 +2820,12 @@ export class NativeBridgeV2 {
       await this.journal.putReturn(rec);
     }
     if (rec.status === 'burn-requested' || (rec.status === 'paid' && !rec.burned)) {
+      if (this.pacedTest || rec.recovery?.admission?.mode) {
+        await this.verifyB1Context(rec, [this.evm]);
+        if (rec.status === 'burn-requested' && !admission?.beforeCertification) {
+          fail('CapacityPreflight', 'paced test return requires a durable burn backup');
+        }
+      }
       if (!rec.burnRequest || !rec.burnTx) refuse('EvidenceMissing', 'the exact signed burn is unavailable');
       await this.certifyReturn(rec, rec.status === 'burn-requested' && admission?.beforeCertification
         ? (record) => admission.beforeCertification!(record) : undefined, recoverProof);

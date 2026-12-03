@@ -297,6 +297,9 @@ test('paced native test manifest gates, live windows and payment after backup re
   const resumedDir = 'test-restore';
   let restoredWallet = await open(resumedDir, rpc, { ...opts, seed: key('holder') });
   const tampered = JSON.parse(readFileSync(backup, 'utf8'));
+  const wrongMode = structuredClone(tampered);
+  delete wrongMode.pending.recovery.admission.mode;
+  await assert.rejects(importReturn(restoredWallet, wrongMode, policy), /committed original B1 admission/);
   tampered.pending.recovery.admission.settlementWindowVersion = 2;
   await assert.rejects(importReturn(restoredWallet, tampered, policy), /committed original B1 admission/);
   let restored = await restoreReturn(restoredWallet, backup, policy);

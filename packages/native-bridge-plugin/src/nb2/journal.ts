@@ -324,9 +324,11 @@ export function payerNonceLimit(maxNonce: bigint, other: PayerCommitments): bigi
 /** The first ordinary sender binds legacy records that predate the execution-payer field. */
 export function executionPayerOf(record: ReturnRecord): Uint8Array | undefined {
   const first = record.sends[0] && decodeSignedTx(unhex(record.sends[0].raw)).from;
-  if (record.executionPayer === undefined) return first;
-  const payer = unhex(record.executionPayer);
-  if (payer.length !== 20 || (first && !eqBytes(payer, first))) {
+  // Paced test returns commit to the original payer before any payout is signed.
+  const original = record.recovery?.admission?.mode && unhex(record.payer ?? record.recipient);
+  if (record.executionPayer === undefined && !original) return first;
+  const payer = record.executionPayer === undefined ? original! : unhex(record.executionPayer);
+  if (payer.length !== 20 || (first && !eqBytes(payer, first)) || (original && !eqBytes(payer, original))) {
     refuse('BadInput', 'execution payer disagrees with the return journal');
   }
   return payer;
