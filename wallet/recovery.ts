@@ -565,7 +565,10 @@ export async function importReturn(w: Wallet, backup: Backup, policy?: PayerPoli
   if (selected.status === 'paid' || selected.paidProof) return selected;
   if (freshCheckpoint) saveRecovery(w, selected, freshCheckpoint);
   if (selected.status === 'burn-requested') {
-    await w.bridge.burn(bytes(selected.returnId, 32));
+    const beforeCertification: ReturnAdmission['beforeCertification'] = w.bridge.admissionMode
+      ? (record) => publishReturnBackup(w, record, join(w.dir, `restored-burn-${record.returnId.slice(2)}.json`))
+      : undefined;
+    await w.bridge.burn(bytes(selected.returnId, 32), undefined, { beforeCertification });
     const { record } = await reconcileReturn(w, selected, policy);
     if (record.status === 'paid') return record;
   }
