@@ -3839,7 +3839,7 @@ impl NativeBridgeV2 {
         if rescue.is_none()
             && retained
                 .as_ref()
-                .is_none_or(|packet| packet["callHash"].is_string())
+                .map_or(true, |packet| packet["callHash"].is_string())
         {
             self.require_idle_settlement_burn(record)?;
         }
