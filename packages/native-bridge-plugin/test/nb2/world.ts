@@ -38,7 +38,7 @@ import { MAX_BRIDGE_RECEIPT_BYTES, RECEIPT_LIMIT_RPC_CODE, payoutReceiptBound, t
 import { rlpBytes, rlpIndexKey, rlpList, rlpUintEnc } from '../../src/nb2/rlp.js';
 import { segmentSealedData } from '../../src/nb2/segment.js';
 import { decodeUc, TrustInput } from '../../src/nb2/trust.js';
-import { revertDataOf, RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
+import { RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
 import { VaultModel, type RecipientBehaviour, type VaultEvent } from '../../src/nb2/vaultmodel.js';
 import { verdictAbi, verifyReturn } from '../../src/nb2/verify.js';
 import type { Aggregator } from '../../src/nb2/tokenops.js';
@@ -310,7 +310,6 @@ export class FakeChain implements JsonRpc {
       } else return { ok: false, revert: new Uint8Array() };
       return { ok: true, events: v.events.slice(before) };
     } catch (e) {
-      if (e instanceof RpcError && e.code === 3) return { ok: false, revert: revertDataOf(e) ?? new Uint8Array() };
       if (!(e instanceof Nb2Error)) throw e;
       const vals = (e.args ?? []).map((a) => (a.startsWith('0x') ? fromHex(a.slice(2))! : BigInt(a)));
       return { ok: false, revert: revertData(e.rule, ...vals) };

@@ -333,18 +333,13 @@ impl FinalSettlement {
         Ok((earliest + self.inclusion_after_eligibility, paid))
     }
 
-    fn packet_heights(
-        self,
-        height: u64,
-        last_seal: Option<u64>,
-        reopened: bool,
-    ) -> Result<(u64, u64)> {
+    fn packet_heights(self, height: u64, last_seal: Option<u64>) -> Result<(u64, u64)> {
         // The certified observation was sampled with its execution child already built.
         let next = u128::from(height) + 1;
         let waiting_for_spacing =
             last_seal.is_some_and(|seal| u128::from(seal) + u128::from(self.spacing) >= next);
         let endpoint = self.heights(height, last_seal)?;
-        if !reopened && waiting_for_spacing {
+        if waiting_for_spacing {
             return Ok(endpoint);
         }
         let quote_height = height.checked_add(1 + self.tip_lag).ok_or_else(|| {
@@ -744,6 +739,13 @@ impl HolderReleaseAdmission {
                 || integer(&block_rate["perPeriod"])? < 1
             {
                 return Err(bad().into());
+            }
+            // Even just after a seal, the execution child, builder cutoff and tip lag must fit the spacing window.
+            if spacing < 2 + tip_lag {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "paced settlement policy has no usable payout height",
+                );
             }
             Some(FinalSettlement {
                 spacing,
@@ -3275,7 +3277,7 @@ impl NativeBridgeV2 {
             *observed = segment;
             let number = header.number_u64();
             if let Some(terms) = terms {
-                let (inclusion, paid) = terms.packet_heights(number, last_seal, false)?;
+                let (inclusion, paid) = terms.packet_heights(number, last_seal)?;
                 admission["finalSettlement"] =
                     json!({ "inclusionBlock": dec(inclusion), "paidBlock": dec(paid) });
                 final_snapshot = Some((header, hash));
@@ -3603,109 +3605,26 @@ impl NativeBridgeV2 {
         )
     }
 
-    fn original_settlement_scope(&self, key: &str) -> Result<String> {
-        let Some(raw) = self.journal.store.get(&format!("{key}/pacing-retry"))? else {
-            return Ok(key.to_owned());
-        };
-        let retry: serde_json::Value =
-            serde_json::from_str(&raw).map_err(|error| Error::Other(error.to_string()))?;
-        let hash = unhex_n::<32>(retry["hash"].as_str().unwrap_or(""))?;
-        Ok(format!("{key}/retry-{}", hex(&hash)))
-    }
-
-    /// Reconcile a journaled original settlement that mined before it was eligible to close a
-    /// segment. A successful reopen changes the packet window. Quote the next nonce through
-    /// `holder_recovery_bid` with the failed packet included in the original payer's history.
-    pub fn reopen_final_settlement_after_failure(
+    fn retain_original_settlement_nonce(
         &self,
         return_id: &[u8; 32],
-        raw: &[u8],
-    ) -> Result<bool> {
-        let Some(terms) = self.final_settlement_terms() else {
-            return Ok(false);
-        };
-        let record = self.return_record(return_id)?;
-        let tx = decode_signed_tx(raw).map_err(Error::Other)?;
-        let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
-        if record.status == "paid"
-            || !record.has_deployment_fee_bound()
-            || tx.from != payer
-            || tx.request.chain_id != self.cfg.chain_id
-            || tx.request.to != self.cfg.vault
-            || tx.request.value != BigUint::default()
-            || tx.request.data.get(..4) != Some(&sel("redeemRecovered(bytes)"))
-            || !self
-                .holder_payer_bids(&record, &payer, tx.request.nonce)?
-                .contains_key(&tx.hash)
-        {
-            return Ok(false);
-        }
-        let key = self.settlement_key(return_id);
-        let retry_key = format!("{key}/pacing-retry");
-        let previous = self.journal.store.get(&retry_key)?;
-        let scope = if let Some(raw) = &previous {
-            let retry: serde_json::Value =
-                serde_json::from_str(raw).map_err(|error| Error::Other(error.to_string()))?;
-            if undec64(retry["nonce"].as_str().unwrap_or(""))? >= tx.request.nonce {
-                return Ok(retry["hash"] == hex(&tx.hash));
-            }
-            let hash = unhex_n::<32>(retry["hash"].as_str().unwrap_or(""))?;
-            format!("{key}/retry-{}", hex(&hash))
+        first: u64,
+        nonce: u64,
+    ) -> Result<()> {
+        let key = format!("{}/nonce", self.settlement_key(return_id));
+        let first = dec(first);
+        let retained = if self.journal.store.put_if(&key, None, &first)? {
+            first
         } else {
-            key
+            self.journal.store.get(&key)?.unwrap_or_default()
         };
-        if self
-            .journal
-            .store
-            .get(&settlement_packet_key(&scope, &tx.request.data, None, None))?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        let Some(receipt) = self
-            .evm
-            .receipt(&tx.hash)?
-            .filter(|receipt| !receipt.success())
-        else {
-            return Ok(false);
-        };
-        let height = super::rpc::qty64(&json!(receipt.block_number), "blockNumber")?;
-        let state = self.retrying_trust(|trust| {
-            self.evm.certified_vault_observation(
-                &self.cfg,
-                trust,
-                &self.pins.vault_runtime_code_hash,
-                Some(height),
-                VaultProofSlots::Paced,
-            )
-        })?;
-        self.evm
-            .verify_failed_transaction(&receipt, raw, &state.header, &state.hash)?;
-        let Some(eligible) = state
-            .last_seal
-            .and_then(|seal| seal.checked_add(terms.spacing))
-        else {
-            return Ok(false);
-        };
-        // The receipt commits status, not revert bytes. Match the replay to the certified pacing state.
-        if state.population + 1 != self.cfg.k
-            || height >= eligible
-            || !self.evm.replays_seal_too_soon(&tx, &state.hash, eligible)?
-        {
-            return Ok(false);
-        }
-        let next = json!({"hash": hex(&tx.hash), "nonce": dec(tx.request.nonce)});
-        if !self
-            .journal
-            .store
-            .put_if(&retry_key, previous.as_deref(), &next.to_string())?
-        {
-            return refuse(
-                WalletReason::JournalConflict,
-                "settlement retry changed during reconciliation",
+        if retained != dec(nonce) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "another settlement nonce requires fresh payer terms",
             );
         }
-        Ok(true)
+        Ok(())
     }
 
     fn rescue_settlement(renewal: Option<&B1PayerRenewal>) -> Result<Option<B1SettlementLimits>> {
@@ -3871,19 +3790,11 @@ impl NativeBridgeV2 {
         let height = endpoint.observation.header.number_u64();
         let rescue = Self::rescue_settlement(renewal)?;
         let key = self.settlement_key(&return_id);
-        let original_scope = if rescue.is_none() {
-            self.original_settlement_scope(&key)?
-        } else {
-            key.clone()
-        };
         // A known failure has its own nonce and uses the payer's absolute rescue limits.
         let drain = replacing
             .filter(|_| rescue.is_some() && segment.saturating_add(1) < endpoint.segment());
-        let (mut inclusion, mut paid) = terms.packet_heights(
-            height,
-            endpoint.observation.last_seal,
-            original_scope != key,
-        )?;
+        let (mut inclusion, mut paid) =
+            terms.packet_heights(height, endpoint.observation.last_seal)?;
         if drain.is_none() && segment != endpoint.segment() {
             if segment + 1 != endpoint.segment() {
                 return fail_d(
@@ -3906,12 +3817,12 @@ impl NativeBridgeV2 {
         let payer = unhex_n::<20>(record.payer.as_deref().unwrap_or(&record.recipient))?;
         let rescue_key = format!("{key}/rescue");
         let drain_scope = renewal.and_then(|terms| terms.drain);
-        let mut packet_key = settlement_packet_key(&original_scope, calldata, rescue, drain_scope);
+        let mut packet_key = settlement_packet_key(&key, calldata, rescue, drain_scope);
         if let Some((nonce, _)) = drain {
             packet_key.push_str(&format!("/drain/{nonce}"));
         }
         let original = if rescue.is_none() {
-            self.journal.store.get(&original_scope)?
+            self.journal.store.get(&key)?
         } else {
             None
         };
@@ -4001,7 +3912,7 @@ impl NativeBridgeV2 {
             if !self
                 .journal
                 .store
-                .put_if(&original_scope, None, &deadline.to_string())?
+                .put_if(&key, None, &deadline.to_string())?
             {
                 return refuse(
                     WalletReason::JournalConflict,
@@ -4111,21 +4022,9 @@ impl NativeBridgeV2 {
             serde_json::from_str(&saved).map_err(|error| Error::Other(error.to_string()))
         };
         let key = self.settlement_key(return_id);
-        let original_scope = self.original_settlement_scope(&key)?;
         let mut rescue = Self::rescue_settlement(renewal)?;
         let drain_scope = renewal.and_then(|terms| terms.drain);
-        let lookup = |rescue: Option<B1SettlementLimits>| {
-            settlement_packet_key(
-                if rescue.is_some() {
-                    &key
-                } else {
-                    &original_scope
-                },
-                calldata,
-                rescue,
-                drain_scope,
-            )
-        };
+        let lookup = |rescue| settlement_packet_key(&key, calldata, rescue, drain_scope);
         if awaiting_paid && (rescue.is_none() || self.journal.store.get(&lookup(rescue))?.is_none())
         {
             rescue = None;
@@ -4144,7 +4043,7 @@ impl NativeBridgeV2 {
         }
         let window = match rescue {
             Some(limits) => limits.fields(),
-            None => read(&original_scope)?,
+            None => read(&key)?,
         };
         let mut packet_key = lookup(rescue);
         if let Some((nonce, _)) = drain {
@@ -6306,6 +6205,10 @@ impl NativeBridgeV2 {
             self.cfg.erc20.is_some(),
         )?;
         let mut packets = BTreeMap::new();
+        let original_settlement = request.to == self.cfg.vault
+            && self.final_settlement_terms().is_some()
+            && !renewal.is_some_and(|terms| terms.fresh_terms);
+        let mut original_nonce = request.nonce;
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
             if tx.request.nonce == request.nonce {
@@ -6323,6 +6226,23 @@ impl NativeBridgeV2 {
                     Rule::CapacityPreflight,
                     "recovery bid history differs from the payer and nonce",
                 );
+            }
+            // Older journals can seed the nonce from the caller's prior signed packet and its retained original binding.
+            if original_settlement
+                && tx.request.nonce < original_nonce
+                && tx.request.to == self.cfg.vault
+                && self
+                    .journal
+                    .store
+                    .get(&settlement_packet_key(
+                        &self.settlement_key(return_id),
+                        &tx.request.data,
+                        None,
+                        None,
+                    ))?
+                    .is_some()
+            {
+                original_nonce = tx.request.nonce;
             }
             let cost = BigUint::from(tx.request.gas) * &tx.request.max_fee_per_gas;
             let old = exposure.entry(tx.request.nonce).or_default();
@@ -6461,6 +6381,9 @@ impl NativeBridgeV2 {
             self.apply_holder_bid(plan, envelope, &mut next, renewal, &BTreeMap::new())?;
         }
         if settlement.is_some() {
+            if original_settlement {
+                self.retain_original_settlement_nonce(return_id, original_nonce, packet.nonce)?;
+            }
             self.check_settlement_handoff(return_id, &packet.data, renewal, false, drain)?;
         }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))

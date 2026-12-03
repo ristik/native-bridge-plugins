@@ -765,11 +765,11 @@ test({
 });
 }
 
-for (const scenario of ['next-block', 'late-send', 'pacing-retry', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
+for (const scenario of ['next-block', 'late-send', 'failed-settlement', 'portable', 'rebid', 'stale', 'stale-wuct', 'stale-tranches'] as const) {
 test({
   'next-block': 'paced recovery releases a closing settlement at S+10 and certifies Paid by E+2',
   'late-send': 'paced recovery explicitly refuses broadcast if the head reaches E after signing',
-  'pacing-retry': 'paced recovery pays once under the original terms after a certified SealTooSoon failure',
+  'failed-settlement': 'paced recovery refuses another original-terms signature after a different mined failure with matching pacing state',
   portable: 'paced recovery signs under the prepared endpoint and carries fresh limits through portable Complete',
   rebid: 'paced recovery resumes a durable settlement at the same nonce after restart',
   stale: 'paced recovery pays after a delayed restart with a stale settlement and no new seal',
@@ -844,7 +844,7 @@ test({
   chain.fund(holder.signer.address, 10n ** 29n);
   const policy = { ...caps, maxFeePerGas: 2_000_001n, maxPriorityFeePerGas: 1n, feeBudget: 10n ** 29n,
     maxTransactionFee: 10n ** 28n, feeWindowMs: 120_000n };
-  if (scenario === 'pacing-retry') {
+  if (scenario === 'failed-settlement') {
     policy.feeBudget = (await planReturn(holder, 'coin', undefined, undefined, policy)).price!.totalFee;
   }
   const file = join(dir, 'paced-burn.json');
@@ -875,14 +875,14 @@ test({
     from = run.end;
   }
   assert.ok(prior);
-  if (scenario === 'next-block' || scenario === 'late-send' || scenario === 'pacing-retry') {
+  if (scenario === 'next-block' || scenario === 'late-send' || scenario === 'failed-settlement') {
     const seal = BigInt(chain.blocks.length);
     chain.lastSealHeight = seal;
     await sealTestSegments(chain, holder, 1);
     const { deposits, segment, outstanding, head, previousHead } = chain.vault.state();
     const refill = Array.from({ length: Number(cfg.K - 1n) }, (_, i) => HE(u256(1000n + BigInt(i))));
     const refillSegment = () => chain.vault.setState(deposits, segment, cfg.K - 1n, outstanding, head, previousHead, refill, []);
-    if (scenario !== 'pacing-retry') refillSegment();
+    if (scenario !== 'failed-settlement') refillSegment();
     const sealed = chain.vault.events.find((event) => event.name === 'SegmentSealed')!;
     const tree = GapTree.build(sealed.ids)!;
     const gaps = [tree.prove(verdict.eta)!];
@@ -895,7 +895,10 @@ test({
     chain.coldCall = async (vault, to, data) => {
       if (!eq(to, cfg.vault)) return;
       assert.deepEqual(data, packet.calldata);
-      if (!chain.simulating && vault.state().population === cfg.K - 1n && BigInt(chain.blocks.length) < eligible) throw tooSoon();
+      if (!chain.simulating && scenario === 'failed-settlement') {
+        assert.equal(vault.state().population, cfg.K - 1n);
+        throw new Nb2Error('LiabilityUnderflow', undefined, ['0', '1']);
+      }
       vault.redeem(verdict.eta, verdict.minSegment, history, answer);
       return [];
     };
@@ -903,6 +906,7 @@ test({
 
     const liveHead = () => chain.blocks.at(-1)!.header.number;
     const heights: { state: bigint; simulated: bigint }[] = [];
+    let historicalReplays = 0;
     const provider = holder.bridge.evm.rpc;
     const call = provider.call.bind(provider);
     t.mock.method(provider, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
@@ -923,8 +927,9 @@ test({
           assert.equal(params[2], null);
           assert.deepEqual(block, { number: quantity(liveHead() + 1n) });
         }
+        if (finalized && !block) historicalReplays++;
         heights.push({ state, simulated: block ? BigInt(block.number) : state });
-        const closing = scenario !== 'pacing-retry' || (base.slots[0] >> 144n & 255n) === cfg.K - 1n;
+        const closing = scenario !== 'failed-settlement' || (base.slots[0] >> 144n & 255n) === cfg.K - 1n;
         if (closing && heights.at(-1)!.simulated < eligible) throw tooSoon();
         return chain.call<T>(method, params);
       }
@@ -937,30 +942,42 @@ test({
       return signed;
     });
     const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
-    const offered: Uint8Array[] = [];
+    const failure = scenario === 'failed-settlement';
+    const windowKey = `nb2/v1/${hx(holder.bridge.domain).slice(2)}/settlement-window/${rec.returnId.slice(2)}`;
+    let originalWindow: string | null = null;
     const sent = t.mock.method(holder.bridge.evm, 'sendRaw', async (raw: Uint8Array) => {
-      const firstRetry = scenario === 'pacing-retry' && offered.length === 0;
-      assert.equal(liveHead(), scenario === 'pacing-retry' ? eligible - (firstRetry ? 3n : 0n) : seal + 10n);
-      offered.push(raw);
-      if (firstRetry) refillSegment();
+      assert.equal(liveHead(), eligible - (failure ? 4n : 1n));
+      originalWindow = await holder.bridge.journal.store.get(windowKey);
+      if (failure) refillSegment();
       // The next payload is already fixed. The submitted packet can enter its child.
       await chain.mine([]);
       return send(raw);
     });
-    if (scenario === 'pacing-retry') {
-      while (liveHead() < eligible - 3n) await chain.mine([]);
+    if (failure) {
+      // Leave enough time for a second bid under the original cutoff, if the wallet allowed it.
+      while (liveHead() < eligible - 4n) await chain.mine([]);
       assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.population, 0n);
       const failed = await recoverStep(holder, rec, policy);
       assert.equal(failed.state, 'retry');
-      assert.equal(BigInt((await holder.bridge.evm.receipt(failed.txHash!))!.blockNumber), eligible - 1n);
-      assert.equal(liveHead(), eligible);
-      assert.equal((await holder.bridge.certifiedSettlementEndpoint())!.population, cfg.K - 1n);
-      const paid = await recoverStep(holder, rec, policy);
-      assert.equal(paid.state, 'paid');
-      assert.equal(BigInt((await holder.bridge.evm.receipt(paid.txHash!))!.blockNumber), eligible + 2n);
-      assert.equal(decodeSignedTx(offered[1]).request.nonce, decodeSignedTx(offered[0]).request.nonce + 1n);
-      assert.equal(decodeSignedTx(offered[1]).request.maxFeePerGas, decodeSignedTx(offered[0]).request.maxFeePerGas);
-      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 1);
+      const receipt = (await holder.bridge.evm.receipt(failed.txHash!))!;
+      assert.equal(receipt.status, '0x0');
+      assert.equal(BigInt(receipt.blockNumber), eligible - 2n);
+      const [mined] = chain.blocks[Number(BigInt(receipt.blockNumber))].receipts;
+      assert.equal(hx(mined.revert!.subarray(0, 4)), selector('LiabilityUnderflow(uint256,uint256)'));
+      assert.equal(liveHead(), eligible - 1n);
+      const endpoint = (await holder.bridge.certifiedSettlementEndpoint())!;
+      assert.equal(endpoint.population, cfg.K - 1n);
+      assert.equal(endpoint.lastSeal, seal);
+      assert.equal((await holder.bridge.checkFinalSettlement(rec.returnId, packet.calldata))?.inclusionBlock, eligible + 1n);
+      await assert.rejects(recoverStep(holder, rec, policy), {
+        rule: 'CapacityPreflight', message: /another settlement nonce requires fresh payer terms/,
+      });
+      assert.ok(originalWindow);
+      assert.equal(await holder.bridge.journal.store.get(windowKey), originalWindow);
+      assert.equal(historicalReplays, 0);
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, verdict.eta)).length, 0);
       return;
     }
     while (liveHead() < eligible - 2n) await chain.mine([]);

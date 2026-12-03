@@ -486,7 +486,7 @@ export class EvmReader {
 
   /** Verify a failed receipt against its certified block before abandoning a pending send. */
   public async verifyFailedReceipt(txHash: Uint8Array, cfg: Config, trust: TrustInput, receipt: ReceiptJson,
-    archives: readonly EvmReader[] = []): Promise<{ header: Header; hash: Uint8Array }> {
+    archives: readonly EvmReader[] = []): Promise<void> {
     if (qtyOf(receipt.status, 'status') !== 0n) return refuse('ProviderFault', 'expected a failed receipt');
     const hash = fixedOf(receipt.blockHash, 32, 'blockHash');
     const sources = [...new Set([this, ...archives])];
@@ -502,7 +502,6 @@ export class EvmReader {
       refuse('ProviderFault', 'failed receipt is not committed in the certified block');
     }
     await this.transactionIn(header, hash, idx, txHash, sources);
-    return { header, hash };
   }
 
   /** Read the exact signed transaction committed at an independently certified block and receipt index. */
@@ -843,12 +842,11 @@ export class EvmReader {
    * executor applies to the successful result (ureth's bridge-receipt limit, bft-core#1355). Errors are thrown as received.
    */
   public async simulateSigned(from: Uint8Array, request: { to: Uint8Array; data: Uint8Array; value: bigint; gas: bigint;
-    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, nextBlock = false, blockHash?: Uint8Array): Promise<void> {
+    maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, nextBlock = false): Promise<void> {
     // a pass is a well-formed hex result; anything else (null, a number, malformed hex) fails closed like any other bad answer
     bytesOf(await this.rpc.call('eth_call', [{ type: '0x2', from: hexOf(from), to: hexOf(request.to), data: hexOf(request.data),
       value: qty(request.value), gas: qty(request.gas), maxFeePerGas: qty(request.maxFeePerGas),
-      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) },
-      ...await this.simulationBlockParams(blockHash ? { blockHash: hexOf(blockHash), requireCanonical: true } : 'latest', nextBlock)]), 'exact type-2 eth_call');
+      maxPriorityFeePerGas: qty(request.maxPriorityFeePerGas) }, ...await this.simulationBlockParams('latest', nextBlock)]), 'exact type-2 eth_call');
   }
 
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */

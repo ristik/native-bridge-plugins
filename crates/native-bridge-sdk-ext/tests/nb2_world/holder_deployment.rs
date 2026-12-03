@@ -2091,7 +2091,7 @@ impl JsonRpc for TipRpc {
 
 #[test]
 fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadlines() {
-    for (wuct, policy_lag, uncovered, pacing_retry) in [
+    for (wuct, policy_lag, uncovered, failed_settlement) in [
         (false, 0, 1, true),
         (false, 0, 2, false),
         (true, 0, 16, false),
@@ -2159,6 +2159,29 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
             expected,
         )
         .is_err());
+        if policy_lag == 1 {
+            let mut unusable = doc.clone();
+            unusable["pins"]["sealSpacingBlocks"] = json!(2);
+            unusable["blockRate"]["sealSpacingBlocks"] = json!(2);
+            unusable["blockRate"]["sealArrivals"]["periodMs"] = json!(1000);
+            unusable["peakWindowEnvelope"]["bounds"]["arrivals"]["periodMs"] = json!(1000);
+            let mut binding = doc["feeEnvelope"]["binding"].clone();
+            binding["sealSpacingBlocks"] = json!(2);
+            binding["blockRateSha256"] = json!(hex(&digest(&unusable["blockRate"])));
+            binding["admissionBoundsSha256"] = json!(hex(&digest(&json!({
+                "fee": unusable["feeEnvelope"]["bounds"],
+                "peak": unusable["peakWindowEnvelope"]["bounds"],
+            }))));
+            unusable["feeEnvelope"]["binding"] = binding.clone();
+            unusable["peakWindowEnvelope"]["binding"] = binding.clone();
+            let error =
+                HolderReleaseAdmission::from_deployment_release(&unusable, digest(&binding))
+                    .err()
+                    .unwrap();
+            assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+            assert!(error.to_string().contains("no usable payout height"));
+            assert_eq!(owner.1.load(Ordering::SeqCst), 0);
+        }
         let release = HolderReleaseAdmission::from_deployment_release(&doc, expected)
             .unwrap()
             .with_generation_profile(GENERATION_PROFILE.to_vec());
@@ -2306,7 +2329,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                 .unwrap();
 
-            if pacing_retry {
+            if failed_settlement {
                 let v = world.chain.with(|state| state.vault.state());
                 let ids: Vec<_> = (1..=world.cfg.k).map(u256_64).collect();
                 let tree = GapTree::build(&ids).unwrap();
@@ -2330,7 +2353,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                 world.chain.holder_last_seal.store(seal, Ordering::SeqCst);
                 world.chain.mine_external_logs(
                     payer.address(),
-                    he(&[b"pacing retry seal"]),
+                    he(&[b"seal before failed settlement"]),
                     vec![Log {
                         address: world.cfg.vault.to_vec(),
                         topics: vec![
@@ -2346,7 +2369,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                         .chain
                         .with(|state| state.blocks.last().unwrap().header.number_u64())
                 };
-                while head() < eligible - 3 {
+                while head() < eligible - 4 {
                     world.chain.mine_empty();
                 }
                 let predecessor = GapPredecessor {
@@ -2365,6 +2388,7 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                         .bind_final_settlement(&admitted.return_id, &packet, &endpoint, None)
                         .unwrap();
                 };
+                let count_payer = CountPayer(&payer, AtomicUsize::new(0));
                 let sign = |nonce, earlier: &[&[u8]]| {
                     let mut request = TxRequest {
                         to: world.cfg.vault,
@@ -2380,20 +2404,21 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                             true,
                             None,
                             None,
-                        )
-                        .unwrap();
-                    let signed = sign_tx(&payer, &request).unwrap();
-                    bridge
-                        .journal
-                        .retain_payer_send(&record, &signed.raw)
-                        .unwrap();
-                    signed
+                        )?;
+                    sign_tx(&count_payer, &request)
                 };
                 prepare(0);
-                let original = sign(request.nonce, &[]);
-                assert!(!bridge
-                    .reopen_final_settlement_after_failure(&admitted.return_id, &original.raw)
-                    .unwrap());
+                let window_key = format!(
+                    "nb2/v1/{}/settlement-window/{}",
+                    &hex(&bridge.domain)[2..],
+                    &hex(&admitted.return_id)[2..],
+                );
+                let original_window = store.get(&window_key).unwrap().unwrap();
+                let original = sign(request.nonce, &[]).unwrap();
+                bridge
+                    .journal
+                    .retain_payer_send(&record, &original.raw)
+                    .unwrap();
                 let offered = Arc::new(AtomicUsize::new(0));
                 let sends = offered.clone();
                 world.chain.set_pre(Some(Box::new(move |method, params| {
@@ -2424,27 +2449,39 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                         .unwrap();
                     world.chain.mine(state, vec![]);
                 });
-                let revert = [sel("SealTooSoon(uint256)").as_slice(), &u256_64(eligible)].concat();
+                let failure = [
+                    sel("LiabilityUnderflow(uint256,uint256)").as_slice(),
+                    &u256_64(0),
+                    &u256_64(1),
+                ]
+                .concat();
                 world
                     .chain
-                    .mine_holder_failure(original.raw.clone(), revert.clone());
-                assert_eq!(head(), eligible);
+                    .mine_holder_failure(original.raw.clone(), failure.clone());
+                assert_eq!(head(), eligible - 1);
                 let failed = reader.receipt(&original.hash).unwrap().unwrap();
                 assert_eq!(failed.status, "0x0");
-                assert_eq!(failed.block_number, qty(eligible - 1));
-                assert!(bridge
-                    .check_final_settlement(&admitted.return_id, &packet.calldata, None, false)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("last qualified settlement inclusion block has closed"));
+                assert_eq!(failed.block_number, qty(eligible - 2));
+                world.chain.with(|state| {
+                    let mined = &state.blocks[state.blocks.len() - 2];
+                    assert_eq!(
+                        mined.receipts[0].revert.as_deref(),
+                        Some(failure.as_slice())
+                    );
+                });
                 let failed_block = failed.block_hash;
                 let calldata = hex(&packet.calldata);
+                let historical_replays = Arc::new(AtomicUsize::new(0));
+                let replays = historical_replays.clone();
+                let revert = [sel("SealTooSoon(uint256)").as_slice(), &u256_64(eligible)].concat();
                 let sends = offered.clone();
                 world.chain.set_pre(Some(Box::new(move |method, params| {
                     if method == "eth_call"
                         && params[0]["data"] == calldata
                         && params[1]["blockHash"] == failed_block
+                        && params.as_array().unwrap().len() == 2
                     {
+                        replays.fetch_add(1, Ordering::SeqCst);
                         return Some(Err(RpcError {
                             status: 200,
                             code: 3,
@@ -2459,39 +2496,22 @@ fn paced_native_and_wuct_admission_verify_live_tip_and_preserve_settlement_deadl
                     let raw = unhex(params[0].as_str().unwrap()).unwrap();
                     Some(Ok(json!(hex(&he(&[&raw])))))
                 })));
-                assert!(bridge
-                    .reopen_final_settlement_after_failure(&admitted.return_id, &original.raw)
-                    .unwrap());
                 prepare(world.cfg.k - 1);
-                let retry = sign(request.nonce + 1, &[&original.raw]);
                 assert_eq!(
-                    original.request.max_fee_per_gas,
-                    retry.request.max_fee_per_gas
+                    bridge
+                        .check_final_settlement(&admitted.return_id, &packet.calldata, None, false)
+                        .unwrap()
+                        .map(|(inclusion, paid, _)| (inclusion, paid)),
+                    Some((eligible + 1, eligible + 2))
                 );
-                assert!(bridge
-                    .offer_holder_recovery(&admitted.return_id, &retry.raw, &[&original.raw], None)
-                    .unwrap());
-                world.chain.mine_empty();
-                world.chain.mine_holder_recovery(
-                    retry.raw,
-                    vec![Log {
-                        address: world.cfg.vault.to_vec(),
-                        topics: vec![
-                            topic::paid().to_vec(),
-                            session.redemption_id().to_vec(),
-                            address_word(&payer.address()).to_vec(),
-                        ],
-                        data: u256(&record.amount.parse::<BigUint>().unwrap()).to_vec(),
-                    }],
-                );
-                assert!(
-                    matches!(bridge.reconcile(&admitted.return_id).unwrap(), ReconcileResult::Paid { tx_hash, .. } if tx_hash == retry.hash)
-                );
-                assert_eq!(
-                    reader.receipt(&retry.hash).unwrap().unwrap().block_number,
-                    qty(eligible + 2)
-                );
-                assert_eq!(offered.load(Ordering::SeqCst), 2);
+                let err = sign(request.nonce + 1, &[&original.raw]).err().unwrap();
+                assert!(err
+                    .to_string()
+                    .contains("another settlement nonce requires fresh payer terms"));
+                assert_eq!(store.get(&window_key).unwrap().unwrap(), original_window);
+                assert_eq!(historical_replays.load(Ordering::SeqCst), 0);
+                assert_eq!(count_payer.1.load(Ordering::SeqCst), 1);
+                assert_eq!(offered.load(Ordering::SeqCst), 1);
                 continue;
             }
 

@@ -295,6 +295,25 @@ test(pacingMismatch ? `native planReturn and burn refuse vault pacing inconsiste
     const before = agg.calls;
     let signed = 0;
     const signer = { publicKey: owner.publicKey, signUnlock: async (bytes: Uint8Array) => { signed++; return owner.signUnlock(bytes); } };
+    if (tipLag === 1) {
+      const unusable = structuredClone(strictOptions.pins.b1Admission!);
+      unusable.blockRate!.sealSpacingBlocks = 2;
+      unusable.blockRate!.sealArrivals!.periodMs = 1000;
+      unusable.peak!.bounds!.arrivals.periodMs = 1000;
+      const unusableBinding = { ...binding, sealSpacingBlocks: 2, blockRateSha256: b1CalibrationDigest(unusable.blockRate),
+        admissionBoundsSha256: b1CalibrationDigest({ fee: unusable.fee!.bounds, peak: unusable.peak!.bounds }) };
+      unusable.fee!.binding = unusableBinding;
+      unusable.peak!.binding = unusableBinding;
+      unusable.expectedBinding = b1CalibrationDigest(unusableBinding);
+      const shortSpacing = await NativeBridgeV2.open({
+        ...strictOptions, pins: { ...strictOptions.pins, sealSpacingBlocks: 2, b1Admission: unusable },
+      });
+      const expected = { rule: 'CapacityPreflight', message: /no usable payout height/ };
+      await assert.rejects(shortSpacing.planReturn(token, payer.address, payer.address, { admission: { b1: admission } }), expected);
+      await assert.rejects(shortSpacing.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('unusable quote') }), expected);
+      assert.equal(signed, 0);
+      assert.equal(agg.calls, before);
+    }
     observedGap = () => 2 - tipLag;
     await assert.rejects(plan(), /observation is stale; request a fresh quote/);
     await assert.rejects(strict.burn(admitted.returnId, signer, { b1: admission, showPrice: () => assert.fail('stale quote') }), /request a fresh quote/);

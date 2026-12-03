@@ -354,7 +354,6 @@ pub struct Block {
     pub hash: [u8; 32],
     pub uc: Option<Vec<u8>>,
     pub receipts: Vec<Rcpt>,
-    pub raws: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -678,16 +677,7 @@ impl FakeChain {
                 sha(&state_pre)
             }
             .to_vec(),
-            transactions_root: if self.holder_proofs.load(Ordering::SeqCst) {
-                let entries: Vec<_> = raws
-                    .iter()
-                    .enumerate()
-                    .map(|(i, raw)| (rlp_index_key(i as u64), raw.clone()))
-                    .collect();
-                build_trie(&entries, None).0.to_vec()
-            } else {
-                sha(&txs_pre).to_vec()
-            },
+            transactions_root: sha(&txs_pre).to_vec(),
             receipts_root: root.to_vec(),
             logs_bloom: vec![0; 256],
             difficulty: BigUint::default(),
@@ -738,7 +728,6 @@ impl FakeChain {
             hash,
             uc: None,
             receipts,
-            raws: raws.to_vec(),
         });
     }
 
@@ -911,7 +900,6 @@ impl FakeChain {
     pub fn header_json(b: &Block) -> Value {
         let x = &b.header;
         json!({
-            "transactions": b.raws.iter().map(|raw| h(&he(&[raw]))).collect::<Vec<_>>(),
             "hash": h(&b.hash), "parentHash": h(&x.parent_hash), "sha3Uncles": h(&x.ommers_hash), "miner": h(&x.beneficiary), "stateRoot": h(&x.state_root),
             "transactionsRoot": h(&x.transactions_root), "receiptsRoot": h(&x.receipts_root), "logsBloom": h(&x.logs_bloom), "difficulty": q(x.difficulty.clone()),
             "number": q(x.number.clone()), "gasLimit": q(x.gas_limit), "gasUsed": q(x.gas_used), "timestamp": q(x.timestamp), "extraData": h(&x.extra_data),
@@ -979,12 +967,6 @@ impl FakeChain {
             }
             "eth_getTransactionReceipt" => Ok(Self::find_tx(st, p[0].as_str().unwrap())
                 .map_or(Value::Null, |(b, i)| Self::receipt_json(&st.blocks[b], i))),
-            "eth_getRawTransactionByBlockHashAndIndex" => Ok(st
-                .blocks
-                .iter()
-                .find(|x| json!(h(&x.hash)) == p[0])
-                .and_then(|b| b.raws.get(qn(&p[1]) as usize))
-                .map_or(Value::Null, |raw| json!(h(raw)))),
             "eth_getBlockReceipts" => Ok(st
                 .blocks
                 .iter()
@@ -1387,7 +1369,6 @@ impl World {
                     Block {
                         header,
                         hash,
-                        raws: Vec::new(),
                         uc: b["uc"].as_str().map(|_| unh(&b["uc"])),
                         receipts: b["receipts"]
                             .as_array()

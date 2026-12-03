@@ -1598,7 +1598,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
         request, caps: stale ? qualifiedPolicy : policy, checkNextBid: stale,
       });
     }
-    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, stale ? nonce : undefined, schedule);
+    if (cut.kind === 'settle') await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, nonce, schedule);
     const tx = await signTx(w.signer, request);
     if (tx.raw.length > quote.signedBytes) throw new Nb2Error('CapacityPreflight', 'signed recovery packet exceeds its bound');
     const savePending = () => {
@@ -1797,11 +1797,12 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
         }
         failed = true;
         failedAt = BigInt(receipt.blockNumber);
-        const originalSettlement = pending.cut.kind === 'settle' && !policy?.renewal && !journal.renewals?.[hx(tx)]?.length;
-        await w.bridge.verifyRecoveryFailure(rec, candidate.raw, receipt, reader, archive, originalSettlement);
+        await w.bridge.verifyWithTrust((trust) => reader.verifyFailedReceipt(tx, w.bridge.cfg, trust, receipt, archive));
+        if (pending.cut.kind === 'settle' && !journal.renewals?.[hx(tx)]?.length) {
+          await w.bridge.retainOriginalSettlementNonce(rec.returnId, candidate.request.data, candidate.request.nonce);
+        }
         return 'failed';
       } catch (e) {
-        if (e instanceof WalletError && e.reason === 'JournalConflict') throw e;
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
         if (e instanceof RpcError && e.retryable) throw e; // a transport failure is not an absence of evidence
         if (e instanceof ProofUnavailable && e.pruned || e instanceof Nb2Error && e.rule === 'EvidencePruned') {
@@ -1873,7 +1874,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (b1) await w.bridge.checkB1PayoutWindow(rec, true, policy?.renewal, schedule, {
       request, caps: stale && policy ? recoveryPayerPolicy(rec, policy) : policy, checkNextBid: stale,
     });
-    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, stale ? request.nonce : undefined, schedule);
+    if (settlement) await w.bridge.checkFinalSettlement(rec.returnId, request.data, policy?.renewal, false, request.nonce, schedule);
     try { await w.bridge.evm.sendRaw(raw); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.

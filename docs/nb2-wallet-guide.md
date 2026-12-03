@@ -149,9 +149,9 @@ and fresh `settlement` limits for the paying packet. A whole-route renewal still
 time and blocks to certify payment after clearing that nonce.
 
 Rust recovery callers use `offer_holder_recovery` to recheck the settlement
-deadline before broadcasting the exact journaled packet. On a certified pacing failure, call
-`reopen_final_settlement_after_failure` before preparing the next nonce and pass
-the failed packet in the original payer's bid history.
+deadline before broadcasting the exact journaled packet. A mined settlement
+failure keeps the original window. A new settlement nonce requires explicit
+fresh payer terms.
 
 Rust callers supply `B1PayerRenewal.drain` or `checkpoint_nonce` to `holder_recovery_bid`.
 Pass the signed journal bytes with a drain and verify the certified failure before authorizing

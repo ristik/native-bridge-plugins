@@ -58,7 +58,6 @@ interface SettlementObservation {
 }
 
 type SettlementWindow = ReturnType<typeof b1SettlementFields>;
-type PacingRetry = { hash: string; nonce: string };
 
 function settlementPacketKey(key: string, calldata: Uint8Array, rescue?: SettlementWindow, drainHash?: string): string {
   const scope = rescue ? `rescue-${rescue.inclusionBlock}-${rescue.paidBlock}-${rescue.expiresMs}` : 'original';
@@ -1788,41 +1787,14 @@ export class NativeBridgeV2 {
     return `nb2/v1/${toHex(this.domain)}/settlement-window/${returnId.slice(2)}`;
   }
 
-  private async originalSettlementScope(key: string): Promise<string> {
-    const raw = await this.journal.store.get(key + '/pacing-retry');
-    return raw === null ? key : `${key}/retry-${(JSON.parse(raw) as PacingRetry).hash}`;
-  }
-
-  /** Authenticate the exact mined failure. A pacing retry changes the packet window, never its original payer terms. */
-  public async verifyRecoveryFailure(record: ReturnRecord, raw: Uint8Array, receipt: ReceiptJson,
-    reader: EvmReader, archives: readonly EvmReader[], allowPacingRetry: boolean): Promise<void> {
-    const { hash, from, request } = decodeSignedTx(raw);
-    const block = await this.retryingTrust((trust) => reader.verifyFailedReceipt(hash, this.cfg, trust, receipt, archives));
-    if (!allowPacingRetry || record.status === 'paid' || !record.recovery?.admission?.baseFeeRule || !this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks ||
-        !eq(from, unhex(record.payer ?? record.recipient)) || !eq(request.to, this.cfg.vault) || request.value !== 0n ||
-        !eq(request.data.subarray(0, 4), assetSelector('redeemRecovered(bytes)')) ||
-        !await this.journal.hasQualifiedPayerBid(record, this.cfg.chainId, raw)) return;
-    const key = this.settlementKey(record.returnId);
-    const retryKey = key + '/pacing-retry';
-    const previous = await this.journal.store.get(retryKey);
-    const retry = previous === null ? undefined : JSON.parse(previous) as PacingRetry;
-    if (retry && undec(retry.nonce) >= request.nonce) return;
-    const scope = retry ? `${key}/retry-${retry.hash}` : key;
-    if (await this.journal.store.get(settlementPacketKey(scope, request.data)) === null) return;
-    const state = await reader.vaultHeadAt(this.cfg, block, this.opts.pins.vaultRuntimeCodeHash, true);
-    const terms = this.b1Envelopes().peak.finalSettlement!;
-    if (state.population + 1n !== this.cfg.K || state.lastSeal === undefined) return;
-    const eligible = state.lastSeal + BigInt(terms.sealSpacingBlocks);
-    if (block.header.number >= eligible) return;
-    // The failed receipt authenticates status and the transaction, not revert bytes. Match a replay
-    // of the exact call against the certified block and its independently verified pacing state.
-    try { await reader.simulateSigned(from, request, false, block.hash); }
-    catch (error) {
-      if (!(error instanceof RpcError) || error.retryable || error.code === 0) throw error;
-      const revert = revertDataOf(error);
-      if (revert?.length !== 36 || !eq(revert.subarray(0, 4), assetSelector('SealTooSoon(uint256)')) || beInt(revert.subarray(4)) !== eligible) return;
-      const next = JSON.stringify({ hash: hex(hash), nonce: dec(request.nonce) } satisfies PacingRetry);
-      if (!await this.journal.store.putIf(retryKey, previous, next)) refuse('JournalConflict', 'settlement retry changed during reconciliation');
+  /** One nonce can use the original packet window, including fee-only replacements at that nonce. */
+  public async retainOriginalSettlementNonce(returnId: string, calldata: Uint8Array, nonce: bigint): Promise<void> {
+    const key = this.settlementKey(returnId);
+    if (await this.journal.store.get(settlementPacketKey(key, calldata)) === null) return;
+    const nonceKey = `${key}/nonce`;
+    const expected = dec(nonce);
+    if (!await this.journal.store.putIf(nonceKey, null, expected) && await this.journal.store.get(nonceKey) !== expected) {
+      fail('CapacityPreflight', 'another settlement nonce requires fresh payer terms');
     }
   }
 
@@ -1904,10 +1876,9 @@ export class NativeBridgeV2 {
     const rescue = this.rescueSettlement(renewal);
     const landingLag = 1n + BigInt(terms.inclusionBlocksAfterEligibility);
     const key = this.settlementKey(record.returnId);
-    const originalScope = rescue ? key : await this.originalSettlementScope(key);
     // Only the exact durable call at the reserved nonce can be authorized as a known failure.
     const drain = rescue && replacing && segment + 1n < endpoint.segment ? replacing.nonce : undefined;
-    let { inclusionBlock, paidBlock } = settlementPacketHeights(height, endpoint.lastSeal, terms, originalScope !== key);
+    let { inclusionBlock, paidBlock } = settlementPacketHeights(height, endpoint.lastSeal, terms);
     if (drain === undefined && segment !== endpoint.segment) {
       if (segment + 1n !== endpoint.segment) fail('CapacityPreflight', 'settlement packet no longer matches the certified endpoint');
       // A packet for the previous segment must land before the next possible seal.
@@ -1919,9 +1890,9 @@ export class NativeBridgeV2 {
     const deadline = b1SettlementFields(drain === undefined ? { inclusionBlock, paidBlock, expiresMs } : rescue!);
     const authorized = rescue && b1SettlementFields(rescue);
     const rescueKey = key + '/rescue';
-    const payingKey = settlementPacketKey(originalScope, calldata, authorized, renewal?.drain?.txHash);
+    const payingKey = settlementPacketKey(key, calldata, authorized, renewal?.drain?.txHash);
     const packetKey = drain === undefined ? payingKey : `${payingKey}/drain/${drain}`;
-    const retained = !rescue && await this.journal.store.get(originalScope);
+    const retained = !rescue && await this.journal.store.get(key);
     const original = retained ? JSON.parse(retained) as SettlementWindow : undefined;
     const limit = rescue?.inclusionBlock ?? (original ? undec(original.inclusionBlock) : inclusionBlock);
     const placement = limit < inclusionBlock ? limit : inclusionBlock;
@@ -1954,7 +1925,7 @@ export class NativeBridgeV2 {
       if (!claim?.startsWith(`nb2/v1/${toHex(this.domain)}/return/${record.returnId.slice(2)}#sign:`)) {
         fail('CapacityPreflight', 'settlement deadline is unavailable on this journal; fresh payer consent is required after expiry');
       }
-      if (!await this.journal.store.putIf(originalScope, null, JSON.stringify(deadline))) refuse('JournalConflict', 'settlement window changed during preparation');
+      if (!await this.journal.store.putIf(key, null, JSON.stringify(deadline))) refuse('JournalConflict', 'settlement window changed during preparation');
     }
     const candidate = JSON.stringify({
       ...deadline, segment: dec(segment), height: dec(height), blockHash: hex(endpoint.block.hash), observedAtMs: dec(endpoint.observedAtMs),
@@ -1979,27 +1950,27 @@ export class NativeBridgeV2 {
 
   /** Check the original window and the endpoint bound to this packet. Fee-only replacements share its calldata. */
   public async checkFinalSettlement(returnId: string, calldata: Uint8Array, renewal?: B1PayerRenewal, awaitingPaid = false,
-    drainNonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>) {
+    nonce?: bigint, route?: Pick<B1PayoutSchedule, 'calls' | 'drainBeforeFinalMs'>) {
     if (!this.opts.pins.b1Admission?.blockRate?.sealSpacingBlocks) return;
     const { fee, peak } = this.b1Envelopes();
     const terms = peak.finalSettlement!;
     const key = this.settlementKey(returnId);
     const rescue = this.rescueSettlement(renewal);
-    const originalScope = await this.originalSettlementScope(key);
     let authorized = rescue && b1SettlementFields(rescue);
-    const packetKey = settlementPacketKey(authorized ? key : originalScope, calldata, authorized, renewal?.drain?.txHash);
-    const drain = authorized && drainNonce !== undefined ? await this.journal.store.get(`${packetKey}/drain/${drainNonce}`) : null;
+    const packetKey = settlementPacketKey(key, calldata, authorized, renewal?.drain?.txHash);
+    const drain = authorized && nonce !== undefined ? await this.journal.store.get(`${packetKey}/drain/${nonce}`) : null;
     let bound = drain ?? await this.journal.store.get(packetKey);
     if (awaitingPaid && (!authorized || bound === null)) {
       authorized = await this.retainedSettlementRescue(returnId);
       bound = authorized && await this.journal.store.get(settlementPacketKey(key, calldata, authorized)) || null;
       if (bound === null) {
         authorized = undefined;
-        bound = await this.journal.store.get(settlementPacketKey(originalScope, calldata));
+        bound = await this.journal.store.get(settlementPacketKey(key, calldata));
       }
     }
-    const raw = authorized ? JSON.stringify(authorized) : await this.journal.store.get(originalScope);
+    const raw = authorized ? JSON.stringify(authorized) : await this.journal.store.get(key);
     if (raw === null || bound === null) fail('CapacityPreflight', 'settlement packet has no retained certified endpoint');
+    if (!awaitingPaid && !authorized && nonce !== undefined) await this.retainOriginalSettlementNonce(returnId, calldata, nonce);
     const window = JSON.parse(raw) as SettlementWindow;
     const packet = JSON.parse(bound) as SettlementWindow & { segment: string; height: string; blockHash: string };
     const endpoint = (await this.certifiedSettlementEndpoint())!;

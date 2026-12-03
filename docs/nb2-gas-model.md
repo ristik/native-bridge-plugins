@@ -476,24 +476,25 @@ period. The fee block curve covers that unseen block in its burst.
 
 For a certified endpoint at H, both wallets authenticate the vault state and
 the last seal height S. The first possible new seal is
-`E = max(H + 1, S + L)`, or `H + 1` before the first seal. The quoted
-deadline for inclusion is `E + 1`, and the quoted deadline for observing
-certified Paid is `E + 2`. Meeting these deadlines depends on competitive bids
-and service availability. A current endpoint can tolerate the one seal that
-can intervene before inclusion.
-Immediately after a seal, those deadlines are 12 and 13 blocks away. Admission
-reserves `L + 2` blocks at the published wall-clock allowance per block since
-the final endpoint can be reached after catch-up. When spacing no longer sets
-the window, the quote also accounts for the live execution child and tip lag.
+`E = max(H + 1, S + L)`, or `H + 1` before the first seal. When spacing
+controls the window, the quoted deadlines are `E + 1` for inclusion and
+`E + 2` for observing certified Paid. At spacing 11, before the first seal
+or once `S + L < H + 1`, the quoted deadlines are `H + 3 + d` and
+`H + 4 + d`, respectively, where d is the maximum tip lag in blocks. This
+accounts for the live execution child and the builder cutoff. Meeting the
+quoted deadlines depends on competitive bids and service availability. A
+current endpoint can tolerate the one seal that can intervene before inclusion.
+
+Immediately after a seal, the quoted deadlines are 12 and 13 blocks away at
+spacing 11. Admission reserves `L + 2` blocks at the published wall-clock
+allowance per block since the final endpoint can be reached after catch-up.
 The certified endpoint and observation time used to prepare a settlement
 are retained against its exact calldata. Wallets check the live head, maximum
 tip lag, and builder delay before signing and again before broadcasting. They
 refuse a closing packet when the certified segment population and seal spacing
-put it beyond the quoted window. A certified failure of the holder's own
-journaled settlement can open a new packet window when the exact call replays
-as `SealTooSoon` against matching certified pacing state. The failed nonce
-still counts toward the original payer budget, and the original fee caps and
-authorization expiry apply to the retry. Wallets continue to reconcile
+put it beyond the quoted window. A mined failure keeps the original window and
+charges the failed nonce to the original payer budget. A new settlement nonce
+requires explicit fresh payer terms. Wallets continue to reconcile
 certified payment evidence after a deadline expires.
 
 After the original payer authorization expires, explicit `freshTerms` may
