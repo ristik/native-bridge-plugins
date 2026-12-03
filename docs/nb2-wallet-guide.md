@@ -271,16 +271,32 @@ payer policy with the usual terms and a `restored` object:
 `earlierFees` is the most that attempts outside this journal can cost, as a decimal string in wei.
 It must be at least the original total. Include every renewal approved on another device. Use
 `"unknown"` if you can't bound them. The policy's `feeBudget` is a new budget for this journal.
-It covers all attempts signed here, across later renewals. The CLI prints both amounts and their
-combined maximum before it continues. Each restore gets a new journal name, so consent for one
+It covers all attempts signed here, across later renewals. The CLI prints the consent before it
+continues. Your figure for outside attempts is your own statement, which the wallet can't check:
+the printed combined maximum holds only if the figure does. With `"unknown"`, you approve an
+additional local budget, and the combined total has no guaranteed limit. Each restore gets a new journal name, so consent for one
 copy can't be reused on another.
 
 SDK callers read the journal name and original total with `restoredConsent` in TypeScript or
-`restored_consent` in Rust, and show them before asking for consent. Rust callers that store a
-record from a backup call `journal.mark_restored` first.
+`restored_consent` in Rust, and show them before asking for consent. Rust callers import a record
+from a backup with `journal.restore_return`. It marks the journal as restored before the record can
+be used, and it never replaces a return the journal already holds. `journal.put_return` is only for
+updating a return whose local history is intact.
 
-Copying or rolling back a whole wallet directory bypasses this check, because the copy
-includes the original journal's state. Move a return with a portable backup instead.
+Use one durable writer per wallet directory, and move a return to another device with a portable
+backup. Copying a whole wallet directory, or rolling one back to an earlier state, isn't supported.
+Such a copy includes the original journal's state, so the wallet can't detect it and can exceed the
+approved budget.
+
+The wallet reserves a payout's nonce and maximum fee in its journal before it asks the payer to sign.
+The reservation stays if the signer refuses or the wallet stops before storing the signed packet,
+because the signer may have produced a usable transaction. A retry at the same nonce isn't counted
+twice: each nonce costs its highest fee once. If another transaction uses the nonce, the reserved fee
+still counts, and continuing can need a renewal with a higher budget.
+
+Returns admitted before deployment-bound fees (`d2-deployment-bound`) can't be signed or broadcast
+any more. Their certified payment can still be read and reconciled. Releases with
+`disposableTestnet` work as before.
 
 On a paced release, the original payer retains final settlement authority during its
 authorization window. An explicit in-window renewal cannot authorize a different payer

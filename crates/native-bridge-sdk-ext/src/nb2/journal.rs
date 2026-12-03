@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 use super::crypto::hu;
 use super::deposit::{decode_receipt_backing, is_native_uct_deposit};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletReason};
-use super::evm::decode_signed_tx;
+use super::evm::{decode_signed_tx, TxRequest};
 use super::token::decode_token;
 use super::tokenops::fresh_mask;
 use super::util::{from_hex, to_hex};
@@ -804,11 +804,49 @@ impl Journal {
         self.read(&self.key("return", Some(id.get(2..).unwrap_or(""))), true)
     }
 
+    /// Update a return whose history this journal already holds. Import one from a backup with
+    /// [`Journal::restore_return`]: a plain write can't tell that signed attempts are missing.
     pub fn put_return(&self, r: &ReturnRecord) -> Result<()> {
         self.write(
             &self.key("return", Some(r.return_id.get(2..).unwrap_or(""))),
             r,
         )
+    }
+
+    /// Import a return from a portable backup. The journal is marked as restored before the record becomes
+    /// usable, so a qualified payout needs its payer's fresh consent even when this journal still holds the
+    /// original payer claim. An existing return is never replaced, because it can hold sends the backup lacks.
+    pub fn restore_return(&self, r: &ReturnRecord) -> Result<()> {
+        let id = hex(&unhex_n::<32>(&r.return_id)?);
+        if r.base != self.base("return") || r.return_id != id {
+            return refuse(
+                WalletReason::BadInput,
+                "the backup holds no return of this deployment",
+            );
+        }
+        let key = self.key("return", Some(&id[2..]));
+        let exists = || {
+            refuse(
+                WalletReason::JournalConflict,
+                "this journal already holds the return, and a backup can't replace its history",
+            )
+        };
+        if self.store.get(&key)?.is_some() {
+            return exists();
+        }
+        self.mark_restored(&id)?;
+        let value = serde_json::to_string(r).expect("a journal record serializes");
+        if !self.store.put_if(&key, None, &value)? {
+            return exists();
+        }
+        if self.store.get(&key)?.as_deref() != Some(value.as_str()) {
+            return refuse(
+                WalletReason::JournalNotPersisted,
+                "the restored return did not read back",
+            );
+        }
+        self.seen.lock().expect("journal").insert(key, Some(value));
+        Ok(())
     }
 
     pub fn returns(&self) -> Result<Vec<ReturnRecord>> {
@@ -943,6 +981,23 @@ impl Journal {
             &fee,
         )?;
         self.retain_payer_nonce(&format!("nb2/payer-sends/v1/{payer}"), tx.request.nonce)
+    }
+
+    /// Count a payout's maximum fee before its payer is asked to sign. An external signer can keep a usable packet
+    /// although this process stops before storing it. The reservation stays even after a refusal, and one nonce only
+    /// ever costs its highest fee.
+    pub(crate) fn reserve_payer_fee(
+        &self,
+        record: &ReturnRecord,
+        payer: &[u8],
+        request: &TxRequest,
+    ) -> Result<()> {
+        record.require_execution_payer(payer)?;
+        let path = payer_send_path(request.chain_id, payer, record);
+        self.retain_payer_maximum(
+            &format!("nb2/payer-reservations/v1/{path}/{}", request.nonce),
+            &(BigUint::from(request.gas) * &request.max_fee_per_gas),
+        )
     }
 
     pub(crate) fn record_b1_fee_breach(
@@ -1176,8 +1231,35 @@ impl Journal {
         Ok(())
     }
 
-    /// Read the maximum signed fee at each nonce across both return routes.
+    /// Read the maximum signed or reserved fee at each nonce across both return routes.
     pub fn payer_fee_maxima(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+    ) -> Result<BTreeMap<u64, BigUint>> {
+        let fees = self.signed_erc20_maxima(record, chain_id, payer)?;
+        self.add_reservations(record, chain_id, payer, fees)
+    }
+
+    fn add_reservations(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        mut fees: BTreeMap<u64, BigUint>,
+    ) -> Result<BTreeMap<u64, BigUint>> {
+        let path = payer_send_path(chain_id, payer, record);
+        for (nonce, fee) in self.read_maxima(&format!("nb2/payer-reservations/v1/{path}/"))? {
+            let known = fees.entry(nonce).or_default();
+            if fee > *known {
+                *known = fee;
+            }
+        }
+        Ok(fees)
+    }
+
+    fn signed_erc20_maxima(
         &self,
         record: &ReturnRecord,
         chain_id: u64,
@@ -1205,8 +1287,8 @@ impl Journal {
     }
 
     /// Name this copy of a return whose earlier attempts are missing. The name is stable here and different on
-    /// every other restore. Call this before storing a qualified return that came from a backup.
-    pub fn mark_restored(&self, return_id: &str) -> Result<[u8; 32]> {
+    /// every other restore.
+    fn mark_restored(&self, return_id: &str) -> Result<[u8; 32]> {
         let key = self.restored_key(return_id);
         self.store.put_if(&key, None, &hex(&fresh_mask()))?;
         match self.store.get(&key)? {
@@ -1252,7 +1334,20 @@ impl Journal {
         self.mark_restored(&record.return_id).map(Some)
     }
 
+    /// Exposure across all authorizations and both routes, including fees reserved before signing.
     pub(crate) fn holder_fee_maxima(
+        &self,
+        record: &ReturnRecord,
+        chain_id: u64,
+        payer: &[u8],
+        erc20: bool,
+    ) -> Result<BTreeMap<u64, BigUint>> {
+        let fees = self.signed_fee_maxima(record, chain_id, payer, erc20)?;
+        self.add_reservations(record, chain_id, payer, fees)
+    }
+
+    /// Fees of retained packets only. A reservation without a packet leaves nothing to replay or replace.
+    pub(crate) fn signed_fee_maxima(
         &self,
         record: &ReturnRecord,
         chain_id: u64,
@@ -1261,7 +1356,7 @@ impl Journal {
     ) -> Result<BTreeMap<u64, BigUint>> {
         record.require_execution_payer(payer)?;
         let mut fees = if erc20 {
-            self.payer_fee_maxima(record, chain_id, payer)?
+            self.signed_erc20_maxima(record, chain_id, payer)?
         } else {
             self.read_payer_fee_maxima(&payer_send_path(chain_id, payer, record))?
         };
@@ -1284,8 +1379,7 @@ impl Journal {
 
     fn read_payer_fee_maxima(&self, path: &str) -> Result<BTreeMap<u64, BigUint>> {
         let prefix = format!("nb2/payer-fees/v1/{path}/");
-        let keys = self.store.list(&prefix)?;
-        if (!keys.is_empty()
+        if (!self.store.list(&prefix)?.is_empty()
             || self
                 .store
                 .get(&format!("nb2/payer-sends/v1/{path}"))?
@@ -1294,8 +1388,12 @@ impl Journal {
         {
             return unsupported_erc20_return();
         }
+        self.read_maxima(&prefix)
+    }
+
+    fn read_maxima(&self, prefix: &str) -> Result<BTreeMap<u64, BigUint>> {
         let mut fees = BTreeMap::new();
-        for key in keys {
+        for key in self.store.list(prefix)? {
             let Some(value) = self.store.get(&key)? else {
                 return refuse(
                     WalletReason::JournalNotPersisted,
@@ -1317,7 +1415,7 @@ impl Journal {
     ) -> Result<PayerBids> {
         let path = payer_send_path(chain_id, payer, record);
         let fees = if erc20 {
-            self.payer_fee_maxima(record, chain_id, payer)?
+            self.signed_erc20_maxima(record, chain_id, payer)?
         } else {
             self.read_payer_fee_maxima(&path)?
         };

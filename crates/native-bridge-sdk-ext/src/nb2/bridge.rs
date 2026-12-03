@@ -348,42 +348,6 @@ impl B1PayerRenewal {
             serde_json::to_vec(&self.journal_fields()).expect("renewal fields serialize"),
         ))
     }
-
-    fn journal_ids(&self) -> Vec<String> {
-        if self.base_fee_ceiling_wei.is_some()
-            || self.inclusion_tip_wei.is_some()
-            || self.replacement_fee_cap_wei.is_some()
-            || self.fresh_terms
-            || self.settlement.is_some()
-            || self.settlement_nonce.is_some()
-            || self.checkpoint_nonce.is_some()
-            || self.drain.is_some()
-            || self.restored.is_some()
-        {
-            return vec![self.journal_id()];
-        }
-        let mut fields = self.journal_fields();
-        fields.insert("checkpointNonce", json!(""));
-        let empty_checkpoint = hex(&Sha256::digest(
-            serde_json::to_vec(&fields).expect("renewal fields serialize"),
-        ));
-        let legacy = json!([
-            fields["returnId"],
-            fields["expiresMs"],
-            fields["throughBlock"],
-            fields["firstTip"],
-            fields["maxFeePerGas"],
-            fields["maxPriorityFeePerGas"],
-            fields["maxNonce"],
-            fields["feeBudget"],
-            fields["maxReplacementsPerNonce"]
-        ]);
-        vec![
-            self.journal_id(),
-            empty_checkpoint,
-            hex(&he(&[legacy.to_string().as_bytes()])),
-        ]
-    }
 }
 
 const MAX_BASE_FEE: u64 = 1 << 62;
@@ -632,8 +596,8 @@ pub struct HolderReleaseAdmission {
     /// The published binding object, authenticated against `binding` at new-burn admission.
     /// Older signed returns can resume with only the digest.
     pub deployment_binding: Option<serde_json::Value>,
-    /// None selects the legacy protocol maximum. The binding must commit to these terms when present.
-    pub deployment_bound: Option<D2DeploymentBound>,
+    /// Fee terms committed to by the binding. Releases without them can't sign or broadcast.
+    pub deployment_bound: D2DeploymentBound,
     pub inclusion_tip: BigUint,
     pub max_replacements_per_nonce: usize,
     pub max_calls: u64,
@@ -656,9 +620,7 @@ impl HolderReleaseAdmission {
     /// Supply the exact `b1-profile.json` bytes for new deployment-bound burns.
     /// Admission checks them against the approved release's `blockPolicySha256`.
     pub fn with_generation_profile(mut self, profile: Vec<u8>) -> Self {
-        if let Some(terms) = &mut self.deployment_bound {
-            terms.generation_profile = Some(profile);
-        }
+        self.deployment_bound.generation_profile = Some(profile);
         self
     }
 
@@ -949,7 +911,7 @@ impl HolderReleaseAdmission {
         let mut release = Self {
             binding: expected_binding,
             deployment_binding: Some(binding.clone()),
-            deployment_bound: Some(deployment_bound),
+            deployment_bound,
             inclusion_tip: amount(&bounds["inclusionTipWei"])?,
             max_replacements_per_nonce: usize::try_from(integer(
                 &bounds["maxReplacementsPerNonce"],
@@ -961,12 +923,7 @@ impl HolderReleaseAdmission {
             blocks_period_ms: integer(&block_rate["periodMs"])?,
             blocks_per_period: integer(&block_rate["perPeriod"])?,
         };
-        let digest = release.quote_digest();
-        release
-            .deployment_bound
-            .as_mut()
-            .unwrap()
-            .authenticated_quote = digest;
+        release.deployment_bound.authenticated_quote = release.quote_digest();
         Ok(release)
     }
 
@@ -1018,9 +975,7 @@ impl HolderReleaseAdmission {
     }
 
     fn base_fee_ceiling(&self) -> u64 {
-        self.deployment_bound
-            .as_ref()
-            .map_or(MAX_BASE_FEE, |terms| terms.base_fee_ceiling_wei)
+        self.deployment_bound.base_fee_ceiling_wei
     }
 
     fn first_fee(&self) -> BigUint {
@@ -1031,11 +986,8 @@ impl HolderReleaseAdmission {
         let mut fee = self.first_fee();
         let mut tip = self.inclusion_tip.clone();
         let ceiling = BigUint::from(self.base_fee_ceiling());
-        if let Some((live_fee, live_tip)) = self
-            .deployment_bound
-            .as_ref()
-            .and_then(|terms| terms.live_bid.as_ref())
-        {
+        let terms = &self.deployment_bound;
+        if let Some((live_fee, live_tip)) = &terms.live_bid {
             if self.max_replacements_per_nonce == 0
                 || *live_tip == BigUint::default()
                 || live_tip > live_fee
@@ -1055,19 +1007,17 @@ impl HolderReleaseAdmission {
                 );
             }
         }
-        if let Some(terms) = &self.deployment_bound {
-            if fee.bits() > 256
-                || if self.max_replacements_per_nonce == 0 {
-                    terms.replacement_fee_cap_wei != BigUint::default()
-                } else {
-                    terms.replacement_fee_cap_wei != fee
-                }
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "invalid release replacement fee cap",
-                );
+        if fee.bits() > 256
+            || if self.max_replacements_per_nonce == 0 {
+                terms.replacement_fee_cap_wei != BigUint::default()
+            } else {
+                terms.replacement_fee_cap_wei != fee
             }
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "invalid release replacement fee cap",
+            );
         }
         Ok((fee, tip))
     }
@@ -1488,7 +1438,7 @@ impl NativeBridgeV2 {
             if let Some(release) = policy
                 .holder_release
                 .as_ref()
-                .and_then(|release| release.deployment_bound.as_ref())
+                .map(|release| &release.deployment_bound)
             {
                 if release.erc20 != cfg.erc20.is_some() {
                     return fail_d(
@@ -3355,42 +3305,37 @@ impl NativeBridgeV2 {
                 "firstTip": dec(&release.inclusion_tip), "maxReplacementsPerNonce": release.max_replacements_per_nonce,
                 "receiptBytes": super::recovery_cost::B1_RECEIPT_BYTES,
             });
-            if let Some(terms) = &release.deployment_bound {
-                if header.number_u64() < terms.reference_block
-                    || header.base_fee_per_gas > terms.base_fee_ceiling_wei.into()
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "certified head is outside the release fee bounds",
-                    );
-                }
-                terms.check_parent(header.number_u64(), &header.base_fee_per_gas)?;
-                admission["startingNonce"] =
-                    json!(dec(other.finalized_nonce.ok_or_else(|| {
-                        Nb2Error::with_detail(
-                            Rule::CapacityPreflight,
-                            "missing certified payer nonce",
-                        )
-                    })?));
-                let (base, reference_hash) = if header.number_u64() == terms.reference_block {
-                    (header.base_fee_per_gas.clone(), hash)
-                } else {
-                    let (reference, hash) = self.retrying_trust(|trust| {
-                        self.evm
-                            .certified_execution_at(&self.cfg, trust, terms.reference_block)
-                    })?;
-                    (reference.base_fee_per_gas, hash)
-                };
-                if reference_hash != terms.reference_hash
-                    || base != terms.reference_base_fee_wei.into()
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "certified pricing reference differs from the release",
-                    );
-                }
-                admission["baseFeeRule"] = json!("d2-deployment-bound");
+            let policy = &release.deployment_bound;
+            if header.number_u64() < policy.reference_block
+                || header.base_fee_per_gas > policy.base_fee_ceiling_wei.into()
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "certified head is outside the release fee bounds",
+                );
             }
+            policy.check_parent(header.number_u64(), &header.base_fee_per_gas)?;
+            admission["startingNonce"] = json!(dec(other.finalized_nonce.ok_or_else(|| {
+                Nb2Error::with_detail(Rule::CapacityPreflight, "missing certified payer nonce")
+            })?));
+            let (base, reference_hash) = if header.number_u64() == policy.reference_block {
+                (header.base_fee_per_gas.clone(), hash)
+            } else {
+                let (reference, hash) = self.retrying_trust(|trust| {
+                    self.evm
+                        .certified_execution_at(&self.cfg, trust, policy.reference_block)
+                })?;
+                (reference.base_fee_per_gas, hash)
+            };
+            if reference_hash != policy.reference_hash
+                || base != policy.reference_base_fee_wei.into()
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "certified pricing reference differs from the release",
+                );
+            }
+            admission["baseFeeRule"] = json!("d2-deployment-bound");
             *observed = segment;
             let number = header.number_u64();
             if let Some(terms) = terms {
@@ -3410,21 +3355,12 @@ impl NativeBridgeV2 {
             .min(self.pins.max_encoded_tx_bytes as usize);
         limits.gas = limits.gas.min(self.pins.user_gas_limit);
         limits.balance = limits.balance.min(self.erc20_free_balance(payer, &other)?);
-        let deployment_bound = observation.as_ref().and_then(|_| {
-            quote
-                .holder_release
-                .as_ref()
-                .and_then(|release| release.deployment_bound.as_ref())
-        });
-        if deployment_bound.is_some() {
-            (limits.max_fee_per_gas, limits.max_priority_fee_per_gas) =
-                self.holder_release()?.maximum_bid()?;
+        let deployment_bound = release.map(|release| &release.deployment_bound);
+        if let Some(release) = release {
+            (limits.max_fee_per_gas, limits.max_priority_fee_per_gas) = release.maximum_bid()?;
         }
         let ordinary = ordinary
-            .filter(|_| {
-                (observation.is_none() || self.cfg.erc20.is_none() || deployment_bound.is_some())
-                    && quote.ordinary_attempts.is_some()
-            })
+            .filter(|_| quote.ordinary_attempts.is_some())
             .map(|pf| {
                 let return_data = encode_return_data(&ReturnData {
                     d: self.domain,
@@ -3524,20 +3460,18 @@ impl NativeBridgeV2 {
                 + u128::from(admission.advance_calls) * u128::from(backlog.receipt_p99_ms)
                 + u128::from(backlog.final_inclusion_ms);
             let release = self.holder_release()?;
+            let terms = &release.deployment_bound;
             let blocks = release.check_horizon(calls, duration)?;
-            let mut through = u128::from(block) + u128::from(release.max_blocks);
-            let mut fee_time = quote.signing_bounds.fee_window_ms;
-            if let Some(terms) = deployment_bound {
-                through = through.min(u128::from(terms.through_block));
-                fee_time = fee_time.min(terms.max_time_ms);
-                if u128::from(self.evm.block_number()?) + blocks > through
-                    || duration > u128::from(fee_time)
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "deployment fee policy does not cover the payout horizon",
-                    );
-                }
+            let through = (u128::from(block) + u128::from(release.max_blocks))
+                .min(u128::from(terms.through_block));
+            let fee_time = quote.signing_bounds.fee_window_ms.min(terms.max_time_ms);
+            if u128::from(self.evm.block_number()?) + blocks > through
+                || duration > u128::from(fee_time)
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "deployment fee policy does not cover the payout horizon",
+                );
             }
             observation["feeWindow"] = json!({
                 "throughBlock": dec(through),
@@ -3607,7 +3541,6 @@ impl NativeBridgeV2 {
             .holder_release
             .as_ref()?
             .deployment_bound
-            .as_ref()?
             .final_settlement
     }
 
@@ -4099,7 +4032,7 @@ impl NativeBridgeV2 {
                 || replacing.is_some_and(|nonce| nonce != latest)
                 || self
                     .journal
-                    .holder_fee_maxima(record, self.cfg.chain_id, &payer, self.cfg.erc20.is_some())?
+                    .signed_fee_maxima(record, self.cfg.chain_id, &payer, self.cfg.erc20.is_some())?
                     .keys()
                     .any(|nonce| *nonce >= latest && Some(*nonce) != replacing)
             {
@@ -4476,9 +4409,6 @@ impl NativeBridgeV2 {
     }
 
     fn check_deployment_burn_window(&self, admission: &serde_json::Value) -> Result<()> {
-        if admission["baseFeeRule"] != "d2-deployment-bound" {
-            return Ok(());
-        }
         let window = &admission["feeWindow"];
         let blocks = window["blocks"].as_u64().unwrap_or(u64::MAX);
         let through = undec64(window["throughBlock"].as_str().unwrap_or(""))?;
@@ -4793,14 +4723,7 @@ impl NativeBridgeV2 {
                 "holder release deployment binding differs from the pinned digest",
             );
         }
-        if let Some(terms) = &release.deployment_bound {
-            terms.check_admission_policy(binding)?;
-        } else if binding.get("admissionBoundsSha256").is_some() {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "holder release lacks its bound D2 terms",
-            );
-        }
+        release.deployment_bound.check_admission_policy(binding)?;
         if !self
             .pins
             .seal_spacing_blocks
@@ -4864,24 +4787,22 @@ impl NativeBridgeV2 {
             .as_ref()
             .and_then(|quote| quote.holder_release.as_ref())
             .filter(|release| {
+                let terms = &release.deployment_bound;
                 release.binding != [0; 32]
                     && release.max_replacements_per_nonce <= 64
-                    && release.deployment_bound.as_ref().map_or(true, |terms| {
-                        terms.authenticated_quote == release.quote_digest()
-                            && (1..=MAX_BASE_FEE).contains(&terms.base_fee_ceiling_wei)
-                            && (1..=terms.base_fee_ceiling_wei)
-                                .contains(&terms.reference_base_fee_wei)
-                            && terms.reference_hash != [0; 32]
-                            && terms
-                                .through_block
-                                .checked_sub(terms.reference_block)
-                                .is_some_and(|blocks| {
-                                    ((if self.cfg.erc20.is_some() { 1579 } else { 1 })..=100_000)
-                                        .contains(&blocks)
-                                })
-                            && terms.max_time_ms != 0
-                            && release.inclusion_tip != BigUint::default()
-                    })
+                    && terms.authenticated_quote == release.quote_digest()
+                    && (1..=MAX_BASE_FEE).contains(&terms.base_fee_ceiling_wei)
+                    && (1..=terms.base_fee_ceiling_wei).contains(&terms.reference_base_fee_wei)
+                    && terms.reference_hash != [0; 32]
+                    && terms
+                        .through_block
+                        .checked_sub(terms.reference_block)
+                        .is_some_and(|blocks| {
+                            ((if self.cfg.erc20.is_some() { 1579 } else { 1 })..=100_000)
+                                .contains(&blocks)
+                        })
+                    && terms.max_time_ms != 0
+                    && release.inclusion_tip != BigUint::default()
             });
         match release {
             Some(release) => Ok(release),
@@ -5256,13 +5177,11 @@ impl NativeBridgeV2 {
                     },
                     |message| {
                         if let Some((deadline, age)) = deadline {
-                            if rec.has_deployment_fee_bound() {
-                                let policy = self
-                                    .erc20_return_recovery
-                                    .as_ref()
-                                    .expect("B1 holder policy");
-                                self.check_erc20_bid(&policy.limits)?;
-                            }
+                            let policy = self
+                                .erc20_return_recovery
+                                .as_ref()
+                                .expect("B1 holder policy");
+                            self.check_erc20_bid(&policy.limits)?;
                             self.check_deployment_burn_window(&rec.extra["recovery"]["admission"])?;
                             holder_claim = Some(self.claim_holder_signing(&rec, &payer)?);
                             self.check_holder_quote(
@@ -5586,7 +5505,8 @@ impl NativeBridgeV2 {
                 format!(
                     "this journal was restored without the return's earlier attempts, so its fee budget cannot be reused. \
                      Attempts under the original authorization can cost up to {original} wei, and any renewal approved elsewhere adds to that. \
-                     Renew the payer authorization with the restored journal {} and earlier fees of at least that total, or unknown",
+                     Renew the payer authorization with the restored journal {} and your own upper bound for the earlier fees, at least that total, or unknown. \
+                     An unknown total has no guaranteed limit",
                     hex(&journal)
                 ),
             )
@@ -5624,28 +5544,24 @@ impl NativeBridgeV2 {
             .get("recovery")
             .and_then(|plan| plan.get("admission"))
             .filter(|value| !value.is_null());
-        let deployment_release = self
-            .erc20_return_recovery
-            .as_ref()
-            .and_then(|policy| policy.holder_release.as_ref())
-            .is_some_and(|release| release.deployment_bound.is_some());
-        if deployment_release && !record.has_deployment_fee_bound() {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "return lacks its authenticated deployment fee rule",
-            );
-        }
-        if admission.is_none() && renewal.is_none() {
+        let Some(admission) = admission else {
+            if self.holder_commitment || renewal.is_some() {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "payout requires the original authenticated B1 admission",
+                );
+            }
             return Ok(());
-        }
-        if admission.is_some() {
-            self.check_restored_consent(record, renewal)?;
-        } else if renewal.is_some_and(|terms| terms.restored.is_some()) {
+        };
+        // Only deployment-bound returns keep every fee in the payer index that bounds their budget.
+        if !record.has_deployment_fee_bound() {
             return fail_d(
                 Rule::CapacityPreflight,
-                "restored-journal consent requires the original B1 admission",
+                "this qualified return predates deployment-bound fees and can no longer be signed or broadcast. \
+                 Its certified payment can still be read",
             );
         }
+        self.check_restored_consent(record, renewal)?;
         if let Some(terms) = renewal {
             if terms.settlement_nonce.is_some()
                 && (!terms.fresh_terms || terms.drain.is_some() || terms.checkpoint_nonce.is_some())
@@ -5680,77 +5596,59 @@ impl NativeBridgeV2 {
         {
             return fail_d(Rule::CapacityPreflight, "invalid drain authorization");
         }
-        let deployment_bound =
-            admission.filter(|value| value["baseFeeRule"] == "d2-deployment-bound");
-        let ceiling = if let Some(admission) = deployment_bound {
-            let release = self.holder_release()?;
-            let Some(qualified) = release
-                .deployment_bound
-                .as_ref()
-                .filter(|_| admission["binding"].as_str() == Some(&hex(&release.binding)))
-            else {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "return uses another deployment fee release",
-                );
-            };
-            self.check_holder_burn_commitment(record, admission, release)?;
-            if let Some(terms) = renewal {
-                let window = &admission["feeWindow"];
-                let through = undec64(window["throughBlock"].as_str().unwrap_or(""))?;
-                let expires = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
-                if terms.fresh_terms {
-                    terms.fresh_fee_terms()?;
-                } else if !(1..=qualified.base_fee_ceiling_wei).contains(
-                    &terms
-                        .base_fee_ceiling_wei
-                        .unwrap_or(qualified.base_fee_ceiling_wei),
-                ) || terms.first_tip != release.inclusion_tip
-                    || terms.inclusion_tip_wei.is_some()
-                    || terms.replacement_fee_cap_wei.is_some()
-                    || terms.max_replacements_per_nonce > release.max_replacements_per_nonce
-                    || terms.through_block > through
-                    || terms.expires_ms > expires
-                {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "B1 payer terms are outside the authenticated deployment fee policy",
-                    );
-                }
-            }
-            let first_fee = undec(admission["firstFee"].as_str().unwrap_or(""))?;
-            let first_tip = undec(admission["firstTip"].as_str().unwrap_or(""))?;
-            let original = BigUint::from(qualified.base_fee_ceiling_wei);
-            if first_fee != &original + &first_tip || first_tip != release.inclusion_tip {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "journaled bid differs from the deployment fee release",
-                );
-            }
-            Some(
-                renewal
-                    .and_then(|terms| terms.base_fee_ceiling_wei)
-                    .map_or(original, BigUint::from),
-            )
-        } else {
-            if renewal.is_some_and(|terms| {
-                terms.base_fee_ceiling_wei.is_some()
-                    || terms.inclusion_tip_wei.is_some()
-                    || terms.replacement_fee_cap_wei.is_some()
-                    || terms.fresh_terms
-            }) {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "deployment-bound renewal requires a deployment-bound admission",
-                );
-            }
-            None
+        let release = self.holder_release()?;
+        if admission["binding"].as_str() != Some(&hex(&release.binding)) {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "return uses another deployment fee release",
+            );
+        }
+        self.check_holder_burn_commitment(record, admission, release)?;
+        let original_ceiling = release.base_fee_ceiling();
+        let window = &admission["feeWindow"];
+        let (Some(time), Some(block)) = (
+            window["expiresMs"].as_str(),
+            window["throughBlock"].as_str(),
+        ) else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "missing original B1 payout deadlines",
+            );
         };
-        let (expires_ms, through_block) = if let Some(terms) = renewal {
-            if admission.is_none()
-                || record.return_id != hex(&terms.return_id)
-                || terms.max_replacements_per_nonce > 64
+        let (original_expiry, original_through) = (undec64(time)?, undec64(block)?);
+        if let Some(terms) = renewal {
+            if terms.fresh_terms {
+                terms.fresh_fee_terms()?;
+            } else if !(1..=original_ceiling)
+                .contains(&terms.base_fee_ceiling_wei.unwrap_or(original_ceiling))
+                || terms.first_tip != release.inclusion_tip
+                || terms.inclusion_tip_wei.is_some()
+                || terms.replacement_fee_cap_wei.is_some()
+                || terms.max_replacements_per_nonce > release.max_replacements_per_nonce
+                || terms.through_block > original_through
+                || terms.expires_ms > original_expiry
             {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "B1 payer terms are outside the authenticated deployment fee policy",
+                );
+            }
+        }
+        if undec(admission["firstFee"].as_str().unwrap_or(""))? != release.first_fee()
+            || undec(admission["firstTip"].as_str().unwrap_or(""))? != release.inclusion_tip
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "journaled bid differs from the deployment fee release",
+            );
+        }
+        let ceiling = BigUint::from(
+            renewal
+                .and_then(|terms| terms.base_fee_ceiling_wei)
+                .unwrap_or(original_ceiling),
+        );
+        let (expires_ms, through_block) = if let Some(terms) = renewal {
+            if record.return_id != hex(&terms.return_id) || terms.max_replacements_per_nonce > 64 {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "invalid renewed B1 payer authorization",
@@ -5758,17 +5656,7 @@ impl NativeBridgeV2 {
             }
             (terms.expires_ms, terms.through_block)
         } else {
-            let committed = &admission.expect("the original admission is present")["feeWindow"];
-            let (Some(time), Some(block)) = (
-                committed["expiresMs"].as_str(),
-                committed["throughBlock"].as_str(),
-            ) else {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "missing original B1 payout deadlines; use renewed payer authorization",
-                );
-            };
-            (undec64(time)?, undec64(block)?)
+            (original_expiry, original_through)
         };
         let first_holder_use = renewal.is_none()
             && !recovery_started
@@ -5783,10 +5671,7 @@ impl NativeBridgeV2 {
             )
         };
         let (blocks, duration) = if let Some(window) = remaining {
-            let release = self.holder_release()?;
-            if release.deployment_bound.as_ref().is_some_and(|terms| {
-                window.duration_ms > u128::from(terms.backlog.qualified_for_ms)
-            }) {
+            if window.duration_ms > u128::from(release.deployment_bound.backlog.qualified_for_ms) {
                 return fail_d(
                     Rule::CapacityPreflight,
                     "recovery exceeds the release service horizon",
@@ -5813,7 +5698,6 @@ impl NativeBridgeV2 {
                     )
                 })?;
                 let (header, holder_deadline) = if first_holder_use {
-                    let admission = admission.expect("the original admission is present");
                     let admitted = undec64(admission["admittedAtMs"].as_str().unwrap_or(""))?;
                     let window = admission["holderWindowMs"].as_u64().ok_or_else(|| {
                         Nb2Error::with_detail(
@@ -5849,50 +5733,48 @@ impl NativeBridgeV2 {
                     )
                 };
                 let timestamp = header.timestamp;
-                if let Some(ceiling) = ceiling {
-                    let (live_base, live_tip) = self.evm.fees()?;
-                    let base = header.base_fee_per_gas.max(live_base);
-                    if base > ceiling {
-                        if renewal.is_none() {
-                            self.journal.record_b1_fee_breach(
-                                &record.return_id,
-                                &base,
-                                self.now_ms(),
-                            )?;
-                        }
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "base fee exceeds the authorized B1 ceiling",
-                        );
+                let (live_base, live_tip) = self.evm.fees()?;
+                let base = header.base_fee_per_gas.max(live_base);
+                if base > ceiling {
+                    if renewal.is_none() {
+                        self.journal.record_b1_fee_breach(
+                            &record.return_id,
+                            &base,
+                            self.now_ms(),
+                        )?;
                     }
-                    if let Some(packet) = packet {
-                        let envelope = &record.extra["recovery"]["envelope"];
-                        if let Some(terms) = renewal.filter(|terms| terms.fresh_terms) {
-                            if packet.max_fee_per_gas > terms.fee_cap()?
-                                || packet.max_priority_fee_per_gas > terms.max_priority_fee_per_gas
-                            {
-                                return fail_d(
-                                    Rule::CapacityPreflight,
-                                    "payout exceeds the renewed B1 payer limits",
-                                );
-                            }
-                        }
-                        let within_deployment = !renewal.is_some_and(|terms| terms.fresh_terms);
-                        if live_tip > packet.max_priority_fee_per_gas
-                            || &base + &packet.max_priority_fee_per_gas > packet.max_fee_per_gas
-                            || (within_deployment
-                                && (packet.max_fee_per_gas
-                                    > undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?
-                                    || packet.max_priority_fee_per_gas
-                                        > undec(
-                                            envelope["maxPriorityFeePerGas"].as_str().unwrap_or(""),
-                                        )?))
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "base fee exceeds the authorized B1 ceiling",
+                    );
+                }
+                if let Some(packet) = packet {
+                    let envelope = &record.extra["recovery"]["envelope"];
+                    if let Some(terms) = renewal.filter(|terms| terms.fresh_terms) {
+                        if packet.max_fee_per_gas > terms.fee_cap()?
+                            || packet.max_priority_fee_per_gas > terms.max_priority_fee_per_gas
                         {
                             return fail_d(
                                 Rule::CapacityPreflight,
-                                "B1 packet cannot cover current fees within the authorized limits",
+                                "payout exceeds the renewed B1 payer limits",
                             );
                         }
+                    }
+                    let within_deployment = !renewal.is_some_and(|terms| terms.fresh_terms);
+                    if live_tip > packet.max_priority_fee_per_gas
+                        || &base + &packet.max_priority_fee_per_gas > packet.max_fee_per_gas
+                        || (within_deployment
+                            && (packet.max_fee_per_gas
+                                > undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?
+                                || packet.max_priority_fee_per_gas
+                                    > undec(
+                                        envelope["maxPriorityFeePerGas"].as_str().unwrap_or(""),
+                                    )?))
+                    {
+                        return fail_d(
+                            Rule::CapacityPreflight,
+                            "B1 packet cannot cover current fees within the authorized limits",
+                        );
                     }
                 }
                 let handoff_head = self.evm.block_number()?;
@@ -5913,18 +5795,15 @@ impl NativeBridgeV2 {
                         })?;
                     self.check_holder_observation_age(timestamp, now, age)?;
                 }
-                if let (Some(original), Some(terms)) = (deployment_bound, renewal) {
-                    let window = &original["feeWindow"];
-                    let through = undec64(window["throughBlock"].as_str().unwrap_or(""))?;
-                    let expiry = undec64(window["expiresMs"].as_str().unwrap_or(""))?;
-                    if !drain_only
-                        && (handoff_head >= through || now >= expiry) != terms.fresh_terms
-                    {
-                        return fail_d(
-                            Rule::CapacityPreflight,
-                            "fresh B1 terms require an expired deployment-bound authorization",
-                        );
-                    }
+                if renewal.is_some_and(|terms| {
+                    !drain_only
+                        && (handoff_head >= original_through || now >= original_expiry)
+                            != terms.fresh_terms
+                }) {
+                    return fail_d(
+                        Rule::CapacityPreflight,
+                        "fresh B1 terms require an expired deployment-bound authorization",
+                    );
                 }
                 if fits(handoff_head, now) {
                     if remaining
@@ -5963,46 +5842,26 @@ impl NativeBridgeV2 {
                 "scoped renewal cannot pay an ordinary settlement",
             );
         }
-        // A copied journal charges every local attempt, whichever authorization signed it.
-        let mut fees = if terms.restored.is_some() {
-            self.journal.holder_fee_maxima(
-                record,
-                self.cfg.chain_id,
-                payer,
-                self.cfg.erc20.is_some(),
-            )?
-        } else {
-            BTreeMap::new()
-        };
+        // Every local attempt on either route counts, whichever authorization signed it.
+        let mut fees = self.journal.holder_fee_maxima(
+            record,
+            self.cfg.chain_id,
+            payer,
+            self.cfg.erc20.is_some(),
+        )?;
         let cost = &request.max_fee_per_gas * request.gas;
         let reserved = fees.entry(request.nonce).or_default();
         if cost > *reserved {
             *reserved = cost;
         }
-        let ids = terms.journal_ids();
         let mut known = None;
         for send in &record.sends {
             let tx = decode_signed_tx(&unhex(&send.raw)?).map_err(Error::Other)?;
-            if tx.from != *payer || tx.request.chain_id != request.chain_id {
-                continue;
-            }
-            if tx.request.nonce == request.nonce {
-                known = Some(request.nonce);
-            } else if !send
-                .extra
-                .get("renewals")
-                .and_then(|v| v.as_array())
-                .is_some_and(|tags| {
-                    tags.iter()
-                        .any(|tag| ids.iter().any(|id| tag.as_str() == Some(id)))
-                })
+            if tx.from == *payer
+                && tx.request.chain_id == request.chain_id
+                && tx.request.nonce == request.nonce
             {
-                continue;
-            }
-            let fee = tx.request.max_fee_per_gas * tx.request.gas;
-            let reserved = fees.entry(tx.request.nonce).or_default();
-            if fee > *reserved {
-                *reserved = fee;
+                known = Some(request.nonce);
             }
         }
         let nonce = self.check_holder_payer_except(record, payer, known)?;
@@ -6127,9 +5986,7 @@ impl NativeBridgeV2 {
                 gas,
                 replacement.as_ref(),
             )?;
-            if self.holder_commitment
-                && (self.cfg.erc20.is_none() || fresh.has_deployment_fee_bound())
-            {
+            if self.holder_commitment {
                 self.apply_admitted_ordinary_bid_with_renewal(
                     &fresh,
                     &signer.address(),
@@ -6459,6 +6316,9 @@ impl NativeBridgeV2 {
     /// Price a continuation packet from the journaled holder terms. After reconciling receipts,
     /// supply every earlier signed recovery packet, including mined failures and packets from a prior
     /// process. Bind a paced settlement with [Self::bind_final_settlement] before pricing it.
+    /// A successful call reserves the packet's maximum fee in the payer journal, because an external signer can
+    /// keep usable bytes that never reach it. Call this for the exact packet, immediately before signing. The
+    /// reservation stays if the signature is refused or lost, and each nonce counts once at its highest fee.
     /// Retain the signed packet with the payer journal before offering it to the network.
     /// Use [Self::offer_holder_recovery] to repeat these checks at broadcast time.
     pub fn holder_recovery_bid(
@@ -6855,6 +6715,9 @@ impl NativeBridgeV2 {
                 Some((&payer, packet.nonce)),
             )?;
         }
+        if replay.is_none() {
+            self.journal.reserve_payer_fee(&record, &payer, &packet)?;
+        }
         Ok((packet.max_fee_per_gas, packet.max_priority_fee_per_gas))
     }
 
@@ -6947,9 +6810,7 @@ impl NativeBridgeV2 {
             return fail_d(Rule::CapacityPreflight, "missing admitted recovery fee cap");
         }
         let cap = match renewal {
-            Some(terms) if !record.has_deployment_fee_bound() || terms.fresh_terms => {
-                terms.fee_cap()?
-            }
+            Some(terms) if terms.fresh_terms => terms.fee_cap()?,
             Some(terms) => original_cap.clone().min(terms.max_fee_per_gas.clone()),
             None => original_cap.clone(),
         };
@@ -7007,7 +6868,7 @@ impl NativeBridgeV2 {
         let release = policy
             .holder_release
             .as_ref()
-            .and_then(|release| release.deployment_bound.as_ref());
+            .map(|release| &release.deployment_bound);
         let ordinary_gas = undec64(plan["ordinary"]["gas"].as_str().unwrap_or("0"))?;
         let (required_calls, reserved, slot_gas, certified_backlog_block) = if ordinary {
             (
@@ -7059,9 +6920,6 @@ impl NativeBridgeV2 {
             limits.max_priority_fee_per_gas = match renewal {
                 Some(terms) if terms.fresh_terms => {
                     terms.max_priority_fee_per_gas.clone().min(cap.clone())
-                }
-                Some(terms) if !record.has_deployment_fee_bound() => {
-                    terms.max_priority_fee_per_gas.clone()
                 }
                 Some(terms) => original_tip.min(terms.max_priority_fee_per_gas.clone()),
                 None => original_tip,
@@ -7504,6 +7362,10 @@ impl NativeBridgeV2 {
                 }
             }
             self.check_ordinary_handoff(record, &signer.address(), request, renewal)?;
+            if record.has_deployment_fee_bound() {
+                self.journal
+                    .reserve_payer_fee(record, &signer.address(), request)?;
+            }
             let tx = sign_tx(signer, request)?;
             if record.has_deployment_fee_bound() {
                 self.journal.retain_payer_send(record, &tx.raw)?;
@@ -7566,6 +7428,9 @@ impl NativeBridgeV2 {
             },
         )?;
         self.check_ordinary_handoff(record, &payer, request, renewal)?;
+        if record.has_deployment_fee_bound() {
+            self.journal.reserve_payer_fee(record, &payer, request)?;
+        }
         let tx = sign_tx(signer, request)?;
         self.journal.retain_payer_send(record, &tx.raw)?;
         Ok(tx)
@@ -7881,29 +7746,20 @@ impl NativeBridgeV2 {
         prior: &PayerBids,
     ) -> Result<()> {
         let admission = &plan["admission"];
-        let deployment = admission["baseFeeRule"] == "d2-deployment-bound";
         let (mut fee, mut tip, limit, mut max_fee, mut max_tip) = if let Some(terms) = renewal {
             let (ceiling, tip) = if terms.fresh_terms {
-                if !deployment {
-                    return fail_d(
-                        Rule::CapacityPreflight,
-                        "fresh market terms require a deployment-bound admission",
-                    );
-                }
                 let (ceiling, tip, _) = terms.fresh_fee_terms()?;
                 (BigUint::from(ceiling), tip)
             } else {
                 let ceiling = if let Some(ceiling) = terms.base_fee_ceiling_wei {
                     BigUint::from(ceiling)
-                } else if deployment {
+                } else {
                     let first = undec(admission["firstFee"].as_str().unwrap_or(""))?;
                     let tip = undec(admission["firstTip"].as_str().unwrap_or(""))?;
                     if first < tip {
                         return fail_d(Rule::CapacityPreflight, "invalid saved B1 bid");
                     }
                     first - tip
-                } else {
-                    BigUint::from(MAX_BASE_FEE)
                 };
                 (ceiling, &terms.first_tip)
             };
@@ -7927,7 +7783,7 @@ impl NativeBridgeV2 {
                 )?,
             )
         };
-        if deployment && renewal.is_some_and(|terms| !terms.fresh_terms) {
+        if renewal.is_some_and(|terms| !terms.fresh_terms) {
             max_fee = max_fee.min(undec(caps["maxFeePerGas"].as_str().unwrap_or(""))?);
             max_tip = max_tip.min(undec(
                 plan["envelope"]["maxPriorityFeePerGas"]

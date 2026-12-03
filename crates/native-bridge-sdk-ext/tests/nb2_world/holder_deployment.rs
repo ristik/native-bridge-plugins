@@ -653,30 +653,6 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
         assert_eq!(owner.1.load(Ordering::SeqCst), 0);
         assert!(store.list("nb2/b1-payer/v1/").unwrap().is_empty());
     }
-    let mut stripped = release(&world, &deployment, 90, None);
-    stripped.deployment_bound = None;
-    let mut options = holder_options(
-        &world,
-        store.clone(),
-        stripped,
-        &deployment,
-        0,
-        &clock_offset,
-    );
-    options
-        .erc20_return_recovery
-        .as_mut()
-        .unwrap()
-        .backlog
-        .holder_window_ms = 1000;
-    let error = NativeBridgeV2::open(options)
-        .unwrap()
-        .burn(&plan.return_id, &owner)
-        .unwrap_err();
-    assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
-    assert!(error.to_string().contains("lacks its bound D2 terms"));
-    assert_eq!(owner.1.load(Ordering::SeqCst), 0);
-
     let matching_reservation =
         br#"{"maxGas":184832739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
     let (mut fee, mut peak) = (fee, peak);
@@ -767,92 +743,56 @@ fn foreign_release_with_its_own_digest_is_refused_before_burn_signing() {
 }
 
 #[test]
-fn legacy_holder_admission_requires_deployment_binding_and_resumes_signed_work() {
+fn holder_admission_requires_its_deployment_binding_and_resumes_signed_work() {
     let (world, deployment) = world(false);
     let store = World::store();
     let clock_offset = Arc::new(AtomicU64::new(0));
-    let owner = CountOwner(local_owner(&key("legacy holder")), AtomicUsize::new(0));
-    let payer = world.evm_account("legacy payer").address();
-    let funding = BigUint::from(10u8).pow(30);
-    world.chain.set_balance(&payer, funding.clone());
+    let owner = CountOwner(local_owner(&key("bound holder")), AtomicUsize::new(0));
+    let payer = world.evm_account("bound payer").address();
+    world.chain.set_balance(&payer, BigUint::from(10u8).pow(30));
     world.chain.with(|state| {
         state.nonces.insert(payer, 1);
         world.chain.mine(state, vec![]);
         world.chain.mine(state, vec![]);
     });
-    let (fee, _) = deployment_envelopes(&world, &deployment, 90, None, 0);
-    let mut binding = fee["binding"].clone();
-    binding
-        .as_object_mut()
-        .unwrap()
-        .remove("admissionBoundsSha256");
-    let expected = digest(&binding);
-    let options = |deployment_binding, binding| {
-        let release = HolderReleaseAdmission {
-            binding,
-            deployment_binding,
-            deployment_bound: None,
-            inclusion_tip: 1u8.into(),
-            max_replacements_per_nonce: 0,
-            max_calls: 80,
-            max_blocks: 90,
-            blocks_burst: 80,
-            blocks_period_ms: 1000,
-            blocks_per_period: 0,
-        };
-        let mut opts = holder_options(
+    let opening = open(
+        &world,
+        store.clone(),
+        release(&world, &deployment, 90, None),
+        &deployment,
+        0,
+        &clock_offset,
+    );
+    let token = mint(&world, &opening, &owner);
+    let reference = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+    let options = |binding: Option<Value>| {
+        let mut release = release(&world, &deployment, 90, Some(reference));
+        release.deployment_binding = binding;
+        holder_options(
             &world,
             store.clone(),
             release,
             &deployment,
             0,
             &clock_offset,
-        );
-        let policy = opts.erc20_return_recovery.as_mut().unwrap();
-        policy.ordinary_attempts = None;
-        policy.observation_age_ms = 12_000;
-        policy.signing_bounds.progress_window_ms = 16;
-        policy.signing_bounds.max_run_calls = 16;
-        policy.signing_bounds.advance_window_ms = 1;
-        policy.backlog.holder_window_ms = 1000;
-        policy.backlog.final_inclusion_ms = 1;
-        policy.backlog.qualified_for_ms = 15_000;
-        policy.backlog.advance_batch = Some(3);
-        policy.limits.max_fee_per_gas = ((1u64 << 62) + 1).into();
-        policy.limits.max_priority_fee_per_gas = 1u8.into();
-        policy.limits.balance = funding.clone();
-        policy.limits.fee_budget = funding.clone();
-        opts
+        )
     };
-    let mut opts = options(Some(binding.clone()), expected);
+    let binding =
+        deployment_envelopes(&world, &deployment, 90, Some(reference), 0).0["binding"].clone();
+    let mut opts = options(Some(binding.clone()));
     opts.backup_holder_return = Some(Box::new(|_| Err(Error::Other("backup paused".into()))));
     let approved = NativeBridgeV2::open(opts).unwrap();
-    let token = mint(&world, &approved, &owner);
     let plan = approved.plan_return(&token, &payer, &payer, None).unwrap();
 
-    let mut incomplete = binding.clone();
-    incomplete.as_object_mut().unwrap().remove("vaultRuntime");
     let mut foreign = binding;
     foreign["vaultRuntime"] = json!(hex(&[0x91; 32]));
-    for (fields, pinned, detail) in [
-        (None, expected, "lacks its deployment binding"),
-        (
-            Some(incomplete.clone()),
-            digest(&incomplete),
-            "binding differs from the deployment",
-        ),
-        (
-            Some(foreign.clone()),
-            expected,
-            "binding differs from the pinned digest",
-        ),
-        (
-            Some(foreign.clone()),
-            digest(&foreign),
-            "binding differs from the deployment",
-        ),
+    for (binding, detail) in [
+        (None, "lacks its deployment binding"),
+        (Some(foreign), "binding differs from the pinned digest"),
     ] {
-        let bridge = NativeBridgeV2::open(options(fields, pinned)).unwrap();
+        let bridge = NativeBridgeV2::open(options(binding)).unwrap();
         for error in [
             bridge
                 .plan_return(&token, &payer, &payer, None)
@@ -869,7 +809,7 @@ fn legacy_holder_admission_requires_deployment_binding_and_resumes_signed_work()
     let error = approved.burn(&plan.return_id, &owner).unwrap_err();
     assert!(error.to_string().contains("backup paused"), "{error}");
     assert_eq!(owner.1.load(Ordering::SeqCst), 1);
-    let resumed = NativeBridgeV2::open(options(None, expected)).unwrap();
+    let resumed = NativeBridgeV2::open(options(None)).unwrap();
     resumed.burn(&plan.return_id, &owner).unwrap();
     assert_eq!(owner.1.load(Ordering::SeqCst), 1);
     assert!(
@@ -1814,6 +1754,15 @@ fn check_fresh_recovery_backlog(per_period: u64) {
 /// A portable backup carries no signed fees, so a second copy of the journal starts with an empty fee index.
 #[test]
 fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
+    check_copied_journal(true);
+}
+
+#[test]
+fn a_run_signed_before_an_interruption_still_counts_on_a_copied_journal() {
+    check_copied_journal(false);
+}
+
+fn check_copied_journal(retained: bool) {
     let (world, deployment) = world(false);
     let store = World::store();
     let owner = CountOwner(local_owner(&key("copied owner")), AtomicUsize::new(0));
@@ -1852,19 +1801,14 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
     record
         .extra
         .insert("executionPayer".into(), json!(hex(&relay.address())));
-    let copy = || {
-        let device = open(
-            &world,
-            World::store(),
-            policy(),
-            &deployment,
-            0,
-            &clock_offset,
-        );
-        device.journal.put_return(&record).unwrap();
+    let device = |store| open(&world, store, policy(), &deployment, 0, &clock_offset);
+    let copy = |store| {
+        let device = device(store);
+        device.journal.restore_return(&record).unwrap();
         device
     };
-    let first = copy();
+    let first_store = World::store();
+    let first = copy(first_store.clone());
     for _ in 0..16 {
         world.chain.mine_empty();
     }
@@ -1957,17 +1901,61 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
     (request.max_fee_per_gas, request.max_priority_fee_per_gas) =
         bid(&first, &request, &terms).unwrap();
     let spent = &request.max_fee_per_gas * request.gas;
+    // Interrupted before signing: the same request at the same nonce still fits the exact budget.
+    drop(first);
+    let first = device(first_store.clone());
+    bid(&first, &request, &terms).unwrap();
     let signed = sign_tx(&relay, &request).unwrap();
-    first
-        .journal
-        .retain_payer_send(&record, &signed.raw)
-        .unwrap();
+    if retained {
+        first
+            .journal
+            .retain_payer_send(&record, &signed.raw)
+            .unwrap();
+    }
+    // Interrupted after signing: a retained packet is offered again, and a lost one can still land.
+    drop(first);
+    let first = device(first_store);
+    let offer = |terms: &B1PayerRenewal| {
+        first.offer_holder_recovery(&plan.return_id, &signed.raw, &[], Some(terms))
+    };
+    let sends = || {
+        world.chain.with(|state| {
+            state
+                .calls
+                .iter()
+                .filter(|method| *method == "eth_sendRawTransaction")
+                .count()
+        })
+    };
+    let sent = sends();
+    if retained {
+        let short = B1PayerRenewal {
+            fee_budget: &budget - 1u8,
+            ..terms.clone()
+        };
+        let error = offer(&short).unwrap_err();
+        assert!(
+            error.to_string().contains("funded holder budget"),
+            "{error}"
+        );
+        assert_eq!(sends(), sent);
+        assert!(offer(&terms).unwrap());
+    } else {
+        let error = offer(&terms).unwrap_err();
+        assert!(
+            error.to_string().contains("exact durable signed packet"),
+            "{error}"
+        );
+        assert_eq!(sends(), sent);
+        bid(&first, &request, &terms).unwrap();
+        reader_of(&world).send_raw(&signed.raw).unwrap();
+    }
+    assert_eq!(sends(), sent + 1);
     // The Run fails on chain and consumes its nonce. The first journal has to count its fee.
-    world.chain.with(|state| {
-        state.nonces.insert(relay.address(), nonce + 1);
-        world.chain.mine(state, vec![]);
-        world.chain.mine(state, vec![]);
-    });
+    let reader = reader_of(&world);
+    assert_eq!(reader.receipt(&signed.hash).unwrap().unwrap().status, "0x0");
+    assert_eq!(reader.nonce(&relay.address(), "latest").unwrap(), nonce + 1);
+    world.chain.mine_empty();
     request.nonce += 1;
     refused(&first, &request, &terms, "funded holder budget");
     // Another authorization does not reset the budget of this copy.
@@ -1976,8 +1964,40 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
     terms.fee_budget = &budget + &spent;
     bid(&first, &request, &terms).unwrap();
 
-    let second = copy();
+    // The payer claim can survive although the return and its later attempts are gone.
+    let claim_key = format!(
+        "nb2/b1-payer/v1/{}/{}",
+        world.cfg.chain_id,
+        &hex(&payer.address())[2..]
+    );
+    let claim = bridge.journal.store.get(&claim_key).unwrap().unwrap();
+    assert!(claim.contains("#sign:"));
+    let partial_store = World::store();
+    assert!(partial_store.put_if(&claim_key, None, &claim).unwrap());
+    let partial = copy(partial_store);
+    terms.restored = None;
+    refused(&partial, &request, &terms, lacking);
+    let (partial_name, _) = partial.restored_consent(&plan.return_id).unwrap().unwrap();
+    // A backup never replaces a return this journal holds, so local sends stay and nothing is marked.
+    for (journal, marked) in [
+        (&bridge.journal, None),
+        (&partial.journal, Some(partial_name)),
+    ] {
+        let before = journal.ret(&hex(&plan.return_id)).unwrap();
+        let error = journal.restore_return(&record).unwrap_err();
+        assert_eq!(error.reason(), Some(WalletReason::JournalConflict));
+        assert_eq!(journal.ret(&hex(&plan.return_id)).unwrap(), before);
+        let device = if marked.is_some() { &partial } else { &bridge };
+        let name = device.restored_consent(&plan.return_id).unwrap();
+        assert_eq!(name.map(|(name, _)| name), marked);
+    }
+
+    let second = copy(World::store());
     terms.fee_budget = budget;
+    terms.restored = Some(RestoredConsent {
+        journal: name,
+        earlier_fees: Some(original),
+    });
     refused(&second, &request, &terms, "belongs to another copy");
     let (other, _) = second.restored_consent(&plan.return_id).unwrap().unwrap();
     assert_ne!(other, name);
@@ -1988,6 +2008,176 @@ fn a_copied_journal_does_not_restart_a_spent_fee_budget() {
         earlier_fees: None,
     });
     bid(&second, &request, &terms).unwrap();
+}
+
+fn reader_of(world: &World) -> EvmReader<FakeChain> {
+    EvmReader::new(world.chain.clone())
+}
+
+/// Every attempt on either route counts towards one budget, when a payout is signed and when it is replayed.
+#[test]
+fn an_ordinary_payout_after_a_failed_run_stays_within_one_fee_budget() {
+    struct Interrupted<'a>(&'a dyn EvmSigner, bool, AtomicUsize);
+    impl EvmSigner for Interrupted<'_> {
+        fn address(&self) -> [u8; 20] {
+            self.0.address()
+        }
+        fn sign_transaction(&self, tx: &TxRequest) -> core::result::Result<Vec<u8>, String> {
+            self.2.fetch_add(1, Ordering::SeqCst);
+            if self.1 {
+                self.0.sign_transaction(tx)?;
+            }
+            Err("interrupted signer".into())
+        }
+    }
+    let (world, deployment) = world(false);
+    let store = World::store();
+    let owner = CountOwner(local_owner(&key("mixed owner")), AtomicUsize::new(0));
+    let payer = world.evm_account("mixed payer");
+    let clock_offset = Arc::new(AtomicU64::new(0));
+    world.chain.with(|state| {
+        state.nonces.insert(payer.address(), 1);
+    });
+    world
+        .chain
+        .set_balance(&payer.address(), BigUint::from(10u8).pow(30));
+    world.chain.mine_empty();
+    world.chain.mine_empty();
+    let device = |reference| {
+        open(
+            &world,
+            store.clone(),
+            release(&world, &deployment, 90, reference),
+            &deployment,
+            9,
+            &clock_offset,
+        )
+    };
+    let token = mint(&world, &device(None), &owner);
+    let reference = world
+        .chain
+        .with(|state| state.blocks[state.blocks.len() - 2].header.number_u64());
+    let bridge = device(Some(reference));
+    let plan = bridge
+        .plan_return(&token, &payer.address(), &payer.address(), None)
+        .unwrap();
+    bridge.burn(&plan.return_id, &owner).unwrap();
+    let recovery = &plan.record.extra["recovery"];
+    let window = &recovery["admission"]["feeWindow"];
+    let total: BigUint = recovery["totalFee"].as_str().unwrap().parse().unwrap();
+    let mut terms = B1PayerRenewal {
+        return_id: plan.return_id,
+        expires_ms: window["expiresMs"].as_str().unwrap().parse().unwrap(),
+        through_block: window["throughBlock"].as_str().unwrap().parse().unwrap(),
+        first_tip: 100_000u64.into(),
+        base_fee_ceiling_wei: None,
+        inclusion_tip_wei: None,
+        replacement_fee_cap_wei: None,
+        fresh_terms: false,
+        settlement: None,
+        settlement_nonce: None,
+        checkpoint_nonce: None,
+        drain: None,
+        restored: None,
+        max_fee_per_gas: 3_000_000u64.into(),
+        max_priority_fee_per_gas: 200_000u64.into(),
+        max_nonce: 255,
+        fee_budget: &total * 4u8,
+        max_transaction_fee: None,
+        max_replacements_per_nonce: 1,
+    };
+    // The signed Run is lost before it is retained, then lands and fails.
+    let mut run = TxRequest {
+        chain_id: world.cfg.chain_id,
+        nonce: 1,
+        gas: 100_000,
+        to: deployment.recovery,
+        value: 0u8.into(),
+        data: sel("run(bytes)").to_vec(),
+        max_fee_per_gas: 0u8.into(),
+        max_priority_fee_per_gas: 0u8.into(),
+    };
+    (run.max_fee_per_gas, run.max_priority_fee_per_gas) = bridge
+        .holder_recovery_bid(&plan.return_id, &run, &[], false, Some(&terms), None)
+        .unwrap();
+    let lost = sign_tx(&payer, &run).unwrap();
+    let spent = &run.max_fee_per_gas * run.gas;
+    let reader = reader_of(&world);
+    reader.send_raw(&lost.raw).unwrap();
+    assert_eq!(reader.receipt(&lost.hash).unwrap().unwrap().status, "0x0");
+    world.chain.mine_empty();
+
+    let exact = &spent + &total;
+    let bridge = device(Some(reference));
+    let never = Interrupted(&payer, false, AtomicUsize::new(0));
+    let refused = |error: Error| {
+        assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
+        assert!(
+            error.to_string().contains("funded holder budget"),
+            "{error}"
+        );
+    };
+    terms.fee_budget = &exact - 1u8;
+    refused(
+        bridge
+            .submit_redeem_with_renewal(&plan.return_id, &never, &terms)
+            .unwrap_err(),
+    );
+    assert_eq!(never.2.load(Ordering::SeqCst), 0);
+    // Interruptions on either side of the signature reserve this nonce once, so each retry fits the exact budget.
+    terms.fee_budget = exact.clone();
+    let reservations = || store.list("nb2/payer-reservations/v1/").unwrap().len();
+    assert_eq!(reservations(), 1);
+    for signs in [false, true, false] {
+        let signer = Interrupted(&payer, signs, AtomicUsize::new(0));
+        let error = device(Some(reference))
+            .submit_redeem_with_renewal(&plan.return_id, &signer, &terms)
+            .unwrap_err();
+        assert!(error.to_string().contains("interrupted signer"), "{error}");
+        assert_eq!(signer.2.load(Ordering::SeqCst), 1);
+        assert_eq!(reservations(), 2);
+    }
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let offered = sends.clone();
+    world.chain.set_pre(Some(Box::new(move |method, _| {
+        (method == "eth_sendRawTransaction").then(|| {
+            offered.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError {
+                status: 429,
+                code: 0,
+                message: "rate limited".into(),
+                data: None,
+            })
+        })
+    })));
+    let signer = CountPayer(&payer, AtomicUsize::new(0));
+    assert_eq!(
+        bridge
+            .submit_redeem_with_renewal(&plan.return_id, &signer, &terms)
+            .unwrap()
+            .state(),
+        "pending"
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    let reopened = device(Some(reference));
+    terms.fee_budget = &exact - 1u8;
+    refused(
+        reopened
+            .reconcile_with_renewal(&plan.return_id, &terms)
+            .unwrap_err(),
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    terms.fee_budget = exact;
+    assert_eq!(
+        reopened
+            .reconcile_with_renewal(&plan.return_id, &terms)
+            .unwrap()
+            .state(),
+        "pending"
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    assert_eq!(signer.1.load(Ordering::SeqCst), 1);
 }
 
 fn mine_holder_runs(
@@ -2729,7 +2919,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                 relay_record
                     .extra
                     .insert("executionPayer".into(), json!(hex(&relay.address())));
-                relay_bridge.journal.put_return(&relay_record).unwrap();
+                relay_bridge.journal.restore_return(&relay_record).unwrap();
                 relay_bridge
                     .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                     .unwrap();
@@ -2958,7 +3148,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     // A resolved Complete imports the burn and certified checkpoints.
                     // It carries no local sends or fee reservations from the first device.
                     assert!(relay_record.sends.is_empty());
-                    second.journal.put_return(&relay_record).unwrap();
+                    second.journal.restore_return(&relay_record).unwrap();
                     second
                         .index_erc20_recovery_progress(&admitted.return_id, &checkpoints)
                         .unwrap();
@@ -3659,7 +3849,7 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
             portable.certified_tip_rpc = tip_rpc.clone();
             portable.certified_tip_public_key = Some(tip_public_key);
             let portable = NativeBridgeV2::open(portable).unwrap();
-            portable.journal.put_return(&record).unwrap();
+            portable.journal.restore_return(&record).unwrap();
             portable
                 .quote_restored_holder_work(&admitted.return_id, &checkpoints)
                 .unwrap();
@@ -4035,7 +4225,8 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     max_nonce: settlement.nonce,
                     max_fee_per_gas: old.max_fee_per_gas.clone(),
                     max_priority_fee_per_gas: old.max_priority_fee_per_gas.clone(),
-                    fee_budget: BigUint::from(old.gas) * &old.max_fee_per_gas,
+                    // The unused replacement above reserved its higher fee at this nonce.
+                    fee_budget: BigUint::from(old.gas) * &replacement.max_fee_per_gas,
                     ..renewal.clone()
                 };
                 let wrong = B1PayerRenewal {
@@ -4065,6 +4256,70 @@ fn exercise_paced_settlement_cases(relay_failure: Option<bool>) {
                     .unwrap_err()
                     .to_string()
                     .contains("exceeds the authorized fee budget"));
+                // The same settlement signed by a restored copy. Its consent names one budget for everything signed there.
+                let mut earlier = BigUint::default();
+                for key in store.list("nb2/").unwrap() {
+                    if key.starts_with("nb2/b1-payer/v1/") || key.contains("/return/") {
+                        continue;
+                    }
+                    let value = store.get(&key).unwrap().unwrap();
+                    if key.starts_with("nb2/payer-fees/v1/")
+                        && !key.ends_with(&format!("/{}", settlement.nonce))
+                    {
+                        earlier += value.parse::<BigUint>().unwrap();
+                    }
+                    let copied = &portable.journal.store;
+                    let previous = copied.get(&key).unwrap();
+                    assert!(copied.put_if(&key, previous.as_deref(), &value).unwrap());
+                }
+                assert!(earlier > BigUint::default());
+                let mut signed = portable
+                    .journal
+                    .ret_for_update(&hex(&admitted.return_id))
+                    .unwrap()
+                    .unwrap();
+                signed
+                    .extra
+                    .insert("executionPayer".into(), json!(hex(&payer.address())));
+                portable.journal.put_return(&signed).unwrap();
+                let (journal, _) = portable
+                    .restored_consent(&admitted.return_id)
+                    .unwrap()
+                    .unwrap();
+                let restored_drain = |fee_budget: BigUint| {
+                    portable.holder_recovery_bid(
+                        &admitted.return_id,
+                        &settlement,
+                        &[&original.raw],
+                        true,
+                        Some(&B1PayerRenewal {
+                            restored: Some(RestoredConsent {
+                                journal,
+                                earlier_fees: None,
+                            }),
+                            fee_budget,
+                            ..drain.clone()
+                        }),
+                        Some(original.hash),
+                    )
+                };
+                let both = &drain.fee_budget + &earlier;
+                for short in [drain.fee_budget.clone(), &both - 1u8] {
+                    let error = restored_drain(short).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("exceeds the authorized fee budget"),
+                        "{error}"
+                    );
+                }
+                assert_eq!(
+                    restored_drain(both).unwrap(),
+                    (
+                        old.max_fee_per_gas.clone(),
+                        old.max_priority_fee_per_gas.clone()
+                    )
+                );
                 let replacement = B1PayerRenewal {
                     max_fee_per_gas: 3_000_000u64.into(),
                     max_priority_fee_per_gas: 200_000u64.into(),

@@ -2755,6 +2755,7 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
 }
 
 fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
+    let profile = br#"{"maxGas":184832739,"systemGas":124732739,"forcedGas":100000,"ordinaryCapacity":60000000}"#;
     let policy = bridge.erc20_return_recovery.as_mut().unwrap();
     let binding = json!({
         "genesis": hex(&bridge.cfg.execution_genesis),
@@ -2767,16 +2768,43 @@ fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
         "recoveryPins": hex(&policy.deployment.pins),
         "token": hex(&bridge.cfg.erc20.as_ref().unwrap().token),
         "tokenRuntime": hex(&he(&[TOKEN_CODE])),
+        "blockPolicySha256": hex(&Sha256::digest(profile)),
     });
     policy.backlog.holder_window_ms = 1000;
     policy.backlog.advance_batch = Some(3);
     policy.backlog.advance_peak_seals = 2;
-    policy.limits.max_fee_per_gas = BigUint::from((1u64 << 62) + 1);
+    policy.limits.max_fee_per_gas = 2_000_001u64.into();
     policy.observation_age_ms = 10_000;
-    policy.holder_release = Some(HolderReleaseAdmission {
+    let mut release = HolderReleaseAdmission {
         binding: release_json_digest(&binding).unwrap(),
         deployment_binding: Some(binding),
-        deployment_bound: None,
+        deployment_bound: D2DeploymentBound {
+            authenticated_quote: [0; 32],
+            generation_profile: Some(profile.to_vec()),
+            base_fee_ceiling_wei: 2_000_000,
+            reference_block: 1,
+            reference_hash: [3; 32],
+            reference_base_fee_wei: 7,
+            through_block: 2000,
+            max_time_ms: 1_000_000,
+            replacement_fee_cap_wei: 0u8.into(),
+            live_bid: None,
+            ordinary_capacity: D2_ORDINARY_CAPACITY,
+            d2: vec![],
+            erc20: true,
+            ordinary_attempts: None,
+            ordinary_progress_seals: 0,
+            observation_age_ms: 10_000,
+            run_ms: 1,
+            arrivals: SealArrivalBound {
+                burst: 0,
+                period_ms: 1000,
+                per_period: 1,
+            },
+            final_settlement: None,
+            signing: policy.signing_bounds.clone(),
+            backlog: policy.backlog.clone(),
+        },
         inclusion_tip: 1u8.into(),
         max_replacements_per_nonce: 0,
         max_calls: 100,
@@ -2784,7 +2812,9 @@ fn qualify_b1_burn_fixture(bridge: &mut NativeBridgeV2) {
         blocks_burst: 0,
         blocks_period_ms: 1000,
         blocks_per_period: 1,
-    });
+    };
+    release.deployment_bound.authenticated_quote = release.quote_digest();
+    policy.holder_release = Some(release);
     bridge.holder_commitment = true;
     bridge.backup_holder_return = Some(Box::new(|_| panic!("a refused burn must not call backup")));
 }
@@ -2823,7 +2853,7 @@ fn deployment_bound_bids_match_the_published_example_and_preserve_the_replacemen
     let release =
         HolderReleaseAdmission::from_deployment_envelopes(&fee_envelope, &peak_envelope, expected)
             .unwrap();
-    let qualified = release.deployment_bound.as_ref().unwrap();
+    let qualified = &release.deployment_bound;
     assert!(qualified.check_parent(21, &1_000_000u64.into()).is_ok());
     assert!(qualified.check_parent(21, &1_000_001u64.into()).is_err());
     let first = release.first_fee();
@@ -2978,6 +3008,7 @@ fn b1_erc20_burn_refuses_one_over_release_call_or_block_horizon_before_signing()
             .unwrap();
         caps.max_calls = calls;
         caps.max_blocks = blocks;
+        caps.deployment_bound.authenticated_quote = caps.quote_digest();
     };
     for (max_calls, max_blocks) in [(calls - 1, blocks), (calls, blocks - 1)] {
         set(&mut bridge, max_calls, max_blocks);
@@ -3025,7 +3056,7 @@ fn b1_native_ordinary_request_uses_the_admitted_bid() {
 }
 
 #[test]
-fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
+fn rust_shares_renewal_digests_and_charges_every_attempt_in_the_journal() {
     let (bridge, rpc, _) = return_bridge(1_000_000, 1_000_000, 1_000_000, Arc::new(NeverSign));
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../tests/nb2-journal/b1-renewal.json"
@@ -3038,7 +3069,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
     let terms = &fixture["terms"];
     let n = |name: &str| undec64(terms[name].as_str().unwrap()).unwrap();
     let amount = |name: &str| undec(terms[name].as_str().unwrap()).unwrap();
-    let mut renewal = B1PayerRenewal {
+    let renewal = B1PayerRenewal {
         return_id: unhex_n(terms["returnId"].as_str().unwrap()).unwrap(),
         expires_ms: n("expiresMs"),
         through_block: n("throughBlock"),
@@ -3059,11 +3090,7 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         max_transaction_fee: None,
         max_replacements_per_nonce: terms["maxReplacementsPerNonce"].as_u64().unwrap() as usize,
     };
-    let tags: Vec<_> = ["canonical", "legacyTsEmptyCheckpoint", "legacyRust"]
-        .into_iter()
-        .map(|name| fixture["tags"][name].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(renewal.journal_ids(), tags);
+    assert_eq!(renewal.journal_id(), fixture["tag"].as_str().unwrap());
     for (index, nonce) in [7, 8].into_iter().enumerate() {
         let fresh = B1PayerRenewal {
             fresh_terms: true,
@@ -3079,8 +3106,8 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
             ..renewal.clone()
         };
         assert_eq!(
-            fresh.journal_ids(),
-            [fixture["freshSettlementTags"][index].as_str().unwrap()]
+            fresh.journal_id(),
+            fixture["freshSettlementTags"][index].as_str().unwrap()
         );
     }
     let consents = [Some(1_000_000u64.into()), None].map(|earlier_fees| B1PayerRenewal {
@@ -3092,8 +3119,8 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
     });
     for (index, consent) in consents.iter().enumerate() {
         assert_eq!(
-            consent.journal_ids(),
-            [fixture["restoredTags"][index].as_str().unwrap()]
+            consent.journal_id(),
+            fixture["restoredTags"][index].as_str().unwrap()
         );
     }
     let next = decode_signed_tx(&bytes(&fixture["next"])).unwrap();
@@ -3106,52 +3133,22 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
     record.base.domain = hex(&bridge.domain);
     record.sends.clear();
     assert_eq!(record.return_id, hex(&renewal.return_id));
+    let chain = next.request.chain_id;
+    bridge.journal.register_payer_chain(chain).unwrap();
+    record.extra.insert("erc20PayerState".into(), json!(1));
+    record.payer = None;
+    bridge.journal.put_return(&record).unwrap();
     bridge
         .check_b1_renewed_request(&record, &next.from, &next.request, &renewal)
         .unwrap();
-    for tag in tags {
-        let mut send: SendRecord = serde_json::from_value(fixture["send"].clone()).unwrap();
-        assert_eq!(undec64(&send.nonce).unwrap() + 1, next.request.nonce);
-        send.extra.insert("renewals".into(), json!([tag]));
-        record.sends = vec![send];
-        bridge.journal.ret_for_update(&record.return_id).unwrap();
-        bridge.journal.put_return(&record).unwrap();
-        let reopened = bridge.journal.ret(&record.return_id).unwrap().unwrap();
-        let error = bridge
-            .check_b1_renewed_request(&reopened, &next.from, &next.request, &renewal)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("exceeds the renewed B1 payer limits"),
-            "{error}"
-        );
-    }
-    // The last stored send uses the legacy Rust tag, which did not encode a transaction cap.
-    renewal.max_transaction_fee = Some(180_000u64.into());
-    let reopened = bridge.journal.ret(&record.return_id).unwrap().unwrap();
-    let error = bridge
-        .check_b1_renewed_request(&reopened, &next.from, &next.request, &renewal)
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("exceeds the renewed B1 payer limits"),
-        "{error}"
-    );
-    // A copied journal charges every local attempt, whichever authorization signed it.
-    renewal.max_transaction_fee = None;
-    record.sends[0]
-        .extra
-        .insert("renewals".into(), json!([hex(&[0u8; 32])]));
+    let mut send: SendRecord = serde_json::from_value(fixture["send"].clone()).unwrap();
+    assert_eq!(undec64(&send.nonce).unwrap() + 1, next.request.nonce);
     record
         .extra
         .insert("executionPayer".into(), json!(hex(&next.from)));
-    let chain = next.request.chain_id;
-    bridge.journal.register_payer_chain(chain).unwrap();
     bridge
         .journal
-        .retain_payer_send(&record, &unhex(&record.sends[0].raw).unwrap())
+        .retain_payer_send(&record, &unhex(&send.raw).unwrap())
         .unwrap();
     let index = format!(
         "nb2/payer-fee-index/v2/{chain}/{}/{}/{}",
@@ -3160,18 +3157,65 @@ fn rust_charges_the_shared_journal_for_consumed_typescript_renewal_tags() {
         &record.return_id[2..]
     );
     bridge.journal.store.put_if(&index, None, "1").unwrap();
-    bridge.journal.ret_for_update(&record.return_id).unwrap();
-    bridge.journal.put_return(&record).unwrap();
-    bridge
-        .check_b1_renewed_request(&record, &next.from, &next.request, &renewal)
-        .unwrap();
-    let error = bridge
-        .check_b1_renewed_request(&record, &next.from, &next.request, &consents[0])
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("exceeds the renewed B1 payer limits"),
-        "{error}"
+    for renewals in [json!([renewal.journal_id()]), json!([hex(&[0u8; 32])])] {
+        send.extra.insert("renewals".into(), renewals);
+        record.sends = vec![send.clone()];
+        bridge.journal.ret_for_update(&record.return_id).unwrap();
+        bridge.journal.put_return(&record).unwrap();
+        for terms in std::iter::once(&renewal).chain(&consents) {
+            let error = bridge
+                .check_b1_renewed_request(&record, &next.from, &next.request, terms)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeds the renewed B1 payer limits"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fee_reserved_before_signing_counts_once_and_leaves_the_signed_history_alone() {
+    let (bridge, _, _) = return_bridge(1_000_000, 1_000_000, 1_000_000, Arc::new(NeverSign));
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-renewal.json"
+    ))
+    .unwrap();
+    let burn: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-ts-burn.json"
+    ))
+    .unwrap();
+    let mut record: ReturnRecord = serde_json::from_value(burn["record"].clone()).unwrap();
+    record.base.domain = hex(&bridge.domain);
+    record.sends.clear();
+    let tx = decode_signed_tx(&bytes(&fixture["next"])).unwrap();
+    let (nonce, chain) = (tx.request.nonce, tx.request.chain_id);
+    let journal = &bridge.journal;
+    for bump in [1u8, 2, 0] {
+        let request = TxRequest {
+            max_fee_per_gas: &tx.request.max_fee_per_gas + bump,
+            ..tx.request.clone()
+        };
+        journal
+            .reserve_payer_fee(&record, &tx.from, &request)
+            .unwrap();
+    }
+    let highest = (&tx.request.max_fee_per_gas + 2u8) * tx.request.gas;
+    assert_eq!(
+        journal
+            .holder_fee_maxima(&record, chain, &tx.from, false)
+            .unwrap(),
+        BTreeMap::from([(nonce, highest)])
     );
+    assert!(journal
+        .signed_fee_maxima(&record, chain, &tx.from, false)
+        .unwrap()
+        .is_empty());
+    // A retry at the reserved nonce has no signed packet to replace.
+    assert!(journal
+        .qualified_payer_bids(&record, chain, &tx.from, nonce, false)
+        .unwrap()
+        .is_empty());
 }
