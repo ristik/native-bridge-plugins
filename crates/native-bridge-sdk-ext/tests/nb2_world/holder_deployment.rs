@@ -641,7 +641,15 @@ fn deployment_bound_burn_requires_the_pinned_d2_policy_and_generation_capacity()
     }
     let mut stripped = release(&world, &deployment, 90, None);
     stripped.deployment_bound = None;
-    let error = open_with(stripped)
+    let mut options = holder_options(&world, store, stripped, &deployment, 0, &clock_offset);
+    options
+        .erc20_return_recovery
+        .as_mut()
+        .unwrap()
+        .backlog
+        .holder_window_ms = 1000;
+    let error = NativeBridgeV2::open(options)
+        .unwrap()
         .burn(&plan.return_id, &owner)
         .unwrap_err();
     assert_eq!(error.rule().unwrap().rule, Rule::CapacityPreflight);
