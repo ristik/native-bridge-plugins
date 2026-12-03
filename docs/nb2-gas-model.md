@@ -393,8 +393,12 @@ transaction and emitter digest. The private observations remain available as
 calibration inputs for their original deployments.
 
 The fee envelope binds a certified reference block and its base fee to the
-pinned B1 execution and ordinary gas capacity. `d2-deployment-bound` uses the
-deployment's qualified base-fee ceiling. Its release binding covers the fee
+pinned B1 execution and ordinary gas capacity. New `d2-deployment-bound` burns
+require a quoted capacity of 60,000,000 gas that matches the authenticated
+`b1-profile.json`, a denominator of 8 throughout the quote, and a certified
+starting base fee and projected fees at or below the qualified ceiling of at
+most 2,000,000 wei/gas. Rust callers provide the exact generation profile
+bytes with `HolderReleaseAdmission::with_generation_profile`. The release binding covers the fee
 evidence, replacement cap and expiry. The bounds cover total ordinary gas and
 effective fee policy, including scheduled VR changes, from the pricing parent
 through final inclusion. `d2-protocol-maximum` retains the `2^62` wei per gas

@@ -14,6 +14,9 @@ import { B1_RECEIPT_BYTES, recoveryCatchUpCalls, type RecoveryQuote, type Recove
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
 export const MAX_BASE_FEE = 1n << 62n;
+const D2_BASE_FEE_CEILING = 2_000_000n;
+const D2_DENOMINATOR = 8;
+const D2_ORDINARY_CAPACITY = 60_000_000;
 
 /** The private journal commitment is shared with the Rust SDK. */
 export function b1BurnMask(record: ReturnRecord): Uint8Array {
@@ -136,6 +139,23 @@ export function b1BaseFeeCeiling(fee: NonNullable<FeeEnvelope['bounds']>): bigin
   return fail('CapacityPreflight', 'invalid D2 base fee ceiling');
 }
 
+/** Authenticate the exact generation profile bytes named by the approved release binding. */
+export function checkD2GenerationProfile(fee: NonNullable<FeeEnvelope['bounds']>, binding: AdmissionBinding, profile?: Uint8Array): void {
+  if (fee.baseFeeRule !== 'd2-deployment-bound') return;
+  if (!profile || binding.blockPolicySha256 !== '0x' + toHex(sha256(profile))) {
+    fail('CapacityPreflight', 'missing or mismatched B1 generation profile');
+  }
+  let generation: { ordinaryCapacity?: unknown; maxGas?: unknown; systemGas?: unknown } | null;
+  try { generation = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(profile)); }
+  catch { fail('CapacityPreflight', 'invalid B1 generation profile'); }
+  if (generation?.ordinaryCapacity !== D2_ORDINARY_CAPACITY ||
+    !boundedInt(generation.maxGas, 1) || !boundedInt(generation.systemGas, 1) ||
+    generation.maxGas - generation.systemGas !== generation.ordinaryCapacity ||
+    fee.erc20Reference?.ordinaryGasCapacity !== generation.ordinaryCapacity) {
+    fail('CapacityPreflight', 'D2 ordinary gas capacity differs from the required generation capacity');
+  }
+}
+
 /** Validate the release's pricing parent and the fee-policy bounds through last inclusion. */
 export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observed?: { number: bigint; baseFeePerGas: bigint }) {
   const ref = fee.erc20Reference;
@@ -155,6 +175,8 @@ export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observe
     fail('CapacityPreflight', 'ERC20 fee ceiling cannot cover the full block horizon and replacements');
   }
   if (deploymentBound) {
+    if (ceiling > D2_BASE_FEE_CEILING) fail('CapacityPreflight', 'D2 base fee ceiling exceeds 2000000 wei');
+    if (ref.ordinaryGasCapacity !== D2_ORDINARY_CAPACITY) fail('CapacityPreflight', 'D2 ordinary gas capacity must be 60000000');
     if (!Array.isArray(ref.d2) || ref.d2.length === 0 || ref.throughBlock - ref.block > 100_000) {
       fail('CapacityPreflight', 'missing D2 gas and fee policy for the full horizon');
     }
@@ -167,13 +189,14 @@ export function qualifiedB1Fees(fee: NonNullable<FeeEnvelope['bounds']>, observe
     const target = BigInt(ref.ordinaryGasCapacity / 2);
     for (const range of ref.d2) {
       if (!range || !boundedInt(range.throughBlock, at + 1, ref.throughBlock) ||
-        !boundedInt(range.maxOrdinaryGas, 0, ref.ordinaryGasCapacity) || !boundedInt(range.denominator, 1)) {
+        !boundedInt(range.maxOrdinaryGas, 0, ref.ordinaryGasCapacity)) {
         fail('CapacityPreflight', 'invalid D2 fee policy range');
       }
+      if (range.denominator !== D2_DENOMINATOR) fail('CapacityPreflight', 'D2 denominator must be 8');
       const floor = boundedWei(range.floorWei, 1n);
       if (floor > MAX_BASE_FEE) fail('CapacityPreflight', 'D2 floor exceeds the protocol maximum');
       const excess = BigInt(range.maxOrdinaryGas) - target;
-      const denominator = target * BigInt(range.denominator);
+      const denominator = target * BigInt(D2_DENOMINATOR);
       for (; at < range.throughBlock; at++) {
         if (excess > 0n) {
           const delta = bound * excess / denominator;

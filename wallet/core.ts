@@ -100,7 +100,7 @@ function localB1Identity(): { walletRevision?: string; expectedBinding?: string 
 }
 
 /** The wallet pins of a release manifest (nb2-release.json `pins`, spec section 4.3). */
-export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }): DeploymentPins {
+export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: unknown }, generationProfile?: Uint8Array): DeploymentPins {
   const p = release.pins as Record<string, string | boolean | number>;
   if (p?.build !== 'production' && p?.build !== 'test') {
     throw new Nb2Error('CapacityPreflight', 'release manifest build must be production or test');
@@ -127,7 +127,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
     throw new Nb2Error('CapacityPreflight', 'paced deployment and qualified settlement spacing differ');
   }
   return {
-    ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, ...localB1Identity() } }
+    ...(qualifiedAdmission ? { b1Admission: { fee, peak, blockRate, generationProfile, ...localB1Identity() } }
       : { disposableTestnet: release.status === 'testnet-provisional' && release.realValueAuthorized === false }),
     gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
     ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
@@ -437,7 +437,8 @@ export class Wallet {
     if (secret.length !== 32) throw new Error('the wallet secret is 32 bytes');
     const manifest = readFileSync(conn.release);
     this.release = JSON.parse(manifest.toString('utf8'));
-    this.pins = pinsOf(this.release);
+    const profilePath = join(dirname(conn.release), 'b1-profile.json');
+    this.pins = pinsOf(this.release, existsSync(profilePath) ? readFileSync(profilePath) : undefined);
     if (this.pins.erc20?.fundingQualified) {
       const path = join(dirname(conn.release), 'erc20-qualified-release.json');
       if (!existsSync(path)) throw new Nb2Error('CapacityPreflight', 'funded ERC20 manifest requires an independent qualification review');

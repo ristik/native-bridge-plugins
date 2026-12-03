@@ -269,10 +269,14 @@ impl B1PayerRenewal {
 const MAX_BASE_FEE: u64 = 1 << 62;
 const FEE_ONLY_REPLACEMENT: &str =
     "payout replacement may change only fees. Wait for the signed nonce to finalize before rebuilding";
+const D2_BASE_FEE_CEILING: u64 = 2_000_000;
+const D2_DENOMINATOR: u64 = 8;
+const D2_ORDINARY_CAPACITY: u64 = 60_000_000;
 
 /// Fee terms from the independently pinned release's `d2-deployment-bound` envelope.
 pub struct D2DeploymentBound {
     authenticated_quote: [u8; 32],
+    generation_profile: Option<Vec<u8>>,
     base_fee_ceiling_wei: u64,
     reference_block: u64,
     reference_hash: [u8; 32],
@@ -387,6 +391,49 @@ struct D2Interval {
 }
 
 impl D2DeploymentBound {
+    fn check_admission_policy(&self, binding: &serde_json::Value) -> Result<()> {
+        if self.base_fee_ceiling_wei > D2_BASE_FEE_CEILING {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "D2 base fee ceiling exceeds 2000000 wei",
+            );
+        }
+        if self
+            .d2
+            .iter()
+            .any(|range| range.denominator != D2_DENOMINATOR)
+        {
+            return fail_d(Rule::CapacityPreflight, "D2 denominator must be 8");
+        }
+        let Some(profile) = self
+            .generation_profile
+            .as_deref()
+            .filter(|bytes| binding["blockPolicySha256"] == hex(&Sha256::digest(bytes)))
+        else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "missing or mismatched B1 generation profile",
+            );
+        };
+        let profile: serde_json::Value = serde_json::from_slice(profile).map_err(|_| {
+            Nb2Error::with_detail(Rule::CapacityPreflight, "invalid B1 generation profile")
+        })?;
+        let capacity = profile["maxGas"].as_u64().and_then(|max| {
+            let system = profile["systemGas"].as_u64().filter(|&gas| gas != 0)?;
+            max.checked_sub(system)
+        });
+        if capacity != Some(D2_ORDINARY_CAPACITY)
+            || profile["ordinaryCapacity"].as_u64() != capacity
+            || Some(self.ordinary_capacity) != capacity
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "D2 ordinary gas capacity differs from the required generation capacity",
+            );
+        }
+        Ok(())
+    }
+
     fn check_parent(&self, number: u64, base: &BigUint) -> Result<()> {
         let invalid = || {
             Nb2Error::with_detail(
@@ -453,6 +500,15 @@ fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
 }
 
 impl HolderReleaseAdmission {
+    /// Supply the exact `b1-profile.json` bytes for new deployment-bound burns.
+    /// Admission checks them against the approved release's `blockPolicySha256`.
+    pub fn with_generation_profile(mut self, profile: Vec<u8>) -> Self {
+        if let Some(terms) = &mut self.deployment_bound {
+            terms.generation_profile = Some(profile);
+        }
+        self
+    }
+
     /// Load deployment terms from published envelopes and an independently pinned binding.
     pub fn from_deployment_envelopes(
         fee: &serde_json::Value,
@@ -551,6 +607,7 @@ impl HolderReleaseAdmission {
         }
         let mut at = reference_block;
         let mut d2 = Vec::new();
+        // Keep old terms readable for recovery. New quotes also pass check_admission_policy.
         for range in reference["d2"].as_array().ok_or_else(bad)? {
             let through = integer(&range["throughBlock"])?;
             let gas = integer(&range["maxOrdinaryGas"])?;
@@ -689,6 +746,7 @@ impl HolderReleaseAdmission {
         }
         let deployment_bound = D2DeploymentBound {
             authenticated_quote: [0; 32],
+            generation_profile: None,
             base_fee_ceiling_wei,
             reference_block,
             reference_base_fee_wei,
@@ -4334,6 +4392,14 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 "holder release deployment binding differs from the pinned digest",
+            );
+        }
+        if let Some(terms) = &release.deployment_bound {
+            terms.check_admission_policy(binding)?;
+        } else if binding.get("admissionBoundsSha256").is_some() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "holder release lacks its bound D2 terms",
             );
         }
         if !self

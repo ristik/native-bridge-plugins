@@ -176,6 +176,7 @@ export interface Faults {
 export class FakeChain implements JsonRpc {
   public importedTipEpoch = 100n;
   public lastSealHeight = 0n;
+  public baseFeePerGas = 7n;
   public readonly blocks: Block[] = [];
   public readonly vault: VaultModel;
   public readonly balances = new Map<string, bigint>();
@@ -220,6 +221,7 @@ export class FakeChain implements JsonRpc {
     for (const [address, code] of this.code) copy.code.set(address, code);
     copy.certificateAuthority = this.certificateAuthority;
     copy.lastSealHeight = this.lastSealHeight;
+    copy.baseFeePerGas = this.baseFeePerGas;
     return copy;
   }
 
@@ -258,7 +260,7 @@ export class FakeChain implements JsonRpc {
       // The production-shaped world deploys its vault after genesis, so Γ can bind block zero.
       stateRoot: n === 0n && this.cfg.K === 64n ? EMPTY_TRIE_ROOT : state.root, transactionsRoot: buildTrie(raws.map((raw, i) => [rlpIndexKey(i), raw]), null).root, receiptsRoot: trie.root,
       logsBloom: new Uint8Array(256), difficulty: 0n, number: n, gasLimit: 30_000_000n, gasUsed: cum, timestamp: 1_700_000_000n + n, extraData: new Uint8Array(),
-      mixHash: new Uint8Array(32), nonce: new Uint8Array(8), baseFeePerGas: 7n, withdrawalsRoot: EMPTY_TRIE_ROOT, blobGasUsed: 0n, excessBlobGas: 0n,
+      mixHash: new Uint8Array(32), nonce: new Uint8Array(8), baseFeePerGas: this.baseFeePerGas, withdrawalsRoot: EMPTY_TRIE_ROOT, blobGasUsed: 0n, excessBlobGas: 0n,
       parentBeaconBlockRoot: new Uint8Array(32),
     };
     const parent = this.blocks[Number(n) - 1];

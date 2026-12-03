@@ -32,6 +32,7 @@ const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 2
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
 const gas: GasModel = { name: 'fixture without ordinary admission', depositGasLimit: () => 1_000_000n, redeemGasLimit: () => null };
 const selector = (name: string) => hx(HE(ascii(name)).subarray(0, 4));
+const generationProfile = readFileSync(new URL('../tests/nb2-journal/b1-profile.json', import.meta.url));
 
 async function setup(t: TestContext, includeOrdinaryRange = false, production = false, wuct = false) {
   const dir = mkdtempSync(join(tmpdir(), 'nb2-recovery-'));
@@ -232,7 +233,7 @@ test({
   const word = '0x' + '99'.repeat(32);
   const binding: Record<string, unknown> = { genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 0,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
-    profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
+    profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: hx(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision: 'a'.repeat(40),
     specification: HOLDER_COMMITMENT_SPECIFICATION,
     calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: doc.recovery.ordinaryRanges ?? [] }), token: null, tokenRuntime: null,
     receiptCodec: 'cancun-protected-4083', authorityCodec: 'b1-16-128-65-256-32',
@@ -243,6 +244,7 @@ test({
     maxReplacementsPerNonce: canReplace ? 1 : 0, maxCalls: scenario === 'tranches' ? 4 : 200, maxBlocks: 200,
     maxTimeMs: 200_000, maxBlocksInWindow: { burst: 5, periodMs: 1000, perPeriod: 1 }, ordinaryAttempts: ordinary ? 1 : 0 } };
   if (deploymentBound) {
+    writeFileSync(join(dir, 'b1-profile.json'), generationProfile);
     const reference = chain.blocks.at(-2)!;
     const throughBlock = Number(reference.header.number) + 200;
     doc.feeEnvelope.bounds.erc20Reference = { block: Number(reference.header.number), blockHash: hx(reference.hash),
@@ -810,7 +812,7 @@ test({
   const binding: Record<string, unknown> = {
     genesis: hx(cfg.executionGenesis), gammaSha256: hx(sha256(chain.gamma)), vaultRuntime: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 11,
     verifierRuntime: hx(cfg.verifierCodeHash), recoveryRuntime: hx(deployment.runtimeHash), recoveryPins: hx(deployment.pins),
-    profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: word, receiptRule: word, emitterDigest: word, walletRevision,
+    profileSha256: hx(cfg.semanticProfileHash), blockPolicySha256: hx(sha256(generationProfile)), receiptRule: word, emitterDigest: word, walletRevision,
     specification: HOLDER_COMMITMENT_SPECIFICATION, blockRateSha256: b1CalibrationDigest(doc.blockRate),
     calibrationSha256: b1CalibrationDigest({ ranges: doc.recovery.ranges, ordinaryRanges: [] }),
     token: cfg.erc20 ? hx(cfg.erc20.token) : null,
@@ -824,8 +826,8 @@ test({
     maxReplacementsPerNonce: 0, maxCalls: 200, maxBlocks: 200, maxTimeMs: 120_000,
     maxBlocksInWindow: { burst: 1, periodMs: 1000, perPeriod: 1 }, ordinaryAttempts: 0,
     erc20Reference: { block: Number(reference.header.number), blockHash: hx(reference.hash), baseFeeWei: '7',
-      throughBlock, ordinaryGasCapacity: 30_000_000, liveFeeWei: '0', liveTipWei: '0',
-      d2: [{ throughBlock, maxOrdinaryGas: 15_000_000, floorWei: '7', denominator: 8 }] },
+      throughBlock, ordinaryGasCapacity: 60_000_000, liveFeeWei: '0', liveTipWei: '0',
+      d2: [{ throughBlock, maxOrdinaryGas: 30_000_000, floorWei: '7', denominator: 8 }] },
   } };
   doc.peakWindowEnvelope = { schema: 'unicity-nb2-peak-v1', qualification: 'qualified', binding, bounds: {
     evidenceSha256: word, holderWindowMs: 10_000, observationAgeMs: 300_000, serviceHorizonMs: 120_000,
@@ -834,6 +836,7 @@ test({
   } };
   binding.admissionBoundsSha256 = b1CalibrationDigest({ fee: doc.feeEnvelope.bounds, peak: doc.peakWindowEnvelope.bounds });
   doc.profile = { specification: HOLDER_COMMITMENT_SPECIFICATION };
+  writeFileSync(join(dir, 'b1-profile.json'), generationProfile);
   writeFileSync(manifest, JSON.stringify(doc));
   const holder = await open('holder', rpc, tip);
   chain.fund(holder.signer.address, 10n ** 29n);
