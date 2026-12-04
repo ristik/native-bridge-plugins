@@ -842,6 +842,10 @@ function checkSchedule(rec: ReturnRecord, operations: number): void {
 
 interface Cursor { from: number; prior?: { seq: bigint; receipt: Uint8Array }; gap?: GapPrior }
 
+const verifiedIssuerPrefixes = new WeakMap<RecoverySession, {
+  trust: TrustInput; scope: string; cuts: string[]; cursor: Cursor; completed: bigint;
+}>();
+
 function matches(r: RecoveryReceipt, saved: Location): boolean {
   return String(r.blockNumber) === saved.blockNumber && hx(r.blockHash) === saved.blockHash &&
     String(r.txIndex) === saved.txIndex && String(r.logIndex) === saved.logIndex;
@@ -878,16 +882,25 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
   if (journal.version !== 1 || journal.evidenceBytes !== evidence.length || journal.session !== hx(s.id) || journal.pageRoot !== hx(s.pageRoot) || journal.generation !== hx(recoveryRelease(w).generation) ||
     journal.evidence !== hx(evidence)) throw new Error('recovery journal does not bind the certified evidence');
   if (!journal.complete) checkSchedule(rec, s.operationCount);
-  const cursor = journal.complete ? await verifyComplete(w, s, journal.complete) : { from: 0 };
   const progressRecord = await recoveryProgressRecord(w, rec, journal);
+  // Keep the verified prefix for consecutive calls in this process. A changed
+  // authority, schedule or checkpoint bytes forces a replay from the beginning.
+  const trust = w.bridge.cfg.erc20 ? await w.bridge.verifyWithTrust(async (held) => held) : undefined;
+  const scope = trust ? JSON.stringify([rec.returnId, rec.startHead, rec.recovery, progressRecord?.recovery, journal.complete]) : '';
+  const cuts = trust ? journal.cuts.map((item) => JSON.stringify(item)) : [];
+  const prefix = trust ? verifiedIssuerPrefixes.get(s) : undefined;
+  const cached = prefix && prefix.trust === trust && prefix.scope === scope && prefix.cuts.length <= cuts.length &&
+    prefix.cuts.every((cut, index) => cut === cuts[index]) ? prefix : undefined;
+  const cursor = cached ? structuredClone(cached.cursor) : journal.complete ? await verifyComplete(w, s, journal.complete) : {from: 0};
   const gasAfter = progressRecord && (journal.complete || journal.cuts.length) ? checkpointGas(w, recoveryRelease(w), progressRecord) : undefined;
-  let completed = BigInt(journal.complete ? progressRecord?.recovery?.runCuts.length ?? 0 : 0);
-  if (completed && progressRecord && journal.complete) {
+  let completed = cached?.completed ?? BigInt(journal.complete ? progressRecord?.recovery?.runCuts.length ?? 0 : 0);
+  if (!cached && completed && progressRecord && journal.complete) {
     const location = journal.complete.location;
     await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed,
       { blockNumber: uint(location.blockNumber), blockHash: bytes(location.blockHash, 32) }, gasAfter?.(completed));
   }
-  for (const [i, item] of journal.cuts.entries()) {
+  for (let i = cached?.cuts.length ?? 0; i < journal.cuts.length; i++) {
+    const item = journal.cuts[i];
     if (item.cut.kind === 'run' && item.cut.count !== rec.recovery!.runCuts[i]) throw new Error('portable cut disagrees with the admitted schedule');
     // The saved transaction hash is a lookup hint. The certificate binds the receipt index.
     bytes(item.location.txHash, 32);
@@ -907,6 +920,9 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
       completed++;
       await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed), cursor.gap?.cursor?.next);
     }
+  }
+  if (trust && trust === await w.bridge.verifyWithTrust(async (held) => held)) {
+    verifiedIssuerPrefixes.set(s, {trust, scope, cuts, cursor: structuredClone(cursor), completed});
   }
   return cursor;
 }
@@ -1814,6 +1830,18 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
 
 export async function returnHeadroom(w: Wallet, token: Uint8Array): Promise<string> {
   const held = await w.bridge.verifyToken(token);
+  if (w.bridge.cfg.erc20) return `${held.amount} base units held. ${issuerHeadroomText(w, token)}`;
   const { operations, bytes: size, ordinarySegments } = w.bridge.returnHeadroom(token);
   return `${held.amount} wei held, ${size} evidence bytes, room for at most ${ordinarySegments} ordinary gap proofs by size, ${Math.ceil(operations / 16)} minimum recovery packets through Complete; funding and gas are checked before signing`;
+}
+
+export function issuerHeadroomText(w: Wallet, token: Uint8Array): string {
+  try {
+    const capacity = w.bridge.issuerReturnHeadroom(token);
+    if (!capacity) return 'Issuer return capacity requires a measured network profile.';
+    return `Return needs ${capacity.runs} Run calls. ${capacity.remainingOperations} circulation operations remain, up to ${capacity.transfers} transfers or ${capacity.splits} splits. Fees are priced before burning.`;
+  } catch (error) {
+    if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
+    return `Issuer return unavailable. ${error.message}`;
+  }
 }

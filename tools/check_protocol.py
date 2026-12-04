@@ -167,7 +167,7 @@ def check_erc20_bounds(bounds, caps, chain_id):
         check_erc20_calls(calls, caps, chain_id)
     if admission is not None:
         # The wallet's admission envelope has its own exact limits. The payer chooses the fees and the budget.
-        limits = {'maxRunCalls': (1, 32), 'reserveSegments': (1, 1024), 'settlementRetries': (0, 64), 'maxCalls': (1, 2**53 - 1),
+        limits = {'maxRunCalls': (1, 604), 'reserveSegments': (1, 1024), 'settlementRetries': (0, 64), 'maxCalls': (1, 2**53 - 1),
                   'maxReplacementsPerNonce': (0, 64), 'maxObservedBacklog': (0, 2**53 - 1)}
         fields(admission, limits.keys(), 'admission')
         for name, (minimum, maximum) in limits.items():

@@ -2,18 +2,22 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { concat, eq, toHex } from '../../src/bytes.js';
+import { addressWord } from '../../src/nb2/abi.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
+import { u256 } from '../../src/nb2/cbor.js';
 import { encodeConfig } from '../../src/nb2/config.js';
 import { HE } from '../../src/nb2/crypto.js';
-import { decodeSignedTx } from '../../src/nb2/evm.js';
+import { depositedData, TOPIC } from '../../src/nb2/deposit.js';
+import { decodeSignedTx, LocalKeySigner, signTx } from '../../src/nb2/evm.js';
 import { discoverIssuer } from '../../src/nb2/issuer-rpc.js';
-import { deriveIssuerAdmission } from '../../src/nb2/issuer.js';
+import { deriveIssuerAdmission, ISSUER_PLANNER } from '../../src/nb2/issuer.js';
 import { issuerDisplay, issuerInitcode, verifyIssuerCreation, verifyIssuerInitcode, type IssuerTemplate } from '../../src/nb2/issuer-template.js';
 import { quoteErc20Call } from '../../src/nb2/recovery-cost.js';
 import { rlpBytes, rlpDecode, rlpList, rlpUintEnc } from '../../src/nb2/rlp.js';
+import { localOwner } from '../../src/nb2/tokenops.js';
 
 import { EvmReader, type JsonRpc } from '../../src/nb2/rpc.js';
-import { setup } from './world.js';
+import { FakeAggregator, key, setup } from './world.js';
 
 import { admissionFixture, artifacts, bytes, certifiedIssuerFixture, vectors } from './issuer-fixture.js';
 
@@ -130,6 +134,38 @@ test('address-only import authenticates the creation, activation and both regist
   const wallet = await NativeBridgeV2.open({...options, pins});
   assert.equal(wallet.issuerMetadata()?.symbol, 'SAME');
   assert.throws(() => wallet.planDeposit(cfg.Qmax + 1n, new Uint8Array(33), cfg.Qmax + 1n), /liability cap/);
+  const owner = localOwner(key('planned deposit owner'));
+  assert.throws(() => wallet.planDeposit(100n, owner.publicKey, 100n), /measurements do not match this wallet planner/);
+  const matching = structuredClone({...policy, network, planner: ISSUER_PLANNER});
+  const measured = matching.measurements.FixedSupplyToken!;
+  measured.bounds.maxRunCalls = 3;
+  for (const row of measured.ranges) if (row.max.entry === 'run') row.max.pages = 17;
+  const compatible = await NativeBridgeV2.open({...options, aggregator: new FakeAggregator(root), pins: {...pins,
+    erc20: {...pins.erc20, issuer: {...pins.erc20.issuer, policy: matching}},
+    b1Admission: deriveIssuerAdmission(result, matching)}});
+  const saved = await compatible.planDeposit(100n, owner.publicKey, 100n);
+  const payer = new LocalKeySigner(key('saved deposit payer'));
+  await assert.rejects(wallet.submitDeposit(saved.intent, {address: payer.address,
+    signTransaction: async () => assert.fail('an incompatible planner must refuse before approval or deposit signing')}),
+  /measurements do not match this wallet planner/);
+  chain.fund(payer.address, 10n ** 18n);
+  chain.coldCall = async () => [{address: vault, topics: [TOPIC.ERC20Deposited, u256(1), addressWord(token)],
+    data: depositedData(chain.domain, saved.amount, saved.rho, saved.firstOwner)}];
+  const funding = await signTx(payer, {chainId: cfg.chainId, nonce: 0n, gas: 150_000n,
+    to: vault, data: Uint8Array.of(0), value: 0n, maxFeePerGas: 20n, maxPriorityFeePerGas: 1n});
+  await chain.mine([funding.raw]);
+  await chain.mine([]);
+  await compatible.submitDeposit(saved.intent, payer);
+  await compatible.collectDepositProof(saved.intent);
+  const minted = await compatible.mint(saved.intent);
+  assert.deepEqual(compatible.issuerReturnHeadroom(minted), {runs: 2, remainingOperations: 1, transfers: 1, splits: 0});
+  await assert.rejects(compatible.split(minted, owner, [{ownerKey: owner.publicKey, amount: 100n}]), /split would make this issuer token unreturnable/);
+  const transferred = await compatible.transfer(minted, owner, owner.publicKey);
+  assert.deepEqual(compatible.issuerReturnHeadroom(transferred), {runs: 3, remainingOperations: 0, transfers: 0, splits: 0});
+  await assert.rejects(compatible.transfer(transferred, owner, owner.publicKey), /transfer would make this issuer token unreturnable/);
+  const continued = await compatible.transfer(transferred, owner, owner.publicKey, {allowUnreturnable: true});
+  await assert.rejects(compatible.verifyReceivedToken(continued), /issuer token cannot return/);
+  assert.equal((await compatible.verifyReceivedToken(continued, {allowUnreturnable: true})).amount, 100n);
   await assert.rejects(NativeBridgeV2.open({...options, pins: {...pins, erc20: {...pins.erc20, issuer: undefined}}}),
     /pinned receipt-rule-v2 network profile/);
 

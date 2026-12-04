@@ -20,15 +20,18 @@ use super::issuer_template::{verify_issuer_creation, IssuerConstructor, IssuerTe
 use super::journal::{hex, B1_ADMISSION_SCHEMA};
 use super::recovery::RecoveryDeployment;
 use super::recovery_cost::{
-    check_issuer_gap_ranges, quote_erc20_recovery, RecoveryCalibration, RecoveryCalibrationRange,
-    RecoveryEntry, RecoveryLimits, RecoveryShape, B1_RECEIPT_BYTES,
+    check_issuer_gap_ranges, check_issuer_run_widths, check_qualified_lineage,
+    qualified_lineage_counts, quote_erc20_recovery, RecoveryCalibration, RecoveryCalibrationRange,
+    RecoveryEntry, RecoveryLimits, RecoveryShape, B1_RECEIPT_BYTES, ISSUER_CHILD_SPAN,
+    ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS,
 };
 use super::rpc::{EvmReader, JsonRpc};
+use super::token::decode_token;
 use super::trust::{bind_trust, TrustInput};
 use super::util::{arr, cat, hex0x, u256};
 
 /// Update this identifier when issuer recovery packet widths or planning change.
-pub const ISSUER_PLANNER: &str = "9c7320609812b0bbcc482db49d64015d1631f8d5";
+pub const ISSUER_PLANNER: &str = "3444c89fc0039115bbc335ff4dfc07c439dbba2d";
 
 pub const RECEIPT_RULE_V2: &str =
     "0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94";
@@ -322,21 +325,131 @@ pub struct IssuerAdmission {
     calldata_bytes: usize,
     release: HolderReleaseAdmission,
     calibration: IssuerCalibration,
+    network_limits: RecoveryLimits,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IssuerOperation {
+    Transfer,
+    Split,
+}
+
+/// A structural estimate before pricing the holder's fees or reading the vault backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuerReturnHeadroom {
+    pub runs: usize,
+    pub remaining_operations: usize,
+    pub transfers: usize,
+    pub splits: usize,
 }
 
 impl IssuerAdmission {
-    pub fn return_policy(self, mut limits: RecoveryLimits) -> Erc20ReturnRecovery {
+    pub fn return_policy(&self, mut limits: RecoveryLimits) -> Erc20ReturnRecovery {
         limits.calldata_bytes = limits.calldata_bytes.min(self.calldata_bytes);
         Erc20ReturnRecovery {
-            deployment: self.deployment,
-            calibration: Box::new(self.calibration),
+            deployment: self.deployment.clone(),
+            calibration: Box::new(self.calibration.clone()),
             limits,
             ordinary_attempts: 0,
-            admission: ReturnAdmission::Qualified(Box::new(self.release)),
+            admission: ReturnAdmission::Qualified(Box::new(self.release.clone())),
         }
+    }
+
+    pub(crate) fn check_circulation(
+        &self,
+        held: &[u8],
+        next: Option<IssuerOperation>,
+    ) -> Result<()> {
+        let token = decode_token(held)?;
+        check_qualified_lineage(&token, true)?;
+        let (transfers, splits, _) = qualified_lineage_counts(&token);
+        let widths = match next {
+            Some(IssuerOperation::Transfer) if transfers == MAX_QUALIFIED_TRANSFERS => {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "the issuer transfer limit is reached. Return the token first",
+                );
+            }
+            Some(IssuerOperation::Split) if splits == MAX_QUALIFIED_SPLITS => {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "the issuer split limit is reached. Return the token first",
+                );
+            }
+            Some(IssuerOperation::Transfer) => &[ISSUER_TRANSFER_SPAN][..],
+            Some(IssuerOperation::Split) => &[ISSUER_TRANSFER_SPAN, ISSUER_CHILD_SPAN][..],
+            None => &[],
+        };
+        let result = check_issuer_run_widths(
+            held,
+            &token,
+            &self.calibration,
+            &self.network_limits,
+            self.release.issuer_run_capacity(),
+            widths,
+        );
+        match result {
+            Err(error)
+                if error
+                    .rule()
+                    .is_some_and(|e| e.rule == Rule::CapacityPreflight) =>
+            {
+                let context = if next.is_some() {
+                    "the operation would make this issuer token unreturnable. Return the token first"
+                } else {
+                    "this issuer token cannot return under the network profile"
+                };
+                fail_d(Rule::CapacityPreflight, format!("{context}. {error}"))
+            }
+            value => value,
+        }
+    }
+
+    pub(crate) fn circulation_headroom(&self, held: &[u8]) -> Result<IssuerReturnHeadroom> {
+        self.check_circulation(held, None)?;
+        let token = decode_token(held)?;
+        let (used_transfers, used_splits, runs) = qualified_lineage_counts(&token);
+        let (transfers, splits) = (
+            MAX_QUALIFIED_TRANSFERS - used_transfers,
+            MAX_QUALIFIED_SPLITS - used_splits,
+        );
+        let max_runs = self.release.issuer_run_capacity();
+        let mut fits = 0;
+        let mut ceiling = (max_runs - runs).min(transfers + 2 * splits);
+        while fits < ceiling {
+            let candidate = (fits + ceiling).div_ceil(2);
+            let child_slots = (candidate / 2).min(splits);
+            let mut widths = vec![ISSUER_TRANSFER_SPAN; candidate];
+            widths[candidate - child_slots..].fill(ISSUER_CHILD_SPAN);
+            match check_issuer_run_widths(
+                held,
+                &token,
+                &self.calibration,
+                &self.network_limits,
+                max_runs,
+                &widths,
+            ) {
+                Ok(()) => fits = candidate,
+                Err(error)
+                    if error
+                        .rule()
+                        .is_some_and(|e| e.rule == Rule::CapacityPreflight) =>
+                {
+                    ceiling = candidate - 1
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(IssuerReturnHeadroom {
+            runs,
+            remaining_operations: fits,
+            transfers: fits.min(transfers),
+            splits: (fits / 2).min(splits),
+        })
     }
 }
 
+#[derive(Clone)]
 struct IssuerCalibration {
     pins: [u8; 32],
     runtime: [u8; 32],
@@ -546,5 +659,6 @@ pub fn derive_issuer_admission(
         deployment,
         release,
         calibration,
+        network_limits: limits,
     })
 }

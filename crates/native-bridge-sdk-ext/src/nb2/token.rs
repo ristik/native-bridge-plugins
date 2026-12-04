@@ -199,6 +199,7 @@ impl Token {
 }
 
 pub const MAX_TRANSFER_PAIR: usize = 40_960;
+pub const MAX_MINT_PROOF: usize = MAX_TRANSFER_PAIR - 8;
 pub const MAX_ROOT_MINT: usize = 66_048;
 pub const MAX_CHILD_MINT: usize = 512;
 pub const MAX_ALLOCATION: usize = 20_480;
@@ -294,7 +295,7 @@ pub fn decode_token(mut left: &[u8]) -> Result<Token> {
             },
         )?;
         let mint = decode_mint(&scan_one(mint_raw)?)?;
-        let proof_raw = framed(&mut left, 40_960 - 8)?;
+        let proof_raw = framed(&mut left, MAX_MINT_PROOF)?;
         let mint_proof = decode_proof(&scan_native(proof_raw)?, proof_raw)?;
         let count = u64::from_be_bytes(arr(take(&mut left, 8)?));
         if count > (left.len() / 4) as u64 {

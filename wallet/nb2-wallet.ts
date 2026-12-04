@@ -38,7 +38,7 @@ import {
   RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
 } from './core.js';
-import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
+import { archiveRequired, issuerHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { checkedIssuerFees, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
@@ -291,6 +291,18 @@ async function main(): Promise<void> {
   const all = flag(rest, '--all');
   const recoverProof = flag(rest, '--recover-proof');
   if (recoverProof && cmd !== 'mint' && cmd !== 'transfer') throw new Error('--recover-proof requires mint or transfer');
+  const allowUnreturnable = flag(rest, '--allow-unreturnable');
+  const circulation = cmd === 'receive' || cmd === 'transfer' || cmd === 'split';
+  if (allowUnreturnable && !circulation) throw new Error('--allow-unreturnable requires receive, transfer or split');
+  const acceptCirculation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try { return await operation(); }
+    catch (error) {
+      if (!allowUnreturnable && error instanceof Nb2Error && error.rule === 'CapacityPreflight') {
+        throw new Error(`${error.detail ?? error.message}. To continue on Unicity with this issuer token, explicitly rerun with --allow-unreturnable.`);
+      }
+      throw error;
+    }
+  };
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
   // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
   // another vault behind them, and the saved manifest is then not that deployment's
@@ -341,13 +353,13 @@ async function main(): Promise<void> {
       const owner = Number(option(rest, '--owner') ?? '0');
       if (!Number.isSafeInteger(owner) || owner < 0) throw new Error('owner index must be a nonnegative integer');
       need(rest, 2, 'receive NAME TOKEN_FILE [--owner INDEX]');
-      say(await receive(w, rest[0], Uint8Array.from(readFileSync(rest[1])), owner));
+      say(await acceptCirculation(() => receive(w, rest[0], Uint8Array.from(readFileSync(rest[1])), owner, allowUnreturnable)));
       return;
     }
     case 'transfer': {
       need(rest, 2, 'transfer NAME NEW [--to-key KEY] [--recover-proof]');
       const own = (w.entry(rest[0]).owner + 1) % 4;
-      const token = await transfer(w, rest[0], rest[1], own, toKeyOpt ? unhex(toKeyOpt) : undefined, recoverProof);
+      const token = await acceptCirculation(() => transfer(w, rest[0], rest[1], own, toKeyOpt ? unhex(toKeyOpt) : undefined, recoverProof, allowUnreturnable));
       say(await returnHeadroom(w, token));
       if (toKeyOpt) say(`transferred ${rest[0]} to ${toKeyOpt}: hand ${resolve(w.dir, 'tokens', w.entry(rest[1]).file)} to its owner`);
       else say(`transferred ${rest[0]} as ${rest[1]} to the wallet's owner key ${own}`);
@@ -360,8 +372,9 @@ async function main(): Promise<void> {
         if (!label || !amount) throw new Error(`a part is NEW=AMOUNT: ${s}`);
         return { label, amount: parseAssetAmount(amount) };
       });
-      await split(w, rest[0], w.entry(rest[0]).owner, parts);
+      const children = await acceptCirculation(() => split(w, rest[0], w.entry(rest[0]).owner, parts, allowUnreturnable));
       say(`split ${rest[0]} into ${parts.map((p) => `${p.label} (${formatAmount(p.amount)})`).join(' + ')}`);
+      if (erc20) children.forEach((token, index) => say(`${parts[index].label} ${issuerHeadroomText(w, token)}`));
       return;
     }
     case 'plan-return': {
@@ -437,9 +450,11 @@ async function main(): Promise<void> {
       // the tokens the wallet holds; --all also lists the spent ones (split, transferred, sent, burned) and deposits not minted yet
       for (const l of w.labels()) {
         const e = w.entry(l);
-        const minted = w.token(l).length > 0;
+        const token = w.token(l);
+        const minted = token.length > 0;
         if (!all && (e.spent || !minted)) continue;
         say(`${l}: ${formatAmount(e.amount)}${e.spent ? ` (spent: ${e.spent})` : !minted ? ' (deposit, not minted)' : ''}`);
+        if (erc20 && minted && !e.spent) say(`  ${issuerHeadroomText(w, token)}`);
       }
       return;
     }

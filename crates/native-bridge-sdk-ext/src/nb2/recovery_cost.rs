@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 
 use num_bigint::BigUint;
 
+#[cfg(feature = "host")]
+use super::cbor::{array, scan_native, tag_content};
 use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT};
 #[cfg(feature = "host")]
 use super::deposit::{decode_receipt_backing, encode_deposit_proof};
@@ -13,6 +15,8 @@ use super::rlp::{rlp_bytes, rlp_list, rlp_u64_enc, rlp_uint_enc};
 use super::rules::{burn_index, verify_seal_receipt};
 use super::segment::gap_proof_len;
 use super::token::{decode_token, Token, MAX_TRANSFER_PAIR};
+#[cfg(feature = "host")]
+use super::token::{MAX_ALLOCATION, MAX_CHILD_MINT, MAX_MINT_PROOF};
 use super::trust::TrustInput;
 use super::verify::verify_held;
 
@@ -21,6 +25,16 @@ const CALLDATA_BYTES: usize = 393_216;
 const RECEIPT_BYTES: usize = 65_536;
 #[cfg(feature = "host")]
 pub(crate) const B1_RECEIPT_BYTES: usize = 26_489;
+#[cfg(feature = "host")]
+pub(crate) const MAX_QUALIFIED_TRANSFERS: usize = 600;
+#[cfg(feature = "host")]
+pub(crate) const MAX_QUALIFIED_SPLITS: usize = 20;
+#[cfg(feature = "host")]
+pub(crate) const MAX_QUALIFIED_OPERATIONS: usize = 604;
+#[cfg(feature = "host")]
+pub(crate) const ISSUER_TRANSFER_SPAN: usize = MAX_TRANSFER_PAIR + 4;
+#[cfg(feature = "host")]
+pub(crate) const ISSUER_CHILD_SPAN: usize = MAX_ALLOCATION + MAX_CHILD_MINT + MAX_MINT_PROOF + 20;
 const SPARSE: usize = 8_224;
 const SEAL_RESERVE: u64 = 500_000;
 const GAS_LIMIT: u64 = 24_000_000;
@@ -236,7 +250,7 @@ struct Span {
     claims: usize,
 }
 
-fn prospective_run_spans(held: &[u8], token: &Token) -> (Vec<Span>, usize) {
+fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (Vec<Span>, usize) {
     let mut spans = Vec::new();
     let mut pos = 14;
     let skip = |pos: &mut usize| {
@@ -263,6 +277,14 @@ fn prospective_run_spans(held: &[u8], token: &Token) -> (Vec<Span>, usize) {
                 claims: 1,
             });
         }
+    }
+    for &width in additional {
+        spans.push(Span {
+            start: pos,
+            end: pos + width,
+            claims: 1,
+        });
+        pos += width;
     }
     let end = pos + MAX_TRANSFER_PAIR + 4;
     spans.push(Span {
@@ -361,7 +383,7 @@ pub(crate) fn admitted_recovery_gas(
     } = suffix;
     let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
     let token = decode_token(held)?;
-    let (spans, n) = prospective_run_spans(held, &token);
+    let (spans, n) = prospective_run_spans(held, &token, &[]);
     let mut from = 0;
     let mut run = Vec::new();
     for (index, &count) in cuts.iter().enumerate() {
@@ -439,20 +461,29 @@ pub(crate) struct QualifiedRoute {
     pub settle: RecoveryQuote,
 }
 
+#[cfg(feature = "host")]
+pub(crate) fn qualified_lineage_counts(token: &Token) -> (usize, usize, usize) {
+    let splits = token.ancestors.len();
+    let recorded: usize = token.levels().map(|level| level.transfers.len()).sum();
+    let transfers = recorded.saturating_sub(splits);
+    (transfers, splits, transfers + 2 * splits + 2)
+}
+
 /// Refuse a held token outside the qualified lineage and receipt class. Returns its operation count after the burn.
 #[cfg(feature = "host")]
 pub(crate) fn check_qualified_lineage(token: &Token, erc20: bool) -> Result<usize> {
-    let splits = token.ancestors.len();
-    let recorded: usize = token.levels().map(|level| level.transfers.len()).sum();
-    let transfers = recorded.saturating_sub(splits); // each ancestor ends in its split transition
-    let operations = transfers + 2 * splits + 2;
-    if recorded < splits
-        || if erc20 {
-            operations > 32
-        } else {
-            transfers > 600 || splits > 20 || operations > 604
-        }
+    let (transfers, splits, operations) = qualified_lineage_counts(token);
+    if token
+        .ancestors
+        .iter()
+        .any(|ancestor| ancestor.transfers.is_empty())
+        || transfers > MAX_QUALIFIED_TRANSFERS
+        || splits > MAX_QUALIFIED_SPLITS
+        || operations > MAX_QUALIFIED_OPERATIONS
     {
+        if erc20 {
+            return fail_d(Rule::CapacityPreflight, alloc::format!("issuer lineage exceeds the recovery class ({transfers} transfers, {splits} splits, {operations} operations)"));
+        }
         return fail_d(
             Rule::CapacityPreflight,
             "lineage exceeds the qualified asset class",
@@ -488,7 +519,101 @@ pub(crate) fn check_qualified_lineage(token: &Token, erc20: bool) -> Result<usiz
             "receipt proof exceeds the qualified class",
         );
     }
+    if erc20 {
+        check_issuer_authority_width(&proof.uc)?;
+        for level in token.levels() {
+            for proof in core::iter::once(&level.mint_proof).chain(&level.proofs) {
+                check_issuer_authority_width(&proof.uc)?;
+            }
+        }
+    }
     Ok(operations)
+}
+
+#[cfg(feature = "host")]
+fn check_issuer_authority_width(raw: &[u8]) -> Result<()> {
+    let node = scan_native(raw)?;
+    let uc = array(tag_content(&node, 39001)?, 7)?;
+    let shard = array(tag_content(&uc[4], 39003)?, 3)?;
+    let tree = array(tag_content(&uc[5], 39004)?, 3)?;
+    let seal = array(tag_content(&uc[6], 39005)?, 8)?;
+    let sigs = &seal[7].kids;
+    if raw.len() > super::trust::MAX_B1_UC_BYTES
+        || shard[2].kids.len() > 256
+        || tree[2].kids.len() > 32
+        || sigs.len() > 32
+    {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "certificate path or quorum exceeds the qualified class",
+        );
+    }
+    if sigs
+        .chunks(2)
+        .any(|pair| pair.len() != 2 || pair[0].arg > 128 || pair[1].arg != 65)
+    {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "certificate signer width exceeds the qualified class",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn check_issuer_run_widths(
+    held: &[u8],
+    token: &Token,
+    calibration: &dyn RecoveryCalibration,
+    limits: &RecoveryLimits,
+    max_runs: usize,
+    additional: &[usize],
+) -> Result<()> {
+    let (spans, n) = prospective_run_spans(held, token, additional);
+    if spans.len() > max_runs {
+        return fail_d(
+            Rule::CapacityPreflight,
+            alloc::format!(
+                "{} recovery operations would exceed the issuer limit of {max_runs}",
+                spans.len()
+            ),
+        );
+    }
+    let quote = |spans: &[Span], n, from| {
+        quote_run_cut(
+            spans,
+            n,
+            from..from + 1,
+            calibration,
+            limits,
+            true,
+            B1_RECEIPT_BYTES,
+        )
+    };
+    if let Some(&width) = additional.iter().max() {
+        let future = [
+            Span {
+                start: 0,
+                end: 1,
+                claims: 2,
+            },
+            Span {
+                start: 4095,
+                end: 4095 + width.max(ISSUER_TRANSFER_SPAN),
+                claims: 1,
+            },
+        ];
+        if quote(&future, n.div_ceil(4096) * 4096, 1).is_none() {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "a future recovery operation could exceed the measured Run width",
+            );
+        }
+    }
+    if (0..spans.len()).any(|from| quote(&spans, n, from).is_none()) {
+        return fail_d(Rule::CapacityPreflight, "indivisible Run operation");
+    }
+    Ok(())
 }
 
 /// Price a return whose burn is not signed yet. A constrained cut can change page alignment at its successor, so
@@ -503,7 +628,7 @@ pub(crate) fn quote_qualified_recovery(
     limits: &RecoveryLimits,
     erc20: bool,
 ) -> Result<QualifiedRoute> {
-    let (spans, n) = prospective_run_spans(held, token);
+    let (spans, n) = prospective_run_spans(held, token, &[]);
     let quoted = |from, end| {
         quote_run_cut(
             &spans,
@@ -888,7 +1013,7 @@ pub fn preflight_recovery_with_signing_bounds(
     if burn_index(&cfg, &domain, seal.as_ref()).0 != backlog.signed_start {
         return fail_d(Rule::CapacityPreflight, "unauthenticated signed start");
     }
-    let (spans, n) = prospective_run_spans(held, &token);
+    let (spans, n) = prospective_run_spans(held, &token, &[]);
     let quoted = |from, end| {
         quote_run_cut(
             &spans,

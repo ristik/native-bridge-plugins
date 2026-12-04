@@ -8,7 +8,7 @@ import type { IssuerConstructor, IssuerTemplate } from './issuer-template.js';
 import { B1_RECEIPT_BYTES, quoteRecovery, quoteRecoveryGapBatch, type RecoveryCalibrationRange } from './recovery-cost.js';
 
 /** Update this identifier when issuer recovery packet widths or planning change. */
-export const ISSUER_PLANNER = '9c7320609812b0bbcc482db49d64015d1631f8d5';
+export const ISSUER_PLANNER = '3444c89fc0039115bbc335ff4dfc07c439dbba2d';
 export const RECEIPT_RULE_V2 = '0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94';
 
 /** A trusted network profile, independent of any issuer-supplied discovery data. */

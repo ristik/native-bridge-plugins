@@ -843,7 +843,7 @@ export async function mint(w: Wallet, label: string, note?: (reason: string) => 
  *   3. the request is certified, the result verified and saved as TO, and the pending file removed.
  * A rerun resumes the same signed request and uses the retained proof once one has been saved.
  */
-export async function transfer(w: Wallet, from: string, to: string, owner: number, toKey?: Uint8Array, recoverProof = false): Promise<Uint8Array> {
+export async function transfer(w: Wallet, from: string, to: string, owner: number, toKey?: Uint8Array, recoverProof = false, allowUnreturnable = false): Promise<Uint8Array> {
   let p: PendingTransfer;
   const file = w.pendingFile(to);
   if (NAME.test(to) && existsSync(file)) {
@@ -855,6 +855,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
     if (to === from) throw new Error('a transfer needs a new name for its result');
     const src = w.token(from);
     await w.bridge.verifyToken(src);
+    if (!allowUnreturnable) w.bridge.checkIssuerCirculation(src, 'transfer');
     const key = toKey ?? w.ownerPub(owner);
     parseKey(key);
     const req = await transferRequest(src, w.owner(e.owner), { recipient: signaturePredicate(key), mask: freshMask(), data: null, deadline: null });
@@ -902,7 +903,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
  * Split FROM into whole parts (name, amount), all to the wallet's owner key OWNER. The names are checked before anything is submitted; the
  * plug-in journals the split itself (its ID derives from FROM), and FROM records the names, so a rerun with the same parts resumes.
  */
-export async function split(w: Wallet, from: string, owner: number, parts: { label: string; amount: bigint }[]): Promise<Uint8Array[]> {
+export async function split(w: Wallet, from: string, owner: number, parts: { label: string; amount: bigint }[], allowUnreturnable = false): Promise<Uint8Array[]> {
   const names = parts.map((p) => p.label);
   if (new Set(names).size !== names.length) throw new Error('the parts need distinct names');
   const e = w.entry(from);
@@ -910,9 +911,10 @@ export async function split(w: Wallet, from: string, owner: number, parts: { lab
   if (!resuming) {
     w.spendable(from);
     for (const n of names) w.checkNewName(n);
+    if (!allowUnreturnable) w.bridge.checkIssuerCirculation(w.token(from), 'split');
     w.update(from, { splitInto: names, spent: `split into ${names.join(', ')} (in progress)` });
   }
-  const res = await w.bridge.split(w.token(from), w.owner(e.owner), parts.map((p) => ({ ownerKey: w.ownerPub(owner), amount: p.amount })));
+  const res = await w.bridge.split(w.token(from), w.owner(e.owner), parts.map((p) => ({ ownerKey: w.ownerPub(owner), amount: p.amount })), undefined, {allowUnreturnable});
   res.forEach((t, i) => w.keep(parts[i].label, t, owner, { amount: parts[i].amount.toString() }));
   w.update(from, { spent: `split into ${names.join(', ')}` });
   return res;
@@ -1052,12 +1054,12 @@ export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPo
 }
 
 /** Receive and verify the complete held lineage before adding it to spendable storage. */
-export async function receive(w: Wallet, label: string, token: Uint8Array, owner: number): Promise<string> {
+export async function receive(w: Wallet, label: string, token: Uint8Array, owner: number, allowUnreturnable = false): Promise<string> {
   w.checkNewName(label);
   const snapshot = Uint8Array.from(token);
-  const headroom = await returnHeadroom(w, snapshot);
-  const held = await w.bridge.verifyReceivedToken(snapshot);
+  const held = await w.bridge.verifyReceivedToken(snapshot, {allowUnreturnable});
   if (!held.owner || !eq(held.owner, w.ownerPub(owner))) throw new Error('the verified token belongs to another owner');
+  const headroom = await returnHeadroom(w, snapshot);
   w.keep(label, snapshot, owner, { amount: String(held.amount) });
   return headroom;
 }
