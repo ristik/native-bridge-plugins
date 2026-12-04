@@ -25,6 +25,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
@@ -117,6 +118,19 @@ async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer:
   return { ...signed, nonce };
 }
 
+async function waitForIssuerFinality(evm: EvmReader, hash: Uint8Array, next: string): Promise<void> {
+  const until = Date.now() + 60_000;
+  while (Date.now() < until) {
+    const receipt = await evm.receipt(hash);
+    if (receipt && await evm.isFinalizedBlock(BigInt(receipt.blockNumber), unhex(receipt.blockHash))) {
+      if (BigInt(receipt.status) !== 1n) throw new Error(`issuer transaction ${hx(hash)} reverted`);
+      return;
+    }
+    await delay(2_000);
+  }
+  throw new Error(`transaction ${hx(hash)} is still waiting for finality. Keep the printed values and run ${next} once it finalizes`);
+}
+
 async function issuerCommand(cmd: string, dir: string, args: string[]) {
   const required = (flag: string) => option(args, flag) ?? (() => { throw new Error(`${cmd} needs ${flag}`); })();
   const profile = {path: resolve(required('--network')), sha256: required('--network-sha256')};
@@ -157,7 +171,8 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     checkArgs();
     const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, caps);
     const deployed = HE(rlpList([rlpBytes(payer.address), rlpUintEnc(signed.nonce)])).subarray(12);
-    say(`After certification, run issuer-activate with --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
+    say(`For issuer-activate, use --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
+    await waitForIssuerFinality(env.evm, signed.hash, 'issuer-activate');
     return;
   }
   const token = address(required('--token'));
@@ -170,8 +185,9 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const [vaultCode, recoveryCode] = await issuerActivationCode(profile, n, env.evm, located.head.hash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
-    await issuerSend(env.evm, env.policy, payer, n.factory, data, caps);
-    say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}. Export after certification to find the original activation.`);
+    const signed = await issuerSend(env.evm, env.policy, payer, n.factory, data, caps);
+    say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}.`);
+    await waitForIssuerFinality(env.evm, signed.hash, 'issuer-export');
     return;
   }
   checkArgs();

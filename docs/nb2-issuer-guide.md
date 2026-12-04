@@ -25,7 +25,7 @@ Use a testnet account with test UCT on this EVM network. With the defaults, 0.1 
 
 ## Deploy, activate, and publish
 
-Set `ISSUER_HOLDER` to the EVM address that should receive the initial supply. It can be the funded issuer’s address. The example creates 1,000 whole tokens because one token is `1000000000000000000` base units.
+Set `ISSUER_HOLDER` to the EVM address that should receive the initial supply. It can be the funded issuer’s address. The example creates 1,000 whole tokens because one token is `1000000000000000000` base units. Names are 1–64 UTF-8 bytes and symbols are 1–16 UTF-8 bytes.
 
 ```bash
 "${wallet[@]}" issuer-deploy "${net[@]}" \
@@ -33,13 +33,15 @@ Set `ISSUER_HOLDER` to the EVM address that should receive the initial supply. I
   --holder "$ISSUER_HOLDER" --supply 1000000000000000000000
 ```
 
-To deploy `CappedMintToken`, use that template name and pass `--cap` in base units and `--minter` with the fixed mint authority’s EVM address. The cap must cover the initial supply. Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Wait for the creation transaction to be certified before activating. The wallet loads both activation files from the release directory and checks them against the network profile and the certified factory’s configured hashes.
+To deploy `CappedMintToken`, use that template name and pass `--cap` in base units and `--minter` with the fixed mint authority’s EVM address. The cap must cover the initial supply. Both signing commands wait up to one minute for finality. If a transaction is still pending, keep the printed details and continue with the next command once it finalizes.
+
+Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
 
 ```bash
 "${wallet[@]}" issuer-activate "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX"
 ```
 
-Wait for the printed activation transaction to be certified, then export the token’s public details.
+After activation finalizes, export the token’s public details. The wallet verifies the original activation certificate.
 
 ```bash
 "${wallet[@]}" issuer-export "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX" > issuer-token.json
