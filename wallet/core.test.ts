@@ -19,12 +19,13 @@ import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner, signTx } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { Journal } from '../packages/native-bridge-plugin/src/nb2/journal.js';
+import { EvmReader } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { framedProof, successor, withSeal, withoutQuorum } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
-import { checkedIssuerFees } from './issuer.js';
+import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode } from './issuer.js';
 import { readRecoveryRelease } from './recovery.js';
 import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
@@ -641,4 +642,41 @@ test('issuer bids obey all three approved fee caps before signing', () => {
     assert.throws(() => checkedIssuerFees(3n, 10n, 1n, {...caps, [name]: maximum - 1n}), /issuer fee caps exceeded/);
   }
   assert.throws(() => checkedIssuerFees(3n, 10n, 1_000_000_000n, caps), /issuer fee caps exceeded/);
+  assert.equal(checkedIssuerFees(6_000_000n, 1_000_000_000n, 2_000_000_000n, DEFAULT_ISSUER_FEE_CAPS).totalFee,
+    24_000_000_000_000_000n);
+  assert.throws(() => checkedIssuerFees(6_000_000n, 1_000_000_000n, 2_000_000_001n, DEFAULT_ISSUER_FEE_CAPS), /--max-priority-fee-per-gas/);
+});
+
+test('issuer activation discovers both release files and checks the profile and certified factory hashes', async () => {
+  const {policy: {network}} = admissionFixture();
+  const dir = tmp();
+  const profile = {path: join(dir, 'issuer-network.json'), sha256: 'unused in the code lookup'};
+  const head = Uint8Array.of(...new Uint8Array(32).fill(0x12));
+  const vault = Buffer.from([0x60, 1]), recovery = Buffer.from([0x60, 2]);
+  network.vaultInitcodeHash = HE(vault);
+  network.recoveryInitcodeHash = HE(recovery);
+  const getters = new Map([
+    [hex(HE(Buffer.from('VAULT_INITCODE_HASH()')).subarray(0, 4)), hex(network.vaultInitcodeHash)],
+    [hex(HE(Buffer.from('RECOVERY_INITCODE_HASH()')).subarray(0, 4)), hex(network.recoveryInitcodeHash)],
+  ]);
+  let factoryAgrees = true;
+  const evm = new EvmReader({call: async <T>(method: string, params: unknown[]) => {
+    assert.equal(method, 'eth_call');
+    const [{to, data}, at] = params as [{to: string; data: string}, unknown];
+    assert.equal(to, hex(network.factory));
+    assert.deepEqual(at, {blockHash: hex(head), requireCanonical: true});
+    assert.ok(getters.has(data));
+    return (factoryAgrees ? getters.get(data) : hex(new Uint8Array(32))) as T;
+  }});
+  const vaultFile = join(dir, 'erc20-vault.initcode');
+  const recoveryFile = join(dir, 'erc20-recovery.initcode');
+  writeFileSync(vaultFile, hex(vault) + '\n');
+  await assert.rejects(issuerActivationCode(profile, network, evm, head), /Download erc20-recovery.initcode/);
+  writeFileSync(recoveryFile, hex(recovery) + '\n');
+  assert.deepEqual(await issuerActivationCode(profile, network, evm, head), [vault, recovery]);
+  writeFileSync(recoveryFile, hex(vault) + '\n');
+  await assert.rejects(issuerActivationCode(profile, network, evm, head), /does not match the issuer network profile hash/);
+  writeFileSync(recoveryFile, hex(recovery) + '\n');
+  factoryAgrees = false;
+  await assert.rejects(issuerActivationCode(profile, network, evm, head), /does not match the factory initcode hash/);
 });
