@@ -218,6 +218,8 @@ function decodeProof(it: Item, b: Uint8Array): InclusionProof {
   return { cd, t, bitmap, siblings, uc: raw(b, k[4]) };
 }
 
+export const parseInclusionProof = (proof: Uint8Array): InclusionProof => decodeProof(scanNative(proof), proof);
+
 /** sid = H(C(Psource, b(sourceHash32))). */
 export const stateId = (source: Predicate, sourceHash: Uint8Array): Uint8Array => HU(cArr(encodePredicate(source), cBytes(sourceHash)));
 /** The output state H(C(b(I(sourceHash)), b(mask))); a mint's mask is the token ID. */

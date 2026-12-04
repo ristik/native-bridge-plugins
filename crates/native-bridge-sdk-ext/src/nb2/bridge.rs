@@ -2195,6 +2195,52 @@ impl NativeBridgeV2 {
         })
     }
 
+    /// Verify and durably accept an incoming payment for this owner. A second
+    /// acceptance of the same state is refused, including after local spending.
+    /// A valid aggregator proof of a spend also prevents acceptance. In its
+    /// absence, only ownership is authenticated and remote spend status is unknown.
+    /// Use the same durable journal when reopening this wallet.
+    pub fn accept_received_token(
+        &self,
+        token: &[u8],
+        owner: &[u8],
+        allow_unreturnable: bool,
+    ) -> Result<HeldToken> {
+        let held = self.verify_received_token_with_options(token, allow_unreturnable)?;
+        if held.owner.as_deref() != Some(owner) {
+            return Err(Error::Other(
+                "the verified token belongs to another owner".into(),
+            ));
+        }
+        let sid = super::token::state_id(&signature_predicate(owner), &held.state);
+        if self
+            .aggregator
+            .lookup_certified_spend(&sid)
+            .is_some_and(|proof| {
+                self.retrying_trust(|trust| {
+                    super::verify::verify_certified_spend(&self.cfg, trust, &sid, &proof)
+                })
+                .is_ok()
+            })
+        {
+            return Err(Error::Other(
+                "certified evidence shows this payment state was already spent".into(),
+            ));
+        }
+        let key = format!(
+            "{}received/{}/{}",
+            self.journal.prefix,
+            hex(&held.token_id),
+            hex(&held.state)
+        );
+        if !self.journal.store.put_if(&key, None, &hex(token))? {
+            return Err(Error::Other(
+                "this payment state is already recorded".into(),
+            ));
+        }
+        Ok(held)
+    }
+
     /// An ordinary transfer to `to_key`; the result is verified before it is returned.
     pub fn transfer(
         &self,

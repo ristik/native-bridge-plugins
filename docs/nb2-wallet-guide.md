@@ -705,6 +705,17 @@ The reference wallet keeps `journal.json`, `tokens.json` with `tokens/*.cbor` an
 Keep those files with the seed backup off the device. On open, the wallet migrates a legacy `backup.json` using the domain
 stored in the backup itself. After journal loss, `Wallet.recoverDeposits()` scans to the current domain's backed-up counter.
 
+Copy the whole wallet directory to preserve local recovery. Large journals also use `journal.json.d/`. Large recovery files
+refer to exact signed packets and certified proofs in `recovery-<id>.json.d/`. Keep both the JSON files and their directories.
+The wallet still opens earlier journals with inline packet and proof bytes.
+
+`redeem` with a return policy waits for certification and continues through each recovery checkpoint. You can interrupt it
+at any time and run the same command to continue from its saved transaction and receipts.
+
+The wallet refuses a second receipt of the same certified token state, including under a different label or after local
+spending. A certified spend found through the aggregator also prevents receipt on a second device. When the wallet has no
+such proof, it reports verified ownership and unknown spend status elsewhere.
+
 **How the reference store meets the contract.** Every file is written durably:
 
 1. write a temporary file and `fsync` it;

@@ -25,7 +25,7 @@ import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugi
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { checkedIssuerFees } from './issuer.js';
 import { readRecoveryRelease } from './recovery.js';
-import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
+import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -35,6 +35,34 @@ const tmp = (): string => {
   return d;
 };
 const hex = (b: Uint8Array): string => `0x${toHex(b)}`;
+
+test('a large journal retains its legacy base and reloads exact entries after failed writes', async () => {
+  const file = join(tmp(), 'journal.json');
+  const store = new FileJournalStore(file);
+  assert.ok(await store.putIf('fees/1', null, '17'));
+  const legacy = readFileSync(file, 'utf8');
+  const packet = 'a'.repeat(1024 * 1024);
+  assert.ok(await store.putIf('checkpoint', null, packet));
+  assert.ok(await store.putIf('fees/1', '17', '19'));
+  assert.equal(readFileSync(file, 'utf8'), legacy);
+  assert.equal(await store.putIf('fees/1', '17', '20'), false);
+
+  const fsync = io.fsync;
+  try {
+    io.fsync = () => { throw new Error('stopped before the new entry was renamed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '21'), /stopped before/);
+  } finally { io.fsync = fsync; }
+  assert.deepEqual(await store.entries('fees/'), [['fees/1', '19']]);
+
+  const durable = io.durable;
+  try {
+    io.durable = () => { throw new Error('stopped after the new entry was committed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '23'), /stopped after/);
+  } finally { io.durable = durable; }
+  const reopened = new FileJournalStore(file);
+  assert.deepEqual(await reopened.entries('fees/'), [['fees/1', '23']]);
+  assert.equal(await reopened.get('checkpoint'), packet);
+});
 
 /** An aggregator that counts submissions and can lose power right after one is certified. */
 class Flaky implements Aggregator {

@@ -1565,8 +1565,24 @@ test('refused preflight never certifies a spend, and receive verifies the full p
   const other = await open('receiver');
   await assert.rejects(receive(other, 'coin', w.token('coin'), 0), /another owner/);
   const token = await transfer(w, 'coin', 'sent', 0, other.ownerPub(0));
-  assert.match(await receive(other, 'coin', token, 0), /ordinary gap proofs.*minimum recovery packets/);
+  const receipt = await receive(other, 'coin', token, 0);
+  assert.match(receipt, /ordinary gap proofs.*minimum recovery packets/);
+  assert.match(receipt, /Ownership verified.*already spent in another wallet is unknown/);
   assert.equal(other.entry('coin').amount, '19');
+  await assert.rejects(receive(other, 'fresh-label', token, 0), /already recorded as coin/);
+  const sentBack = await transfer(other, 'coin', 'back', 0, w.ownerPub(0));
+  const restored = await open('receiver');
+  await assert.rejects(receive(restored, 'after-spending', token, 0, true), /already recorded as coin/);
+  assert.equal(restored.has('after-spending'), false);
+  const secondDevice = await open('receiver-copy', undefined, {seed: key('receiver'), aggregator: {
+    certify: (request) => aggregator.certify(request),
+    lookupCertifiedSpend: async (sid) => aggregator.certified.get(hx(sid).slice(2)),
+  }});
+  await assert.rejects(receive(secondDevice, 'elsewhere', token, 0, true), /certified evidence shows this payment state was already spent/);
+  assert.equal(secondDevice.has('elsewhere'), false);
+  const returned = await receive(w, 'returned', sentBack, 0);
+  assert.match(returned, /Ownership verified/);
+  assert.equal(w.entry('returned').amount, '19');
 });
 
 test('Run replay consumes signed arrivals and preserves the other return’s payer reserve', async (t) => {
