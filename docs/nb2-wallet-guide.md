@@ -47,6 +47,8 @@ The reference wallet is a small command-line program on the plug-in, with one co
 ([`wallet/core.ts`](../wallet/core.ts)) is also what the bft-core testnet lane drives, so the commands below are the ones the lane tests on
 every run.
 
+Finish pending wallet operations before updating the wallet.
+
 ### What you need
 
 The public testnet runs at `https://pos.staging.unicity.network`. For each run, use `package.generation` in the published `nb2-release.json`

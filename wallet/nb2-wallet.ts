@@ -30,7 +30,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
 import { abiEncode, addressWord, discoverIssuer, inspectIssuerCreation,
-  issuerInitcode, LocalKeySigner, Nb2Error, RETURN_MARKET_FEES, signTx, WalletError,
+  issuerInitcode, LocalKeySigner, Nb2Error, PayerCertificationPendingError, RETURN_MARKET_FEES, signTx, WalletError,
   type IssuerTemplate, type EvmReader, type IssuerAdmissionPolicy } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
@@ -188,7 +188,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
   try { writeFileSync(file, bytes, {flag: 'wx', mode: 0o600}); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || readFileSync(file, 'utf8') !== bytes) throw error; }
   const cfg: WalletConfig = { ...connectionOf({release: file, rpc, trustBundle: env.trustBundle, trustPin: env.trustPin, aggregator}), issuerProfile: profile };
-  const wallet = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
+  using wallet = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
   say(JSON.stringify({...details, payer: checksumAddress(wallet.signer.address)}, null, 2));
 }
 
@@ -211,7 +211,7 @@ async function init(dir: string, args: string[]): Promise<void> {
   const cfg: WalletConfig = { ...connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'),
     aggregator: option(args, '--aggregator'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin') }), ...(keyEnv ? { keyEnv } : {}) };
   // the installation check (the chain ID, config() against the pinned Γ, the vault's runtime code hash) passes before anything is written
-  const w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
+  using w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
   say(`wallet ${resolve(dir)} for the ${w.pins.build} vault ${hx(w.bridge.cfg.vault)} on chain ${w.bridge.cfg.chainId}`);
   say(`installation check passed: chain ID, config() = the pinned Γ, the vault's runtime code hash`);
   const e = w.bridge.cfg.erc20;
@@ -221,14 +221,35 @@ async function init(dir: string, args: string[]): Promise<void> {
 
 /** The commands that read only: every other one runs the installation check first. */
 const READ_ONLY = new Set(['address', 'tokens', 'status']);
+const PAYER_CERTIFICATION_WAIT_MS = 120_000;
+const PAYOUT_POLL_MS = 2_000;
 
 async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary: boolean, cold = false): Promise<void> {
   const formatAmount = assetDisplay(w);
   const consent = restoredFeeConsent(policy);
   if (consent) say(consent);
+  const settlementLimit = 1 + (w.pins.b1Admission?.envelope?.bounds?.settlementRetries ?? 0);
+  let failedSettlements = 0;
   let waitingFor: string | undefined;
+  let payerDeadline: number | undefined;
   for (;;) {
-    const result = await resumePayout(w, rec, policy, ordinary, cold);
+    let result: Awaited<ReturnType<typeof resumePayout>>;
+    try {
+      result = await resumePayout(w, rec, policy, ordinary, cold);
+    } catch (error) {
+      if (!(error instanceof PayerCertificationPendingError)) throw error;
+      const now = performance.now();
+      if (payerDeadline === undefined) {
+        payerDeadline = now + PAYER_CERTIFICATION_WAIT_MS;
+        say("waiting for the payer's newer transaction to be certified");
+      }
+      if (now >= payerDeadline) {
+        throw new Error("The payer's newer transaction still awaits certification after two minutes. The burn is still valid. Repeat the command to continue recovery.", { cause: error });
+      }
+      await sleep(Math.min(PAYOUT_POLL_MS, payerDeadline - now));
+      continue;
+    }
+    payerDeadline = undefined;
     if (result.state === 'paid') {
       say(`paid ${formatAmount(rec.amount)} to ${rec.recipient} in block ${result.blockNumber}, tx ${hx(result.txHash)}`);
       return;
@@ -243,6 +264,9 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       continue;
     }
     if (result.state === 'retry') {
+      if (result.packet === 'settle' && ++failedSettlements >= settlementLimit) {
+        throw new Error(`Reached the ${settlementLimit}-attempt settlement limit for this command (last transaction ${hx(result.txHash)}). The burn is still valid. Repeat the command to continue recovery.`);
+      }
       say(`certified failed transaction ${hx(result.txHash)}; replanning the return`);
       waitingFor = undefined;
       continue;
@@ -252,7 +276,7 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       say(`waiting for certification of ${hash}`);
       waitingFor = hash;
     }
-    await sleep(2_000);
+    await sleep(PAYOUT_POLL_MS);
   }
 }
 
@@ -271,7 +295,7 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
     trustPin: option(args, '--trust-pin') ?? (profile && resolve(profile.path, '../trust-base.genesis.entryid')),
     issuerProfile: profile, aggregator: option(args, '--aggregator') });
   need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE [--release-sha256 HEX]');
-  const w = await new Wallet(dir, unhex(key), conn).open();
+  using w = await new Wallet(dir, unhex(key), conn).open();
   w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);
   await continueReturn(w, rec, policy, ordinary, cold);
@@ -317,7 +341,7 @@ async function main(): Promise<void> {
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
   // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
   // another vault behind them, and the saved manifest is then not that deployment's
-  const w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
+  using w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
   w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;
   if (minCreditOpt !== undefined && (!erc20 || cmd !== 'deposit')) throw new Error('--min-credit requires an ERC20 deposit');
@@ -453,7 +477,7 @@ async function main(): Promise<void> {
       else if (r.state === 'needs-archive') archiveRequired(r.txHash, r.missing);
       else if (r.state === 'vanished') paymentVanished(r.txHash);
       else if (r.state === 'route-blocked') routeRequired(r);
-      else if (r.state === 'pending') say(`sent (tx ${hx(r.txHash)}), not certified yet: run redeem ${rest[0]} again to reconcile`);
+      else if (r.state === 'pending') throw new Error(`Payout transaction ${hx(r.txHash)} awaits certification. Run redeem ${rest[0]} again to reconcile.`);
       else throw new Error(`${rest[0]} is not paid${r.lastFailure ? `: ${r.lastFailure.action}, ${r.lastFailure.error?.rule ?? 'no revert data'}` : ''}. The burn is intact; see status`);
       return;
     }

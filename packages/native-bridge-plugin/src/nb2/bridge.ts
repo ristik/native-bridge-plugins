@@ -26,7 +26,7 @@ import {
   TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
-import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
+import { Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { discoverIssuer } from './issuer-rpc.js';
 import { deriveIssuerAdmission, ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
@@ -1956,7 +1956,7 @@ export class NativeBridgeV2 {
     const [latest, pending, reserved] = await Promise.all([
       this.evm.nonce(payer, 'latest'), this.evm.nonce(payer, 'pending'), this.journal.indexedPayerSends(this.cfg.chainId, payer),
     ]);
-    if (latest > nonce) refuse('NotPending', 'the payer has a newer transaction that is not certified yet. Wait for its certified result');
+    if (latest > nonce) throw new PayerCertificationPendingError();
     // At most one packet is mined at a nonce, so this return's own packet may still be in the pool there.
     const replaceable = known.length > 0;
     if (latest < nonce || pending > nonce + (replaceable ? 1n : 0n) ||

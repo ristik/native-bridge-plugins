@@ -1213,7 +1213,8 @@ async function gapHistory(w: Wallet, rec: ReturnRecord, session: RecoverySession
   throw oversized ?? unavailable ?? new WalletError('EvidenceMissing', 'no certified vault head for the archived segments');
 }
 
-export type PacketResult = { state: 'checkpoint' | 'retry'; txHash: Uint8Array };
+export type PacketResult = { state: 'checkpoint'; txHash: Uint8Array }
+  | { state: 'retry'; txHash: Uint8Array; packet: Cut['kind'] };
 export type RecoveryResult = Exclude<ReconcileResult, { state: 'not-paid' }> | PacketResult;
 
 function retainPayment(w: Wallet, rec: ReturnRecord, txHash: string): void {
@@ -1930,7 +1931,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     (journal.attempts ??= []).push(pending.raw);
     delete journal.pending;
     saveRecovery(w, rec, journal);
-    return { state: 'retry', txHash: hash };
+    return { state: 'retry', txHash: hash, packet: pending.cut.kind };
   }
   if (mined === 'earlier-paid' || pending.cut.kind === 'settle') {
     const result = await reconcile?.();
