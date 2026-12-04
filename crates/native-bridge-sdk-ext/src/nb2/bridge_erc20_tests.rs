@@ -2635,6 +2635,58 @@ fn two_refusals_release_the_claim_only_after_both_attempts_finish() {
 }
 
 #[test]
+fn circulation_ingress_refuses_a_run_above_the_deployment_caps() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/nb2-journal/b1-deployment-caps.json"
+    ))
+    .unwrap();
+    let shape = RecoveryShape {
+        entry: RecoveryEntry::Run,
+        operations: 1,
+        gaps: 0,
+        pages: 4,
+        receipt_bytes: 0,
+        opening_bytes: 1_000,
+        calldata_bytes: 16_000,
+    };
+    let calibration = Calibration(
+        [0; 32],
+        vec![RecoveryCalibrationRange {
+            min_receipt_bytes: 0,
+            max: shape,
+            execution: 1_000_000,
+        }],
+        [0; 32],
+        [0; 32],
+    );
+    for case in fixture["cases"].as_array().unwrap() {
+        let (gas, signed_bytes, calldata_bytes) = recovery_ingress(
+            &fixture["ingress"],
+            case["deploymentGas"].as_u64().unwrap(),
+            case["deploymentBytes"].as_u64().unwrap(),
+        )
+        .unwrap();
+        let limits = RecoveryLimits {
+            gas,
+            signed_bytes,
+            calldata_bytes,
+            chain_id: 1,
+            max_nonce: 1,
+            max_fee_per_gas: 1u8.into(),
+            max_priority_fee_per_gas: 1u8.into(),
+            max_transaction_fee: None,
+            balance: 0u8.into(),
+            fee_budget: 0u8.into(),
+        };
+        assert_eq!(
+            super::super::recovery_cost::quote_recovery(shape, &calibration, &limits).is_some(),
+            case["returnable"].as_bool().unwrap(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
     use crate::nb2::config::test_params;
     use crate::nb2::tokenops::append_transfer;
