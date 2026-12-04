@@ -976,7 +976,8 @@ export class NativeBridgeV2 {
     return {limits, maxRuns, calibration, erc20, issuerBatches: this.issuerBatches()};
   }
 
-  private issuerBatches(): boolean {
+  /** Whether the authenticated issuer profile authorizes measured multi-operation Runs. */
+  public issuerBatches(): boolean {
     return this.opts.pins.erc20?.issuer?.policy.planner === ISSUER_PLANNER;
   }
 
@@ -2717,7 +2718,7 @@ export class NativeBridgeV2 {
           const fallback = quoteScheduledRecoveryFee(unhex(record.source), this.cfg.K, {
             cuts: plan.runCuts, completedRuns: Number(completed < runs ? completed : runs),
             batch: plan.advanceGaps, advances: advances > 0n ? advances : 0n, receiptBytes: plan.admission?.receiptBytes,
-          }, release.calibration, limits);
+          }, release.calibration, limits, !this.issuerBatches());
           const attempts = remainingOrdinaryAttempts(plan, spentCalls);
           const ordinary = undec(plan.ordinary!.gas) * limits.maxFeePerGas;
           const allowance = attempts > 0n ? ordinary : 0n;

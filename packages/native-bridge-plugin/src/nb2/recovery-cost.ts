@@ -425,12 +425,12 @@ export function checkRemainingRecoveryRuns(held: Uint8Array, cuts: readonly numb
 /** Reprice the saved fallback, including every possible settlement suffix, at the live signing limits. */
 export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
   schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint; receiptBytes?: number },
-  calibration: RecoveryCalibration, limits: RecoveryLimits): bigint {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = true): bigint {
   const { cuts, completedRuns, batch, advances, receiptBytes = RECEIPT_BYTES } = schedule;
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
-  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, receiptBytes === RECEIPT_BYTES, receiptBytes);
+  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, legacyIssuer, receiptBytes);
   const width = gapProofLen(K);
   const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
   if (!settle) fail('CapacityPreflight', 'admitted settlement suffix is outside the release limits');
