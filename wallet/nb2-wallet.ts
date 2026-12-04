@@ -30,7 +30,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
 import { abiEncode, addressWord, discoverIssuer, inspectIssuerCreation,
-  issuerInitcode, LocalKeySigner, Nb2Error, RETURN_MARKET_FEES, signTx, WalletError,
+  issuerInitcode, LocalKeySigner, Nb2Error, PayerCertificationPendingError, RETURN_MARKET_FEES, signTx, WalletError,
   type IssuerTemplate, type EvmReader, type IssuerAdmissionPolicy } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
@@ -221,6 +221,8 @@ async function init(dir: string, args: string[]): Promise<void> {
 
 /** The commands that read only: every other one runs the installation check first. */
 const READ_ONLY = new Set(['address', 'tokens', 'status']);
+const PAYER_CERTIFICATION_WAIT_MS = 120_000;
+const PAYOUT_POLL_MS = 2_000;
 
 async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary: boolean, cold = false): Promise<void> {
   const formatAmount = assetDisplay(w);
@@ -229,8 +231,25 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
   const settlementLimit = 1 + (w.pins.b1Admission?.envelope?.bounds?.settlementRetries ?? 0);
   let failedSettlements = 0;
   let waitingFor: string | undefined;
+  let payerDeadline: number | undefined;
   for (;;) {
-    const result = await resumePayout(w, rec, policy, ordinary, cold);
+    let result: Awaited<ReturnType<typeof resumePayout>>;
+    try {
+      result = await resumePayout(w, rec, policy, ordinary, cold);
+    } catch (error) {
+      if (!(error instanceof PayerCertificationPendingError)) throw error;
+      const now = performance.now();
+      if (payerDeadline === undefined) {
+        payerDeadline = now + PAYER_CERTIFICATION_WAIT_MS;
+        say("waiting for the payer's newer transaction to be certified");
+      }
+      if (now >= payerDeadline) {
+        throw new Error("The payer's newer transaction still awaits certification after two minutes. The burn is still valid. Repeat the command to continue recovery.", { cause: error });
+      }
+      await sleep(Math.min(PAYOUT_POLL_MS, payerDeadline - now));
+      continue;
+    }
+    payerDeadline = undefined;
     if (result.state === 'paid') {
       say(`paid ${formatAmount(rec.amount)} to ${rec.recipient} in block ${result.blockNumber}, tx ${hx(result.txHash)}`);
       return;
@@ -263,7 +282,7 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       say(`waiting for certification of ${hash}`);
       waitingFor = hash;
     }
-    await sleep(2_000);
+    await sleep(PAYOUT_POLL_MS);
   }
 }
 
