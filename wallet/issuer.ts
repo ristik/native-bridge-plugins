@@ -3,11 +3,13 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/AggregatorClient.js';
 
+import { eq } from '../packages/native-bridge-plugin/src/bytes.js';
+import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { refreshAll } from './trust.js';
 
 import { b1CalibrationDigest, deriveIssuerAdmission, EvmReader, HttpJsonRpc, RECEIPT_RULE_V2, TrustInput,
-  type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerMeasurement, type IssuerTemplate } from '../packages/native-bridge-plugin/src/nb2/index.js';
+  type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerMeasurement, type IssuerNetwork, type IssuerTemplate } from '../packages/native-bridge-plugin/src/nb2/index.js';
 
 export interface IssuerProfilePin { path: string; sha256: string }
 const hex = (b: Uint8Array) => '0x' + Buffer.from(b).toString('hex');
@@ -75,6 +77,31 @@ export async function issuerReader(pin: IssuerProfilePin, rpc: string, aggregato
   return {policy, certified, evm, trustBundle, trustPin};
 }
 
+/** Load the release files only after authenticating the factory at the selected head. */
+export async function issuerActivationCode(pin: IssuerProfilePin, network: IssuerNetwork, evm: EvmReader, head: Uint8Array) {
+  const load = async (file: string, getter: string, expected: Uint8Array) => {
+    const path = resolve(dirname(pin.path), file);
+    let raw: string;
+    try { raw = readFileSync(path, 'utf8').trim(); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`missing ${path}. Download ${file} beside the issuer network profile`);
+      throw error;
+    }
+    if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) throw new Error(`${file} must contain hex initcode from the public issuer release`);
+    const code = Buffer.from(raw.slice(2), 'hex');
+    if (!eq(HE(code), expected)) throw new Error(`${file} does not match the issuer network profile hash`);
+    const selector = HE(new TextEncoder().encode(getter)).subarray(0, 4);
+    const hash = await evm.rpc.call<unknown>('eth_call', [{to: hex(network.factory), data: hex(selector)},
+      {blockHash: hex(head), requireCanonical: true}]);
+    if (typeof hash !== 'string' || hash.toLowerCase() !== hex(expected)) throw new Error(`${file} does not match the factory initcode hash`);
+    return code;
+  };
+  return Promise.all([
+    load('erc20-vault.initcode', 'VAULT_INITCODE_HASH()', network.vaultInitcodeHash),
+    load('erc20-recovery.initcode', 'RECOVERY_INITCODE_HASH()', network.recoveryInitcodeHash),
+  ]);
+}
+
 /** Local wallet file derived from certified data plus the network package's reusable measurements. */
 export function localIssuerRelease(identity: IssuerIdentity, policy: IssuerAdmissionPolicy, profile: IssuerProfilePin) {
   const admitted = deriveIssuerAdmission(identity, policy);
@@ -98,12 +125,19 @@ export interface IssuerFeeCaps {
   maxTotalFee: bigint;
 }
 
+export const DEFAULT_ISSUER_FEE_CAPS: Readonly<IssuerFeeCaps> = {
+  maxFeePerGas: 5_000_000_000n,
+  maxPriorityFeePerGas: 2_000_000_000n,
+  maxTotalFee: 50_000_000_000_000_000n,
+};
+
 export function checkedIssuerFees(gas: bigint, baseFee: bigint, suggestedTip: bigint, caps: IssuerFeeCaps) {
   const maxPriorityFeePerGas = suggestedTip > 0n ? suggestedTip : 1n;
   const maxFeePerGas = 2n * baseFee + maxPriorityFeePerGas;
   const totalFee = gas * maxFeePerGas;
   if (maxFeePerGas > caps.maxFeePerGas || maxPriorityFeePerGas > caps.maxPriorityFeePerGas || totalFee > caps.maxTotalFee) {
-    throw new Error(`RPC suggests ${maxFeePerGas} wei/gas (${maxPriorityFeePerGas} tip), up to ${totalFee} wei total; issuer fee caps exceeded`);
+    throw new Error(`issuer fee caps exceeded. RPC suggests ${maxFeePerGas} wei/gas, ${maxPriorityFeePerGas} wei/gas tip and ${totalFee} wei total. `
+      + `Caps are ${caps.maxFeePerGas} (--max-fee-per-gas), ${caps.maxPriorityFeePerGas} (--max-priority-fee-per-gas) and ${caps.maxTotalFee} (--max-total-fee)`);
   }
   return { maxFeePerGas, maxPriorityFeePerGas, totalFee };
 }

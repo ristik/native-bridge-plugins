@@ -40,7 +40,7 @@ import {
 } from './core.js';
 import { archiveRequired, issuerHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
-import { checkedIssuerFees, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
+import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
 function assetDisplay(w: Wallet): (amount: bigint | string) => string {
@@ -125,16 +125,23 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
   const env = await issuerReader(profile, rpc, aggregator);
   const hints = { creationTx: txLocator(option(args, '--creation-tx')), activationTx: txLocator(option(args, '--activation-tx')) };
   const signer = () => {
-    const name = required('--signer-env');
+    const name = option(args, '--signer-env') ?? 'ISSUER_KEY';
     const value = process.env[name];
-    if (!value || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(value)) throw new Error('issuer signer environment variable must hold a 32-byte key');
+    if (!value || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(value)) throw new Error(`${name} must hold the issuer’s 32-byte EVM key in hex`);
     return new LocalKeySigner(unhex(value));
   };
+  const feeCap = (name: string, defaultValue: bigint) => {
+    const value = option(args, name);
+    return value === undefined ? defaultValue : issuerUnits(value);
+  };
   const feeCaps = () => ({
-    maxFeePerGas: issuerUnits(required('--max-fee-per-gas')),
-    maxPriorityFeePerGas: issuerUnits(required('--max-priority-fee-per-gas')),
-    maxTotalFee: issuerUnits(required('--max-total-fee')),
+    maxFeePerGas: feeCap('--max-fee-per-gas', DEFAULT_ISSUER_FEE_CAPS.maxFeePerGas),
+    maxPriorityFeePerGas: feeCap('--max-priority-fee-per-gas', DEFAULT_ISSUER_FEE_CAPS.maxPriorityFeePerGas),
+    maxTotalFee: feeCap('--max-total-fee', DEFAULT_ISSUER_FEE_CAPS.maxTotalFee),
   });
+  const checkArgs = () => {
+    if (args.length) throw new Error(`${cmd} does not accept ${args[0]}`);
+  };
   if (cmd === 'issuer-deploy') {
     const template = required('--template') as IssuerTemplate;
     const templates = JSON.parse(readFileSync(new URL('../protocol/issuer/templates-v1.json', import.meta.url), 'utf8')).templates;
@@ -146,7 +153,9 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const mint = template === 'CappedMintToken' ? {cap: issuerUnits(required('--cap')), minter: address(required('--minter'))} : undefined;
     const input = issuerInitcode(template, unhex(templates[template].initcode), {name, symbol, holder, initialSupply, mint});
     const payer = signer();
-    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, feeCaps());
+    const caps = feeCaps();
+    checkArgs();
+    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, caps);
     const deployed = HE(rlpList([rlpBytes(payer.address), rlpUintEnc(signed.nonce)])).subarray(12);
     say(`After certification, run issuer-activate with --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
     return;
@@ -154,20 +163,18 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
   const token = address(required('--token'));
   const n = env.policy.network;
   if (cmd === 'issuer-activate') {
+    const payer = signer();
+    const caps = feeCaps();
+    checkArgs();
     const located = await env.certified(trust => inspectIssuerCreation(env.evm, trust, n, token, hints.creationTx));
-    const template = (file: string, hash: Uint8Array) => {
-      const code = unhex(readFileSync(file, 'utf8'));
-      if (!eq(HE(code), hash)) throw new Error('activation initcode differs from its network pin');
-      return code;
-    };
-    const vaultCode = template(required('--vault-initcode'), n.vaultInitcodeHash);
-    const recoveryCode = template(required('--recovery-initcode'), n.recoveryInitcodeHash);
+    const [vaultCode, recoveryCode] = await issuerActivationCode(profile, n, env.evm, located.head.hash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
-    await issuerSend(env.evm, env.policy, signer(), n.factory, data, feeCaps());
+    await issuerSend(env.evm, env.policy, payer, n.factory, data, caps);
     say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}. Export after certification to find the original activation.`);
     return;
   }
+  checkArgs();
   const tokenInfo = await env.certified(trust => discoverIssuer(env.evm, trust, n, token, hints));
   const details = { chainId: n.chainId.toString(), genesis: hx(n.executionGenesis), token: checksumAddress(token), vault: checksumAddress(tokenInfo.vault),
     recovery: checksumAddress(tokenInfo.recovery), domain: hx(tokenInfo.domain), template: tokenInfo.template,
