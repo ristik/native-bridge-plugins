@@ -822,7 +822,8 @@ function mapRecoveryHex(journal: RecoveryJournal, map: (hex: string) => string):
 
 function packRecovery(w: Wallet, rec: ReturnRecord, journal: RecoveryJournal): StoredRecovery {
   // Keep the legacy inline format for small wallet files.
-  if (!w.bridge.cfg.erc20 || journal.evidence.length + recoveryPackets(journal).reduce((n, raw) => n + raw.length, 0) +
+  if ((!w.bridge.cfg.erc20 && !w.pins.b1Admission?.circulation) ||
+      journal.evidence.length + recoveryPackets(journal).reduce((n, raw) => n + raw.length, 0) +
       journal.cuts.reduce((n, item) => n + item.location.proof.length, 0) < 1024 * 1024) return journal;
   const blobs = blobsOf(w, rec);
   return { ...mapRecoveryHex(journal, (value) => blobs.put(value)), storage: 'immutable-hex-v1' };
@@ -948,7 +949,7 @@ function checkSchedule(rec: ReturnRecord, operations: number): void {
 
 interface Cursor { from: number; prior?: { seq: bigint; receipt: Uint8Array }; gap?: GapPrior }
 
-const verifiedIssuerPrefixes = new WeakMap<RecoverySession, {
+const verifiedPrefixes = new WeakMap<RecoverySession, {
   trust: TrustInput; scope: string; cuts: { metadata: string; proof: string }[]; cursor: Cursor; completed: bigint;
 }>();
 
@@ -990,11 +991,11 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
   const progressRecord = await recoveryProgressRecord(w, rec, journal);
   // Keep the verified prefix for consecutive calls in this process. A changed
   // authority, schedule or checkpoint bytes forces a replay from the beginning.
-  const trust = w.bridge.cfg.erc20 ? await w.bridge.verifyWithTrust(async (held) => held) : undefined;
+  const trust = rec.recovery?.admission || w.bridge.cfg.erc20 ? await w.bridge.verifyWithTrust(async (held) => held) : undefined;
   const scope = trust ? JSON.stringify([rec.returnId, rec.startHead, rec.recovery, progressRecord?.recovery, journal.complete]) : '';
   const cuts = trust ? journal.cuts.map(({ location: { proof, ...location }, ...item }) =>
     ({ metadata: JSON.stringify({ ...item, location }), proof })) : [];
-  const prefix = trust ? verifiedIssuerPrefixes.get(s) : undefined;
+  const prefix = trust ? verifiedPrefixes.get(s) : undefined;
   const cached = prefix && prefix.trust === trust && prefix.scope === scope && prefix.cuts.length <= cuts.length &&
     prefix.cuts.every((cut, index) => cut.metadata === cuts[index].metadata && cut.proof === cuts[index].proof) ? prefix : undefined;
   const cursor = cached ? structuredClone(cached.cursor) : journal.complete ? await verifyComplete(w, s, journal.complete) : {from: 0};
@@ -1028,7 +1029,7 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
     }
   }
   if (trust && trust === await w.bridge.verifyWithTrust(async (held) => held)) {
-    verifiedIssuerPrefixes.set(s, {trust, scope, cuts, cursor: structuredClone(cursor), completed});
+    verifiedPrefixes.set(s, {trust, scope, cuts, cursor: structuredClone(cursor), completed});
   }
   return cursor;
 }
@@ -1949,18 +1950,19 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
 
 export async function returnHeadroom(w: Wallet, token: Uint8Array): Promise<string> {
   const held = await w.bridge.verifyToken(token);
-  if (w.bridge.cfg.erc20) return `${held.amount} base units held. ${issuerHeadroomText(w, token)}`;
+  if (w.bridge.cfg.erc20) return `${held.amount} base units held. ${circulationHeadroomText(w, token)}`;
+  if (w.pins.b1Admission?.circulation) return `${held.amount} wei held. ${circulationHeadroomText(w, token)}`;
   const { operations, bytes: size, ordinarySegments } = w.bridge.returnHeadroom(token);
   return `${held.amount} wei held, ${size} evidence bytes, room for at most ${ordinarySegments} ordinary gap proofs by size, ${Math.ceil(operations / 16)} minimum recovery packets through Complete; funding and gas are checked before signing`;
 }
 
-export function issuerHeadroomText(w: Wallet, token: Uint8Array): string {
+export function circulationHeadroomText(w: Wallet, token: Uint8Array): string {
   try {
-    const capacity = w.bridge.issuerReturnHeadroom(token);
-    if (!capacity) return 'Issuer return capacity requires a measured network profile.';
+    const capacity = w.bridge.circulationHeadroom(token);
+    if (!capacity) return 'Return capacity requires a measured network profile.';
     return `Return needs ${capacity.runs} Run calls. ${capacity.remainingOperations} circulation operations remain, up to ${capacity.transfers} transfers or ${capacity.splits} splits. Fees are priced before burning.`;
   } catch (error) {
     if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
-    return `Issuer return unavailable. ${error.message}`;
+    return `Return unavailable. ${error.message}`;
   }
 }

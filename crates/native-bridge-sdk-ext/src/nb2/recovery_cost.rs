@@ -295,6 +295,7 @@ fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (V
     (spans, end)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quote_run_cut(
     spans: &[Span],
     n: usize,
@@ -303,11 +304,22 @@ fn quote_run_cut(
     limits: &RecoveryLimits,
     erc20: bool,
     receipt_bytes: usize,
+    mature: bool,
 ) -> Option<RecoveryQuote> {
     let (from, end) = (cut.start, cut.end);
     let opening = spans[from..end]
         .iter()
-        .map(|op| SPARSE + op.claims * (34 + SPARSE))
+        .enumerate()
+        .map(|(offset, op)| {
+            if erc20 || mature {
+                return SPARSE + op.claims * (34 + SPARSE);
+            }
+            // Every nonempty sibling must contain a distinct earlier leaf.
+            let prior = from + offset;
+            let sid = 32 + 32 * prior.min(256);
+            let claim = 32 + 32 * (prior + 2).min(256);
+            sid + op.claims * (34 + claim)
+        })
         .sum();
     let shape = run_shape(
         spans,
@@ -400,6 +412,7 @@ pub(crate) fn admitted_recovery_gas(
                 limits,
                 erc20,
                 receipt_bytes,
+                false,
             ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -519,12 +532,10 @@ pub(crate) fn check_qualified_lineage(token: &Token, erc20: bool) -> Result<usiz
             "receipt proof exceeds the qualified class",
         );
     }
-    if erc20 {
-        check_issuer_authority_width(&proof.uc)?;
-        for level in token.levels() {
-            for proof in core::iter::once(&level.mint_proof).chain(&level.proofs) {
-                check_issuer_authority_width(&proof.uc)?;
-            }
+    check_issuer_authority_width(&proof.uc)?;
+    for level in token.levels() {
+        for proof in core::iter::once(&level.mint_proof).chain(&level.proofs) {
+            check_issuer_authority_width(&proof.uc)?;
         }
     }
     Ok(operations)
@@ -561,33 +572,40 @@ fn check_issuer_authority_width(raw: &[u8]) -> Result<()> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn check_issuer_run_widths(
+pub(crate) fn check_circulation_run_widths(
     held: &[u8],
     token: &Token,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
     max_runs: usize,
+    erc20: bool,
     additional: &[usize],
-) -> Result<()> {
+) -> Result<usize> {
     let (spans, n) = prospective_run_spans(held, token, additional);
-    if spans.len() > max_runs {
+    let maximum = if erc20 {
+        MAX_QUALIFIED_OPERATIONS.min(max_runs)
+    } else {
+        MAX_QUALIFIED_OPERATIONS
+    };
+    if spans.len() > maximum {
         return fail_d(
             Rule::CapacityPreflight,
             alloc::format!(
-                "{} recovery operations would exceed the issuer limit of {max_runs}",
+                "{} recovery operations would exceed the limit of {maximum}",
                 spans.len()
             ),
         );
     }
-    let quote = |spans: &[Span], n, from| {
+    let quote = |spans: &[Span], n, from, end, mature| {
         quote_run_cut(
             spans,
             n,
-            from..from + 1,
+            from..end,
             calibration,
             limits,
-            true,
+            erc20,
             B1_RECEIPT_BYTES,
+            mature,
         )
     };
     if let Some(&width) = additional.iter().max() {
@@ -603,17 +621,26 @@ pub(crate) fn check_issuer_run_widths(
                 claims: 1,
             },
         ];
-        if quote(&future, n.div_ceil(4096) * 4096, 1).is_none() {
+        if quote(&future, n.div_ceil(4096) * 4096, 1, 2, true).is_none() {
             return fail_d(
                 Rule::CapacityPreflight,
                 "a future recovery operation could exceed the measured Run width",
             );
         }
     }
-    if (0..spans.len()).any(|from| quote(&spans, n, from).is_none()) {
-        return fail_d(Rule::CapacityPreflight, "indivisible Run operation");
+    let runs = quote_b1_run_schedule(
+        spans.len(),
+        |from, end| quote(&spans, n, from, end, false),
+        erc20,
+    )?
+    .len();
+    if runs > max_runs {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "no complete Run schedule within the release limit",
+        );
     }
-    Ok(())
+    Ok(runs)
 }
 
 /// Price a return whose burn is not signed yet. A constrained cut can change page alignment at its successor, so
@@ -638,9 +665,53 @@ pub(crate) fn quote_qualified_recovery(
             limits,
             erc20,
             B1_RECEIPT_BYTES,
+            false,
         )
     };
-    let count = spans.len();
+    let run = quote_b1_run_schedule(spans.len(), quoted, erc20)?;
+    let width = gap_proof_len(k);
+    let mut advance: Option<RecoveryQuote> = None;
+    for gaps in 1..=batch {
+        let Some(quote) = quote_range(
+            gap_shape(RecoveryEntry::AdvanceGaps, gaps, width, B1_RECEIPT_BYTES),
+            1,
+            calibration,
+            limits,
+            erc20,
+        ) else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "unqualified full or short Advance or settlement suffix",
+            );
+        };
+        if advance
+            .as_ref()
+            .map_or(true, |highest| quote.fee > highest.fee)
+        {
+            advance = Some(quote);
+        }
+    }
+    let settle =
+        quote_settlement_suffixes(batch, width, calibration, limits, erc20, B1_RECEIPT_BYTES);
+    let (Some(advance), Some(settle)) = (advance, settle) else {
+        return fail_d(
+            Rule::CapacityPreflight,
+            "unqualified full or short Advance or settlement suffix",
+        );
+    };
+    Ok(QualifiedRoute {
+        run,
+        advance,
+        settle,
+    })
+}
+
+#[cfg(feature = "host")]
+fn quote_b1_run_schedule(
+    count: usize,
+    quoted: impl Fn(usize, usize) -> Option<RecoveryQuote>,
+    erc20: bool,
+) -> Result<Vec<RecoveryQuote>> {
     let mut best: Vec<Option<(usize, RecoveryQuote)>> = (0..count).map(|_| None).collect();
     for from in (0..count).rev() {
         if quoted(from, from + 1).is_none() {
@@ -679,41 +750,7 @@ pub(crate) fn quote_qualified_recovery(
             "no complete Run schedule within the admitted limits",
         );
     }
-    let width = gap_proof_len(k);
-    let mut advance: Option<RecoveryQuote> = None;
-    for gaps in 1..=batch {
-        let Some(quote) = quote_range(
-            gap_shape(RecoveryEntry::AdvanceGaps, gaps, width, B1_RECEIPT_BYTES),
-            1,
-            calibration,
-            limits,
-            erc20,
-        ) else {
-            return fail_d(
-                Rule::CapacityPreflight,
-                "unqualified full or short Advance or settlement suffix",
-            );
-        };
-        if advance
-            .as_ref()
-            .map_or(true, |highest| quote.fee > highest.fee)
-        {
-            advance = Some(quote);
-        }
-    }
-    let settle =
-        quote_settlement_suffixes(batch, width, calibration, limits, erc20, B1_RECEIPT_BYTES);
-    let (Some(advance), Some(settle)) = (advance, settle) else {
-        return fail_d(
-            Rule::CapacityPreflight,
-            "unqualified full or short Advance or settlement suffix",
-        );
-    };
-    Ok(QualifiedRoute {
-        run,
-        advance,
-        settle,
-    })
+    Ok(run)
 }
 
 pub(crate) fn check_recovery_calibration(
@@ -1023,6 +1060,7 @@ pub fn preflight_recovery_with_signing_bounds(
             ctx.limits,
             erc20,
             RECEIPT_BYTES,
+            false,
         )
     };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
