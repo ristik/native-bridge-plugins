@@ -60,9 +60,10 @@ use super::recovery::{
 };
 use super::recovery_cost::{
     admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
-    preflight_recovery_with_signing_bounds, quote_erc20_call, quote_qualified_recovery,
-    AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration,
-    RecoveryLimits, RecoverySuffix, RunBatchPolicy, MAX_QUALIFIED_OPERATIONS,
+    preflight_recovery_with_signing_bounds, quote_b1_call, quote_erc20_call,
+    quote_qualified_recovery, AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds,
+    RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix, RunBatchPolicy,
+    MAX_QUALIFIED_OPERATIONS,
 };
 use super::rpc::{
     CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
@@ -3045,7 +3046,7 @@ impl NativeBridgeV2 {
                 ))
             })
             .and_then(|(gas, bytes)| {
-                quote_erc20_call(bytes, gas, &limits).map(|(_, fee)| (gas, bytes, fee))
+                quote_b1_call(bytes, gas, &limits).map(|(_, fee)| (gas, bytes, fee))
             });
         let attempts = if ordinary.is_some() { attempts } else { 0 };
         let reserve = release.forward_reserve(a, segment, run_cuts.len(), attempts)?;
