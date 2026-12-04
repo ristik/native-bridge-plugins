@@ -324,7 +324,9 @@ export function lockWallet(dir: string): void {
     try {
       held = JSON.parse(readFileSync(file, 'utf8'));
     } catch { /* a torn lock file is treated as held */ }
-    if (held.pid === me.pid && held.host === me.host) return; // this process holds it already
+    if (held.pid === me.pid && held.host === me.host) {
+      throw new Error(`the wallet ${dir} is already open in this process`);
+    }
     let alive = true;
     if (held.host === me.host && typeof held.pid === 'number') {
       try {
@@ -758,15 +760,26 @@ export class Wallet {
   public token(label: string): Uint8Array {
     return Uint8Array.from(readFileSync(join(this.dir, 'tokens', this.entry(label).file)));
   }
+  private checkTokenFileAlias(label: string, index: Record<string, TokenEntry>): void {
+    const file = `${this.tokenFile(label)}.cbor`.toLowerCase();
+    const other = Object.entries(index).find(([name, entry]) => name !== label && entry.file.toLowerCase() === file);
+    if (other) throw new Error(`the token name ${label} uses the same file name as ${other[0]} when case is ignored`);
+  }
   /** Refuse LABEL as the name of a new token: not a valid name, already held, or the target of a pending transfer. */
   public checkNewName(label: string): void {
     if (!NAME.test(label)) throw new Error(`a token name is 1 to 64 letters, digits, '.', '_' or '-': ${JSON.stringify(label)}`);
-    if (this.has(label)) throw new Error(`the wallet already has a token named ${label}`);
-    if (existsSync(this.pendingFile(label))) throw new Error(`a transfer to ${label} is pending: finish it first (status)`);
+    const index = this.index;
+    if (index[label]) throw new Error(`the wallet already has a token named ${label}`);
+    this.checkTokenFileAlias(label, index);
+    const pending = `${this.tokenFile(label)}.pending.json`.toLowerCase();
+    if (readdirSync(join(this.dir, 'tokens')).some((name) => name.toLowerCase() === pending)) {
+      throw new Error(`a transfer to ${label} or a case variant is pending: finish it first (status)`);
+    }
     // the parts of an unfinished split are reserved: its resume saves them under these names
-    for (const l of this.labels()) {
-      const e = this.entry(l);
-      if (e.splitInto?.includes(label) && e.spent?.endsWith('(in progress)')) throw new Error(`${label} is reserved by the unfinished split of ${l}: finish it first (status)`);
+    for (const [name, entry] of Object.entries(index)) {
+      if (entry.spent?.endsWith('(in progress)') && entry.splitInto?.some((part) => part.toLowerCase() === label.toLowerCase())) {
+        throw new Error(`${label} is reserved by the unfinished split of ${name}: finish it first (status)`);
+      }
     }
   }
   /** LABEL as a token that can be spent: held, minted, and not spent already. */
@@ -778,9 +791,10 @@ export class Wallet {
   }
   public keep(label: string, token: Uint8Array, owner: number, extra: Partial<TokenEntry> = {}): void {
     if (!NAME.test(label)) throw new Error(`a token name is 1 to 64 letters, digits, '.', '_' or '-': ${JSON.stringify(label)}`);
+    const idx = this.index;
+    this.checkTokenFileAlias(label, idx);
     const file = `${this.tokenFile(label)}.cbor`;
     writeDurable(join(this.dir, 'tokens', file), token);
-    const idx = this.index;
     idx[label] = { ...(idx[label] ?? {}), file, owner, amount: '0', ...extra, ...(this.bridge?.cfg.erc20 ? { domain: hx(this.bridge.domain) } : {}) };
     this.index = idx;
   }
@@ -947,6 +961,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
   const file = w.pendingFile(to);
   if (NAME.test(to) && existsSync(file)) {
     p = JSON.parse(readFileSync(file, 'utf8'));
+    if (p.to !== to) throw new Error(`a transfer to ${p.to} is pending: use that exact name to finish it (status)`);
     if (p.from !== from) throw new Error(`a transfer of ${p.from} to ${to} is pending: run transfer ${p.from} ${to} to finish it`);
   } else {
     w.checkNewName(to);
@@ -959,6 +974,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
     parseKey(key);
     const req = await transferRequest(src, w.owner(e.owner), { recipient: signaturePredicate(key), mask: freshMask(), data: null, deadline: null });
     p = { from, to, owner, ...(toKey ? { toKey: hx(toKey) } : {}), tx: hx(req.tx), cd: hx(req.cd) };
+    w.checkNewName(to);
     writeDurable(file, JSON.stringify(p));
     w.update(from, { spent: `${PENDING}${to}` });
   }
@@ -1004,7 +1020,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
  */
 export async function split(w: Wallet, from: string, owner: number, parts: { label: string; amount: bigint }[], allowUnreturnable = false): Promise<Uint8Array[]> {
   const names = parts.map((p) => p.label);
-  if (new Set(names).size !== names.length) throw new Error('the parts need distinct names');
+  if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) throw new Error('the parts need distinct names when case is ignored');
   const e = w.entry(from);
   const resuming = e.splitInto !== undefined && e.splitInto.join(',') === names.join(',');
   if (!resuming) {
