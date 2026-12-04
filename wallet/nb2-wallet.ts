@@ -279,7 +279,13 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
     if (result.state === 'needs-archive') archiveRequired(result.txHash, result.missing);
     if (result.state === 'vanished') paymentVanished(result.txHash);
     if (result.state === 'route-blocked') routeRequired(result);
-    if (result.state === 'not-paid') throw new Error('no certified payment is available');
+    if (result.state === 'not-paid') {
+      if (result.lastFailure?.action === 'rebuild-history') {
+        throw new Error(`Ordinary payout ${hx(result.lastFailure.txHash)} became stale and reverted. The burn is still valid. `
+          + (ordinary ? 'Run the command again without --ordinary to continue through recovery.' : 'Run this command again to continue through recovery.'));
+      }
+      throw new Error('no certified payment is available');
+    }
     if (result.state === 'checkpoint') {
       say(`certified recovery checkpoint ${hx(result.txHash)}`);
       waitingFor = undefined;
@@ -529,6 +535,9 @@ main().catch((e) => {
     console.error(`not paid yet: ${e.message}`);
     process.exit(1);
   }
-  console.error(e instanceof Nb2Error ? `refused: ${e.rule}: ${e.message}` : e instanceof WalletError ? `refused: ${e.reason}: ${e.message}` : `error: ${(e as Error).message ?? e}`);
+  const payerFunds = e instanceof Nb2Error && e.rule === 'CapacityPreflight' &&
+    (e.detail?.startsWith('insufficient payer balance') || e.detail === 'insufficient free payer balance');
+  const message = e instanceof Nb2Error ? `refused: ${e.rule}: ${e.message}` : e instanceof WalletError ? `refused: ${e.reason}: ${e.message}` : `error: ${(e as Error).message ?? e}`;
+  console.error(message + (payerFunds ? ' If you just funded the payer, wait for the next certified block and repeat the command.' : ''));
   process.exit(1);
 });
