@@ -293,24 +293,37 @@ function saveIntentsBackup(dir: string, record: IntentsRecord): void {
 /**
  * The exclusive lock of a wallet directory: the file `lock` holds the owner's process ID and host. A lock left by a process that no longer
  * runs on this host is taken over; one held elsewhere (another live process, or another host or container, whose liveness this process
- * cannot see) refuses, naming the file to delete once nothing else uses the wallet. Released when the process exits.
+ * cannot see) refuses, naming the file to delete once nothing else uses the wallet. Release it when the work ends, with process exit as a fallback.
  */
-export function lockWallet(dir: string): void {
+export function lockWallet(dir: string): () => void {
   const file = join(dir, 'lock');
   const me = { pid: process.pid, host: hostname() };
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(file, 'wx', 0o600);
-      writeSync(fd, JSON.stringify({ ...me, at: new Date().toISOString() }));
-      io.fsync(fd);
-      closeSync(fd);
-      process.once('exit', () => {
+      const owner = JSON.stringify({ ...me, at: new Date().toISOString() });
+      let released = false;
+      const release = () => {
+        if (released) return;
         try {
-          const held = JSON.parse(readFileSync(file, 'utf8')) as { pid: number; host: string };
-          if (held.pid === me.pid && held.host === me.host) unlinkSync(file);
-        } catch { /* gone already */ }
-      });
-      return;
+          if (readFileSync(file, 'utf8') === owner) unlinkSync(file);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
+        released = true;
+        process.removeListener('exit', release);
+      };
+      try {
+        try {
+          writeSync(fd, owner);
+          io.fsync(fd);
+        } finally { closeSync(fd); }
+      } catch (e) {
+        unlinkSync(file);
+        throw e;
+      }
+      process.once('exit', release);
+      return release;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
@@ -508,7 +521,7 @@ export interface OpenOptions {
   trustFreshnessMs?: number;
   /** run the installation check (chain ID, config() = Γ, the vault's runtime code hash); default true */
   check?: boolean;
-  /** take the wallet directory's exclusive lock (lockWallet); default true. The lane runs one command at a time and opts out. */
+  /** Take the wallet directory's exclusive lock. Defaults to true. */
   lock?: boolean;
   /** wrap the gateway RPC (the lane counts and injects broadcasts through it) */
   wrapRpc?: (rpc: HttpJsonRpc) => JsonRpc;
@@ -527,6 +540,7 @@ export class Wallet {
   #pins!: DeploymentPins;
   #release!: Record<string, unknown> & { pins: Record<string, unknown> };
   #issuerLocator?: {token: Uint8Array; creationTx: Uint8Array; activationTx: Uint8Array};
+  #unlock?: () => void;
 
   public get pins() { return this.#pins; }
   public get release() { return this.#release; }
@@ -593,12 +607,17 @@ export class Wallet {
     if (existsSync(join(dir, 'config.json'))) throw new Error(`${dir} is already a wallet`);
     const secret = config.keyEnv ? Wallet.secretOf(dir, config) : random();
     const w = await new Wallet(dir, secret, config).open({ ...opts, check: true });
-    if (!config.keyEnv) {
-      if (existsSync(join(dir, 'secret.hex'))) throw new Error(`${dir} already holds a secret`);
-      writeDurable(join(dir, 'secret.hex'), `${hx(secret)}\n`, 0o600);
+    try {
+      if (!config.keyEnv) {
+        if (existsSync(join(dir, 'secret.hex'))) throw new Error(`${dir} already holds a secret`);
+        writeDurable(join(dir, 'secret.hex'), `${hx(secret)}\n`, 0o600);
+      }
+      writeDurable(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n');
+      return w;
+    } catch (e) {
+      w.close();
+      throw e;
     }
-    writeDurable(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n');
-    return w;
   }
 
   /** The EVM key (the wallet secret): the lane signs its own measurement transactions with it. */
@@ -661,7 +680,27 @@ export class Wallet {
     if (!this.#issuerLocator && this.pins.erc20 && !opts.rpc) {
       throw new Nb2Error('CapacityPreflight', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
-    if (opts.lock ?? true) lockWallet(this.dir);
+    if (this.#unlock) throw new Error(`the wallet ${this.dir} is already open in this process`);
+    const unlock = (opts.lock ?? true) ? lockWallet(this.dir) : undefined;
+    try {
+      await this.openWithLock(opts);
+    } catch (e) {
+      unlock?.();
+      throw e;
+    }
+    this.#unlock = unlock;
+    return this;
+  }
+
+  /** Release the writer lock after all operations using this wallet have ended. */
+  public close(): void {
+    this.#unlock?.();
+    this.#unlock = undefined;
+  }
+
+  public [Symbol.dispose](): void { this.close(); }
+
+  private async openWithLock(opts: OpenOptions): Promise<void> {
     fsyncDir(this.dir);
     fsyncDir(dirname(this.dir));
     const pin = unhex(readFileSync(this.conn.trustPin, 'utf8'));
@@ -714,7 +753,6 @@ export class Wallet {
       saveIntentsBackup(this.dir, legacy);
       removeDurable(legacyFile);
     }
-    return this;
   }
 
   /** Restore issuance intents by scanning to the current redemption domain's backed-up counter. */

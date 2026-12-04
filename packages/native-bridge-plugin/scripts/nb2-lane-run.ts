@@ -77,7 +77,7 @@ export async function runLaneWorkload(job: Job) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A prior attempt may have created the journal without syncing its name.
   fsyncDir(parent);
-  lockWallet(dir);
+  using lock = { [Symbol.dispose]: lockWallet(dir) };
   const file = join(dir, 'state.json');
   const staged = join(dir, 'evidence');
   const cfg = decodeConfig(job.gamma, job.params);
