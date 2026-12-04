@@ -248,6 +248,7 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
   const formatAmount = assetDisplay(w);
   const consent = restoredFeeConsent(policy);
   if (consent) say(consent);
+  let waitingFor: string | undefined;
   for (;;) {
     const result = await resumePayout(w, rec, policy, ordinary, cold);
     if (result.state === 'paid') {
@@ -260,11 +261,20 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
     if (result.state === 'not-paid') throw new Error('no certified payment is available');
     if (result.state === 'checkpoint') {
       say(`certified recovery checkpoint ${hx(result.txHash)}`);
+      waitingFor = undefined;
       continue;
     }
-    say(result.state === 'pending' ? `waiting for certification of ${hx(result.txHash)}; repeat this command` :
-      `certified failed transaction ${hx(result.txHash)}; repeat this command to replan`);
-    return;
+    if (result.state === 'retry') {
+      say(`certified failed transaction ${hx(result.txHash)}; replanning the return`);
+      waitingFor = undefined;
+      continue;
+    }
+    const hash = hx(result.txHash);
+    if (hash !== waitingFor) {
+      say(`waiting for certification of ${hash}`);
+      waitingFor = hash;
+    }
+    await delay(2_000);
   }
 }
 

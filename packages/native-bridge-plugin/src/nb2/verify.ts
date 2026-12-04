@@ -10,7 +10,7 @@ import { verifyRootMint } from './deposit.js';
 import { Nb2Error, fail, wrap } from './errors.js';
 import { decodeSplitJustification, decodeSplitManifest, decodeSumProof, parentLink, splitOutputCommitment, verifySumProof } from './split.js';
 import {
-  PRED_BURN, PRED_SIGNATURE, VALUE_VERSION, decodeToken, encodeMint, encodeTransfer, lineageOf, encodePredicate, leafValue, mintSourceHash, resultState, signaturePredicate, stateId,
+  PRED_BURN, PRED_SIGNATURE, VALUE_VERSION, decodeToken, encodeMint, encodeTransfer, lineageOf, encodePredicate, leafValue, mintSourceHash, parseInclusionProof, resultState, signaturePredicate, stateId,
   tokenIdOf, type InclusionProof, type LineageLevel, type Predicate, type Token,
 } from './token.js';
 import { bindTrust, claimConsistency, decodeUc, inShard, ucCheck, type TrustInput } from './trust.js';
@@ -176,6 +176,14 @@ async function checkStep(
 export async function verifyCertifiedStep(c: Config, t: TrustInput, tx: Uint8Array, proof: InclusionProof): Promise<void> {
   bindTrust(t, c);
   await checkStep(c, t, proof.cd.source, proof.cd.sourceHash, tx, proof.cd.deadline, proof, { seen: new Set(), claim: claimConsistency() });
+}
+
+/** A certified leaf for this exact source state proves it has been consumed. */
+export async function verifyCertifiedSpend(c: Config, t: TrustInput, sid: Uint8Array, proof: Uint8Array): Promise<void> {
+  bindTrust(t, c);
+  const p = parseInclusionProof(proof);
+  if (!eq(sid, stateId(p.cd.source, p.cd.sourceHash))) fail('InclusionProof', 'proof has another source state');
+  await verifyInclusion(c, t, sid, leafValue(p.cd.txHash, p.t), p, claimConsistency());
 }
 
 /**

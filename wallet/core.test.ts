@@ -17,7 +17,8 @@ import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFI
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
-import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
+import { LocalKeySigner, signTx } from '../packages/native-bridge-plugin/src/nb2/evm.js';
+import { Journal } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { EvmReader } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
@@ -26,7 +27,7 @@ import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugi
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode } from './issuer.js';
 import { readRecoveryRelease } from './recovery.js';
-import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
+import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -36,6 +37,34 @@ const tmp = (): string => {
   return d;
 };
 const hex = (b: Uint8Array): string => `0x${toHex(b)}`;
+
+test('a large journal retains its legacy base and reloads exact entries after failed writes', async () => {
+  const file = join(tmp(), 'journal.json');
+  const store = new FileJournalStore(file);
+  assert.ok(await store.putIf('fees/1', null, '17'));
+  const legacy = readFileSync(file, 'utf8');
+  const packet = 'a'.repeat(1024 * 1024);
+  assert.ok(await store.putIf('checkpoint', null, packet));
+  assert.ok(await store.putIf('fees/1', '17', '19'));
+  assert.equal(readFileSync(file, 'utf8'), legacy);
+  assert.equal(await store.putIf('fees/1', '17', '20'), false);
+
+  const fsync = io.fsync;
+  try {
+    io.fsync = () => { throw new Error('stopped before the new entry was renamed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '21'), /stopped before/);
+  } finally { io.fsync = fsync; }
+  assert.deepEqual(await store.entries('fees/'), [['fees/1', '19']]);
+
+  const durable = io.durable;
+  try {
+    io.durable = () => { throw new Error('stopped after the new entry was committed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '23'), /stopped after/);
+  } finally { io.durable = durable; }
+  const reopened = new FileJournalStore(file);
+  assert.deepEqual(await reopened.entries('fees/'), [['fees/1', '23']]);
+  assert.equal(await reopened.get('checkpoint'), packet);
+});
 
 /** An aggregator that counts submissions and can lose power right after one is certified. */
 class Flaky implements Aggregator {
@@ -260,16 +289,52 @@ test('durability: a power loss right after the burn is certified rolls back to a
   }
 });
 
-test('the wallet lock: a live owner refuses, a dead one on this host is taken over, this process re-enters', async () => {
+test('the wallet lock excludes another handle in the same process and keeps the first signed packet', async () => {
   const d = tmp();
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.ppid, host: hostname(), at: 'then' }));
   assert.throws(() => lockWallet(d), /in use by process/);
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), at: 'then' }));
   lockWallet(d);
   assert.equal(JSON.parse(readFileSync(join(d, 'lock'), 'utf8')).pid, process.pid);
-  lockWallet(d); // re-entrant
+  assert.throws(() => lockWallet(d), /already open in this process/);
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 1, host: 'another-host', at: 'then' }));
   assert.throws(() => lockWallet(d), /delete .*lock/);
+
+  const x = await world();
+  const first = await x.openAt(undefined, { lock: true });
+  const j = first.bridge.journal;
+  assert.ok(await j.store.putIf('large record', null, 'x'.repeat(1024 * 1024)));
+  const id = hex(key('return id'));
+  const request = { chainId: first.bridge.cfg.chainId, nonce: 5n, gas: 60_000n,
+    maxFeePerGas: 20n, maxPriorityFeePerGas: 1n, to: first.bridge.cfg.vault, value: 0n, data: Uint8Array.of(1) };
+  const packet = await signTx(first.signer, request);
+  const staged = { route: 'recovery' as const, raw: hex(packet.raw), continuation: { pending: hex(packet.hash) } };
+  await j.stageB1Payout(id, staged);
+  await j.indexDurableSend(packet.raw);
+  await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
+  const reopened = new Journal(new FileJournalStore(join(x.dir, 'journal.json')), first.bridge.domain);
+  assert.deepEqual(await reopened.stagedB1Payout(id), staged);
+  assert.equal((await reopened.indexedPayerSends(request.chainId, first.signer.address)).get(request.nonce),
+    request.gas * request.maxFeePerGas);
+});
+
+test('different payments cannot alias the same token file by case', async () => {
+  const x = await withCoin();
+  const receiverDir = join(x.dir, 'receiver');
+  const receiver = await x.openAt(receiverDir);
+  await planDeposit(x.w, 'another', 4n);
+  await sendDeposit(x.w, 'another');
+  await mint(x.w, 'another');
+  const first = await transfer(x.w, 'coin', 'out1', 0, receiver.ownerPub(0));
+  const second = await transfer(x.w, 'another', 'out2', 0, receiver.ownerPub(0));
+  await receive(receiver, 'Rent', first, 0);
+  await assert.rejects(receive(receiver, 'rent', second, 0), /same file name as Rent/);
+  const reopened = await x.openAt(receiverDir);
+  assert.deepEqual(reopened.labels(), ['Rent']);
+  assert.deepEqual(reopened.token('Rent'), first);
+  assert.equal(reopened.entry('Rent').amount, '10');
+  await receive(reopened, 'Other', second, 0);
+  assert.equal(reopened.entry('Other').amount, '4');
 });
 
 test('init: a refused installation check leaves no wallet; a passed one writes the secret (0600) and config.json', async () => {

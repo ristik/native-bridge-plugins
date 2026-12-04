@@ -294,6 +294,10 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 impl Aggregator for FakeAggregator {
+    fn lookup_certified_spend(&self, sid: &[u8; 32]) -> Option<Vec<u8>> {
+        self.st.lock().unwrap().certified.get(sid).cloned()
+    }
+
     fn certify(&self, request: &[u8]) -> Result<Vec<u8>> {
         if self.down.load(Ordering::SeqCst) {
             return Err(Error::Other("aggregator unreachable".into()));

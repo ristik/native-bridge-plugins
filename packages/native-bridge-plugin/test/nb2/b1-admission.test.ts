@@ -116,9 +116,10 @@ test('a release admits only its exact schema, class limits and bound digest', ()
   assert.deepEqual(requireB1Envelope(envelope({})), release);
   const erc20 = { assetClass: 'erc20-exact' } as const;
   assert.deepEqual(requireB1Envelope(envelope(erc20)), { ...release, ...erc20 });
+  assert.equal(requireB1Envelope(envelope({ ...erc20, maxRunCalls: 604, maxCalls: 1024 })).maxRunCalls, 604);
   for (const change of [{ assetClass: 'other' as never }, { evidenceSha256: '0x' + '00'.repeat(32) }, { ordinaryAttempts: 65 }, { maxRunCalls: 0 },
     { maxRunCalls: 605 }, { advanceBatch: 0 }, { advanceBatch: 1025 }, { reserveSegments: 0 }, { reserveSegments: 1025 }, { settlementRetries: -1 }, { settlementRetries: 65 },
-    { maxCalls: 0 }, { maxReplacementsPerNonce: 65 }, { ...erc20, ordinaryAttempts: 1 }, { ...erc20, advanceBatch: 2 }, { ...erc20, maxRunCalls: 33 }]) {
+    { maxCalls: 0 }, { maxReplacementsPerNonce: 65 }, { ...erc20, ordinaryAttempts: 1 }, { ...erc20, advanceBatch: 2 }, { ...erc20, maxRunCalls: 605 }]) {
     assert.throws(() => requireB1Envelope(envelope(change)), /invalid B1 admission bounds/, JSON.stringify(change));
   }
   for (const top of [{ schema: 'unicity-nb2-fee-v1' as never }, { qualification: 'unqualified' as const }, { bounds: null }]) {
@@ -150,8 +151,8 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
     ancestors: Array.from({ length: splits }, () => ({ ...held, transfers: [transfer] })) });
   assert.equal(checkB1Lineage(withCounts(600, 1), false), 604);
   assert.equal(checkB1Lineage(withCounts(0, 20), false), 42);
-  assert.equal(checkB1Lineage(withCounts(30, 0), true), 32);
-  for (const [t, d, erc20] of [[601, 0, false], [0, 21, false], [599, 2, false], [31, 0, true]] as const) {
+  assert.equal(checkB1Lineage(withCounts(562, 20), true), 604);
+  for (const [t, d, erc20] of [[601, 0, false], [0, 21, false], [599, 2, false], [563, 20, true]] as const) {
     assert.throws(() => checkB1Lineage(withCounts(t, d), erc20), refusal);
   }
   const calibration = { pins: new Uint8Array(32), runtimeHash: new Uint8Array(32), ranges: rows };
