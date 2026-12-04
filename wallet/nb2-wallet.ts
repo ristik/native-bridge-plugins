@@ -39,7 +39,7 @@ import {
   RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
 } from './core.js';
-import { archiveRequired, issuerHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
+import { archiveRequired, circulationHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
@@ -361,7 +361,7 @@ async function main(): Promise<void> {
     try { return await operation(); }
     catch (error) {
       if (!allowUnreturnable && error instanceof Nb2Error && error.rule === 'CapacityPreflight') {
-        throw new Error(`${error.detail ?? error.message}. To continue on Unicity with this issuer token, explicitly rerun with --allow-unreturnable.`);
+        throw new Error(`${error.detail ?? error.message}. To continue on Unicity, explicitly rerun with --allow-unreturnable.`);
       }
       throw error;
     }
@@ -437,7 +437,7 @@ async function main(): Promise<void> {
       });
       const children = await acceptCirculation(() => split(w, rest[0], w.entry(rest[0]).owner, parts, allowUnreturnable));
       say(`split ${rest[0]} into ${parts.map((p) => `${p.label} (${formatAmount(p.amount)})`).join(' + ')}`);
-      if (erc20) children.forEach((token, index) => say(`${parts[index].label} ${issuerHeadroomText(w, token)}`));
+      if (erc20 || w.pins.b1Admission?.circulation) children.forEach((token, index) => say(`${parts[index].label} ${circulationHeadroomText(w, token)}`));
       return;
     }
     case 'plan-return': {
@@ -517,7 +517,7 @@ async function main(): Promise<void> {
         const minted = token.length > 0;
         if (!all && (e.spent || !minted)) continue;
         say(`${l}: ${formatAmount(e.amount)}${e.spent ? ` (spent: ${e.spent})` : !minted ? ' (deposit, not minted)' : ''}`);
-        if (erc20 && minted && !e.spent) say(`  ${issuerHeadroomText(w, token)}`);
+        if ((erc20 || w.pins.b1Admission?.circulation) && minted && !e.spent) say(`  ${circulationHeadroomText(w, token)}`);
       }
       return;
     }

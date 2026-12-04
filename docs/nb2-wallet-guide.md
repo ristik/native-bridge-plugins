@@ -173,9 +173,17 @@ Two or three repeats are normal while the checkpoint and payout await certificat
 Give the sender the compressed Unicity owner key printed by `address`. Import the resulting
 flat token with `receive NAME TOKEN_FILE`. Use `--owner INDEX` when the destination key is one
 of the wallet's other local owner keys. The wallet verifies the full ancestry, selected split
-allocation and owner before storing the token. Both `receive` and `transfer` print evidence
-bytes, the ordinary history capacity by bytes, and the minimum recovery packet count by
-operation count. `plan-return` measures the current fee and capacity limits.
+allocation and owner before storing the token. With a qualified release, `receive`, `transfer`,
+`split` and `tokens` show the measured Run count and remaining circulation capacity.
+Each transfer uses one operation, and each split uses two on the selected part. The original
+mint and the future burn also use one operation each. A native Run can group up to 16 operations
+when the measured page, opening and gas limits allow it.
+
+The wallet refuses a transfer or split that would take a part outside the release's return limits.
+Use `--allow-unreturnable` to accept or create such a holding for continued use on Unicity.
+`plan-return` prices the current payer policy and vault state. It offers ordinary payout when
+the evidence and the reserved gap history fit the ordinary calibration, and always prices the
+recovery path for a qualified burn.
 
 ## Continuation v1.1 and relayers
 

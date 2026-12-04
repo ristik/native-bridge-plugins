@@ -324,6 +324,51 @@ async function reachSettlement(w: Wallet, rec: ReturnRecord, policy: PayerPolicy
 
 const throttled = (reason: string) => async (): Promise<never> => { throw new RpcError(429, 0, reason); };
 
+test('native circulation uses the qualified batch limit before signing', async (t) => {
+  const { holder, aggregator } = await qualified(t, { maxRunCalls: 1 });
+  let token = holder.token('coin');
+  const owner = holder.owner(0);
+  for (let i = 0; i < 14; i++) {
+    const request = await transferRequest(token, owner, {
+      recipient: signaturePredicate(owner.publicKey), mask: key(`native circulation ${i}`), data: null, deadline: null,
+    });
+    token = appendTransfer(token, request.tx, await aggregator.certify(request.cd));
+  }
+  holder.keep('circ', token, 0, { amount: '19' });
+  assert.deepEqual(holder.bridge.circulationHeadroom(token),
+    { runs: 1, remainingOperations: 0, transfers: 0, splits: 0 });
+  const before = aggregator.calls;
+  await assert.rejects(transfer(holder, 'circ', 'refused', 1), /would make this UCT holding unreturnable/);
+  assert.equal(aggregator.calls, before);
+  assert.equal(holder.entry('circ').spent, undefined);
+  const next = await transfer(holder, 'circ', 'permitted', 1, undefined, false, true);
+  assert.equal(aggregator.calls, before + 1);
+  assert.throws(() => holder.bridge.circulationHeadroom(next), /cannot return under the network profile/);
+});
+
+test('native circulation and B1 return planning share the deployment caps', async (t) => {
+  const { open, holder, doc, policy, aggregator, manifest } = await qualified(t);
+  const vector = JSON.parse(readFileSync(new URL('../tests/nb2-journal/b1-deployment-caps.json', import.meta.url), 'utf8'));
+  doc.admissionEnvelope.binding.ingress = vector.ingress;
+  const token = holder.token('coin');
+  for (const { deploymentGas, deploymentBytes, returnable } of vector.cases) {
+    doc.pins.userGasLimit = String(deploymentGas);
+    doc.pins.maxEncodedTxBytes = deploymentBytes;
+    writeFileSync(manifest, JSON.stringify(doc));
+    const wallet = await open('holder');
+    if (returnable) {
+      assert.equal(wallet.bridge.circulationHeadroom(token)?.runs, 1);
+      assert.equal((await planReturn(wallet, 'coin', undefined, undefined, policy)).record.recovery?.runCuts.length, 1);
+    } else {
+      const before = aggregator.calls;
+      assert.throws(() => wallet.bridge.circulationHeadroom(token), /cannot return under the network profile/);
+      await assert.rejects(transfer(wallet, 'coin', 'too-wide', 1), /would make this UCT holding unreturnable/);
+      await assert.rejects(planReturn(wallet, 'coin', undefined, undefined, policy), /indivisible Run operation/);
+      assert.equal(aggregator.calls, before);
+    }
+  }
+});
+
 test('a qualified quote prices the whole route at the payer cap and refuses what it cannot fund', async (t) => {
   const { holder, chain, open, policy, bounds } = await qualified(t);
   const balance = await holder.bridge.evm.balance(holder.signer.address);

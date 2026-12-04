@@ -353,26 +353,41 @@ function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibra
 }
 
 /** Price the current lineage or its largest possible next records at network limits. */
-export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
-  limits: RecoveryLimits, maxRunCalls: number, additional: readonly number[] = []): number {
-  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, true, token, B1_RECEIPT_BYTES, additional);
-  if (operations > maxRunCalls) fail('CapacityPreflight', `${operations} recovery operations would exceed the issuer limit of ${maxRunCalls}`);
+export function checkCirculationRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
+  limits: RecoveryLimits, maxRunCalls: number, erc20: boolean, additional: readonly number[] = []): number {
+  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, erc20, token, B1_RECEIPT_BYTES, additional);
+  const maximum = erc20 ? Math.min(MAX_QUALIFIED_OPERATIONS, maxRunCalls) : MAX_QUALIFIED_OPERATIONS;
+  if (operations > maximum) fail('CapacityPreflight', `${operations} recovery operations would exceed the limit of ${maximum}`);
   if (additional.length) {
     // Future certificates choose the offset of every following record. Price the
     // largest projected record at the worst page offset and full page width.
     const widest = Math.max(ISSUER_TRANSFER_SPAN, ...additional);
     const future = [{start: 0, end: 1, claims: 2}, {start: 4095, end: 4095 + widest, claims: 1}];
-    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, true, B1_RECEIPT_BYTES)) {
+    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, erc20, B1_RECEIPT_BYTES)) {
       fail('CapacityPreflight', 'a future recovery operation could exceed the measured Run width');
     }
   }
-  return quoteB1RunSchedule(operations, quoted, true, maxRunCalls).length;
+  return quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls).length;
+}
+
+export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
+  limits: RecoveryLimits, maxRunCalls: number, additional: readonly number[] = []): number {
+  return checkCirculationRunWidths(held, token, calibration, limits, maxRunCalls, true, additional);
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > 16) return null;
-  const opening = spans.slice(from, end).reduce((sum, op) => sum + SPARSE + op.claims * (34 + SPARSE), 0);
+  const opening = spans.slice(from, end).reduce((sum, op, offset) => {
+    // Keep the full-width quote for single-operation fallback packets.
+    if (erc20 || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
+    // A nonempty sibling needs a distinct prior leaf. Each operation adds
+    // one SID and at most one claim besides the initial mint's second claim.
+    const prior = from + offset;
+    const sid = 32 + 32 * Math.min(prior, 256);
+    const claim = 32 + 32 * Math.min(prior + 2, 256);
+    return sum + sid + op.claims * (34 + claim);
+  }, 0);
   const shape = runShape(spans, from, end, evidenceBytes, from === 0 ? 0 : receiptBytes, opening);
   return shape === null ? null : quoteRange(shape, from === 0 ? 0 : 1, calibration, limits, erc20);
 }

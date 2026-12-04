@@ -35,7 +35,7 @@ import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  discoverIssuer, EvmReader, HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
+  discoverIssuer, domainOf, EvmReader, HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
   B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, HOLDER_TERMS_SPECIFICATION, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
@@ -48,7 +48,7 @@ import { isCertificationTrustPending } from '../packages/native-bridge-plugin/sr
 import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/verify.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
-import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
+import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -162,10 +162,16 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
   if (qualifiedAdmission && envelope?.qualification === 'qualified' && sealSpacingBlocks !== envelope.binding.sealSpacingBlocks) {
     throw new Nb2Error('CapacityPreflight', 'the deployment and the admission envelope have different seal spacing');
   }
+  const gamma = unhex(p.gamma as string);
+  const vaultRuntimeCodeHash = unhex(p.vaultRuntimeCodeHash as string);
+  const circulation = qualifiedAdmission && envelope?.qualification === 'qualified' &&
+    envelope.bounds?.assetClass === 'native-eoa' && release.recovery !== undefined
+    ? { calibration: readRecoveryRelease(release, vaultRuntimeCodeHash, domainOf(gamma)).calibration, ordinaryRanges: readOrdinaryRanges(release) }
+    : undefined;
   return {
-    ...(qualifiedAdmission ? { b1Admission: { envelope, generationProfile, ...localB1Identity() } }
+    ...(qualifiedAdmission ? { b1Admission: { envelope, generationProfile, circulation, ...localB1Identity() } }
       : disposableTestnet ? { disposableTestnet: true } : {}),
-    gamma: unhex(p.gamma as string), build: p.build, vaultRuntimeCodeHash: unhex(p.vaultRuntimeCodeHash as string),
+    gamma, build: p.build, vaultRuntimeCodeHash,
     ...(sealSpacingBlocks === undefined ? {} : { sealSpacingBlocks }),
     maxEncodedTxBytes: BigInt(p.maxEncodedTxBytes as number), userGasLimit: BigInt(p.userGasLimit as string), gasReserve: BigInt(p.gasReserve as string),
     returnReserveSegments: BigInt(p.returnReserveSegments as number), deploymentBlock: BigInt(p.deploymentBlock as number), stateReadOnly: p.stateReadOnly as boolean,
@@ -1001,7 +1007,7 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
     if (to === from) throw new Error('a transfer needs a new name for its result');
     const src = w.token(from);
     await w.bridge.verifyToken(src);
-    if (!allowUnreturnable) w.bridge.checkIssuerCirculation(src, 'transfer');
+    if (!allowUnreturnable) w.bridge.checkCirculation(src, 'transfer');
     const key = toKey ?? w.ownerPub(owner);
     parseKey(key);
     const req = await transferRequest(src, w.owner(e.owner), { recipient: signaturePredicate(key), mask: freshMask(), data: null, deadline: null });
@@ -1058,7 +1064,7 @@ export async function split(w: Wallet, from: string, owner: number, parts: { lab
   if (!resuming) {
     w.spendable(from);
     for (const n of names) w.checkNewName(n);
-    if (!allowUnreturnable) w.bridge.checkIssuerCirculation(w.token(from), 'split');
+    if (!allowUnreturnable) w.bridge.checkCirculation(w.token(from), 'split');
     w.update(from, { splitInto: names, spent: `split into ${names.join(', ')} (in progress)` });
   }
   const res = await w.bridge.split(w.token(from), w.owner(e.owner), parts.map((p) => ({ ownerKey: w.ownerPub(owner), amount: p.amount })), undefined, {allowUnreturnable});

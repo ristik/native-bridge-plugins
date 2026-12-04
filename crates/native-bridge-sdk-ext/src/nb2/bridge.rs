@@ -49,8 +49,8 @@ use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
 use super::issuer::{
-    derive_issuer_admission, discover_issuer, IssuerActivation, IssuerAdmission, IssuerLocators,
-    IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
+    derive_issuer_admission, discover_issuer, CirculationAdmission, IssuerActivation,
+    IssuerAdmission, IssuerLocators, IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
 };
 use super::journal::*;
 use super::recovery::{
@@ -334,10 +334,12 @@ impl HolderReleaseAdmission {
         })
     }
 
-    pub(crate) fn issuer_run_capacity(&self) -> usize {
+    pub(crate) fn circulation_run_capacity(&self) -> usize {
         let b = &self.bounds;
-        let fixed_calls =
-            b1_advances(b.reserve_segments, b.advance_batch) + 1 + b.settlement_retries;
+        let fixed_calls = b1_advances(b.reserve_segments, b.advance_batch)
+            + 1
+            + b.settlement_retries
+            + b.ordinary_attempts;
         b.max_run_calls
             .min(b.max_calls.saturating_sub(fixed_calls) as usize)
     }
@@ -406,6 +408,27 @@ impl HolderReleaseAdmission {
             calls,
         })
     }
+}
+
+fn recovery_ingress(
+    ingress: &serde_json::Value,
+    user_gas_limit: u64,
+    max_encoded_tx_bytes: u64,
+) -> Result<(u64, usize, usize)> {
+    let width = |key| {
+        ingress[key].as_u64().ok_or_else(|| {
+            Nb2Error::with_detail(
+                Rule::CapacityPreflight,
+                "missing native circulation ingress bound",
+            )
+        })
+    };
+    let gas = width("gas")?.min(user_gas_limit);
+    let signed = width("signedBytes")?
+        .min(width("peerSignedBytes")?)
+        .min(width("frameBytes")?)
+        .min(max_encoded_tx_bytes);
+    Ok((gas, signed as usize, width("calldataBytes")? as usize))
 }
 
 struct ForwardReserve {
@@ -2132,9 +2155,65 @@ impl NativeBridgeV2 {
 
     // ==== circulation =====================================================================================================
 
-    fn check_issuer_circulation(&self, token: &[u8], next: Option<IssuerOperation>) -> Result<()> {
+    fn circulation_admission(&self) -> Result<Option<CirculationAdmission<'_>>> {
         if let Some(admission) = &self.issuer_admission {
             self.check_issuer_planner()?;
+            return Ok(Some(admission.circulation()));
+        }
+        let Some(policy) = self
+            .erc20_return_recovery
+            .as_ref()
+            .filter(|_| self.cfg.erc20.is_none())
+        else {
+            return Ok(None);
+        };
+        let Some(release) = policy.release() else {
+            return Ok(None);
+        };
+        let binding = &release.deployment;
+        if release.bounds.erc20
+            || binding["gammaSha256"] != hex(&Sha256::digest(&self.pins.gamma))
+            || binding["recoveryPins"] != hex(&policy.deployment.pins)
+            || binding["recoveryRuntime"] != hex(&policy.deployment.runtime_hash)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "native circulation calibration differs from the deployment",
+            );
+        }
+        check_recovery_calibration(
+            &self.cfg,
+            &policy.deployment,
+            &*policy.calibration,
+            self.cfg.chain_id,
+        )?;
+        let (gas, signed_bytes, calldata_bytes) = recovery_ingress(
+            &binding["ingress"],
+            self.pins.user_gas_limit,
+            self.pins.max_encoded_tx_bytes,
+        )?;
+        let max_bid = (BigUint::from(1u8) << 256usize) - BigUint::from(1u8);
+        Ok(Some(CirculationAdmission {
+            calibration: &*policy.calibration,
+            limits: RecoveryLimits {
+                gas,
+                signed_bytes,
+                calldata_bytes,
+                chain_id: self.cfg.chain_id,
+                max_nonce: u64::MAX,
+                max_fee_per_gas: max_bid.clone(),
+                max_priority_fee_per_gas: max_bid,
+                max_transaction_fee: None,
+                balance: BigUint::default(),
+                fee_budget: BigUint::default(),
+            },
+            max_runs: release.circulation_run_capacity(),
+            erc20: false,
+        }))
+    }
+
+    fn check_circulation(&self, token: &[u8], next: Option<IssuerOperation>) -> Result<()> {
+        if let Some(admission) = self.circulation_admission()? {
             admission.check_circulation(token, next)?;
         }
         Ok(())
@@ -2142,10 +2221,17 @@ impl NativeBridgeV2 {
 
     /// Return the measured issuer capacity, or a capacity error for an already over-limit holding.
     pub fn issuer_return_headroom(&self, token: &[u8]) -> Result<Option<IssuerReturnHeadroom>> {
-        let Some(admission) = &self.issuer_admission else {
+        if self.cfg.erc20.is_none() {
+            return Ok(None);
+        }
+        self.circulation_headroom(token)
+    }
+
+    /// Return the calibrated operation and packet capacity for a native or issuer holding.
+    pub fn circulation_headroom(&self, token: &[u8]) -> Result<Option<IssuerReturnHeadroom>> {
+        let Some(admission) = self.circulation_admission()? else {
             return Ok(None);
         };
-        self.check_issuer_planner()?;
         admission.circulation_headroom(token).map(Some)
     }
 
@@ -2173,7 +2259,7 @@ impl NativeBridgeV2 {
         allow_unreturnable: bool,
     ) -> Result<HeldToken> {
         if !allow_unreturnable {
-            self.check_issuer_circulation(token, None)?;
+            self.check_circulation(token, None)?;
         }
         if self.cfg.erc20.is_none()
             && hex(&self.cfg.semantic_profile_hash) != IMPORTED_TIP_PROFILE_HASH
@@ -2260,7 +2346,7 @@ impl NativeBridgeV2 {
     ) -> Result<Vec<u8>> {
         self.verify_token(token)?;
         if !allow_unreturnable {
-            self.check_issuer_circulation(token, Some(IssuerOperation::Transfer))?;
+            self.check_circulation(token, Some(IssuerOperation::Transfer))?;
         }
         parse_key(to_key)?;
         let req = transfer_request(
@@ -2329,7 +2415,7 @@ impl NativeBridgeV2 {
             None => {
                 let held = self.verify_token(token)?;
                 if !allow_unreturnable {
-                    self.check_issuer_circulation(token, Some(IssuerOperation::Split))?;
+                    self.check_circulation(token, Some(IssuerOperation::Split))?;
                 }
                 if outputs.is_empty() {
                     return refuse(WalletReason::BadInput, "a split requires an output");

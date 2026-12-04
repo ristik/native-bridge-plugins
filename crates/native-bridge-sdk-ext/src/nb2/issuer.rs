@@ -20,10 +20,10 @@ use super::issuer_template::{verify_issuer_creation, IssuerConstructor, IssuerTe
 use super::journal::{hex, B1_ADMISSION_SCHEMA};
 use super::recovery::RecoveryDeployment;
 use super::recovery_cost::{
-    check_issuer_gap_ranges, check_issuer_run_widths, check_qualified_lineage,
+    check_circulation_run_widths, check_issuer_gap_ranges, check_qualified_lineage,
     qualified_lineage_counts, quote_erc20_recovery, RecoveryCalibration, RecoveryCalibrationRange,
     RecoveryEntry, RecoveryLimits, RecoveryShape, B1_RECEIPT_BYTES, ISSUER_CHILD_SPAN,
-    ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS,
+    ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS,
 };
 use super::rpc::{EvmReader, JsonRpc};
 use super::token::decode_token;
@@ -355,37 +355,56 @@ impl IssuerAdmission {
         }
     }
 
+    pub(crate) fn circulation(&self) -> CirculationAdmission<'_> {
+        CirculationAdmission {
+            calibration: &self.calibration,
+            limits: self.network_limits.clone(),
+            max_runs: self.release.circulation_run_capacity(),
+            erc20: true,
+        }
+    }
+}
+
+pub(crate) struct CirculationAdmission<'a> {
+    pub calibration: &'a dyn RecoveryCalibration,
+    pub limits: RecoveryLimits,
+    pub max_runs: usize,
+    pub erc20: bool,
+}
+
+impl CirculationAdmission<'_> {
     pub(crate) fn check_circulation(
         &self,
         held: &[u8],
         next: Option<IssuerOperation>,
     ) -> Result<()> {
         let token = decode_token(held)?;
-        check_qualified_lineage(&token, true)?;
+        check_qualified_lineage(&token, self.erc20)?;
         let (transfers, splits, _) = qualified_lineage_counts(&token);
         let widths = match next {
             Some(IssuerOperation::Transfer) if transfers == MAX_QUALIFIED_TRANSFERS => {
                 return fail_d(
                     Rule::CapacityPreflight,
-                    "the issuer transfer limit is reached. Return the token first",
+                    "the transfer limit is reached. Return the token first",
                 );
             }
             Some(IssuerOperation::Split) if splits == MAX_QUALIFIED_SPLITS => {
                 return fail_d(
                     Rule::CapacityPreflight,
-                    "the issuer split limit is reached. Return the token first",
+                    "the split limit is reached. Return the token first",
                 );
             }
             Some(IssuerOperation::Transfer) => &[ISSUER_TRANSFER_SPAN][..],
             Some(IssuerOperation::Split) => &[ISSUER_TRANSFER_SPAN, ISSUER_CHILD_SPAN][..],
             None => &[],
         };
-        let result = check_issuer_run_widths(
+        let result = check_circulation_run_widths(
             held,
             &token,
-            &self.calibration,
-            &self.network_limits,
-            self.release.issuer_run_capacity(),
+            self.calibration,
+            &self.limits,
+            self.max_runs,
+            self.erc20,
             widths,
         );
         match result {
@@ -395,41 +414,55 @@ impl IssuerAdmission {
                     .is_some_and(|e| e.rule == Rule::CapacityPreflight) =>
             {
                 let context = if next.is_some() {
-                    "the operation would make this issuer token unreturnable. Return the token first"
+                    "the operation would make this holding unreturnable. Return the token first"
                 } else {
-                    "this issuer token cannot return under the network profile"
+                    "this holding cannot return under the network profile"
                 };
                 fail_d(Rule::CapacityPreflight, format!("{context}. {error}"))
             }
-            value => value,
+            value => value.map(|_| ()),
         }
     }
 
     pub(crate) fn circulation_headroom(&self, held: &[u8]) -> Result<IssuerReturnHeadroom> {
         self.check_circulation(held, None)?;
         let token = decode_token(held)?;
-        let (used_transfers, used_splits, runs) = qualified_lineage_counts(&token);
+        let (used_transfers, used_splits, operations) = qualified_lineage_counts(&token);
         let (transfers, splits) = (
             MAX_QUALIFIED_TRANSFERS - used_transfers,
             MAX_QUALIFIED_SPLITS - used_splits,
         );
-        let max_runs = self.release.issuer_run_capacity();
+        let runs = check_circulation_run_widths(
+            held,
+            &token,
+            self.calibration,
+            &self.limits,
+            self.max_runs,
+            self.erc20,
+            &[],
+        )?;
+        let maximum = if self.erc20 {
+            self.max_runs
+        } else {
+            MAX_QUALIFIED_OPERATIONS
+        };
         let mut fits = 0;
-        let mut ceiling = (max_runs - runs).min(transfers + 2 * splits);
+        let mut ceiling = (maximum - operations).min(transfers + 2 * splits);
         while fits < ceiling {
             let candidate = (fits + ceiling).div_ceil(2);
             let child_slots = (candidate / 2).min(splits);
             let mut widths = vec![ISSUER_TRANSFER_SPAN; candidate];
             widths[candidate - child_slots..].fill(ISSUER_CHILD_SPAN);
-            match check_issuer_run_widths(
+            match check_circulation_run_widths(
                 held,
                 &token,
-                &self.calibration,
-                &self.network_limits,
-                max_runs,
+                self.calibration,
+                &self.limits,
+                self.max_runs,
+                self.erc20,
                 &widths,
             ) {
-                Ok(()) => fits = candidate,
+                Ok(_) => fits = candidate,
                 Err(error)
                     if error
                         .rule()

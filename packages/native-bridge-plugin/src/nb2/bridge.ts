@@ -15,7 +15,7 @@
  */
 import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1LineageCounts, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
   checkB1Receipt, checkB1RenewedPayout, checkGenerationProfile, decodeB1Held, forwardReserve, requireB1Envelope, requirePayerBudget, RETURN_MARKET_FEES, wholePathPrice,
-  type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
+  type AdmissionBinding, type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
 import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
@@ -37,7 +37,7 @@ import {
   type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type RecoveryDeployment } from './recovery.js';
-import { checkIssuerRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
+import { checkCirculationRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
   validRecoveryLimits, type Erc20SigningBounds, type OrdinaryCalibrationRange,
   type RecoveryBacklog, type RecoveryCalibration, type RecoveryLimits } from './recovery-cost.js';
 import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRead, verifySealReceipt, type SealReceipt } from './rules.js';
@@ -210,6 +210,8 @@ export interface DeploymentPins {
   erc20?: Erc20ActivationPins;
   /** Authenticated recovery envelopes, outside Γ. Missing bounds refuse funded burns. */
   b1Admission?: { envelope?: AdmissionEnvelope; walletRevision?: string; expectedBinding?: string;
+    /** Native capacity uses the same measured ranges as admission. */
+    circulation?: { calibration: RecoveryCalibration; ordinaryRanges?: readonly OrdinaryCalibrationRange[] };
     /** Exact b1-profile.json bytes, required for new burns. */
     generationProfile?: Uint8Array };
   /** Explicit opt-in for releases carrying only disposable test-value budgets. */
@@ -950,54 +952,80 @@ export class NativeBridgeV2 {
 
   // ==== circulation =====================================================================================================
 
-  private issuerCirculationLimits() {
+  private circulationLimits() {
+    const erc20 = !!this.cfg.erc20;
+    const { b1Admission } = this.opts.pins;
+    const native = b1Admission?.circulation;
+    const calibration = erc20 ? this.#issuerCalibration : native?.calibration;
+    if (!calibration) return;
     this.checkIssuerPlanner();
     const bounds = this.b1Bounds();
-    const { ingress } = this.opts.pins.b1Admission!.envelope!.binding;
+    const { binding } = b1Admission!.envelope!;
+    if (!erc20 && (bounds.assetClass !== 'native-eoa' || b1CalibrationDigest(binding) !== b1Admission?.expectedBinding ||
+      binding.walletRevision !== b1Admission?.walletRevision || binding.genesis !== hex(this.cfg.executionGenesis) ||
+      binding.vaultRuntime !== hex(this.opts.pins.vaultRuntimeCodeHash) ||
+      binding.gammaSha256 !== hex(sha256(this.opts.pins.gamma)) || binding.recoveryRuntime !== hex(calibration.runtimeHash) ||
+      binding.recoveryPins !== hex(calibration.pins) ||
+      binding.calibrationSha256 !== b1CalibrationDigest({ ranges: calibration.ranges, ordinaryRanges: native?.ordinaryRanges ?? [] }))) {
+      fail('CapacityPreflight', 'native return capacity requires the authenticated calibration for this deployment');
+    }
     const advanceReserve = Math.floor(bounds.reserveSegments / bounds.advanceBatch);
-    const maxRuns = Math.min(bounds.maxRunCalls, bounds.maxCalls - advanceReserve - 1 - bounds.settlementRetries);
-    const limits = {chainId: this.cfg.chainId, gas: BigInt(ingress.gas), calldataBytes: ingress.calldataBytes,
-      signedBytes: Math.min(ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes), maxNonce: (1n << 64n) - 2n,
+    const maxRuns = Math.min(bounds.maxRunCalls, bounds.maxCalls - advanceReserve - 1 - bounds.settlementRetries - bounds.ordinaryAttempts);
+    const limits = {chainId: this.cfg.chainId, ...this.b1IngressLimits(binding.ingress), maxNonce: (1n << 64n) - 2n,
       maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, feeBudget: 0n, balance: 0n, worstCaseEnvelope: true};
-    return {limits, maxRuns};
+    return {limits, maxRuns, calibration, erc20};
   }
 
-  /** Refuse an issuer operation before signing if its result cannot have a complete recovery schedule. */
+  /** Issuer-only check retained for SDK callers. */
   public checkIssuerCirculation(token: Uint8Array, operation?: 'transfer' | 'split'): void {
-    if (!this.#issuerCalibration) return;
+    if (this.cfg.erc20) this.checkCirculation(token, operation);
+  }
+
+  /** Refuse an operation before signing if its result cannot have a complete recovery schedule. */
+  public checkCirculation(token: Uint8Array, operation?: 'transfer' | 'split'): void {
     const next = operation === 'split' ? [ISSUER_TRANSFER_SPAN, ISSUER_CHILD_SPAN] : operation ? [ISSUER_TRANSFER_SPAN] : [];
     try {
-      const {limits, maxRuns} = this.issuerCirculationLimits();
+      const policy = this.circulationLimits();
+      if (!policy) return;
+      const {limits, maxRuns, calibration, erc20} = policy;
       const part = decodeB1Held(token);
-      checkB1Lineage(part, true);
+      checkB1Lineage(part, erc20);
       const {transfers, splits} = b1LineageCounts(part);
       if (operation === 'transfer' && transfers >= MAX_QUALIFIED_TRANSFERS) fail('CapacityPreflight', 'the transfer limit is reached');
       if (operation === 'split' && splits >= MAX_QUALIFIED_SPLITS) fail('CapacityPreflight', 'the split limit is reached');
-      checkIssuerRunWidths(token, part, this.#issuerCalibration, limits, maxRuns, next);
+      checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, next);
     }
     catch (error) {
       if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
-      fail('CapacityPreflight', operation ? `${operation} would make this issuer token unreturnable. Return the token first. ${error.message}`
-        : `this issuer token cannot return under the network profile. ${error.message}`);
+      const asset = this.cfg.erc20 ? 'issuer token' : 'UCT holding';
+      fail('CapacityPreflight', operation ? `${operation} would make this ${asset} unreturnable. Return the token first. ${error.message}`
+        : `this ${asset} cannot return under the network profile. ${error.message}`);
     }
   }
 
   /** Conservatively count additional operations within the measured class, before pricing a payer's actual market bid. */
   public issuerReturnHeadroom(token: Uint8Array): { runs: number; remainingOperations: number; transfers: number; splits: number } | undefined {
-    if (!this.#issuerCalibration) return;
-    this.checkIssuerCirculation(token);
-    const {limits, maxRuns} = this.issuerCirculationLimits();
+    return this.cfg.erc20 ? this.circulationHeadroom(token) : undefined;
+  }
+
+  public circulationHeadroom(token: Uint8Array): { runs: number; remainingOperations: number; transfers: number; splits: number } | undefined {
+    this.checkCirculation(token);
+    const policy = this.circulationLimits();
+    if (!policy) return;
+    const {limits, maxRuns, calibration, erc20} = policy;
     const part = decodeB1Held(token);
-    const {operations: runs, transfers, splits} = b1LineageCounts(part);
+    const {operations, transfers, splits} = b1LineageCounts(part);
+    const runs = checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20);
     let fits = 0;
-    let ceiling = Math.min(maxRuns - runs, MAX_QUALIFIED_TRANSFERS - transfers + 2 * (MAX_QUALIFIED_SPLITS - splits));
+    let ceiling = Math.min((erc20 ? maxRuns : MAX_QUALIFIED_OPERATIONS) - operations,
+      MAX_QUALIFIED_TRANSFERS - transfers + 2 * (MAX_QUALIFIED_SPLITS - splits));
     while (fits < ceiling) {
       const candidate = Math.ceil((fits + ceiling) / 2);
       const splitSlots = Math.min(Math.floor(candidate / 2), MAX_QUALIFIED_SPLITS - splits);
       const childSlots = Math.min(candidate, splitSlots);
       const worst = [...Array(candidate - childSlots).fill(ISSUER_TRANSFER_SPAN), ...Array(childSlots).fill(ISSUER_CHILD_SPAN)];
       try {
-        checkIssuerRunWidths(token, part, this.#issuerCalibration, limits, maxRuns, worst);
+        checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, worst);
         fits = candidate;
       } catch (error) {
         if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
@@ -1022,9 +1050,9 @@ export class NativeBridgeV2 {
 
   /** Verify incoming lineage and bind its receipt to the paired RPC's canonical child. */
   public async verifyReceivedToken(token: Uint8Array, options?: Pick<ProofRecoveryOptions, 'allowUnreturnable'>): ReturnType<NativeBridgeV2['verifyToken']> {
+    if (!options?.allowUnreturnable) this.checkCirculation(token);
     if (!this.cfg.erc20 && toHex(this.cfg.semanticProfileHash) !== IMPORTED_TIP_PROFILE_HASH) return this.verifyToken(token);
     token = Uint8Array.from(token);
-    if (!options?.allowUnreturnable) this.checkIssuerCirculation(token);
     const part = decodeToken(token);
     const mint = lineageOf(part)[0].mint;
     return this.retryingTrust(async (trust) => {
@@ -1045,7 +1073,7 @@ export class NativeBridgeV2 {
       let rec = await this.journal.transferForUpdate(id);
       if (rec === null) {
         await this.verifyToken(token);
-        if (!options?.allowUnreturnable) this.checkIssuerCirculation(token, 'transfer');
+        if (!options?.allowUnreturnable) this.checkCirculation(token, 'transfer');
         const { tx, cd } = await transferRequest(token, owner, { recipient: signaturePredicate(toKey), mask: freshMask(), data: null, deadline: null });
         rec = { ...this.journal.base(), kind: 'transfer', transferId: id, recipient: hex(toKey), tx: hex(tx), request: hex(cd) };
         await this.journal.putTransfer(rec);
@@ -1083,7 +1111,7 @@ export class NativeBridgeV2 {
     let rec = await this.journal.splitForUpdate(hex(id));
     if (rec === null) {
       const held = await this.verifyToken(token);
-      if (!allowUnreturnable) this.checkIssuerCirculation(token, 'split');
+      if (!allowUnreturnable) this.checkCirculation(token, 'split');
       if (outputs.length === 0) refuse('BadInput', 'a split requires an output');
       let sum = 0n;
       for (const o of outputs) {
@@ -1681,12 +1709,11 @@ export class NativeBridgeV2 {
     if (!validRecoveryLimits({ ...configured, chainId: this.cfg.chainId }) ||
       typeof input.ordinaryAttempts !== 'bigint' || input.ordinaryAttempts < 0n) fail('CapacityPreflight', 'invalid payer limits or ordinary attempts');
     const min = (x: bigint, y: bigint) => x < y ? x : y;
-    const limits = this.erc20Limits(configured);
-    limits.calldataBytes = Math.min(configured.calldataBytes, binding.ingress.calldataBytes);
-    limits.signedBytes = Math.min(limits.signedBytes, binding.ingress.signedBytes, binding.ingress.peerSignedBytes);
-    limits.gas = min(limits.gas, BigInt(binding.ingress.gas));
-    limits.maxNonce = min(limits.maxNonce, (1n << 64n) - 2n);
-    limits.worstCaseEnvelope = true;
+    const ingress = this.b1IngressLimits(binding.ingress);
+    const limits: RecoveryLimits = { ...configured, chainId: this.cfg.chainId, worstCaseEnvelope: true,
+      calldataBytes: Math.min(configured.calldataBytes, ingress.calldataBytes),
+      signedBytes: Math.min(configured.signedBytes, ingress.signedBytes), gas: min(configured.gas, ingress.gas),
+      maxNonce: min(configured.maxNonce, (1n << 64n) - 2n) };
     const market = { baseFee: block.header.baseFeePerGas, priority: (await this.evm.fees()).priority };
     const estimate = b1PayoutBid(limits, 0, market);
     const schedule = quoteB1Recovery(source, token, this.cfg.K, bounds.advanceBatch, calibration, limits, !!erc20, bounds.maxRunCalls);
@@ -1983,6 +2010,13 @@ export class NativeBridgeV2 {
     if (consent.earlierFees !== 'unknown' && (typeof consent.earlierFees !== 'bigint' || consent.earlierFees < original)) {
       fail('CapacityPreflight', `earlier attempts can cost up to ${original} wei under the original authorization. The restored-journal consent must state at least that or "unknown"`);
     }
+  }
+
+  private b1IngressLimits(ingress: AdmissionBinding['ingress']): Pick<RecoveryLimits, 'gas' | 'signedBytes' | 'calldataBytes'> {
+    const { userGasLimit, maxEncodedTxBytes } = this.opts.pins;
+    const gas = BigInt(ingress.gas);
+    return { gas: gas < userGasLimit ? gas : userGasLimit, calldataBytes: ingress.calldataBytes,
+      signedBytes: Math.min(Number(maxEncodedTxBytes), ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes) };
   }
 
   private erc20Limits(limits: Erc20ReturnRecovery['limits']): RecoveryLimits {
