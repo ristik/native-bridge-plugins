@@ -410,6 +410,27 @@ impl HolderReleaseAdmission {
     }
 }
 
+fn recovery_ingress(
+    ingress: &serde_json::Value,
+    user_gas_limit: u64,
+    max_encoded_tx_bytes: u64,
+) -> Result<(u64, usize, usize)> {
+    let width = |key| {
+        ingress[key].as_u64().ok_or_else(|| {
+            Nb2Error::with_detail(
+                Rule::CapacityPreflight,
+                "missing native circulation ingress bound",
+            )
+        })
+    };
+    let gas = width("gas")?.min(user_gas_limit);
+    let signed = width("signedBytes")?
+        .min(width("peerSignedBytes")?)
+        .min(width("frameBytes")?)
+        .min(max_encoded_tx_bytes);
+    Ok((gas, signed as usize, width("calldataBytes")? as usize))
+}
+
 struct ForwardReserve {
     advances: u64,
     settlements: u64,
@@ -2166,27 +2187,18 @@ impl NativeBridgeV2 {
             &*policy.calibration,
             self.cfg.chain_id,
         )?;
-        let ingress = &binding["ingress"];
-        let width = |key| {
-            ingress[key].as_u64().ok_or_else(|| {
-                Nb2Error::with_detail(
-                    Rule::CapacityPreflight,
-                    "missing native circulation ingress bound",
-                )
-            })
-        };
-        let gas = width("gas")?.min(self.pins.user_gas_limit);
-        let signed_bytes = width("signedBytes")?
-            .min(width("peerSignedBytes")?)
-            .min(width("frameBytes")?)
-            .min(self.pins.max_encoded_tx_bytes);
+        let (gas, signed_bytes, calldata_bytes) = recovery_ingress(
+            &binding["ingress"],
+            self.pins.user_gas_limit,
+            self.pins.max_encoded_tx_bytes,
+        )?;
         let max_bid = (BigUint::from(1u8) << 256usize) - BigUint::from(1u8);
         Ok(Some(CirculationAdmission {
             calibration: &*policy.calibration,
             limits: RecoveryLimits {
                 gas,
-                signed_bytes: signed_bytes as usize,
-                calldata_bytes: width("calldataBytes")? as usize,
+                signed_bytes,
+                calldata_bytes,
                 chain_id: self.cfg.chain_id,
                 max_nonce: u64::MAX,
                 max_fee_per_gas: max_bid.clone(),

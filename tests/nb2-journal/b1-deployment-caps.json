@@ -1,0 +1,14 @@
+{
+  "ingress": {
+    "gas": 24000000,
+    "calldataBytes": 393216,
+    "signedBytes": 524288,
+    "peerSignedBytes": 524288,
+    "frameBytes": 1048576
+  },
+  "cases": [
+    { "deploymentGas": 24000000, "deploymentBytes": 524288, "returnable": true },
+    { "deploymentGas": 1300000, "deploymentBytes": 524288, "returnable": false },
+    { "deploymentGas": 24000000, "deploymentBytes": 12000, "returnable": false }
+  ]
+}
