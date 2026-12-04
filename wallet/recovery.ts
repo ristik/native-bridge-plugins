@@ -1005,7 +1005,7 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
   if (!cached && completed && progressRecord && journal.complete) {
     const location = journal.complete.location;
     await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed,
-      { blockNumber: uint(location.blockNumber), blockHash: bytes(location.blockHash, 32) }, gasAfter?.(completed));
+      { blockNumber: uint(location.blockNumber), blockHash: bytes(location.blockHash, 32) }, gasAfter?.(completed), undefined, cursor.prior!.seq);
   }
   for (let i = cached?.cuts.length ?? 0; i < journal.cuts.length; i++) {
     const item = journal.cuts[i];
@@ -1026,7 +1026,7 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
       item.head !== (cursor.gap?.cursor && hx(cursor.gap.cursor.head))) throw new Error('saved checkpoint disagrees with the authenticated cut');
     if (progressRecord && (item.cut.kind === 'run' || item.cut.gaps.length === progressRecord.recovery!.advanceGaps)) {
       completed++;
-      await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed), cursor.gap?.cursor?.next);
+      await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed), cursor.gap?.cursor?.next, cursor.prior!.seq);
     }
   }
   if (trust && trust === await w.bridge.verifyWithTrust(async (held) => held)) {
@@ -1813,7 +1813,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       const cuts = journal.cuts.filter(({ cut }) => cut.kind === 'run' || cut.gaps.length === plan.advanceGaps).length;
       const completed = BigInt(cuts + (journal.complete ? plan.runCuts.length : 0));
       await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord,
-        completed, receipt, checkpointGas(w, release, progressRecord)?.(completed), cursor.gap?.cursor?.next);
+        completed, receipt, checkpointGas(w, release, progressRecord)?.(completed), cursor.gap?.cursor?.next, cursor.prior!.seq);
     }
     return { state: 'checkpoint', txHash: bytes(txHint, 32) };
   };

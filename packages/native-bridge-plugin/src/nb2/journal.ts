@@ -278,19 +278,20 @@ export function continuationReserve(continuation: bigint, ordinary: bigint, atte
   return (attempts > 0n && ordinary > continuation ? ordinary : continuation) + attempts * ordinary;
 }
 
-interface RecoveryProgress { completed: bigint; continuationGas?: bigint; covered?: bigint }
-interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec; covered?: Dec }
+interface RecoveryProgress { completed: bigint; continuationGas?: bigint; covered?: bigint; sequence?: bigint }
+interface StoredRecoveryProgress { completed: Dec; continuationGas?: Dec; covered?: Dec; sequence?: Dec }
 
 function recoveryProgressOf(value: string): RecoveryProgress {
-  const { completed, continuationGas, covered } = JSON.parse(value) as StoredRecoveryProgress;
+  const { completed, continuationGas, covered, sequence } = JSON.parse(value) as StoredRecoveryProgress;
   return { completed: undec(completed), continuationGas: continuationGas === undefined ? undefined : undec(continuationGas),
-    covered: covered === undefined ? undefined : undec(covered) };
+    covered: covered === undefined ? undefined : undec(covered), sequence: sequence === undefined ? undefined : undec(sequence) };
 }
 
 function isLaterRecoveryProgress(next: RecoveryProgress, previous: RecoveryProgress): boolean {
   if (next.completed !== previous.completed) return next.completed > previous.completed;
   if (next.covered !== previous.covered) return (next.covered ?? -1n) > (previous.covered ?? -1n);
-  return (next.continuationGas ?? -1n) > (previous.continuationGas ?? -1n);
+  if (next.continuationGas !== previous.continuationGas) return (next.continuationGas ?? -1n) > (previous.continuationGas ?? -1n);
+  return (next.sequence ?? 0n) > (previous.sequence ?? 0n);
 }
 
 /** Price other returns at their admitted ceiling. A verified checkpoint can supply the remaining gas. */
@@ -917,16 +918,16 @@ export class Journal {
 
   /** Publish a replayed checkpoint. Readers independently check execution finality before giving credit. */
   public async indexRecoveryProgress(chainId: bigint, record: ReturnRecord, completed: bigint,
-    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint, covered?: bigint): Promise<void> {
+    block: { blockNumber: bigint; blockHash: Uint8Array }, continuationGas?: bigint, covered?: bigint, sequence?: bigint): Promise<void> {
     const plan = record.recovery;
     if (!plan || completed < 1n) return;
     const path = this.recoveryProgressPath(chainId, record);
     const key = `${path}${dec(block.blockNumber)}/${toHex(block.blockHash)}`;
     const value = JSON.stringify({ completed: dec(completed), continuationGas: continuationGas === undefined ? undefined : dec(continuationGas),
-      covered: covered === undefined ? undefined : dec(covered) });
+      covered: covered === undefined ? undefined : dec(covered), sequence: sequence === undefined ? undefined : dec(sequence) });
     for (;;) {
       const previous = await this.store.get(key);
-      if (previous !== null && !isLaterRecoveryProgress({ completed, continuationGas, covered }, recoveryProgressOf(previous))) return;
+      if (previous !== null && !isLaterRecoveryProgress({ completed, continuationGas, covered, sequence }, recoveryProgressOf(previous))) return;
       if (await this.store.putIf(key, previous, value)) return;
     }
   }

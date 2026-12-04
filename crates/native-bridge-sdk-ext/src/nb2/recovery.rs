@@ -21,7 +21,7 @@ use super::segment::{check_segment_log, fold_history, gap_proof_len, GapTree};
 use super::split::{decode_split_manifest, parent_link};
 use super::token::{decode_token, mint_source_hash, result_state, state_id, token_id_of, Token};
 use super::trust::{bind_trust, decode_uc, shard_bytes, TrustInput};
-use super::util::{cat, u256, u256_64};
+use super::util::{cat, u256, u256_64, word_u64};
 use super::verify::{parse_mint_data, verdict_abi, verify_part, Verdict};
 
 type Hash = [u8; 32];
@@ -613,6 +613,7 @@ impl RecoverySession {
             run_cuts,
             advance_gaps,
             completed,
+            sequence,
             covered,
             start_head,
         } = *plan;
@@ -646,11 +647,14 @@ impl RecoverySession {
                 let Some(receipt) = receipt else {
                     return mismatch();
                 };
-                Some((completed as u64, receipt))
+                Some((sequence, receipt))
             };
             self.run(from, run_cuts[completed], trust, prior)?.calldata
         } else if settle || calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
-            if completed < run_cuts.len() || (completed == run_cuts.len()) != covered.is_none() {
+            if completed < run_cuts.len()
+                || (completed == run_cuts.len()) != covered.is_none()
+                || rest.first() != Some(&if covered.is_some() { 2 } else { 1 })
+            {
                 return mismatch();
             }
             // kind || blob(receipt) || count || start head before the first witnesses || witnesses
@@ -685,6 +689,10 @@ impl RecoverySession {
                         &proof,
                         &self.deployment.recovery,
                     )?;
+                    // An overtaken Advance cannot need archive data at the current cursor.
+                    if log.data.get(..32).and_then(word_u64) != Some(sequence) {
+                        return mismatch();
+                    }
                     let Some(&head) = log.data.last_chunk::<32>() else {
                         return mismatch();
                     };
@@ -739,7 +747,7 @@ impl RecoverySession {
                 }
             }
             let prior = GapPredecessor {
-                seq: completed as u64,
+                seq: sequence,
                 receipt,
                 cursor,
             };
@@ -932,6 +940,28 @@ impl RecoverySession {
         receipt: &[u8],
         expected: &RecoveryEvent,
     ) -> Result<RecoveryReceipt> {
+        self.verify_checkpoint_event(trust, receipt, expected, false)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// The first receipt may instead be a peer's Complete for this exact session and verdict.
+    #[cfg(feature = "host")]
+    pub(crate) fn verify_first_checkpoint(
+        &self,
+        trust: &TrustInput,
+        receipt: &[u8],
+        expected: &RecoveryEvent,
+    ) -> Result<(RecoveryReceipt, Option<u64>)> {
+        self.verify_checkpoint_event(trust, receipt, expected, true)
+    }
+
+    fn verify_checkpoint_event(
+        &self,
+        trust: &TrustInput,
+        receipt: &[u8],
+        expected: &RecoveryEvent,
+        allow_portable_complete: bool,
+    ) -> Result<(RecoveryReceipt, Option<u64>)> {
         if receipt.len() > RECEIPT_CAP {
             return fail_d(Rule::InputTooLarge, "cold receipt");
         }
@@ -942,19 +972,41 @@ impl RecoverySession {
         let log = verify_receipt_log_at(&self.cfg, &held, &proof, &self.deployment.recovery)?;
         if log.address != self.deployment.recovery
             || log.topics.len() != 2
-            || log.topics[0] != expected.kind.topic()
             || log.topics[1] != self.session
-            || log.data != expected.data
         {
             return refuse(WalletReason::ProviderFault, "recovery checkpoint mismatch");
         }
-        Ok(RecoveryReceipt {
-            encoded: receipt.to_vec(),
-            block_number: log.header.number_u64(),
-            block_hash: he(&[&proof.header]),
-            tx_index: proof.tx_index,
-            log_index: proof.log_index,
-        })
+        let complete_sequence =
+            if log.topics[0] == expected.kind.topic() && log.data == expected.data {
+                None
+            } else if allow_portable_complete && log.topics[0] == EventKind::Complete.topic() {
+                let Some(sequence) =
+                    log.data.get(..32).and_then(word_u64).filter(|&sequence| {
+                        (1..=self.operation_count() as u64).contains(&sequence)
+                    })
+                else {
+                    return refuse(
+                        WalletReason::ProviderFault,
+                        "invalid portable Complete sequence",
+                    );
+                };
+                if log.data[32..] != verdict_abi(&self.verdict) {
+                    return refuse(WalletReason::ProviderFault, "recovery checkpoint mismatch");
+                }
+                Some(sequence)
+            } else {
+                return refuse(WalletReason::ProviderFault, "recovery checkpoint mismatch");
+            };
+        Ok((
+            RecoveryReceipt {
+                encoded: receipt.to_vec(),
+                block_number: log.header.number_u64(),
+                block_hash: he(&[&proof.header]),
+                tx_index: proof.tx_index,
+                log_index: proof.log_index,
+            },
+            complete_sequence,
+        ))
     }
 
     /// Trim only an external predecessor presentation, rechecking the actual historical quorum after each removal.
@@ -1077,6 +1129,7 @@ pub(crate) struct CheckpointPlan<'a> {
     pub run_cuts: &'a [usize],
     pub advance_gaps: usize,
     pub completed: usize,
+    pub sequence: u64,
     pub covered: Option<u64>,
     pub start_head: Hash,
 }
