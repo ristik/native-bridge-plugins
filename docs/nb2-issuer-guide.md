@@ -2,32 +2,54 @@
 
 The wallet accepts `FixedSupplyToken` and `CappedMintToken` from the published [template artifact](../protocol/issuer/templates-v1.json). Both use 18 decimals. The capped template fixes a cap and one mint authority at creation. Inspect a token to see its cap, minter and vault liability limit. ERC20 CLI amounts are integers in base units.
 
-Get the issuer network profile and its SHA-256 from the testnet operator. Keep the profile next to the operator’s `trust-base.bundle.cbor`, `trust-base.genesis.entryid` and `b1-profile.json`. Use a gateway that serves certified receipts, raw transactions by block and index, historical logs, and state proofs. The issuer may publish the two transaction hashes as lookup hints. The wallet verifies those transactions the same way it verifies ones it finds by address.
+## Set up the wallet
 
-## Deploy and activate
+Use the operator’s wallet version with issuer support, Node.js 22 or later, and `npm ci` in the wallet checkout. Ask the testnet operator for the public release URL, the SHA-256 of `issuer-network.json`, and the RPC gateway URL. Use the operator’s authenticated announcement for the digest. The public gateway serves the certified receipts, raw transactions, historical logs, and state proofs the wallet needs.
 
-From the wallet checkout, put the issuer’s EVM key in an environment variable, here `ISSUER_KEY`. Fund the issuer with test UCT for gas. Set these shell variables from the operator’s package.
+Run the examples below from the wallet checkout in Bash. Set `RELEASE_URL` to the operator’s release directory URL, `ISSUER_NETWORK_SHA256` to the announced 64 hex digits, and `RPC` to the operator’s JSON-RPC endpoint. If the aggregator has a separate URL, add `--aggregator URL` to `net`. Otherwise the wallet uses `/aggregator` on the RPC origin.
 
 ```bash
+set -euo pipefail
+mkdir -p ./issuer-release
+for f in issuer-network.json b1-profile.json trust-base.bundle.cbor trust-base.genesis.entryid \
+  erc20-vault.initcode erc20-recovery.initcode; do
+  curl -fsS "${RELEASE_URL%/}/$f" -o "./issuer-release/$f"
+done
+read -rsp 'Funded issuer EVM private key (32 bytes in hex): ' ISSUER_KEY; printf '\n'
+export ISSUER_KEY
 wallet=(node --import tsx wallet/nb2-wallet.ts)
-net=(--network "$ISSUER_NETWORK" --network-sha256 "$ISSUER_NETWORK_SHA256" --rpc "$RPC")
-fees=(--max-fee-per-gas "$FEE_CAP_WEI" --max-priority-fee-per-gas "$TIP_CAP_WEI" --max-total-fee "$TOTAL_FEE_CAP_WEI")
-"${wallet[@]}" issuer-deploy "${net[@]}" "${fees[@]}" --signer-env ISSUER_KEY \
+net=(--network ./issuer-release/issuer-network.json --network-sha256 "$ISSUER_NETWORK_SHA256" --rpc "$RPC")
+```
+
+Use a testnet account with test UCT on this EVM network. With the defaults, 0.1 test UCT covers the combined fee ceilings of deployment and activation. Use `--signer-env NAME` on either signing command if you keep the key in another environment variable.
+
+## Deploy, activate, and publish
+
+Set `ISSUER_HOLDER` to the EVM address that should receive the initial supply. It can be the funded issuer’s address. The example creates 1,000 whole tokens because one token is `1000000000000000000` base units. Names are 1–64 UTF-8 bytes and symbols are 1–16 UTF-8 bytes.
+
+```bash
+"${wallet[@]}" issuer-deploy "${net[@]}" \
   --template FixedSupplyToken --name 'Example Token' --symbol EXM \
   --holder "$ISSUER_HOLDER" --supply 1000000000000000000000
 ```
 
-Set the three fee ceilings in wei. Before signing, the wallet prints the proposed fee, tip and maximum total and refuses a bid that exceeds any ceiling.
+To deploy `CappedMintToken`, use that template name and pass `--cap` in base units and `--minter` with the fixed mint authority’s EVM address. The cap must cover the initial supply. Both signing commands wait up to one minute for finality. If a transaction is still pending, keep the printed details and continue with the next command once it finalizes.
 
-For `CappedMintToken`, also pass `--cap` in base units and `--minter` with the fixed mint authority’s address. Save the printed creation hash and token address. After certification, activate with the raw hex vault and recovery initcodes supplied by the operator.
+Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
 
 ```bash
-"${wallet[@]}" issuer-activate "${net[@]}" "${fees[@]}" --signer-env ISSUER_KEY --token "$TOKEN" \
-  --creation-tx "$CREATION_TX" --vault-initcode "$VAULT_INITCODE" --recovery-initcode "$RECOVERY_INITCODE"
+"${wallet[@]}" issuer-activate "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX"
+```
+
+After activation finalizes, export the token’s public details. The wallet verifies the original activation certificate.
+
+```bash
 "${wallet[@]}" issuer-export "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX" > issuer-token.json
 ```
 
-Run export after the activation is certified. Publish the chain ID, execution genesis and token address. The export also contains the original creation and activation hashes, the predicted vault and recovery pair, and authenticated token details. A holder can give those hashes as `--creation-tx` and `--activation-tx` to an archive gateway.
+Publish `issuer-token.json` together with the operator’s release location. Holders identify the token by its chain ID, execution genesis, and token address. The export includes the original creation and activation hashes, which holders can supply as `--creation-tx` and `--activation-tx` when using an archive gateway. The wallet verifies the same certified data whether it finds the transactions by address or receives the hashes as hints.
+
+Deploy and activate each default to a fee cap of `5000000000` wei/gas (5 gwei), a tip cap of `2000000000` wei/gas (2 gwei), and a maximum total fee of `50000000000000000` wei (0.05 test UCT) per transaction. The wallet prints the RPC-derived bid and maximum total before signing. If network fees exceed a cap, wait for fees to fall or override the relevant ceiling in wei with `--max-fee-per-gas`, `--max-priority-fee-per-gas`, or `--max-total-fee`.
 
 ## Import, deposit and return
 
@@ -54,6 +76,8 @@ Fund the printed payer address with the issuer token and enough test UCT for fee
 
 Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. The issuer profile admits recovery settlement with zero ordinary attempts.
 
+The payer signs one Run transaction per history operation, plus any Advances and settlement. A return near the 604-operation limit takes about 600 signatures. Keep about 0.0015 test UCT available for the return after one transfer on the test network. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
+
 After a restart, reopen the same wallet directory and run `status`, then repeat `redeem coin --recover --return-policy "$PAYER_POLICY"`. Keep the wallet journal, private backup and original operator profile. A fresh burn requires the profile’s planner identifier to match the SDK. It can still recover a return signed under the original profile. On a replacement journal, use the private return backup, the locally derived `issuer-deployment.json`, the original pinned network profile and the authorized payer. Use the restored-fee consent procedure in the [wallet guide](nb2-wallet-guide.md) when earlier payer attempts are missing.
 
 ```bash
@@ -62,6 +86,8 @@ After a restart, reopen the same wallet directory and run `status`, then repeat 
 ```
 
 ## Network profile for operators
+
+Publish the reviewed issuer profile as `issuer-network.json` in the deployment’s public wallet directory. The VR release exporter includes that profile and both activation files with the block profile and trust-base files. Announce the profile SHA-256, release and RPC URLs, and compatible wallet version through the operator’s trusted channel.
 
 Use `schema: "unicity-nb2-issuer-network-v1"` and `realValueAuthorized: false`. Pin `receiptRule` to `0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94`. Use the verified rule-v2 deployment for `chainId`, `executionGenesis`, `rootGenesis`, `semanticProfileHash`, `factory`, `factoryRuntimeHash`, `factoryBlock`, `vaultInitcodeHash`, `recoveryInitcodeHash`, `emitterDigest` and `sealSpacingBlocks`. Encode `chainId` and `factoryBlock` as decimal strings and binary fields as lowercase `0x` hex. Set `planner` to the identifier in the SDK used to measure the rows. Set `blockProfileSha256` to the lowercase SHA-256 of the original `b1-profile.json`. Set `ingress` with the generation’s `gas`, `calldataBytes`, `signedBytes`, `peerSignedBytes` and `frameBytes` limits.
 
