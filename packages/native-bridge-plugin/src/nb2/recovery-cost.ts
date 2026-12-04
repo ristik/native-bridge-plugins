@@ -363,7 +363,7 @@ export function checkCirculationRunWidths(held: Uint8Array, token: ReturnType<ty
     // largest projected record at the worst page offset and full page width.
     const widest = Math.max(ISSUER_TRANSFER_SPAN, ...additional);
     const future = [{start: 0, end: 1, claims: 2}, {start: 4095, end: 4095 + widest, claims: 1}];
-    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, erc20, B1_RECEIPT_BYTES, true)) {
+    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, erc20, B1_RECEIPT_BYTES)) {
       fail('CapacityPreflight', 'a future recovery operation could exceed the measured Run width');
     }
   }
@@ -376,11 +376,11 @@ export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof 
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES, mature = false): RecoveryQuote | null {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > 16) return null;
   const opening = spans.slice(from, end).reduce((sum, op, offset) => {
     // Keep the full-width quote for single-operation fallback packets.
-    if (erc20 || mature || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
+    if (erc20 || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
     // A nonempty sibling needs a distinct prior leaf. Each operation adds
     // one SID and at most one claim besides the initial mint's second claim.
     const prior = from + offset;

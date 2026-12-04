@@ -295,7 +295,6 @@ fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (V
     (spans, end)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn quote_run_cut(
     spans: &[Span],
     n: usize,
@@ -304,7 +303,6 @@ fn quote_run_cut(
     limits: &RecoveryLimits,
     erc20: bool,
     receipt_bytes: usize,
-    mature: bool,
 ) -> Option<RecoveryQuote> {
     let (from, end) = (cut.start, cut.end);
     let opening = spans[from..end]
@@ -312,7 +310,7 @@ fn quote_run_cut(
         .enumerate()
         .map(|(offset, op)| {
             // Keep the full-width quote for single-operation fallback packets.
-            if erc20 || mature || end == from + 1 {
+            if erc20 || end == from + 1 {
                 return SPARSE + op.claims * (34 + SPARSE);
             }
             // Every nonempty sibling must contain a distinct earlier leaf.
@@ -413,7 +411,6 @@ pub(crate) fn admitted_recovery_gas(
                 limits,
                 erc20,
                 receipt_bytes,
-                false,
             ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -597,7 +594,7 @@ pub(crate) fn check_circulation_run_widths(
             ),
         );
     }
-    let quote = |spans: &[Span], n, from, end, mature| {
+    let quote = |spans: &[Span], n, from, end| {
         quote_run_cut(
             spans,
             n,
@@ -606,7 +603,6 @@ pub(crate) fn check_circulation_run_widths(
             limits,
             erc20,
             B1_RECEIPT_BYTES,
-            mature,
         )
     };
     if let Some(&width) = additional.iter().max() {
@@ -622,19 +618,15 @@ pub(crate) fn check_circulation_run_widths(
                 claims: 1,
             },
         ];
-        if quote(&future, n.div_ceil(4096) * 4096, 1, 2, true).is_none() {
+        if quote(&future, n.div_ceil(4096) * 4096, 1, 2).is_none() {
             return fail_d(
                 Rule::CapacityPreflight,
                 "a future recovery operation could exceed the measured Run width",
             );
         }
     }
-    let runs = quote_b1_run_schedule(
-        spans.len(),
-        |from, end| quote(&spans, n, from, end, false),
-        erc20,
-    )?
-    .len();
+    let runs =
+        quote_b1_run_schedule(spans.len(), |from, end| quote(&spans, n, from, end), erc20)?.len();
     if runs > max_runs {
         return fail_d(
             Rule::CapacityPreflight,
@@ -666,7 +658,6 @@ pub(crate) fn quote_qualified_recovery(
             limits,
             erc20,
             B1_RECEIPT_BYTES,
-            false,
         )
     };
     let run = quote_b1_run_schedule(spans.len(), quoted, erc20)?;
@@ -1061,7 +1052,6 @@ pub fn preflight_recovery_with_signing_bounds(
             ctx.limits,
             erc20,
             RECEIPT_BYTES,
-            false,
         )
     };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
