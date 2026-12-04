@@ -489,6 +489,9 @@ main().catch((e) => {
     console.error(`not paid yet: ${e.message}`);
     process.exit(1);
   }
-  console.error(e instanceof Nb2Error ? `refused: ${e.rule}: ${e.message}` : e instanceof WalletError ? `refused: ${e.reason}: ${e.message}` : `error: ${(e as Error).message ?? e}`);
+  const payerFunds = e instanceof Nb2Error && e.rule === 'CapacityPreflight' &&
+    (e.detail?.startsWith('insufficient payer balance') || e.detail === 'insufficient free payer balance');
+  const message = e instanceof Nb2Error ? `refused: ${e.rule}: ${e.message}` : e instanceof WalletError ? `refused: ${e.reason}: ${e.message}` : `error: ${(e as Error).message ?? e}`;
+  console.error(message + (payerFunds ? ' If you just funded the payer, wait for the next certified block and repeat the command.' : ''));
   process.exit(1);
 });
