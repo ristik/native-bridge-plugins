@@ -382,7 +382,7 @@ pub(crate) fn decode_cd(it: &Item<'_>) -> Result<Certification> {
 
 const MAX_PROOF_UC_BYTES: usize = 24 << 10;
 
-fn decode_proof(it: &Item<'_>, b: &[u8]) -> Result<InclusionProof> {
+pub(crate) fn decode_proof(it: &Item<'_>, b: &[u8]) -> Result<InclusionProof> {
     let k = array(tag_content(it, tag::INCLUSION)?, 5)?;
     version(&k[0], INCLUSION_VERSION)?;
     let cd = decode_cd(&k[1])?;

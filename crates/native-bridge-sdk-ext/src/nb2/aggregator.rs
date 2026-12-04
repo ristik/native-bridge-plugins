@@ -96,4 +96,13 @@ where
             }
         }
     }
+
+    fn lookup_certified_spend(&self, sid: &[u8; 32]) -> Option<Vec<u8>> {
+        let encoded = unicity_token::cbor::encode_byte_string(sid);
+        let sid = StateId::from_cbor(Decoder::new(&encoded)).ok()?;
+        self.client
+            .get_inclusion_proof(&sid)
+            .ok()
+            .map(|proof| proof.to_cbor())
+    }
 }

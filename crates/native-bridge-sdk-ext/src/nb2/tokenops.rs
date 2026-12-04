@@ -60,6 +60,11 @@ impl OwnerSigner for LocalOwner {
 /// The aggregator: certify a request (exact CD bytes) and return its inclusion proof (exact bytes). Resubmitting must be harmless.
 pub trait Aggregator {
     fn certify(&self, request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Fetch one exact source state's proof if available.
+    fn lookup_certified_spend(&self, _sid: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// A transaction and its certification request.

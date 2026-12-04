@@ -454,6 +454,45 @@ fn recovery_from_the_seed_and_the_intent_high_water_mark() {
 // ---- scenario.test.ts ----
 
 #[test]
+fn receipt_identity_survives_spending_and_reopen() {
+    let w = setup();
+    let store = World::store();
+    let bridge = open(&w, "receiving wallet", store.clone());
+    let payer = w.evm_account("sender");
+    let alice = local_owner(&key("sender"));
+    let bob = local_owner(&key("receiver"));
+    let minted = minted(&bridge, &payer, &alice, 9);
+    let incoming = bridge.transfer(&minted, &alice, &bob.public_key()).unwrap();
+    assert!(bridge
+        .accept_received_token(&incoming, &alice.public_key(), false)
+        .is_err());
+    let receipt = bridge
+        .accept_received_token(&incoming, &bob.public_key(), false)
+        .unwrap();
+    assert!(bridge
+        .accept_received_token(&incoming, &bob.public_key(), false)
+        .is_err());
+    let sent = bridge
+        .transfer(&incoming, &bob, &alice.public_key())
+        .unwrap();
+    let reopened = open(&w, "receiving wallet", store);
+    assert!(reopened
+        .accept_received_token(&incoming, &bob.public_key(), true)
+        .is_err());
+    let another_device = open(&w, "receiving wallet", World::store());
+    let error = another_device
+        .accept_received_token(&incoming, &bob.public_key(), true)
+        .unwrap_err();
+    assert!(error.to_string().contains("certified evidence"));
+    let back = reopened.transfer(&sent, &alice, &bob.public_key()).unwrap();
+    let returned = reopened
+        .accept_received_token(&back, &bob.public_key(), false)
+        .unwrap();
+    assert_eq!(returned.token_id, receipt.token_id);
+    assert_ne!(returned.state, receipt.state);
+}
+
+#[test]
 fn reference_scenario_100_to_60_40_to_60_15_25_all_returned() {
     let w = setup();
     let store = World::store();

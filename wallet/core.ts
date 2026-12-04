@@ -21,7 +21,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -41,9 +41,11 @@ import {
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HU, parseKey } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
-import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/token.js';
-import { transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
+import { cBytes } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
+import { signaturePredicate, stateId, tokenIdOf } from '../packages/native-bridge-plugin/src/nb2/token.js';
+import { headOf, transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
+import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/verify.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
@@ -332,32 +334,95 @@ export function lockWallet(dir: string): void {
 }
 
 /**
- * The plug-in's JournalStore as one JSON file, written durably (writeDurable). Its compare-and-swap is atomic within one process; the wallet
- * lock (lockWallet) keeps every other process out of the directory, so `putIf` meets the journal contract (docs/nb2-journal.md): atomic, and
- * durable once it resolves.
+ * The wallet lock excludes other writers. Small journals are single JSON files.
+ * When a large value is stored, subsequent writes go to individual files over
+ * the original journal so a nonce or fee update never rewrites a large return.
  */
 export class FileJournalStore implements JournalStore {
+  private readonly changes = new Map<string, string>();
+  private base: Record<string, string> = {};
+  private baseBytes = 0;
+  private signature?: string;
+  private split = false;
+
   public constructor(private readonly file: string) {}
-  private load(): Record<string, string> {
-    return existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {};
+
+  private changeFile(key: string): string {
+    return join(this.file + '.d', toHex(sha256(new TextEncoder().encode(key))));
   }
+
+  private load(): void {
+    if (this.split) return;
+    const info = statSync(this.file, { bigint: true, throwIfNoEntry: false });
+    const signature = info ? `${info.ino}/${info.size}/${info.mtimeNs}/${info.ctimeNs}` : '';
+    if (signature !== this.signature) {
+      this.base = info ? JSON.parse(readFileSync(this.file, 'utf8')) : {};
+      this.baseBytes = Number(info?.size ?? 0n);
+      this.signature = signature;
+    }
+    if (!existsSync(this.file + '.d')) return;
+    this.changes.clear();
+    for (const name of readdirSync(this.file + '.d')) {
+      if (name.endsWith('.tmp')) continue; // interrupted atomic replacement
+      const path = join(this.file + '.d', name);
+      const [key, value] = JSON.parse(readFileSync(path, 'utf8')) as [string, string];
+      if (typeof key !== 'string' || typeof value !== 'string' || path !== this.changeFile(key)) {
+        throw new Error('invalid wallet journal entry');
+      }
+      this.changes.set(key, value);
+    }
+    this.split = true;
+  }
+
+  private value(key: string): string | null {
+    return this.changes.get(key) ?? (Object.hasOwn(this.base, key) ? this.base[key] : null);
+  }
+
   public get(key: string): Promise<string | null> {
-    return Promise.resolve(this.load()[key] ?? null);
+    this.load();
+    return Promise.resolve(this.value(key));
   }
+
   public putIf(key: string, expected: string | null, value: string): Promise<boolean> {
-    const m = this.load();
-    if ((m[key] ?? null) !== expected) return Promise.resolve(false);
-    m[key] = value;
-    writeDurable(this.file, JSON.stringify(m));
+    this.load();
+    if (this.value(key) !== expected) return Promise.resolve(false);
+    if (!this.split && Math.max(this.baseBytes, value.length) >= 1024 * 1024) {
+      mkdirSync(this.file + '.d', { mode: 0o700 });
+      fsyncDir(dirname(this.file));
+      this.split = true;
+    }
+    if (this.split) {
+      try { writeDurable(this.changeFile(key), JSON.stringify([key, value])); }
+      catch (error) {
+        // A failure can occur after rename. Read the committed state on retry.
+        this.split = false;
+        this.changes.clear();
+        throw error;
+      }
+      this.changes.set(key, value);
+    } else {
+      writeDurable(this.file, JSON.stringify({ ...this.base, [key]: value }));
+    }
     return Promise.resolve(true);
   }
+
+  private keys(prefix: string): string[] {
+    return [...new Set([...Object.keys(this.base), ...this.changes.keys()])].filter((k) => k.startsWith(prefix)).sort();
+  }
+
   public list(prefix: string): Promise<string[]> {
-    return Promise.resolve(Object.keys(this.load()).filter((k) => k.startsWith(prefix)).sort());
+    this.load();
+    return Promise.resolve(this.keys(prefix));
+  }
+
+  public entries(prefix: string): Promise<[string, string][]> {
+    this.load();
+    return Promise.resolve(this.keys(prefix).map((key) => [key, this.value(key)!]));
   }
 }
 
 /** A token the wallet holds, by the name the user gave it. `spent` says why it is no longer held (split, transferred, burned, sent). */
-export interface TokenEntry { file: string; domain?: string; requested?: string; minCredit?: string; owner: number; amount: string; intent?: string; returnId?: string; authorizedRecipient?: string; note?: string; spent?: string; splitInto?: string[] }
+export interface TokenEntry { file: string; domain?: string; receivedState?: string; requested?: string; minCredit?: string; owner: number; amount: string; intent?: string; returnId?: string; authorizedRecipient?: string; note?: string; spent?: string; splitInto?: string[] }
 
 /** A transfer between its request and its saved result: tokens/<to>.pending.json. */
 interface PendingTransfer { from: string; to: string; owner: number; toKey?: string; tx: string; cd: string; proof?: string }
@@ -423,6 +488,12 @@ export class GatewayAggregator {
     }
     await this.submit(request);
     return this.proof(request);
+  }
+
+  public async lookupCertifiedSpend(sid: Uint8Array): Promise<Uint8Array | undefined> {
+    const request = StateId.fromCBOR(cBytes(sid));
+    const { inclusionProof } = await this.client.getInclusionProof(request, { waitMs: 0, signal: AbortSignal.timeout(2_000) });
+    return inclusionProof?.toCBOR();
   }
 }
 
@@ -706,6 +777,28 @@ export class Wallet {
     const idx = this.index;
     idx[label] = { ...(idx[label] ?? {}), file, owner, amount: '0', ...extra, ...(this.bridge?.cfg.erc20 ? { domain: hx(this.bridge.domain) } : {}) };
     this.index = idx;
+  }
+
+  /** Commit the receipt identity with its holding. Spent labels retain it. */
+  public keepReceived(label: string, token: Uint8Array, owner: number,
+    held: { tokenId: Uint8Array; state: Uint8Array; amount: bigint }): void {
+    this.checkNewName(label);
+    const domain = hx(this.bridge.domain);
+    const identity = (tokenId: Uint8Array, state: Uint8Array) => `${domain}/${hx(tokenId)}/${hx(state)}`;
+    const receivedState = identity(held.tokenId, held.state);
+    for (const [name, entry] of Object.entries(this.index)) {
+      if (entry.domain && entry.domain !== domain) continue;
+      let existing = entry.receivedState;
+      if (existing === undefined) {
+        // A legacy or locally created holding still retains its token after spending.
+        const saved = this.token(name);
+        if (!saved.length) continue;
+        const part = decodeToken(saved);
+        existing = identity(tokenIdOf(part.mint.salt, part.mint.network), headOf(part).state);
+      }
+      if (existing === receivedState) throw new Error(`this payment state is already recorded as ${name}`);
+    }
+    this.keep(label, token, owner, { amount: String(held.amount), receivedState });
   }
   public update(label: string, extra: Partial<TokenEntry>): void {
     const idx = this.index;
@@ -1059,9 +1152,19 @@ export async function receive(w: Wallet, label: string, token: Uint8Array, owner
   const snapshot = Uint8Array.from(token);
   const held = await w.bridge.verifyReceivedToken(snapshot, {allowUnreturnable});
   if (!held.owner || !eq(held.owner, w.ownerPub(owner))) throw new Error('the verified token belongs to another owner');
+  const sid = stateId(signaturePredicate(held.owner), held.state);
+  const confirmedSpent = await (async () => {
+    try {
+      const proof = await w.aggregator.lookupCertifiedSpend?.(sid);
+      if (!proof) return false;
+      await w.bridge.verifyWithTrust((trust) => verifyCertifiedSpend(w.bridge.cfg, trust, sid, proof));
+      return true;
+    } catch { return false; } // A missing or unverified proof is not evidence of spendability.
+  })();
+  if (confirmedSpent) throw new Error('certified evidence shows this payment state was already spent');
   const headroom = await returnHeadroom(w, snapshot);
-  w.keep(label, snapshot, owner, { amount: String(held.amount) });
-  return headroom;
+  w.keepReceived(label, snapshot, owner, held);
+  return `${headroom}\nOwnership verified. Whether this state was already spent in another wallet is unknown.`;
 }
 
 /** What to run next for a deposit or a return, by its journal status. */

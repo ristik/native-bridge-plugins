@@ -355,6 +355,28 @@ fn check_step(
     Ok((sid, tx_hash))
 }
 
+/// Authenticate a certified spend for this exact source state.
+pub(crate) fn verify_certified_spend(
+    c: &Config,
+    t: &TrustInput,
+    sid: &[u8; 32],
+    proof: &[u8],
+) -> Result<()> {
+    bind_trust(t, c)?;
+    let p = decode_proof(&scan_native(proof)?, proof)?;
+    if sid != &state_id(&p.cd.source, &p.cd.source_hash) {
+        return fail_d(Rule::InclusionProof, "proof has another source state");
+    }
+    verify_inclusion(
+        c,
+        t,
+        sid,
+        &leaf_value(&p.cd.tx_hash, p.t),
+        &p,
+        &mut ClaimConsistency::default(),
+    )
+}
+
 /// One aggregator inclusion proof: the UC (its encoding, its epoch's entry, partition `aggregatorPartition` and its own shard,
 /// the folds and the quorum), the shard owning the state ID, the RSMT membership of (sid, v) under the certified state root
 /// (`InclusionProof`), and t <= IR.timestamp of that UC (`ReferenceTime`).
