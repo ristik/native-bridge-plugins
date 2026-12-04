@@ -2643,6 +2643,10 @@ export class NativeBridgeV2 {
       const action = 'gas' in re ? 'retry-later' : classifyRedeemError(e);
       if (action === 'reconcile') return this.reconcileInner(returnId, archives);
       if (action === 'wait' && e?.rule === 'SealTooSoon') throw new SealTooSoonError(e.args[0] as bigint);
+      if (action === 'rebuild-history' && qualified && fresh.recovery?.ordinary &&
+        new Set(fresh.sends.map(({nonce}) => nonce)).size >= Number(fresh.recovery.ordinary.attemptsBeforeFallback)) {
+        return {state: 'not-paid', lastFailure: {txHash: tx.hash, action, error: e}};
+      }
       if (action === 'rebuild-history' || action === 'repair-proof') continue;
       if (action === 'retry-later') {
         if (e?.rule === 'VerifierRefused' && e.inner?.rule === 'QuorumNotMet') {

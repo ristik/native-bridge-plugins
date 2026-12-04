@@ -721,6 +721,35 @@ for (const overtaken of ['while the caller admits it', 'while signing', 'before 
     assert.equal(paidEvents(), 1);
   });
 
+test('a certified stale ordinary attempt hands the same burn off to recovery on the next command', async (t) => {
+  const {holder, open, chain, cfg, rec, main, policy, paidEvents} = await burned(t, {ordinary: true});
+  const sealer = await open('stale-ordinary-sealer');
+  const script = chain.coldCall!;
+  chain.coldCall = async (vault, to, data) => {
+    if (!eq(to, cfg.vault) || !eq(data.subarray(0, 4), SELECTOR.redeem)) return script(vault, to, data);
+    const at = 4 + Number(BigInt(hx(data.subarray(100, 132))));
+    const history = data.slice(at + 32, at + 32 + Number(BigInt(hx(data.subarray(at, at + 32)))));
+    vault.redeem(main.eta, main.minSegment, history, {ret: verdictAbi(main)});
+    return [];
+  };
+  const send = holder.bridge.evm.sendRaw.bind(holder.bridge.evm);
+  t.mock.method(holder.bridge.evm, 'sendRaw').mock.mockImplementationOnce(async (raw: Uint8Array) => {
+    await sealOthers(chain, sealer, 2);
+    return send(raw);
+  });
+  const failed = await resumePayout(holder, rec, policy);
+  assert.equal(failed.state, 'not-paid');
+  assert.equal(failed.lastFailure?.action, 'rebuild-history');
+  const latest = (await holder.bridge.journal.ret(rec.returnId))!;
+  assert.equal(latest.sends.length, 1);
+  assert.equal(latest.sends[0].failed?.txHash, hx(failed.lastFailure!.txHash));
+  assert.equal(paidEvents(), 0);
+  await reachSettlement(holder, rec, policy);
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');
+  assert.equal((await holder.bridge.journal.ret(rec.returnId))!.sends.length, 1);
+  assert.equal(paidEvents(), 1);
+});
+
 test('an exhausted budget pauses the return, and a raised one finishes it', async (t) => {
   const { holder, chain, rec, policy, route, paidEvents, dir } = await burned(t, { settlementRetries: 1 });
   await reachSettlement(holder, rec, policy);
