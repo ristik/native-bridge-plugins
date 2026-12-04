@@ -637,12 +637,13 @@ function scheduledRuns(w: Wallet, release: ReleaseRecovery, rec: ReturnRecord, l
     cached = { source: rec.source, prices: new Map() };
     runPriceCache.set(w, cached);
   }
-  const key = JSON.stringify([runCuts, admission?.receiptBytes, release.calibration, !!w.bridge.cfg.erc20,
+  const legacyIssuer = !!w.bridge.cfg.erc20 && !w.bridge.issuerBatches();
+  const key = JSON.stringify([runCuts, admission?.receiptBytes, release.calibration, legacyIssuer,
     limits.gas, limits.signedBytes, limits.calldataBytes, limits.chainId, limits.maxNonce, limits.worstCaseEnvelope,
     limits.maxFeePerGas, limits.maxPriorityFeePerGas, limits.maxTransactionFee], (_, value) => typeof value === 'bigint' ? String(value) : value);
   const saved = cached.prices.get(key);
   if (saved && saved.from <= from) return saved;
-  const run = quoteScheduledRecoveryRuns(bytes(rec.source), runCuts, from, release.calibration, limits, !!w.bridge.cfg.erc20, admission?.receiptBytes);
+  const run = quoteScheduledRecoveryRuns(bytes(rec.source), runCuts, from, release.calibration, limits, legacyIssuer, admission?.receiptBytes);
   const gas = new Array<bigint>(runCuts.length + 1);
   const fees = new Array<bigint>(runCuts.length + 1);
   gas[runCuts.length] = fees[runCuts.length] = 0n;
@@ -1558,10 +1559,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     let calldata: Uint8Array;
     let requiredSignerEpoch: bigint;
     let to = release.deployment.recovery;
+    const legacyIssuer = !!w.bridge.cfg.erc20 && !w.bridge.issuerBatches();
     if (expired && !stale) {
       const { packet, request } = await openPendingPacket(w, rec, release, s, cursor, journal.pending!);
       cut = journal.pending!.cut;
-      const priced = quoteRecovery(packet.shape, release.calibration, limits, !!w.bridge.cfg.erc20);
+      const priced = quoteRecovery(packet.shape, release.calibration, limits, legacyIssuer);
       const exact = quoteErc20Call(request.data.length, request.gas, limits);
       quote = priced && exact && request.gas >= priced.gas ? { ...priced, ...exact, gas: request.gas } : null;
       ({ data: calldata, to } = request);
@@ -1570,7 +1572,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
       const count = rec.recovery!.runCuts[journal.cuts.length];
       const packet = await s.run(cursor.from, count, w.trust, cursor.prior);
       cut = { kind: 'run', count };
-      quote = quoteRecovery(packet.shape, release.calibration, limits, !!w.bridge.cfg.erc20);
+      quote = quoteRecovery(packet.shape, release.calibration, limits, legacyIssuer);
       ({ calldata, requiredSignerEpoch } = packet);
     } else {
       const start = cursor.gap.cursor?.next ?? uint(rec.a);

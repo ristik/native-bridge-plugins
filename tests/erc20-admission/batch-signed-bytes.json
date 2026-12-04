@@ -1,0 +1,72 @@
+{
+  "calibrationSha256": "d9d5f60c20de4f4d19618cd5c8c1a68c82d8fecf86e32ec7466fdaa4fe79c46a",
+  "template": "FixedSupplyToken",
+  "operations": 604,
+  "fromOperation": 257,
+  "payer": {
+    "chainId": "31337",
+    "maxNonce": "1024",
+    "maxFeePerGas": "8000000",
+    "maxPriorityFeePerGas": "200000",
+    "signedBytes": 94232
+  },
+  "resumes": [
+    {
+      "gas": "7621450",
+      "portableBytes": 73337,
+      "shape": {
+        "calldataBytes": 73156,
+        "operations": 2,
+        "pages": 3,
+        "openingBytes": 32964,
+        "entry": "run",
+        "gaps": 0,
+        "receiptBytes": 26489
+      },
+      "row": {
+        "execution": "5358295",
+        "max": {
+          "calldataBytes": 73444,
+          "entry": "run",
+          "gaps": 0,
+          "openingBytes": 32964,
+          "operations": 2,
+          "pages": 3,
+          "receiptBytes": 26489
+        },
+        "maxGas": "7626058",
+        "maxSignedBytes": 73631,
+        "minReceiptBytes": 1
+      }
+    },
+    {
+      "gas": "10298788",
+      "portableBytes": 94233,
+      "declaredBytes": 94169,
+      "shape": {
+        "calldataBytes": 94052,
+        "operations": 3,
+        "pages": 4,
+        "openingBytes": 49446,
+        "entry": "run",
+        "gaps": 0,
+        "receiptBytes": 26489
+      },
+      "row": {
+        "execution": "7310796",
+        "max": {
+          "calldataBytes": 94436,
+          "entry": "run",
+          "gaps": 0,
+          "openingBytes": 49446,
+          "operations": 3,
+          "pages": 4,
+          "receiptBytes": 26489
+        },
+        "maxGas": "10304932",
+        "maxSignedBytes": 94623,
+        "minReceiptBytes": 1
+      }
+    }
+  ]
+}

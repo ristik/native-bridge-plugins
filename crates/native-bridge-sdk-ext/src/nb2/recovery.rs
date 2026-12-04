@@ -13,8 +13,8 @@ use super::deposit::{
 };
 use super::errors::{fail_d, refuse, Result, Rule, WalletReason};
 use super::recovery_cost::{
-    quote_erc20_recovery, quote_recovery, RecoveryCalibration, RecoveryEntry, RecoveryLimits,
-    RecoveryQuote, RecoveryShape, ERC20_RESUME_OPERATIONS,
+    quote_recovery, RecoveryCalibration, RecoveryEntry, RecoveryLimits, RecoveryQuote,
+    RecoveryShape, MAX_RUN_OPERATIONS,
 };
 use super::rules::verify_seal_receipt;
 use super::segment::{check_segment_log, fold_history, gap_proof_len, GapTree};
@@ -897,21 +897,11 @@ impl RecoverySession {
         prior: Option<(u64, &[u8])>,
     ) -> Result<(RunPacket, RecoveryQuote)> {
         self.check_calibration(calibration, limits)?;
-        let erc20 = self.cfg.erc20.is_some();
-        let max = if erc20 && prior.is_some() {
-            ERC20_RESUME_OPERATIONS
-        } else {
-            16
-        };
-        let quote = if erc20 {
-            quote_erc20_recovery
-        } else {
-            quote_recovery
-        };
-        for count in (1..=self.ops.len().saturating_sub(from).min(max)).rev() {
+        let max = self.ops.len().saturating_sub(from).min(MAX_RUN_OPERATIONS);
+        for count in (1..=max).rev() {
             match self.run(from, count, trust, prior) {
                 Ok(packet) => {
-                    if let Some(quote) = quote(packet.shape, calibration, limits) {
+                    if let Some(quote) = quote_recovery(packet.shape, calibration, limits) {
                         return Ok((packet, quote));
                     }
                 }
