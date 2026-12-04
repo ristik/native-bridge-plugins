@@ -234,7 +234,14 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
     if (result.state === 'needs-archive') archiveRequired(result.txHash, result.missing);
     if (result.state === 'vanished') paymentVanished(result.txHash);
     if (result.state === 'route-blocked') routeRequired(result);
-    if (result.state === 'not-paid') throw new Error('no certified payment is available');
+    if (result.state === 'not-paid') {
+      if (result.lastFailure?.action === 'rebuild-history') {
+        say(`Ordinary payout ${hx(result.lastFailure.txHash)} became stale and reverted. The burn is still valid. `
+          + (ordinary ? 'Run the command again without --ordinary to continue through recovery.' : 'Run this command again to continue through recovery.'));
+        return;
+      }
+      throw new Error('no certified payment is available');
+    }
     if (result.state === 'checkpoint') {
       say(`certified recovery checkpoint ${hx(result.txHash)}`);
       continue;
