@@ -104,12 +104,40 @@ pub struct RecoveryQuote {
     pub fee: BigUint,
 }
 
+#[derive(Clone, Copy)]
+struct QuoteLimits<'a> {
+    payer: &'a RecoveryLimits,
+    worst_case_envelope: bool,
+}
+
+impl<'a> QuoteLimits<'a> {
+    fn declared(payer: &'a RecoveryLimits) -> Self {
+        Self {
+            payer,
+            worst_case_envelope: false,
+        }
+    }
+
+    #[cfg(feature = "host")]
+    fn portable(payer: &'a RecoveryLimits) -> Self {
+        Self {
+            payer,
+            worst_case_envelope: true,
+        }
+    }
+}
+
 pub fn quote_recovery(
     shape: RecoveryShape,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
 ) -> Option<RecoveryQuote> {
-    quote_range(shape, shape.receipt_bytes, calibration, limits)
+    quote_range(
+        shape,
+        shape.receipt_bytes,
+        calibration,
+        QuoteLimits::declared(limits),
+    )
 }
 
 pub fn quote_erc20_recovery(
@@ -130,10 +158,10 @@ fn quote_range(
     shape: RecoveryShape,
     min_receipt_bytes: usize,
     calibration: &dyn RecoveryCalibration,
-    limits: &RecoveryLimits,
+    limits: QuoteLimits<'_>,
 ) -> Option<RecoveryQuote> {
     let n = shape.calldata_bytes;
-    if !(68..=CALLDATA_BYTES.min(limits.calldata_bytes)).contains(&n)
+    if !(68..=CALLDATA_BYTES.min(limits.payer.calldata_bytes)).contains(&n)
         || shape.operations > MAX_RUN_OPERATIONS
         || shape.pages > 32
         || shape.gaps > 1024
@@ -166,7 +194,7 @@ fn quote_range(
             }
             let gas = (21_000 + 16 * n as u64 + reserve)
                 .checked_add(range.execution.checked_mul(6)?.div_ceil(5))?;
-            let (signed_bytes, fee) = quote_erc20_call(n, gas, limits)?;
+            let (signed_bytes, fee) = quote_call(n, gas, limits)?;
             if calibration
                 .row_limits(index)
                 .is_some_and(|(gas_cap, bytes_cap)| gas > gas_cap || signed_bytes > bytes_cap)
@@ -190,6 +218,7 @@ pub(crate) fn check_issuer_gap_ranges(
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
 ) -> bool {
+    let limits = QuoteLimits::portable(limits);
     let width = gap_proof_len(k);
     (1..=batch).all(|gaps| {
         quote_range(
@@ -204,6 +233,20 @@ pub(crate) fn check_issuer_gap_ranges(
 
 /// Bound a zero-value Type 2 call with an empty access list and full-width signature.
 pub fn quote_erc20_call(n: usize, gas: u64, limits: &RecoveryLimits) -> Option<(usize, BigUint)> {
+    quote_call(n, gas, QuoteLimits::declared(limits))
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn quote_b1_call(
+    n: usize,
+    gas: u64,
+    limits: &RecoveryLimits,
+) -> Option<(usize, BigUint)> {
+    quote_call(n, gas, QuoteLimits::portable(limits))
+}
+
+fn quote_call(n: usize, gas: u64, quote: QuoteLimits<'_>) -> Option<(usize, BigUint)> {
+    let limits = quote.payer;
     if !(68..=CALLDATA_BYTES.min(limits.calldata_bytes)).contains(&n)
         || gas == 0
         || gas > GAS_LIMIT.min(limits.gas)
@@ -214,11 +257,24 @@ pub fn quote_erc20_call(n: usize, gas: u64, limits: &RecoveryLimits) -> Option<(
     {
         return None;
     }
+    let (nonce, tip, fee) = if quote.worst_case_envelope {
+        (
+            rlp_u64_enc(u64::MAX),
+            rlp_bytes(&[0xff; 32]),
+            rlp_bytes(&[0xff; 32]),
+        )
+    } else {
+        (
+            rlp_u64_enc(limits.max_nonce),
+            rlp_uint_enc(&limits.max_priority_fee_per_gas),
+            rlp_uint_enc(&limits.max_fee_per_gas),
+        )
+    };
     let signed_bytes = 1 + rlp_list(&[
         rlp_u64_enc(limits.chain_id),
-        rlp_u64_enc(limits.max_nonce),
-        rlp_uint_enc(&limits.max_priority_fee_per_gas),
-        rlp_uint_enc(&limits.max_fee_per_gas),
+        nonce,
+        tip,
+        fee,
         rlp_u64_enc(gas),
         rlp_bytes(&[0; 20]),
         rlp_u64_enc(0),
@@ -300,7 +356,7 @@ fn quote_run_cut(
     n: usize,
     cut: core::ops::Range<usize>,
     calibration: &dyn RecoveryCalibration,
-    limits: &RecoveryLimits,
+    limits: QuoteLimits<'_>,
     receipt_bytes: usize,
     legacy_issuer: bool,
 ) -> Option<RecoveryQuote> {
@@ -338,7 +394,7 @@ fn quote_settlement_suffixes(
     batch: usize,
     width: usize,
     calibration: &dyn RecoveryCalibration,
-    limits: &RecoveryLimits,
+    limits: QuoteLimits<'_>,
     receipt_bytes: usize,
 ) -> Option<RecoveryQuote> {
     let mut best: Option<RecoveryQuote> = None;
@@ -385,6 +441,8 @@ pub(crate) fn admitted_recovery_gas(
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
 ) -> Result<AdmittedRecoveryGas> {
+    // Reprice committed cuts with the declared payer terms, including ones signed by older wallets.
+    let limits = QuoteLimits::declared(limits);
     let RecoverySuffix {
         cuts,
         completed_runs,
@@ -586,6 +644,7 @@ pub(crate) fn check_circulation_run_widths(
     batches: RunBatchPolicy,
     additional: &[usize],
 ) -> Result<usize> {
+    let limits = QuoteLimits::portable(limits);
     let (spans, n) = prospective_run_spans(held, token, additional);
     let maximum = if batches == RunBatchPolicy::IssuerSingle {
         MAX_QUALIFIED_OPERATIONS.min(max_runs)
@@ -659,6 +718,7 @@ pub(crate) fn quote_qualified_recovery(
     limits: &RecoveryLimits,
     batches: RunBatchPolicy,
 ) -> Result<QualifiedRoute> {
+    let limits = QuoteLimits::portable(limits);
     let (spans, n) = prospective_run_spans(held, token, &[]);
     let quoted = |from, end| {
         quote_run_cut(
@@ -1076,7 +1136,7 @@ pub fn preflight_recovery_with_signing_bounds(
             n,
             from..end,
             ctx.calibration,
-            ctx.limits,
+            QuoteLimits::declared(ctx.limits),
             RECEIPT_BYTES,
             erc20,
         )
@@ -1112,7 +1172,7 @@ pub fn preflight_recovery_with_signing_bounds(
             gap_shape(RecoveryEntry::AdvanceGaps, count, width, RECEIPT_BYTES),
             1,
             ctx.calibration,
-            ctx.limits,
+            QuoteLimits::declared(ctx.limits),
         )
     };
     if gap(1).is_none() {
@@ -1129,9 +1189,13 @@ pub fn preflight_recovery_with_signing_bounds(
     };
     let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
-    let Some(settle) =
-        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, RECEIPT_BYTES)
-    else {
+    let Some(settle) = quote_settlement_suffixes(
+        q,
+        width,
+        ctx.calibration,
+        QuoteLimits::declared(ctx.limits),
+        RECEIPT_BYTES,
+    ) else {
         return fail_d(Rule::CapacityPreflight, "unqualified settlement suffix");
     };
     let mut total_fee = &settle.fee + &advance.fee * advance_calls;
@@ -1174,6 +1238,99 @@ pub fn preflight_recovery_with_signing_bounds(
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibrated_issuer_resume_reserves_full_signed_width() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/erc20-admission/batch-signed-bytes.json"
+        )))
+        .unwrap();
+        let payer = &fixture["payer"];
+        let decimal = |name| payer[name].as_str().unwrap().parse::<u64>().unwrap();
+        let cap = payer["signedBytes"].as_u64().unwrap() as usize;
+        let mut limits = RecoveryLimits {
+            gas: GAS_LIMIT,
+            calldata_bytes: CALLDATA_BYTES,
+            signed_bytes: cap,
+            chain_id: decimal("chainId"),
+            max_nonce: decimal("maxNonce"),
+            max_fee_per_gas: decimal("maxFeePerGas").into(),
+            max_priority_fee_per_gas: decimal("maxPriorityFeePerGas").into(),
+            max_transaction_fee: None,
+            balance: 0u8.into(),
+            fee_budget: 0u8.into(),
+        };
+        struct Calibration(RecoveryCalibrationRange, u64, usize);
+        impl RecoveryCalibration for Calibration {
+            fn pins(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn runtime_hash(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn ranges(&self) -> &[RecoveryCalibrationRange] {
+                core::slice::from_ref(&self.0)
+            }
+            fn row_limits(&self, _: usize) -> Option<(u64, usize)> {
+                Some((self.1, self.2))
+            }
+        }
+        let shape = |value: &serde_json::Value| {
+            let number = |name| value[name].as_u64().unwrap() as usize;
+            RecoveryShape {
+                entry: RecoveryEntry::Run,
+                operations: number("operations"),
+                pages: number("pages"),
+                calldata_bytes: number("calldataBytes"),
+                receipt_bytes: number("receiptBytes"),
+                opening_bytes: number("openingBytes"),
+                gaps: number("gaps"),
+            }
+        };
+        for resume in fixture["resumes"].as_array().unwrap() {
+            let row = &resume["row"];
+            let calibration = Calibration(
+                RecoveryCalibrationRange {
+                    min_receipt_bytes: row["minReceiptBytes"].as_u64().unwrap() as usize,
+                    max: shape(&row["max"]),
+                    execution: row["execution"].as_str().unwrap().parse().unwrap(),
+                },
+                row["maxGas"].as_str().unwrap().parse().unwrap(),
+                row["maxSignedBytes"].as_u64().unwrap() as usize,
+            );
+            let packet = shape(&resume["shape"]);
+            let width = resume["portableBytes"].as_u64().unwrap() as usize;
+            let gas = resume["gas"].as_str().unwrap().parse::<u64>().unwrap();
+            let quote = |caps: &RecoveryLimits, portable| {
+                quote_range(
+                    packet,
+                    1,
+                    &calibration,
+                    QuoteLimits {
+                        payer: caps,
+                        worst_case_envelope: portable,
+                    },
+                )
+            };
+            limits.signed_bytes = width;
+            let exact = quote(&limits, true).unwrap();
+            assert_eq!(exact.signed_bytes, width);
+            assert_eq!(exact.gas, gas);
+            assert_eq!(exact.fee, &limits.max_fee_per_gas * gas);
+            limits.signed_bytes = width - 1;
+            assert!(quote(&limits, true).is_none());
+            limits.signed_bytes = cap;
+            if let Some(declared) = resume["declaredBytes"].as_u64() {
+                assert!(quote(&limits, true).is_none());
+                let previously_admitted = quote(&limits, false).unwrap();
+                assert_eq!(previously_admitted.signed_bytes, declared as usize);
+                assert_eq!(previously_admitted.fee, exact.fee);
+            } else {
+                assert!(quote(&limits, true).is_some());
+            }
+        }
+    }
 
     #[test]
     fn issuer_batch_schedule_uses_the_shared_fee_and_compatibility_cases() {

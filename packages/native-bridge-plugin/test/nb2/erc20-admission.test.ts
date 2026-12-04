@@ -117,3 +117,23 @@ test('shared ERC20 payer ceilings select the same envelope and route as Rust', (
     assert.equal(route, row.route);
   }
 });
+
+test('calibrated issuer Resume requires the full signed envelope at admission', () => {
+  const { payer, resumes } = JSON.parse(readFileSync(new URL('../../../../tests/erc20-admission/batch-signed-bytes.json', import.meta.url), 'utf8'));
+  const caps = { ...limits, signedBytes: payer.signedBytes, chainId: BigInt(payer.chainId), maxNonce: BigInt(payer.maxNonce),
+    maxFeePerGas: BigInt(payer.maxFeePerGas), maxPriorityFeePerGas: BigInt(payer.maxPriorityFeePerGas) };
+  for (const { shape, row, gas, portableBytes, declaredBytes } of resumes) {
+    const measured = { ...calibration, ranges: [{ ...row, execution: BigInt(row.execution), maxGas: BigInt(row.maxGas) }] };
+    const exact = quoteRecovery(shape, measured, { ...caps, signedBytes: portableBytes })!;
+    assert.equal(exact.signedBytes, portableBytes);
+    assert.equal(exact.gas, BigInt(gas));
+    assert.equal(exact.fee, caps.maxFeePerGas * BigInt(gas));
+    assert.equal(quoteRecovery(shape, measured, { ...caps, signedBytes: portableBytes - 1 }), null);
+    if (declaredBytes) {
+      assert.equal(quoteRecovery(shape, measured, caps), null);
+      const previouslyAdmitted = quoteRecovery(shape, measured, { ...caps, worstCaseEnvelope: false })!;
+      assert.equal(previouslyAdmitted.signedBytes, declaredBytes);
+      assert.equal(previouslyAdmitted.fee, exact.fee);
+    } else assert.ok(quoteRecovery(shape, measured, caps));
+  }
+});
