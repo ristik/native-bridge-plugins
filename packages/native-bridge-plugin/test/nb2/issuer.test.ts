@@ -138,8 +138,8 @@ test('address-only import authenticates the creation, activation and both regist
   assert.throws(() => wallet.planDeposit(100n, owner.publicKey, 100n), /measurements do not match this wallet planner/);
   const matching = structuredClone({...policy, network, planner: ISSUER_PLANNER});
   const measured = matching.measurements.FixedSupplyToken!;
-  measured.bounds.maxRunCalls = 3;
-  for (const row of measured.ranges) if (row.max.entry === 'run') row.max.pages = 17;
+  matching.measurements.FixedSupplyToken = {...measured, bounds: {...measured.bounds, maxRunCalls: 3},
+    ranges: measured.ranges.map(row => row.max.entry === 'run' ? {...row, max: {...row.max, pages: 17}} : row)};
   const compatible = await NativeBridgeV2.open({...options, aggregator: new FakeAggregator(root), pins: {...pins,
     erc20: {...pins.erc20, issuer: {...pins.erc20.issuer, policy: matching}},
     b1Admission: deriveIssuerAdmission(result, matching)}});
