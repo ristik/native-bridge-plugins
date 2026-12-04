@@ -379,7 +379,8 @@ export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES, mature = false): RecoveryQuote | null {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > 16) return null;
   const opening = spans.slice(from, end).reduce((sum, op, offset) => {
-    if (erc20 || mature) return sum + SPARSE + op.claims * (34 + SPARSE);
+    // Keep the full-width quote for single-operation fallback packets.
+    if (erc20 || mature || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
     // A nonempty sibling needs a distinct prior leaf. Each operation adds
     // one SID and at most one claim besides the initial mint's second claim.
     const prior = from + offset;

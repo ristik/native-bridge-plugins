@@ -311,7 +311,8 @@ fn quote_run_cut(
         .iter()
         .enumerate()
         .map(|(offset, op)| {
-            if erc20 || mature {
+            // Keep the full-width quote for single-operation fallback packets.
+            if erc20 || mature || end == from + 1 {
                 return SPARSE + op.claims * (34 + SPARSE);
             }
             // Every nonempty sibling must contain a distinct earlier leaf.
