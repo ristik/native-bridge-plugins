@@ -44,6 +44,8 @@ export function sdkOwner(s: SigningService): OwnerSigner {
 /** The aggregator: certify a request (exact CD bytes) and return its inclusion proof (exact bytes). Resubmitting must be harmless. */
 export interface Aggregator {
   certify(request: Uint8Array): Promise<Uint8Array>;
+  /** One lookup of a state ID. An absent proof carries no statement about spendability. */
+  lookupCertifiedSpend?(state: Uint8Array): Promise<Uint8Array | undefined>;
 }
 
 /** The certification request of a mint: the universal minter's unlock over (h0, txHash). */

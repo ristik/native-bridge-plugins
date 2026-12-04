@@ -7,12 +7,17 @@ import type { RedeemShape } from './gas.js';
 import { rlpBytes, rlpList, rlpUintEnc } from './rlp.js';
 import { burnIndex, verifySealReceipt } from './rules.js';
 import { gapProofLen } from './segment.js';
-import { decodeToken, lineageOf, MAX_TRANSFER_PAIR } from './token.js';
+import { decodeToken, lineageOf, MAX_ALLOCATION, MAX_CHILD_MINT, MAX_MINT_PROOF, MAX_TRANSFER_PAIR } from './token.js';
 import type { RecoveryDeployment } from './recovery.js';
 import type { TrustInput } from './trust.js';
 import { verifyHeld } from './verify.js';
 
 export const B1_RECEIPT_BYTES = 26_489;
+export const MAX_QUALIFIED_TRANSFERS = 600;
+export const MAX_QUALIFIED_SPLITS = 20;
+export const MAX_QUALIFIED_OPERATIONS = 604;
+export const ISSUER_TRANSFER_SPAN = MAX_TRANSFER_PAIR + 4;
+export const ISSUER_CHILD_SPAN = MAX_ALLOCATION + MAX_CHILD_MINT + MAX_MINT_PROOF + 20;
 
 export const validRecoveryDeployment = (d: RecoveryDeployment, cfg?: Config): boolean =>
   d.salt.length === 32 && d.recovery.length === 20 && d.runtimeHash.length === 32 && d.pins.length === 32
@@ -322,7 +327,7 @@ export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog, re
 }
 
 function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibration, limits: RecoveryLimits,
-  erc20: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES) {
+  erc20: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES, additional: readonly number[] = []) {
   const view = new DataView(evidence.buffer, evidence.byteOffset, evidence.byteLength);
   const spans: RecoveryRunSpan[] = [];
   let pos = 14;
@@ -338,9 +343,30 @@ function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibra
       spans.push({ start, end: pos, claims: 1 });
     }
   }
+  for (const width of additional) {
+    spans.push({ start: pos, end: pos + width, claims: 1 });
+    pos += width;
+  }
   const n = pos + MAX_TRANSFER_PAIR + 4;
   spans.push({ start: pos, end: n, claims: 1 });
-  return { operations: spans.length, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, erc20, receiptBytes) };
+  return { operations: spans.length, n, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, erc20, receiptBytes) };
+}
+
+/** Price the current lineage or its largest possible next records at network limits. */
+export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
+  limits: RecoveryLimits, maxRunCalls: number, additional: readonly number[] = []): number {
+  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, true, token, B1_RECEIPT_BYTES, additional);
+  if (operations > maxRunCalls) fail('CapacityPreflight', `${operations} recovery operations would exceed the issuer limit of ${maxRunCalls}`);
+  if (additional.length) {
+    // Future certificates choose the offset of every following record. Price the
+    // largest projected record at the worst page offset and full page width.
+    const widest = Math.max(ISSUER_TRANSFER_SPAN, ...additional);
+    const future = [{start: 0, end: 1, claims: 2}, {start: 4095, end: 4095 + widest, claims: 1}];
+    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, true, B1_RECEIPT_BYTES)) {
+      fail('CapacityPreflight', 'a future recovery operation could exceed the measured Run width');
+    }
+  }
+  return quoteB1RunSchedule(operations, quoted, true, maxRunCalls).length;
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,

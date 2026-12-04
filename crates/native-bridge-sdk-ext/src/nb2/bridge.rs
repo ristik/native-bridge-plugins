@@ -48,6 +48,10 @@ use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRe
 use super::gas::{
     create_address, redeem_tx_framing, DeploymentCode, GasModel, MeasuredGasModel, RedeemShape,
 };
+use super::issuer::{
+    derive_issuer_admission, discover_issuer, IssuerActivation, IssuerAdmission, IssuerLocators,
+    IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
+};
 use super::journal::*;
 use super::recovery::{
     ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
@@ -57,7 +61,7 @@ use super::recovery_cost::{
     admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
     preflight_recovery_with_signing_bounds, quote_erc20_call, quote_qualified_recovery,
     AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration,
-    RecoveryLimits, RecoverySuffix,
+    RecoveryLimits, RecoverySuffix, MAX_QUALIFIED_OPERATIONS,
 };
 use super::rpc::{
     CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
@@ -112,7 +116,7 @@ pub struct Erc20ActivationPins {
     pub vault_initcode_hash: [u8; 32],
     pub recovery_initcode_hash: [u8; 32],
     pub activation_tx: [u8; 32],
-    pub funding_qualified: bool,
+    pub issuer: Option<IssuerActivation>,
 }
 
 fn erc20_create2(factory: &[u8; 20], salt: &[u8; 32], initcode: &[u8; 32]) -> [u8; 20] {
@@ -245,6 +249,7 @@ struct AdmissionBounds {
 }
 
 /// A release authenticated against its independently pinned binding.
+#[derive(Clone)]
 pub struct HolderReleaseAdmission {
     binding: [u8; 32],
     deployment: serde_json::Value,
@@ -252,7 +257,7 @@ pub struct HolderReleaseAdmission {
     generation_profile: Option<Vec<u8>>,
 }
 
-fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
+pub(crate) fn release_json_digest(value: &serde_json::Value) -> Result<[u8; 32]> {
     let mut sorted = value.clone();
     sorted.sort_all_objects();
     Ok(Sha256::digest(
@@ -316,7 +321,8 @@ impl HolderReleaseAdmission {
             bounds: AdmissionBounds {
                 erc20,
                 ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 0 } else { 64 })?,
-                max_run_calls: bounded("maxRunCalls", 1..=if erc20 { 32 } else { 604 })? as usize,
+                max_run_calls: bounded("maxRunCalls", 1..=MAX_QUALIFIED_OPERATIONS as u64)?
+                    as usize,
                 advance_batch: bounded("advanceBatch", if erc20 { 3..=3 } else { 1..=1024 })?
                     as usize,
                 reserve_segments: bounded("reserveSegments", 1..=1024)?,
@@ -328,13 +334,21 @@ impl HolderReleaseAdmission {
         })
     }
 
+    pub(crate) fn issuer_run_capacity(&self) -> usize {
+        let b = &self.bounds;
+        let fixed_calls =
+            b1_advances(b.reserve_segments, b.advance_batch) + 1 + b.settlement_retries;
+        b.max_run_calls
+            .min(b.max_calls.saturating_sub(fixed_calls) as usize)
+    }
+
     /// Supply the exact `b1-profile.json` bytes, which new burns check against the release's `blockPolicySha256`.
     pub fn with_generation_profile(mut self, profile: Vec<u8>) -> Self {
         self.generation_profile = Some(profile);
         self
     }
 
-    fn check_generation_profile(&self) -> Result<()> {
+    pub(crate) fn check_generation_profile(&self) -> Result<()> {
         let Some(profile) = self
             .generation_profile
             .as_deref()
@@ -854,6 +868,7 @@ pub struct NativeBridgeV2 {
     /// Whether the gas model applies to this deployment's verifier (checked once, from its runtime code).
     gas_fits: Mutex<Option<bool>>,
     erc20_return_recovery: Option<Erc20ReturnRecovery>,
+    issuer_admission: Option<IssuerAdmission>,
     holder_commitment: bool,
     /// Sealed history already proven free of each return. It only ever grows.
     unpaid_history: Mutex<HashMap<String, UnpaidHistory>>,
@@ -935,6 +950,7 @@ impl NativeBridgeV2 {
             locks: Mutex::new(HashMap::new()),
             gas_fits: Mutex::new(None),
             erc20_return_recovery: o.erc20_return_recovery,
+            issuer_admission: None,
             holder_commitment,
             unpaid_history: Mutex::new(HashMap::new()),
             certified_failures: Mutex::new(BTreeSet::new()),
@@ -954,8 +970,12 @@ impl NativeBridgeV2 {
     }
 
     pub fn open_checked(o: BridgeOptions, check: bool) -> Result<Self> {
-        let b = Self::construct(o)?;
-        if check || b.cfg.erc20.is_some() {
+        let mut b = Self::construct(o)?;
+        if if b.cfg.erc20.is_some() {
+            b.unsafe_test_trust
+        } else {
+            check
+        } {
             if b.evm.chain_id()? != b.cfg.chain_id {
                 return refuse(WalletReason::BadDeployment, "the RPC serves another chain");
             }
@@ -973,10 +993,80 @@ impl NativeBridgeV2 {
             }
         }
         if b.cfg.erc20.is_some() {
-            b.verify_erc20_activation()?;
+            if b.unsafe_test_trust
+                && b.pins
+                    .erc20
+                    .as_ref()
+                    .is_some_and(|pins| pins.issuer.is_none())
+            {
+                b.verify_erc20_activation()?;
+            } else {
+                b.authenticate_issuer()?;
+            }
             b.journal.open_erc20_payer_journal(b.cfg.chain_id)?;
         }
         Ok(b)
+    }
+
+    fn authenticate_issuer(&mut self) -> Result<()> {
+        let Some((pins, issuer)) = self
+            .pins
+            .erc20
+            .as_ref()
+            .and_then(|pins| pins.issuer.as_ref().map(|issuer| (pins, issuer)))
+        else {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: import by address with a pinned receipt-rule-v2 network profile",
+            );
+        };
+        let policy = &issuer.policy;
+        let network = &policy.network;
+        if pins.factory != network.factory
+            || pins.factory_runtime_hash != network.factory_runtime_hash
+            || pins.vault_initcode_hash != network.vault_initcode_hash
+            || pins.recovery_initcode_hash != network.recovery_initcode_hash
+        {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: wallet factory pins differ from the trusted network",
+            );
+        }
+        let token = self.erc20_token().expect("an ERC20 deployment");
+        let hints = IssuerLocators {
+            creation_tx: issuer.creation_tx,
+            activation_tx: Some(pins.activation_tx),
+        };
+        let identity =
+            self.retrying_trust(|trust| discover_issuer(&self.evm, trust, network, token, &hints))?;
+        let derived = derive_issuer_admission(&identity, policy)?;
+        if identity.gamma != self.pins.gamma
+            || identity.vault_runtime != self.pins.vault_runtime_code_hash
+            || identity.activation_block != self.pins.deployment_block
+            || self.pins.seal_spacing_blocks != Some(policy.seal_spacing_blocks)
+            || Some(self.pins.user_gas_limit) != policy.ingress["gas"].as_u64()
+            || Some(self.pins.max_encoded_tx_bytes) != policy.ingress["signedBytes"].as_u64()
+            || self.pins.return_reserve_segments != derived.reserve_segments
+            || self.pins.state_read_only
+        {
+            return refuse(
+                WalletReason::BadDeployment,
+                "issuer token: wallet deployment differs from the certified template",
+            );
+        }
+        if let Some(return_policy) = self.erc20_return_recovery.take() {
+            if return_policy.release().map(|release| release.binding) != Some(derived.binding)
+                || return_policy.limits.chain_id != network.chain_id
+            {
+                return fail_d(
+                    Rule::CapacityPreflight,
+                    "issuer token: wallet admission differs from the certified template",
+                );
+            }
+            self.erc20_return_recovery = Some(derived.return_policy(return_policy.limits));
+        }
+        self.issuer_admission = Some(derived);
+        Ok(())
     }
 
     fn verify_erc20_activation(&self) -> Result<()> {
@@ -1276,6 +1366,21 @@ impl NativeBridgeV2 {
                 "ERC20 deposits require 0 < minCredit <= requested",
             );
         }
+        if self.cfg.erc20.is_some() && !self.unsafe_test_trust {
+            if min_credit != Some(amount) {
+                return refuse(
+                    WalletReason::BadInput,
+                    "issuer token deposits require exact credit",
+                );
+            }
+            if amount > &self.cfg.qmax {
+                return refuse(
+                    WalletReason::BadInput,
+                    "issuer token deposit exceeds the vault liability cap",
+                );
+            }
+        }
+        self.check_issuer_planner()?;
         parse_key(owner_key)?;
         self.locked("intents", || {
             let cur = self.journal.intents_for_update()?;
@@ -1454,9 +1559,13 @@ impl NativeBridgeV2 {
                     return self.adopt_deposits(&mut rec, &seen);
                 }
             }
+            self.check_issuer_planner()?;
             let data = self.deposit_data(&rec)?;
             let value = if let Some(erc20) = &self.cfg.erc20 {
-                self.require_erc20_qualification()?;
+                let requested = rec.requested.as_ref().unwrap_or(&rec.amount);
+                if !self.unsafe_test_trust && (rec.min_credit.as_ref() != Some(requested) || undec(requested)? > self.cfg.qmax) {
+                    return refuse(WalletReason::BadInput, "issuer token deposit requires exact credit within the vault liability cap");
+                }
                 self.approve_deposit(&mut rec, signer, &erc20.token)?;
                 BigUint::default()
             } else {
@@ -1494,28 +1603,6 @@ impl NativeBridgeV2 {
         } else {
             submit()
         }
-    }
-
-    fn require_erc20_qualification(&self) -> Result<()> {
-        if self.cfg.erc20.is_some() && !self.unsafe_test_trust {
-            if !self
-                .pins
-                .erc20
-                .as_ref()
-                .is_some_and(|e| e.funding_qualified)
-                || self.pins.return_reserve_segments < 64
-            {
-                return fail_d(
-                    Rule::CapacityPreflight,
-                    "the ERC20 deployment is awaiting real-value qualification",
-                );
-            }
-            return fail_d(
-                Rule::CapacityPreflight,
-                "use the reference wallet for the authenticated ERC20 B1 fee envelope",
-            );
-        }
-        Ok(())
     }
 
     fn erc20_token(&self) -> Option<&[u8; 20]> {
@@ -2045,6 +2132,23 @@ impl NativeBridgeV2 {
 
     // ==== circulation =====================================================================================================
 
+    fn check_issuer_circulation(&self, token: &[u8], next: Option<IssuerOperation>) -> Result<()> {
+        if let Some(admission) = &self.issuer_admission {
+            self.check_issuer_planner()?;
+            admission.check_circulation(token, next)?;
+        }
+        Ok(())
+    }
+
+    /// Return the measured issuer capacity, or a capacity error for an already over-limit holding.
+    pub fn issuer_return_headroom(&self, token: &[u8]) -> Result<Option<IssuerReturnHeadroom>> {
+        let Some(admission) = &self.issuer_admission else {
+            return Ok(None);
+        };
+        self.check_issuer_planner()?;
+        admission.circulation_headroom(token).map(Some)
+    }
+
     /// Verify a held token fully offline (receipt origin, lineage, every certificate): its ID, amount, owner and spendable state.
     pub fn verify_token(&self, token: &[u8]) -> Result<HeldToken> {
         let t = decode_token(token)?;
@@ -2059,6 +2163,18 @@ impl NativeBridgeV2 {
 
     /// Verify incoming lineage and bind its receipt to the paired RPC's canonical child.
     pub fn verify_received_token(&self, token: &[u8]) -> Result<HeldToken> {
+        self.verify_received_token_with_options(token, false)
+    }
+
+    /// An explicit opt-in permits a verified holding outside the issuer's recovery class.
+    pub fn verify_received_token_with_options(
+        &self,
+        token: &[u8],
+        allow_unreturnable: bool,
+    ) -> Result<HeldToken> {
+        if !allow_unreturnable {
+            self.check_issuer_circulation(token, None)?;
+        }
         if self.cfg.erc20.is_none()
             && hex(&self.cfg.semantic_profile_hash) != IMPORTED_TIP_PROFILE_HASH
         {
@@ -2079,6 +2195,52 @@ impl NativeBridgeV2 {
         })
     }
 
+    /// Verify and durably accept an incoming payment for this owner. A second
+    /// acceptance of the same state is refused, including after local spending.
+    /// A valid aggregator proof of a spend also prevents acceptance. In its
+    /// absence, only ownership is authenticated and remote spend status is unknown.
+    /// Use the same durable journal when reopening this wallet.
+    pub fn accept_received_token(
+        &self,
+        token: &[u8],
+        owner: &[u8],
+        allow_unreturnable: bool,
+    ) -> Result<HeldToken> {
+        let held = self.verify_received_token_with_options(token, allow_unreturnable)?;
+        if held.owner.as_deref() != Some(owner) {
+            return Err(Error::Other(
+                "the verified token belongs to another owner".into(),
+            ));
+        }
+        let sid = super::token::state_id(&signature_predicate(owner), &held.state);
+        if self
+            .aggregator
+            .lookup_certified_spend(&sid)
+            .is_some_and(|proof| {
+                self.retrying_trust(|trust| {
+                    super::verify::verify_certified_spend(&self.cfg, trust, &sid, &proof)
+                })
+                .is_ok()
+            })
+        {
+            return Err(Error::Other(
+                "certified evidence shows this payment state was already spent".into(),
+            ));
+        }
+        let key = format!(
+            "{}received/{}/{}",
+            self.journal.prefix,
+            hex(&held.token_id),
+            hex(&held.state)
+        );
+        if !self.journal.store.put_if(&key, None, &hex(token))? {
+            return Err(Error::Other(
+                "this payment state is already recorded".into(),
+            ));
+        }
+        Ok(held)
+    }
+
     /// An ordinary transfer to `to_key`; the result is verified before it is returned.
     pub fn transfer(
         &self,
@@ -2086,7 +2248,20 @@ impl NativeBridgeV2 {
         owner: &dyn OwnerSigner,
         to_key: &[u8],
     ) -> Result<Vec<u8>> {
+        self.transfer_with_options(token, owner, to_key, false)
+    }
+
+    pub fn transfer_with_options(
+        &self,
+        token: &[u8],
+        owner: &dyn OwnerSigner,
+        to_key: &[u8],
+        allow_unreturnable: bool,
+    ) -> Result<Vec<u8>> {
         self.verify_token(token)?;
+        if !allow_unreturnable {
+            self.check_issuer_circulation(token, Some(IssuerOperation::Transfer))?;
+        }
         parse_key(to_key)?;
         let req = transfer_request(
             token,
@@ -2124,9 +2299,20 @@ impl NativeBridgeV2 {
         outputs: &[(Vec<u8>, BigUint)],
         split_id: Option<[u8; 32]>,
     ) -> Result<Vec<Vec<u8>>> {
+        self.split_with_options(token, owner, outputs, split_id, false)
+    }
+
+    pub fn split_with_options(
+        &self,
+        token: &[u8],
+        owner: &dyn OwnerSigner,
+        outputs: &[(Vec<u8>, BigUint)],
+        split_id: Option<[u8; 32]>,
+        allow_unreturnable: bool,
+    ) -> Result<Vec<Vec<u8>>> {
         let id = split_id.unwrap_or_else(|| Self::default_split_id(token));
         self.locked(&format!("split/{}", hex(&id)), || {
-            self.split_inner(token, owner, outputs, &id)
+            self.split_inner(token, owner, outputs, &id, allow_unreturnable)
         })
     }
 
@@ -2136,11 +2322,15 @@ impl NativeBridgeV2 {
         owner: &dyn OwnerSigner,
         outputs: &[(Vec<u8>, BigUint)],
         id: &[u8; 32],
+        allow_unreturnable: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let mut rec = match self.journal.split_for_update(&hex(id))? {
             Some(r) => r,
             None => {
                 let held = self.verify_token(token)?;
+                if !allow_unreturnable {
+                    self.check_issuer_circulation(token, Some(IssuerOperation::Split))?;
+                }
                 if outputs.is_empty() {
                     return refuse(WalletReason::BadInput, "a split requires an output");
                 }
@@ -2563,7 +2753,6 @@ impl NativeBridgeV2 {
         a: u64,
         payer: &[u8],
     ) -> Result<(u64, Option<PreflightResult>, Option<HolderAdmissionPrice>)> {
-        self.require_erc20_qualification()?;
         let (mut observed, ordinary) = match self.preflight(source, amount, recipient, a, payer) {
             Ok((observed, preflight)) => (observed, Some(preflight)),
             Err(error)
@@ -2621,6 +2810,22 @@ impl NativeBridgeV2 {
         }
     }
 
+    fn check_issuer_planner(&self) -> Result<()> {
+        if self
+            .pins
+            .erc20
+            .as_ref()
+            .and_then(|pins| pins.issuer.as_ref())
+            .is_some_and(|issuer| issuer.policy.planner != ISSUER_PLANNER)
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "issuer measurements do not match this wallet planner",
+            );
+        }
+        Ok(())
+    }
+
     /// Price a qualified return from one certified block: the whole recovered route and the offered ordinary settlements at
     /// the payer's cap, with the release's reserve of later seals and settlement retries.
     #[allow(clippy::too_many_arguments)]
@@ -2634,6 +2839,7 @@ impl NativeBridgeV2 {
         ordinary: Option<PreflightResult>,
         release: &HolderReleaseAdmission,
     ) -> Result<(bool, HolderAdmissionPrice)> {
+        self.check_issuer_planner()?;
         let policy = self.holder_policy()?;
         let bounds = &release.bounds;
         self.check_holder_release_deployment(release, &policy.deployment)?;

@@ -32,6 +32,8 @@ export interface JournalStore {
   get(key: string): Promise<string | null>;
   putIf(key: string, expected: string | null, value: string): Promise<boolean>;
   list(prefix: string): Promise<string[]>;
+  /** Optional consistent read of a local index without one store lookup per key. */
+  entries?(prefix: string): Promise<[string, string][]>;
 }
 
 export class MemoryJournalStore implements JournalStore {
@@ -357,6 +359,7 @@ export class Journal {
   public readonly prefix: string;
   /** The stored text of every record this instance last read or wrote: the `expected` of its next compare-and-swap. */
   private readonly seen = new Map<string, string | null>();
+  private readonly decodedPackets = new Map<string, ReturnType<typeof decodeSignedTx> & { raw: Uint8Array }>();
   public constructor(public readonly store: JournalStore, public readonly domain: Uint8Array) {
     this.prefix = `nb2/v1/${toHex(domain)}/`;
   }
@@ -499,8 +502,8 @@ export class Journal {
     return indexed;
   }
 
-  public async indexDurableSend(raw: Uint8Array): Promise<void> {
-    const { from, request } = decodeSignedTx(raw);
+  public async indexDurableSend(raw: Uint8Array | string): Promise<void> {
+    const { from, request } = this.signedPacket(typeof raw === 'string' ? raw : hex(raw));
     await this.retainPayerMaximum(`nb2/sends-by-payer/v1/${request.chainId}/${toHex(from)}/${request.nonce}`, request.gas * request.maxFeePerGas);
   }
 
@@ -597,7 +600,7 @@ export class Journal {
 
   /** Record the highest signed nonce before offering an exact transaction to any RPC. */
   public async retainPayerSend(record: ReturnRecord, raw: Uint8Array): Promise<void> {
-    const { from, hash, request } = decodeSignedTx(raw);
+    const { from, hash, request } = this.signedPacket(hex(raw));
     requireExecutionPayer(record, from);
     const payer = this.payerSendPath(request.chainId, from, record);
     const exposure = request.gas * request.maxFeePerGas;
@@ -746,7 +749,7 @@ export class Journal {
   }
 
   public async requireIndexedPayerSend(chainId: bigint, record: ReturnRecord, raw: Uint8Array, highest?: bigint): Promise<void> {
-    const { from, request } = decodeSignedTx(raw);
+    const { from, request } = this.signedPacket(hex(raw));
     if (request.chainId !== chainId) refuse('BadInput', 'signed payer packet belongs to another chain');
     requireExecutionPayer(record, from);
     const path = this.payerSendPath(chainId, from, record);
@@ -756,6 +759,40 @@ export class Journal {
     if (watermark === null || undec(watermark) < request.nonce || fee === null || undec(fee) < request.gas * request.maxFeePerGas) {
       unsupportedErc20Return();
     }
+  }
+
+  /** Check exact recovery bytes against their durable payer watermark and fee maxima. */
+  public async requireIndexedRecoverySends(chainId: bigint, record: ReturnRecord, packets: readonly string[]): Promise<void> {
+    if (!packets.length) return;
+    const payer = executionPayerOf(record);
+    if (!payer) unsupportedErc20Return();
+    const path = this.payerSendPath(chainId, payer, record);
+    const highest = await this.store.get(`nb2/payer-sends/v1/${path}`);
+    if (highest === null || !await this.payerHistoryComplete(path)) unsupportedErc20Return();
+    const nonce = undec(highest);
+    const fees = await this.readPayerFeeMaxima(path);
+    for (const raw of packets) {
+      const { request, from } = this.signedPacket(raw);
+      if (request.chainId !== chainId) refuse('BadInput', 'signed payer packet belongs to another chain');
+      requireExecutionPayer(record, from);
+      if (request.nonce > nonce || (fees.get(request.nonce) ?? -1n) < request.gas * request.maxFeePerGas) unsupportedErc20Return();
+    }
+  }
+
+  private signedPacket(packet: string): ReturnType<typeof decodeSignedTx> & { raw: Uint8Array } {
+    const saved = this.decodedPackets.get(packet);
+    if (saved) return saved;
+    const raw = unhex(packet);
+    const decoded = { ...decodeSignedTx(raw), raw };
+    // Keep an entire supported long return, with room for replacements.
+    if (this.decodedPackets.size >= 4096) this.decodedPackets.delete(this.decodedPackets.keys().next().value!);
+    this.decodedPackets.set(packet, decoded);
+    return decoded;
+  }
+
+  /** Return an owned copy so callers cannot change the journal's verified packet. */
+  public readSignedRecoveryPacket(packet: string): ReturnType<typeof decodeSignedTx> & { raw: Uint8Array } {
+    return structuredClone(this.signedPacket(packet));
   }
 
   /** Read the maximum signed or reserved fee at each nonce across both return routes. */
@@ -815,6 +852,9 @@ export class Journal {
   }
 
   private async readMaxima(prefix: string): Promise<Map<bigint, bigint>> {
+    if (this.store.entries) {
+      return new Map((await this.store.entries(prefix)).map(([key, value]) => [undec(key.slice(prefix.length)), undec(value)]));
+    }
     const fees = new Map<bigint, bigint>();
     for (const key of await this.store.list(prefix)) {
       const value = await this.store.get(key);
@@ -833,7 +873,7 @@ export class Journal {
 
   /** Check the original payer and the indexed exact packet before any RPC send. */
   public async preparePayerBroadcast(record: ReturnRecord, chainId: bigint, raw: Uint8Array): Promise<void> {
-    const { from, request } = decodeSignedTx(raw);
+    const { from, request } = this.signedPacket(hex(raw));
     if (request.chainId !== chainId) refuse('BadInput', 'signed payer packet belongs to another chain');
     const history = await this.ret(record.returnId) ?? record;
     await this.payerFeeMaxima(history, chainId, from);

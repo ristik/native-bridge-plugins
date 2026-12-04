@@ -357,38 +357,9 @@ prices a fixed seal reserve instead and has no service horizon, see
 
 Both SDKs price the ERC20 signed envelope at the declared nonce and fee ceilings. An ordinary call outside the per-call payer limits leaves the continuation route available. At signing the SDK checks the greater route plus the capped fees for ordinary attempts against the spendable balance and authorized budget, and checks nonce capacity for the full schedule. A payer with an outstanding return can spend its reserve on that return. During a Run replay, observed seals consume the arrival allowance already included at signing.
 
-The ERC20 release calibration profile binds the measurement caps and evidence to the ERC20 semantic profile digest. Observed calldata, signed envelopes, timings and funded paths are evidence for the measured deployments. Wallet manifests can enable real-value ERC20 funding once the release has qualified bounds for calls and the admission envelope and those bounds have passed review. [ERC20 release calibration profile](../protocol/release-erc20-calibration.json)
+The historical ERC20 calibration profile preserves the evidence and bounds of its measured deployments. An issuer-enabled profile instead pins reusable measurements per template on the receipt-rule-v2 network. The wallet derives admission from those measurements and the certified creation and factory activation. The profile also pins the payout log shape so the wallet can check the bound for a payout that seals. [ERC20 issuer guide](nb2-issuer-guide.md) · [Historical calibration](../protocol/release-erc20-calibration.json)
 
-The checker requires both pinned observation files and validates each populated bounds section. A candidate may retain `fundingQualified: false` through review. The call envelope lists Start and Resume by operation count from one, AdvanceGaps by gap count from one, and recovered settlement from suffix zero through one below the batch size. An empty ordinary list disables that route. Enabled ordinary rows cover the same suffix indices and include the worst full ordinary work admitted at each index. Each row states calldata and worst-width signed bytes, execution gas and submitted gas. Every ordinary quote includes the greater of 500,000 gas and the pinned manifest's gas reserve. A candidate without a manifest is checked against the 500,000-gas floor. The reviewed
-admission section fixes the wallet's `admissionEnvelope` bounds. Promotion prices the
-fee and nonce reserve with the SDK's full schedule under those bounds. A manifest
-must pin the token's `payoutLogs`, including its Transfer. The SDK's
-worst-case receipt calculation checks that the payout and a segment seal
-fit together under the bridge receipt limit.
-
-When the wallet manifest sets `pins.erc20.fundingQualified`, the release profile
-must pin `protocol/calibration/erc20-qualified-release.json` even if the outer
-calibration flag is false. An independently trusted reviewer signs the exact
-deployment and authority identity, `qualifiedBounds` digest, wallet manifest
-digest, and the hashes of both section verification outputs. The checker
-reads the pinned manifest through the wallet readers and verifies the review
-against `protocol/erc20-qualification-reviewers.json`. The reviewer signs
-`unicity/erc20-funding-review/v1` followed by a newline and the compact,
-key-sorted JSON record without the `signature` field, using Ed25519. The
-allowlist holds each reviewer's DER SPKI public key in lowercase hex. The
-reference wallet reads the signed `erc20-qualified-release.json` beside the
-funding-enabled manifest and authenticates the exact manifest bytes before
-opening it. The allowlist is empty until a qualified reviewer is enrolled.
-Staging uses a disabled wallet manifest.
-
-Each section verification output binds the claimed bounds to its independently
-verified, content-pinned inputs. The reviewer authenticates genesis emitter
-membership for the factory, vault and recovery.
-The signed deployment identity includes the factory runtime, original activation
-transaction and emitter digest. The private observations remain available as
-calibration inputs for their original deployments.
-
-Production ERC20 funding uses the reference wallet. Rust continuation relayers use
+Rust continuation relayers use
 `holder_recovery_bid` with their journaled packets to price a fresh bid or a replacement. Retain
 each signed recovery packet in the payer journal before offering it to the network. A replay
 passes the exact saved bytes to `offer_holder_recovery` with the earlier packets. Both calls need

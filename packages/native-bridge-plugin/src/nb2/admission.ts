@@ -9,7 +9,7 @@ import type { ReturnRecord } from './journal.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
-import { B1_RECEIPT_BYTES, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
+import { B1_RECEIPT_BYTES, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
 
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
@@ -251,7 +251,7 @@ export function requireB1Envelope(envelope: AdmissionEnvelope | undefined): Admi
   }
   const erc20 = bounds.assetClass === 'erc20-exact';
   if ((!erc20 && bounds.assetClass !== 'native-eoa') || !digest(bounds.evidenceSha256) ||
-    !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 0 : 64) || !boundedInt(bounds.maxRunCalls, 1, erc20 ? 32 : 604) ||
+    !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 0 : 64) || !boundedInt(bounds.maxRunCalls, 1, MAX_QUALIFIED_OPERATIONS) ||
     !boundedInt(bounds.advanceBatch, erc20 ? 3 : 1, erc20 ? 3 : 1024) || !boundedInt(bounds.reserveSegments, 1, 1024) ||
     !boundedInt(bounds.settlementRetries, 0, 64) ||
     !boundedInt(bounds.maxCalls, 1) || !boundedInt(bounds.maxReplacementsPerNonce, 0, 64)) {
@@ -276,15 +276,18 @@ export function decodeB1Held(source: Uint8Array): Token {
   }
 }
 
+export function b1LineageCounts(token: Token) {
+  const splits = token.ancestors.length;
+  const transfers = token.ancestors.reduce((n, level) => n + level.transfers.length, token.transfers.length) - splits;
+  return {transfers, splits, operations: transfers + 2 * splits + 2};
+}
+
 export function checkB1Lineage(token: Token, erc20: boolean): number {
-  const levels = [...token.ancestors, token];
-  const splits = levels.length - 1;
-  const recorded = levels.reduce((n, level) => n + level.transfers.length, 0);
-  const transfers = recorded - splits; // each ancestor ends in its split transition
-  const operations = transfers + 2 * splits + 2;
-  if (transfers < 0 || (erc20 ? operations > 32 : transfers > 600 || splits > 20 || operations > 604)) {
-    fail('CapacityPreflight', 'lineage exceeds the asset class');
+  const {transfers, splits, operations} = b1LineageCounts(token);
+  if (transfers < 0 || transfers > MAX_QUALIFIED_TRANSFERS || splits > MAX_QUALIFIED_SPLITS || operations > MAX_QUALIFIED_OPERATIONS) {
+    fail('CapacityPreflight', erc20 ? `issuer lineage exceeds the recovery class (${transfers} transfers, ${splits} splits, ${operations} operations)` : 'lineage exceeds the asset class');
   }
+  const levels = [...token.ancestors, token];
   const reason = levels[0].mint.justification;
   if (!reason || reason.length > B1_ROOT_REASON_BYTES) fail('CapacityPreflight', 'root receipt reason exceeds the qualified class');
   checkB1Receipt(decodeReceiptBacking(reason).proof);

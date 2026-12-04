@@ -16,7 +16,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
+  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -748,7 +748,7 @@ test('the certified state must cover every earlier nonce of the payer before ano
   const sign = t.mock.method(holder.signer, 'signTransaction');
   await assert.rejects(recoverStep(holder, rec, policy), /outstanding nonces/);
   await chain.mineUncertified();
-  await assert.rejects(recoverStep(holder, rec, policy), { reason: 'NotPending', message: /not certified yet/ });
+  await assert.rejects(recoverStep(holder, rec, policy), PayerCertificationPendingError);
   assert.equal(sign.mock.callCount(), 0);
   await chain.mine([]);
   chain.autoMine = true;
@@ -1565,8 +1565,24 @@ test('refused preflight never certifies a spend, and receive verifies the full p
   const other = await open('receiver');
   await assert.rejects(receive(other, 'coin', w.token('coin'), 0), /another owner/);
   const token = await transfer(w, 'coin', 'sent', 0, other.ownerPub(0));
-  assert.match(await receive(other, 'coin', token, 0), /ordinary gap proofs.*minimum recovery packets/);
+  const receipt = await receive(other, 'coin', token, 0);
+  assert.match(receipt, /ordinary gap proofs.*minimum recovery packets/);
+  assert.match(receipt, /Ownership verified.*already spent in another wallet is unknown/);
   assert.equal(other.entry('coin').amount, '19');
+  await assert.rejects(receive(other, 'fresh-label', token, 0), /already recorded as coin/);
+  const sentBack = await transfer(other, 'coin', 'back', 0, w.ownerPub(0));
+  const restored = await open('receiver');
+  await assert.rejects(receive(restored, 'after-spending', token, 0, true), /already recorded as coin/);
+  assert.equal(restored.has('after-spending'), false);
+  const secondDevice = await open('receiver-copy', undefined, {seed: key('receiver'), aggregator: {
+    certify: (request) => aggregator.certify(request),
+    lookupCertifiedSpend: async (sid) => aggregator.certified.get(hx(sid).slice(2)),
+  }});
+  await assert.rejects(receive(secondDevice, 'elsewhere', token, 0, true), /certified evidence shows this payment state was already spent/);
+  assert.equal(secondDevice.has('elsewhere'), false);
+  const returned = await receive(w, 'returned', sentBack, 0);
+  assert.match(returned, /Ownership verified/);
+  assert.equal(w.entry('returned').amount, '19');
 });
 
 test('Run replay consumes signed arrivals and preserves the other return’s payer reserve', async (t) => {

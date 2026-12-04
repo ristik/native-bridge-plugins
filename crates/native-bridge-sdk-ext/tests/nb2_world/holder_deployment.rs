@@ -269,7 +269,7 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
             vault_initcode_hash: vault_template,
             recovery_initcode_hash: recovery_template,
             activation_tx: tx,
-            funding_qualified: true,
+            issuer: None,
         });
     }
     let agg = Arc::new(FakeAggregator::new(root.clone()));

@@ -725,9 +725,11 @@ export class EvmReader {
   }
 
   /** Open an account and its storage slots at a certified block. */
-  private async proofAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, slots: readonly bigint[]) {
-    const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>(
-      'eth_getProof', [hexOf(address), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true }]);
+  private async proofAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, slots: readonly bigint[],
+    issuerChildren?: readonly Uint8Array[]) {
+    const params = [hexOf(address), slots.map((slot) => hexOf(u256(slot))), { blockHash: hexOf(block.hash), requireCanonical: true },
+      ...(issuerChildren ? [issuerChildren.map(hexOf)] : [])];
+    const proof = await this.rpc.call<{ accountProof: unknown; storageProof: { key: unknown; proof: unknown }[] } | null>('eth_getProof', params);
     if (proof === null) return refuse('EvidenceMissing', 'no account and storage proof for the certified state');
     const nodesOf = (nodes: unknown): Uint8Array[] => {
       if (!Array.isArray(nodes) || nodes.length > 65 || nodes.some((n) => typeof n !== 'string' || n.length > 2050)) {
@@ -767,6 +769,14 @@ export class EvmReader {
   public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint; codeHash?: Uint8Array }> {
     const { nonce, balance, codeHash } = await this.proofAt(block, address, []);
     return { nonce, balance, codeHash };
+  }
+
+  /** Authenticate the pinned account and its storage together at one certified state root. */
+  public async storageAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array, runtimeHash: Uint8Array,
+    slots: readonly bigint[], issuerChildren?: readonly Uint8Array[]): Promise<bigint[]> {
+    const { codeHash, words } = await this.proofAt(block, address, slots, issuerChildren);
+    if (!codeHash || !eq(codeHash, runtimeHash)) return refuse('BadDeployment', 'certified account runtime differs from its network pin');
+    return words;
   }
 
   /** Open certified vault storage. With the deployment's seal spacing, also authenticate the last seal height. */
@@ -860,7 +870,7 @@ export class EvmReader {
   /** `eth_estimateGas`; a revert is returned as its data (for classification), never thrown as success. */
   public async estimateGas(tx: { from: Uint8Array; to: Uint8Array; data: Uint8Array; value?: bigint }): Promise<{ gas: bigint } | { revert: Uint8Array | null; message: string }> {
     try {
-      const g = await this.rpc.call('eth_estimateGas', [{ from: hexOf(tx.from), to: hexOf(tx.to), data: hexOf(tx.data), value: qty(tx.value ?? 0n) }]);
+      const g = await this.rpc.call('eth_estimateGas', [{ from: hexOf(tx.from), ...(tx.to.length ? { to: hexOf(tx.to) } : {}), data: hexOf(tx.data), value: qty(tx.value ?? 0n) }]);
       return { gas: qtyOf(g, 'eth_estimateGas') };
     } catch (e) {
       if (e instanceof RpcError && e.code !== 0) return { revert: revertDataOf(e), message: e.message };

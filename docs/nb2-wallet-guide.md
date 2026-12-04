@@ -1,5 +1,7 @@
 # Native bridge v2 wallet integration guide
 
+For address-based ERC20 import on a private receipt-rule-v2 network, see the [issuer guide](nb2-issuer-guide.md).
+
 The wallet verifies each certificate under the pinned Unicity Trust Base history. An epoch is valid from its start round through the round before the next installed epoch starts. The latest installed epoch has an open upper bound. Weighted quorum verification applies in every epoch.
 
 The wallet requires the paired imported-tip profile and defaults to a 7-day UTB freshness window. Set `trustFreshnessMs` (Rust: `trust_freshness_ms`) to 15 minutes on testnet, and configure a trusted live UTB source. The wallet synchronizes at the first acceptance after start or expiry, and when a seal needs a newer epoch. Successful synchronized history is authenticated and saved before the refresh returns. A partial fetch may save verified entries. A failed or partial sync suspends acceptance until the saved history is installed through a successful sync. The durable tip remains a lower bound across restart. A replayed certificate gives no freshness credit. The wallet requires a new sync after restart.
@@ -44,6 +46,8 @@ A part is returned whole. To return 40 of a 100 token, split it into 40 and 60 f
 The reference wallet is a small command-line program on the plug-in, with one command per bridge step. Its core
 ([`wallet/core.ts`](../wallet/core.ts)) is also what the bft-core testnet lane drives, so the commands below are the ones the lane tests on
 every run.
+
+Finish pending wallet operations before updating the wallet.
 
 ### What you need
 
@@ -702,6 +706,17 @@ The reference wallet keeps `journal.json`, `tokens.json` with `tokens/*.cbor` an
 `trust-history.cbor` in its directory. Each `backup-<D>.json` holds the issuance high-water mark for one redemption domain.
 Keep those files with the seed backup off the device. On open, the wallet migrates a legacy `backup.json` using the domain
 stored in the backup itself. After journal loss, `Wallet.recoverDeposits()` scans to the current domain's backed-up counter.
+
+Copy the whole wallet directory to preserve local recovery. Large journals also use `journal.json.d/`. Large recovery files
+refer to exact signed packets and certified proofs in `recovery-<id>.json.d/`. Keep both the JSON files and their directories.
+The wallet still opens earlier journals with inline packet and proof bytes.
+
+`redeem` with a return policy waits for certification and continues through each recovery checkpoint. You can interrupt it
+at any time and run the same command to continue from its saved transaction and receipts.
+
+The wallet refuses a second receipt of the same certified token state, including under a different label or after local
+spending. A certified spend found through the aggregator also prevents receipt on a second device. When the wallet has no
+such proof, it reports verified ownership and unknown spend status elsewhere.
 
 **How the reference store meets the contract.** Every file is written durably:
 

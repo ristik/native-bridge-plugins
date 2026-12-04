@@ -15,13 +15,18 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
+import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
-import { LocalKeySigner } from '../packages/native-bridge-plugin/src/nb2/evm.js';
+import { LocalKeySigner, signTx } from '../packages/native-bridge-plugin/src/nb2/evm.js';
+import { Journal } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { MAX_TRANSFER_PAIR } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { type Aggregator } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
 import { framedProof, successor, withSeal, withoutQuorum } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
-import { REGISTRY_LAG_MS, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
+import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
+import { checkedIssuerFees } from './issuer.js';
+import { readRecoveryRelease } from './recovery.js';
+import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -31,6 +36,34 @@ const tmp = (): string => {
   return d;
 };
 const hex = (b: Uint8Array): string => `0x${toHex(b)}`;
+
+test('a large journal retains its legacy base and reloads exact entries after failed writes', async () => {
+  const file = join(tmp(), 'journal.json');
+  const store = new FileJournalStore(file);
+  assert.ok(await store.putIf('fees/1', null, '17'));
+  const legacy = readFileSync(file, 'utf8');
+  const packet = 'a'.repeat(1024 * 1024);
+  assert.ok(await store.putIf('checkpoint', null, packet));
+  assert.ok(await store.putIf('fees/1', '17', '19'));
+  assert.equal(readFileSync(file, 'utf8'), legacy);
+  assert.equal(await store.putIf('fees/1', '17', '20'), false);
+
+  const fsync = io.fsync;
+  try {
+    io.fsync = () => { throw new Error('stopped before the new entry was renamed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '21'), /stopped before/);
+  } finally { io.fsync = fsync; }
+  assert.deepEqual(await store.entries('fees/'), [['fees/1', '19']]);
+
+  const durable = io.durable;
+  try {
+    io.durable = () => { throw new Error('stopped after the new entry was committed'); };
+    await assert.rejects(async () => store.putIf('fees/1', '19', '23'), /stopped after/);
+  } finally { io.durable = durable; }
+  const reopened = new FileJournalStore(file);
+  assert.deepEqual(await reopened.entries('fees/'), [['fees/1', '23']]);
+  assert.equal(await reopened.get('checkpoint'), packet);
+});
 
 /** An aggregator that counts submissions and can lose power right after one is certified. */
 class Flaky implements Aggregator {
@@ -255,16 +288,61 @@ test('durability: a power loss right after the burn is certified rolls back to a
   }
 });
 
-test('the wallet lock: a live owner refuses, a dead one on this host is taken over, this process re-enters', async () => {
+test('the wallet lock excludes another handle in the same process and keeps the first signed packet', async () => {
   const d = tmp();
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.ppid, host: hostname(), at: 'then' }));
   assert.throws(() => lockWallet(d), /in use by process/);
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), at: 'then' }));
-  lockWallet(d);
+  const release = lockWallet(d);
   assert.equal(JSON.parse(readFileSync(join(d, 'lock'), 'utf8')).pid, process.pid);
-  lockWallet(d); // re-entrant
+  assert.throws(() => lockWallet(d), /already open in this process/);
+  release();
+  const releaseAgain = lockWallet(d);
+  release();
+  assert.throws(() => lockWallet(d), /already open in this process/);
+  releaseAgain();
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 1, host: 'another-host', at: 'then' }));
   assert.throws(() => lockWallet(d), /delete .*lock/);
+
+  const x = await world();
+  using first = await x.openAt(undefined, { lock: true });
+  const j = first.bridge.journal;
+  assert.ok(await j.store.putIf('large record', null, 'x'.repeat(1024 * 1024)));
+  const id = hex(key('return id'));
+  const request = { chainId: first.bridge.cfg.chainId, nonce: 5n, gas: 60_000n,
+    maxFeePerGas: 20n, maxPriorityFeePerGas: 1n, to: first.bridge.cfg.vault, value: 0n, data: Uint8Array.of(1) };
+  const packet = await signTx(first.signer, request);
+  const staged = { route: 'recovery' as const, raw: hex(packet.raw), continuation: { pending: hex(packet.hash) } };
+  await j.stageB1Payout(id, staged);
+  await j.indexDurableSend(packet.raw);
+  await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
+  first.close();
+  const failingRpc = { call: async () => { throw new Error('RPC failed during wallet open'); } };
+  await assert.rejects(x.openAt(undefined, { lock: true, check: true, rpc: failingRpc }), /RPC failed during wallet open/);
+  using reopenedWallet = await x.openAt(undefined, { lock: true });
+  const reopened = reopenedWallet.bridge.journal;
+  assert.deepEqual(await reopened.stagedB1Payout(id), staged);
+  assert.equal((await reopened.indexedPayerSends(request.chainId, first.signer.address)).get(request.nonce),
+    request.gas * request.maxFeePerGas);
+});
+
+test('different payments cannot alias the same token file by case', async () => {
+  const x = await withCoin();
+  const receiverDir = join(x.dir, 'receiver');
+  const receiver = await x.openAt(receiverDir);
+  await planDeposit(x.w, 'another', 4n);
+  await sendDeposit(x.w, 'another');
+  await mint(x.w, 'another');
+  const first = await transfer(x.w, 'coin', 'out1', 0, receiver.ownerPub(0));
+  const second = await transfer(x.w, 'another', 'out2', 0, receiver.ownerPub(0));
+  await receive(receiver, 'Rent', first, 0);
+  await assert.rejects(receive(receiver, 'rent', second, 0), /same file name as Rent/);
+  const reopened = await x.openAt(receiverDir);
+  assert.deepEqual(reopened.labels(), ['Rent']);
+  assert.deepEqual(reopened.token('Rent'), first);
+  assert.equal(reopened.entry('Rent').amount, '10');
+  await receive(reopened, 'Other', second, 0);
+  assert.equal(reopened.entry('Other').amount, '4');
 });
 
 test('init: a refused installation check leaves no wallet; a passed one writes the secret (0600) and config.json', async () => {
@@ -480,16 +558,15 @@ test('native test admission requires an exact release pin and only provisional n
   assert.equal(parse().b1Admission, undefined);
 });
 
-test('the release loader keeps a qualified ERC20 release\'s payout log policy (bft-core#1355)', () => {
+test('the release loader keeps the issuer admission payout log policy (bft-core#1355)', () => {
   const h = (b: string) => `0x${b.repeat(32)}`;
   const erc20 = { factory: `0x${'11'.repeat(20)}`, factoryRuntimeHash: h('22'), vaultInitcodeHash: h('33'), recoveryInitcodeHash: h('44'),
-    activationTx: h('55'), fundingQualified: true };
+    activationTx: h('55') };
   const base = { gamma: h('01'), build: 'production', vaultRuntimeCodeHash: h('02'), maxEncodedTxBytes: 524288, userGasLimit: '60000000',
     gasReserve: '500000', returnReserveSegments: 64, deploymentBlock: 1, stateReadOnly: false };
   const manifest = (extra: object) => JSON.parse(JSON.stringify({ pins: { ...base, erc20: { ...erc20, ...extra } } }));
   const policy = [{ topics: 3, dataLength: 32 }, { topics: 1, dataLength: 64, firstByte: 0 }];
   const parsed = pinsOf(manifest({ payoutLogs: policy }));
-  assert.equal(parsed.erc20?.fundingQualified, true);
   assert.deepEqual(parsed.erc20?.payoutLogs, policy);
   // the policy then bounds the sealing payout's receipt in the SDK's pre-burn check
   assert(payoutReceiptBound(64n, true, parsed.erc20!.payoutLogs) <= MAX_BRIDGE_RECEIPT_BYTES);
@@ -500,7 +577,7 @@ test('the release loader keeps a qualified ERC20 release\'s payout log policy (b
   }
 });
 
-test('ERC20 manifest build and detached review are checked before wallet creation or approval signing', async (t) => {
+test('ERC20 manifest build and issuer profile are checked before wallet creation or approval signing', async (t) => {
   const sign = t.mock.method(LocalKeySigner.prototype, 'signTransaction', async () => assert.fail('approval reached the signer'));
   const published = JSON.parse(readFileSync(new URL('../tests/interop/fixtures/erc20-b1-publisher.json', import.meta.url), 'utf8'));
   const secret = key('unreviewed ERC20 manifest');
@@ -511,19 +588,57 @@ test('ERC20 manifest build and detached review are checked before wallet creatio
     writeFileSync(release, JSON.stringify({ ...published, pins }));
     const config = connectionOf({ release, rpc: 'http://127.0.0.1:9/unused' });
     const reason = build === 'test' || build === 'production'
-      ? /requires an independent qualification review/ : /manifest build must be production or test/;
+      ? /import by address with a pinned receipt-rule-v2 network profile/ : /manifest build must be production or test/;
     const fresh = join(dir, 'new-wallet');
-    await assert.rejects(Wallet.create(fresh, config, () => secret, { rpc: { call: async () => assert.fail('wallet reached RPC') } }), reason);
-    assert(!existsSync(fresh));
+    await assert.rejects(Wallet.create(fresh, config, () => secret), reason);
+    assert(!existsSync(join(fresh, 'config.json')) && !existsSync(join(fresh, 'secret.hex')));
 
     writeFileSync(join(dir, 'config.json'), JSON.stringify(config));
     writeFileSync(join(dir, 'secret.hex'), hex(secret));
     const send = async () => sendDeposit(await Wallet.load(dir).open(), 'pending-approval');
     await assert.rejects(send, reason);
-    if (build === 'production' || build === 'test') {
-      writeFileSync(join(dir, 'erc20-qualified-release.json'), '{}');
-      await assert.rejects(send, /unknown independent ERC20 qualification reviewer/);
-    }
   }
   assert.equal(sign.mock.callCount(), 0);
+});
+
+test('a reopened issuer wallet derives recovery even if its locator file adds forged release fields', async () => {
+  const {root, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
+  const {policy} = admissionFixture();
+  const dir = tmp();
+  const profile = join(dir, 'issuer-network.json');
+  const release = join(dir, 'issuer-deployment.json');
+  writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
+  writeFileSync(join(dir, 'trust-base.genesis.entryid'), hex(root.pin));
+  writeFileSync(join(dir, 'b1-profile.json'), policy.generationProfile);
+  const networkJson = JSON.stringify({...network, schema: 'unicity-nb2-issuer-network-v1', realValueAuthorized: false,
+    planner: policy.planner, emitterDigest: policy.emitterDigest, sealSpacingBlocks: policy.sealSpacingBlocks, ingress: policy.ingress,
+    blockProfileSha256: createHash('sha256').update(policy.generationProfile).digest('hex'), measurements: policy.measurements},
+    (_, value) => typeof value === 'bigint' ? value.toString() : value instanceof Uint8Array ? hex(value) : value);
+  writeFileSync(profile, networkJson);
+  const issuerProfile = {path: profile, sha256: createHash('sha256').update(networkJson).digest('hex')};
+  const locator = {schema: 'unicity-nb2-issuer-wallet-v1', issuerProfileSha256: issuerProfile.sha256,
+    token: hex(token), creationTx: hex(HE(creation)), activationTx: hex(activation.hash)};
+  const config = connectionOf({release: writeLocator(locator), rpc: 'http://127.0.0.1:9', issuerProfile});
+  async function open() {
+    return new Wallet(join(dir, 'wallet'), key('issuer wallet'), config).open({lock: false, rpc});
+  }
+  function writeLocator(value: object) {
+    writeFileSync(release, JSON.stringify(value));
+    return release;
+  }
+  const wallet = await open();
+  const calibration = readRecoveryRelease(wallet.release, wallet.pins.vaultRuntimeCodeHash, wallet.bridge.domain).calibration;
+  writeLocator({...locator, recovery: {ranges: []}, admissionEnvelope: {binding: {}}, pins: {}, issuerBinding: 'changed'});
+  const resumed = await open();
+  assert.equal(wallet.pins.b1Admission?.expectedBinding, resumed.pins.b1Admission?.expectedBinding);
+  assert.deepEqual(readRecoveryRelease(resumed.release, resumed.pins.vaultRuntimeCodeHash, resumed.bridge.domain).calibration, calibration);
+});
+
+test('issuer bids obey all three approved fee caps before signing', () => {
+  const caps = {maxFeePerGas: 21n, maxPriorityFeePerGas: 1n, maxTotalFee: 63n};
+  assert.deepEqual(checkedIssuerFees(3n, 10n, 1n, caps), {maxFeePerGas: 21n, maxPriorityFeePerGas: 1n, totalFee: 63n});
+  for (const [name, maximum] of Object.entries(caps)) {
+    assert.throws(() => checkedIssuerFees(3n, 10n, 1n, {...caps, [name]: maximum - 1n}), /issuer fee caps exceeded/);
+  }
+  assert.throws(() => checkedIssuerFees(3n, 10n, 1_000_000_000n, caps), /issuer fee caps exceeded/);
 });

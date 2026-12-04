@@ -13,7 +13,7 @@
  *   - a burn's exact request is journaled before it is certified, and the certified burn before success is reported;
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
-import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
+import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1LineageCounts, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
   checkB1Receipt, checkB1RenewedPayout, checkGenerationProfile, decodeB1Held, forwardReserve, requireB1Envelope, requirePayerBudget, RETURN_MARKET_FEES, wholePathPrice,
   type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
@@ -26,8 +26,10 @@ import {
   TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
-import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
+import { Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
+import { discoverIssuer } from './issuer-rpc.js';
+import { deriveIssuerAdmission, ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
 import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -35,7 +37,7 @@ import {
   type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type RecoveryDeployment } from './recovery.js';
-import { checkRecoveryCalibration, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
+import { checkIssuerRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
   validRecoveryLimits, type Erc20SigningBounds, type OrdinaryCalibrationRange,
   type RecoveryBacklog, type RecoveryCalibration, type RecoveryLimits } from './recovery-cost.js';
 import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRead, verifySealReceipt, type SealReceipt } from './rules.js';
@@ -267,7 +269,7 @@ export const deriveBridgeKey = (seed: Uint8Array): Uint8Array => hmac(sha256, se
 export interface DepositPlan { intent: bigint; amount: bigint; rho: Uint8Array; firstOwner: Uint8Array; calldata: Uint8Array; record: DepositRecord }
 
 /** Ask for a verified alternative when the exact signed request holds a proof awaiting history. */
-export interface ProofRecoveryOptions { recoverProof?: boolean }
+export interface ProofRecoveryOptions { recoverProof?: boolean; allowUnreturnable?: boolean }
 
 export interface ReturnPlan {
   returnId: Uint8Array;
@@ -416,6 +418,8 @@ export class NativeBridgeV2 {
   public readonly journal: Journal;
   public readonly evm: EvmReader;
   public readonly gas: GasModel;
+  #issuer?: Pick<IssuerIdentity, 'name' | 'symbol' | 'decimals'>;
+  #issuerCalibration?: RecoveryCalibration;
   private readonly keyScheme: string;
   /** k_w, kept out of the options object. */
   readonly #kw: Uint8Array;
@@ -432,7 +436,8 @@ export class NativeBridgeV2 {
 
   private constructor(options: BridgeOptions) {
     const { bridgeKey, ...opts } = options;
-    if (opts.pins.b1Admission) opts.pins = { ...opts.pins, b1Admission: structuredClone(opts.pins.b1Admission) };
+    if (opts.pins.erc20) opts.pins = structuredClone(opts.pins);
+    else if (opts.pins.b1Admission) opts.pins = { ...opts.pins, b1Admission: structuredClone(opts.pins.b1Admission) };
     this.opts = opts;
     this.cfg = decodeConfig(opts.pins.gamma, buildParams(opts.pins.build));
     this.domain = domainOf(opts.pins.gamma);
@@ -459,18 +464,57 @@ export class NativeBridgeV2 {
    */
   public static async open(opts: BridgeOptions, check = true): Promise<NativeBridgeV2> {
     const b = new NativeBridgeV2({ ...opts, trust: await opts.trust.snapshot() });
-    if (check || b.cfg.erc20) {
+    if (b.cfg.erc20 && !opts.unsafeTestTrust && !b.opts.pins.erc20?.issuer) {
+      return refuse('BadDeployment', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
+    }
+    if (b.cfg.erc20 ? opts.unsafeTestTrust : check) {
       if ((await b.evm.chainId()) !== b.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
       if (!eq(await b.evm.vaultConfig(b.cfg.vault), opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
       if (!eq(HE(await b.evm.code(b.cfg.vault)), opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
-      if (b.cfg.erc20) {
-        if (!opts.pins.erc20) return refuse('BadDeployment', 'the ERC20 activation pins are missing');
-        await checkErc20Activation(b.evm, b.cfg, opts.pins.gamma, opts.pins.erc20,
-          opts.pins.vaultRuntimeCodeHash, opts.pins.deploymentBlock, (verify) => b.retryingTrust(verify));
-        await b.journal.openErc20PayerJournal(b.cfg.chainId);
+    }
+    if (b.cfg.erc20) {
+      const pins = b.opts.pins;
+      if (!pins.erc20) return refuse('BadDeployment', 'the ERC20 activation pins are missing');
+      if (opts.unsafeTestTrust && !pins.erc20.issuer) {
+        await checkErc20Activation(b.evm, b.cfg, pins.gamma, pins.erc20,
+          pins.vaultRuntimeCodeHash, pins.deploymentBlock, (verify) => b.retryingTrust(verify));
+      } else {
+        await b.authenticateIssuer(pins.erc20);
       }
+      await b.journal.openErc20PayerJournal(b.cfg.chainId);
     }
     return b;
+  }
+
+  private async authenticateIssuer(pins: Erc20ActivationPins): Promise<void> {
+    if (!pins.issuer) {
+      return refuse('BadDeployment', 'issuer token: import the token against a trusted receipt-rule-v2 network profile before depositing');
+    }
+    const {policy, creationTx} = structuredClone(pins.issuer);
+    if (!eq(pins.factory, policy.network.factory) || !eq(pins.factoryRuntimeHash, policy.network.factoryRuntimeHash) ||
+        !eq(pins.vaultInitcodeHash, policy.network.vaultInitcodeHash) || !eq(pins.recoveryInitcodeHash, policy.network.recoveryInitcodeHash)) {
+      return refuse('BadDeployment', 'issuer token: wallet factory pins differ from the trusted network');
+    }
+    const identity = await this.retryingTrust(trust => discoverIssuer(this.evm, trust, policy.network, this.cfg.erc20!.token,
+      {creationTx, activationTx: pins.activationTx}));
+    const admission = deriveIssuerAdmission(identity, policy);
+    const { userGasLimit, maxEncodedTxBytes, returnReserveSegments, stateReadOnly } = this.opts.pins;
+    if (stateReadOnly || userGasLimit !== BigInt(policy.ingress.gas) || maxEncodedTxBytes !== BigInt(policy.ingress.signedBytes) ||
+        returnReserveSegments !== BigInt(admission.envelope.bounds!.reserveSegments) || !eq(identity.gamma, this.opts.pins.gamma) || !eq(identity.vaultRuntime, this.opts.pins.vaultRuntimeCodeHash) ||
+        identity.activationBlock !== this.opts.pins.deploymentBlock || this.opts.pins.sealSpacingBlocks !== policy.sealSpacingBlocks ||
+        b1CalibrationDigest(this.opts.pins.b1Admission?.envelope ?? null) !== b1CalibrationDigest(admission.envelope) ||
+        this.opts.pins.b1Admission?.expectedBinding !== admission.expectedBinding ||
+        b1CalibrationDigest(pins.payoutLogs ?? []) !== b1CalibrationDigest(admission.payoutLogs)) {
+      return refuse('BadDeployment', 'issuer token: wallet deployment or admission differs from the certified template');
+    }
+    this.opts.pins.b1Admission = { envelope: admission.envelope, walletRevision: admission.walletRevision,
+      expectedBinding: admission.expectedBinding, generationProfile: admission.generationProfile };
+    this.#issuer = { name: identity.name, symbol: identity.symbol, decimals: identity.decimals };
+    this.#issuerCalibration = admission.calibration;
+  }
+
+  public issuerMetadata(): Readonly<Pick<IssuerIdentity, 'name' | 'symbol' | 'decimals'>> | undefined {
+    return this.#issuer && { ...this.#issuer };
   }
 
   private sleep(ms: number): Promise<void> {
@@ -513,6 +557,11 @@ export class NativeBridgeV2 {
     if (erc20 ? (minCredit === undefined || minCredit <= 0n || minCredit > amount) : minCredit !== undefined) {
       refuse('BadInput', 'ERC20 deposits require 0 < minCredit <= requested');
     }
+    if (erc20 && !this.opts.unsafeTestTrust) {
+      if (minCredit !== amount) refuse('BadInput', 'issuer token deposits require exact credit');
+      if (amount > this.cfg.Qmax) refuse('BadInput', 'issuer token deposit exceeds the vault liability cap');
+    }
+    this.checkIssuerPlanner();
     parseKey(ownerKey);
     return this.locked('intents', async () => {
       const cur = await this.journal.intentsForUpdate();
@@ -558,15 +607,15 @@ export class NativeBridgeV2 {
     return requireB1Envelope(this.opts.pins.b1Admission?.envelope);
   }
 
-  private requiresB1Admission(): boolean {
-    return this.opts.pins.b1Admission !== undefined || (!this.opts.unsafeTestTrust && !this.opts.pins.disposableTestnet);
+  private checkIssuerPlanner(): void {
+    const issuer = this.opts.pins.erc20?.issuer;
+    if (issuer && issuer.policy.planner !== ISSUER_PLANNER) {
+      fail('CapacityPreflight', 'issuer measurements do not match this wallet planner');
+    }
   }
 
-  private requireErc20Qualification(): void {
-    if (this.cfg.erc20 && !this.opts.unsafeTestTrust && (
-      this.opts.pins.erc20?.fundingQualified !== true || this.opts.pins.returnReserveSegments < 64n)) {
-      fail('CapacityPreflight', 'the ERC20 deployment is awaiting real-value qualification');
-    }
+  private requiresB1Admission(): boolean {
+    return this.opts.pins.b1Admission !== undefined || (!this.opts.unsafeTestTrust && !this.opts.pins.disposableTestnet);
   }
 
   private depositData(rec: DepositRecord): Uint8Array {
@@ -654,11 +703,15 @@ export class NativeBridgeV2 {
         const seen = await this.depositsWithRho(unhex(rec!.rho), rec!.plannedBlock === undefined ? this.opts.pins.deploymentBlock : undec(rec!.plannedBlock));
         if (seen.length > 0) return this.adoptDeposits(rec!, seen);
       }
+      this.checkIssuerPlanner();
       const erc20 = this.cfg.erc20;
       const value = erc20 ? 0n : undec(rec!.amount);
       const data = this.depositData(rec!);
       if (erc20) {
-        this.requireErc20Qualification();
+        const requested = undec(rec!.requested ?? rec!.amount);
+        if (!this.opts.unsafeTestTrust && (rec!.minCredit !== dec(requested) || requested > this.cfg.Qmax)) {
+          return refuse('BadInput', 'issuer token deposit requires exact credit within the vault liability cap');
+        }
         await this.approveDeposit(rec!, signer, erc20.token);
       }
       let gasLimit: bigint;
@@ -897,6 +950,64 @@ export class NativeBridgeV2 {
 
   // ==== circulation =====================================================================================================
 
+  private issuerCirculationLimits() {
+    this.checkIssuerPlanner();
+    const bounds = this.b1Bounds();
+    const { ingress } = this.opts.pins.b1Admission!.envelope!.binding;
+    const advanceReserve = Math.floor(bounds.reserveSegments / bounds.advanceBatch);
+    const maxRuns = Math.min(bounds.maxRunCalls, bounds.maxCalls - advanceReserve - 1 - bounds.settlementRetries);
+    const limits = {chainId: this.cfg.chainId, gas: BigInt(ingress.gas), calldataBytes: ingress.calldataBytes,
+      signedBytes: Math.min(ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes), maxNonce: (1n << 64n) - 2n,
+      maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, feeBudget: 0n, balance: 0n, worstCaseEnvelope: true};
+    return {limits, maxRuns};
+  }
+
+  /** Refuse an issuer operation before signing if its result cannot have a complete recovery schedule. */
+  public checkIssuerCirculation(token: Uint8Array, operation?: 'transfer' | 'split'): void {
+    if (!this.#issuerCalibration) return;
+    const next = operation === 'split' ? [ISSUER_TRANSFER_SPAN, ISSUER_CHILD_SPAN] : operation ? [ISSUER_TRANSFER_SPAN] : [];
+    try {
+      const {limits, maxRuns} = this.issuerCirculationLimits();
+      const part = decodeB1Held(token);
+      checkB1Lineage(part, true);
+      const {transfers, splits} = b1LineageCounts(part);
+      if (operation === 'transfer' && transfers >= MAX_QUALIFIED_TRANSFERS) fail('CapacityPreflight', 'the transfer limit is reached');
+      if (operation === 'split' && splits >= MAX_QUALIFIED_SPLITS) fail('CapacityPreflight', 'the split limit is reached');
+      checkIssuerRunWidths(token, part, this.#issuerCalibration, limits, maxRuns, next);
+    }
+    catch (error) {
+      if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
+      fail('CapacityPreflight', operation ? `${operation} would make this issuer token unreturnable. Return the token first. ${error.message}`
+        : `this issuer token cannot return under the network profile. ${error.message}`);
+    }
+  }
+
+  /** Conservatively count additional operations within the measured class, before pricing a payer's actual market bid. */
+  public issuerReturnHeadroom(token: Uint8Array): { runs: number; remainingOperations: number; transfers: number; splits: number } | undefined {
+    if (!this.#issuerCalibration) return;
+    this.checkIssuerCirculation(token);
+    const {limits, maxRuns} = this.issuerCirculationLimits();
+    const part = decodeB1Held(token);
+    const {operations: runs, transfers, splits} = b1LineageCounts(part);
+    let fits = 0;
+    let ceiling = Math.min(maxRuns - runs, MAX_QUALIFIED_TRANSFERS - transfers + 2 * (MAX_QUALIFIED_SPLITS - splits));
+    while (fits < ceiling) {
+      const candidate = Math.ceil((fits + ceiling) / 2);
+      const splitSlots = Math.min(Math.floor(candidate / 2), MAX_QUALIFIED_SPLITS - splits);
+      const childSlots = Math.min(candidate, splitSlots);
+      const worst = [...Array(candidate - childSlots).fill(ISSUER_TRANSFER_SPAN), ...Array(childSlots).fill(ISSUER_CHILD_SPAN)];
+      try {
+        checkIssuerRunWidths(token, part, this.#issuerCalibration, limits, maxRuns, worst);
+        fits = candidate;
+      } catch (error) {
+        if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
+        ceiling = candidate - 1;
+      }
+    }
+    return {runs, remainingOperations: fits, transfers: Math.min(fits, MAX_QUALIFIED_TRANSFERS - transfers),
+      splits: Math.min(Math.floor(fits / 2), MAX_QUALIFIED_SPLITS - splits)};
+  }
+
   private async verifiedTokenBytes(token: Uint8Array): Promise<Uint8Array> {
     await this.verifyToken(token);
     return token;
@@ -910,9 +1021,11 @@ export class NativeBridgeV2 {
   }
 
   /** Verify incoming lineage and bind its receipt to the paired RPC's canonical child. */
-  public async verifyReceivedToken(token: Uint8Array): ReturnType<NativeBridgeV2['verifyToken']> {
+  public async verifyReceivedToken(token: Uint8Array, options?: Pick<ProofRecoveryOptions, 'allowUnreturnable'>): ReturnType<NativeBridgeV2['verifyToken']> {
     if (!this.cfg.erc20 && toHex(this.cfg.semanticProfileHash) !== IMPORTED_TIP_PROFILE_HASH) return this.verifyToken(token);
-    const part = decodeToken(Uint8Array.from(token));
+    token = Uint8Array.from(token);
+    if (!options?.allowUnreturnable) this.checkIssuerCirculation(token);
+    const part = decodeToken(token);
     const mint = lineageOf(part)[0].mint;
     return this.retryingTrust(async (trust) => {
       const held = await verifyHeld(this.cfg, this.domain, trust, part);
@@ -932,6 +1045,7 @@ export class NativeBridgeV2 {
       let rec = await this.journal.transferForUpdate(id);
       if (rec === null) {
         await this.verifyToken(token);
+        if (!options?.allowUnreturnable) this.checkIssuerCirculation(token, 'transfer');
         const { tx, cd } = await transferRequest(token, owner, { recipient: signaturePredicate(toKey), mask: freshMask(), data: null, deadline: null });
         rec = { ...this.journal.base(), kind: 'transfer', transferId: id, recipient: hex(toKey), tx: hex(tx), request: hex(cd) };
         await this.journal.putTransfer(rec);
@@ -961,14 +1075,15 @@ export class NativeBridgeV2 {
     splitId = splitId === undefined ? undefined : Uint8Array.from(splitId);
     const id = splitId ?? HU(cArr(cBytes(ascii('UNICITY_NB2_WALLET_SPLIT')), cBytes(token)));
     const recoverProof = options?.recoverProof;
-    return this.locked(`split/${toHex(id)}`, () => this.splitInner(token, owner, outputs, id, recoverProof));
+    return this.locked(`split/${toHex(id)}`, () => this.splitInner(token, owner, outputs, id, recoverProof, options?.allowUnreturnable));
   }
 
   private async splitInner(token: Uint8Array, owner: OwnerSigner, outputs: { ownerKey: Uint8Array; amount: bigint }[], id: Uint8Array,
-    recoverProof?: boolean): Promise<Uint8Array[]> {
+    recoverProof?: boolean, allowUnreturnable?: boolean): Promise<Uint8Array[]> {
     let rec = await this.journal.splitForUpdate(hex(id));
     if (rec === null) {
       const held = await this.verifyToken(token);
+      if (!allowUnreturnable) this.checkIssuerCirculation(token, 'split');
       if (outputs.length === 0) refuse('BadInput', 'a split requires an output');
       let sum = 0n;
       for (const o of outputs) {
@@ -1231,13 +1346,9 @@ export class NativeBridgeV2 {
       try { return validateLogShapes(logs); } catch (e) { return refuse('BadInput', `${what}: ${(e as Error).message}`); }
     };
     if (this.cfg.erc20) {
-      // The vault's preview checks balance deltas and rolls back: it bounds no token logs. The release must pin the token's payout log
-      // policy (its Transfer and the logs of any call it makes). Only a test deployment (unsafeTestTrust, never qualified) assumes the
-      // standard single Transfer; any other token without a policy is refused before the burn.
       const pinned = this.opts.pins.erc20?.payoutLogs;
-      callback = checked(pinned ?? (this.opts.unsafeTestTrust ? [{ topics: 3, dataLength: 32 }] : refuse('ReceiptLimit',
-        'the ERC20 release pins no payout log policy for its token: the payout receipt cannot be bounded under the bridge-receipt '
-        + 'limit, so the burn is refused (the token is unqualified)')), 'the token payout log policy');
+      callback = checked(pinned ?? refuse('ReceiptLimit',
+        'the issuer token has no measured payout log policy; a sealing payout must fit the bridge receipt limit'), 'the token payout log policy');
     } else if ((await this.evm.code(recipient)).length !== 0) {
       callback = checked(admission?.recipientCallbackLogs ?? refuse('ReceiptLimit',
         'the recipient has code, so its payout callback can make the payout receipt exceed the bridge-receipt limit: choose a recipient '
@@ -1448,7 +1559,6 @@ export class NativeBridgeV2 {
   private async admitReturn(record: ReturnRecord, amount: bigint, admission?: ReturnAdmission): Promise<{
     cObs: bigint; pNow: bigint; need: bigint; pMax: bigint; gas: bigint; price?: AdmissionPrice;
   }> {
-    this.requireErc20Qualification();
     delete record.recovery;
     if (this.requiresB1Admission()) {
       try { return await this.admitB1Return(record, amount, admission); }
@@ -1491,6 +1601,7 @@ export class NativeBridgeV2 {
 
   private async admitB1Return(record: ReturnRecord, amount: bigint, admission?: ReturnAdmission) {
     const pins = this.opts.pins;
+    this.checkIssuerPlanner();
     const bounds = this.b1Bounds();
     const { binding } = pins.b1Admission!.envelope!;
     const input = admission?.b1 && structuredClone(admission.b1);
@@ -1815,7 +1926,7 @@ export class NativeBridgeV2 {
     const [latest, pending, reserved] = await Promise.all([
       this.evm.nonce(payer, 'latest'), this.evm.nonce(payer, 'pending'), this.journal.indexedPayerSends(this.cfg.chainId, payer),
     ]);
-    if (latest > nonce) refuse('NotPending', 'the payer has a newer transaction that is not certified yet. Wait for its certified result');
+    if (latest > nonce) throw new PayerCertificationPendingError();
     // At most one packet is mined at a nonce, so this return's own packet may still be in the pool there.
     const replaceable = known.length > 0;
     if (latest < nonce || pending > nonce + (replaceable ? 1n : 0n) ||

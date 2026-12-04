@@ -16,6 +16,7 @@ pub mod errors;
 pub mod evm;
 pub mod gas;
 pub mod header;
+pub mod issuer_template;
 pub mod mpt;
 pub mod recovery;
 pub mod recovery_cost;
@@ -34,6 +35,8 @@ pub mod verify;
 pub mod aggregator;
 #[cfg(feature = "host")]
 pub mod bridge;
+#[cfg(feature = "host")]
+pub mod issuer;
 #[cfg(feature = "host")]
 pub mod journal;
 #[cfg(feature = "host")]

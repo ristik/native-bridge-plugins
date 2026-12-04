@@ -6,6 +6,8 @@
  *
  *   init --release FILE --rpc URL [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]
  *                              a new wallet for the deployment in FILE (nb2-release.json); the installation check; prints the EVM address to fund
+ *   issuer-deploy | issuer-activate | issuer-export   publish one of the pinned ERC20 templates
+ *   issuer-import | issuer-inspect                    verify an ERC20 by network and token address
  *   address                    the EVM address, its balance, and the wallet's Unicity owner key
  *   deposit NAME AMOUNT        plan a deposit of AMOUNT UCT (the secret and its backup first), then send it to the vault; again with
  *                              NAME (AMOUNT optional) it reconciles the planned deposit and never sends a second one
@@ -21,29 +23,35 @@
  * Every command but address, tokens and status runs the installation check first, and one process at a time uses a wallet (its lock file).
  */
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
-import { ERC20_DEPOSIT_RISKS, ERC20_RETURN_RISKS, Nb2Error, readErc20Metadata, RETURN_MARKET_FEES, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { abiEncode, addressWord, discoverIssuer, inspectIssuerCreation,
+  issuerInitcode, LocalKeySigner, Nb2Error, PayerCertificationPendingError, RETURN_MARKET_FEES, signTx, WalletError,
+  type IssuerTemplate, type EvmReader, type IssuerAdmissionPolicy } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
+import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
+import { rlpBytes, rlpList, rlpUintEnc } from '../packages/native-bridge-plugin/src/nb2/rlp.js';
 import {
   RegistryLagExpired, Wallet, burn, connectionOf, hx, mint, parseAmount, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, split, status, transfer, uct, unhex,
   type WalletConfig,
 } from './core.js';
-import { archiveRequired, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
+import { archiveRequired, issuerHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
+import { checkedIssuerFees, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
-async function assetDisplay(w: Wallet): Promise<(amount: bigint | string) => string> {
+function assetDisplay(w: Wallet): (amount: bigint | string) => string {
   const e = w.bridge.cfg.erc20;
   if (!e) return formatUct;
-  const { symbol, decimals } = await readErc20Metadata(w.bridge.evm, e.token);
+  const { symbol, decimals } = w.bridge.issuerMetadata() ?? {};
   const token = `${hx(e.token)} on chain ${w.bridge.cfg.chainId} (genesis ${hx(w.bridge.cfg.executionGenesis)})`;
   return (amount) => {
     const n = BigInt(amount);
     if (decimals === undefined || !symbol) return `${n} base units of ${token}`;
-    if (decimals === 0) return `${n} ${symbol} (${token})`;
     const scale = 10n ** BigInt(decimals);
     const frac = String(n % scale).padStart(decimals, '0').replace(/0+$/, '');
     return `${n / scale}${frac ? '.' + frac : ''} ${symbol} (${n} base units, ${token})`;
@@ -87,6 +95,114 @@ function address(s: string): Uint8Array {
   return unhex(s);
 }
 
+function checksumAddress(addr: Uint8Array): string {
+  const body = hx(addr).slice(2);
+  const digest = Buffer.from(keccak_256(new TextEncoder().encode(body))).toString('hex');
+  return '0x' + [...body].map((c, i) => parseInt(digest[i], 16) >= 8 ? c.toUpperCase() : c).join('');
+}
+
+async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer: LocalKeySigner, to: Uint8Array, data: Uint8Array, caps: IssuerFeeCaps) {
+  const [nonce, fees, estimate] = await Promise.all([evm.nonce(signer.address), evm.fees(),
+    evm.estimateGas({from: signer.address, to, data, value: 0n})]);
+  if (!('gas' in estimate)) throw new Error(`issuer transaction simulation refused: ${estimate.message}`);
+  const gas = (estimate.gas * 6n + 4n) / 5n;
+  if (gas > BigInt(policy.ingress.gas) || data.length > policy.ingress.calldataBytes) throw new Error('issuer call exceeds the network ingress limits');
+  const { maxFeePerGas, maxPriorityFeePerGas, totalFee } = checkedIssuerFees(gas, fees.baseFee, fees.priority, caps);
+  say(`Signing issuer transaction with gas limit ${gas}, fee ${maxFeePerGas} wei/gas, tip ${maxPriorityFeePerGas} wei/gas and maximum total ${totalFee} wei.`);
+  const signed = await signTx(signer, {chainId: policy.network.chainId, nonce, gas, to, data, value: 0n, maxPriorityFeePerGas, maxFeePerGas});
+  if (signed.raw.length > Math.min(policy.ingress.signedBytes, policy.ingress.peerSignedBytes, policy.ingress.frameBytes)) {
+    throw new Error('signed issuer call exceeds the network ingress limits');
+  }
+  say(`transaction ${hx(signed.hash)}`);
+  if (!eq(await evm.sendRaw(signed.raw), signed.hash)) throw new Error('RPC returned another transaction hash');
+  return { ...signed, nonce };
+}
+
+async function issuerCommand(cmd: string, dir: string, args: string[]) {
+  const required = (flag: string) => option(args, flag) ?? (() => { throw new Error(`${cmd} needs ${flag}`); })();
+  const profile = {path: resolve(required('--network')), sha256: required('--network-sha256')};
+  const rpc = required('--rpc');
+  const aggregator = option(args, '--aggregator');
+  const env = await issuerReader(profile, rpc, aggregator);
+  const hints = { creationTx: txLocator(option(args, '--creation-tx')), activationTx: txLocator(option(args, '--activation-tx')) };
+  const signer = () => {
+    const name = required('--signer-env');
+    const value = process.env[name];
+    if (!value || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(value)) throw new Error('issuer signer environment variable must hold a 32-byte key');
+    return new LocalKeySigner(unhex(value));
+  };
+  const feeCaps = () => ({
+    maxFeePerGas: issuerUnits(required('--max-fee-per-gas')),
+    maxPriorityFeePerGas: issuerUnits(required('--max-priority-fee-per-gas')),
+    maxTotalFee: issuerUnits(required('--max-total-fee')),
+  });
+  if (cmd === 'issuer-deploy') {
+    const template = required('--template') as IssuerTemplate;
+    const templates = JSON.parse(readFileSync(new URL('../protocol/issuer/templates-v1.json', import.meta.url), 'utf8')).templates;
+    if (!Object.hasOwn(templates, template)) throw new Error('unknown issuer template');
+    const name = new TextEncoder().encode(required('--name'));
+    const symbol = new TextEncoder().encode(required('--symbol'));
+    const holder = address(required('--holder'));
+    const initialSupply = issuerUnits(required('--supply'));
+    const mint = template === 'CappedMintToken' ? {cap: issuerUnits(required('--cap')), minter: address(required('--minter'))} : undefined;
+    const input = issuerInitcode(template, unhex(templates[template].initcode), {name, symbol, holder, initialSupply, mint});
+    const payer = signer();
+    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, feeCaps());
+    const deployed = HE(rlpList([rlpBytes(payer.address), rlpUintEnc(signed.nonce)])).subarray(12);
+    say(`After certification, run issuer-activate with --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
+    return;
+  }
+  const token = address(required('--token'));
+  const n = env.policy.network;
+  if (cmd === 'issuer-activate') {
+    const located = await env.certified(trust => inspectIssuerCreation(env.evm, trust, n, token, hints.creationTx));
+    const template = (file: string, hash: Uint8Array) => {
+      const code = unhex(readFileSync(file, 'utf8'));
+      if (!eq(HE(code), hash)) throw new Error('activation initcode differs from its network pin');
+      return code;
+    };
+    const vaultCode = template(required('--vault-initcode'), n.vaultInitcodeHash);
+    const recoveryCode = template(required('--recovery-initcode'), n.recoveryInitcodeHash);
+    const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
+      abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
+    await issuerSend(env.evm, env.policy, signer(), n.factory, data, feeCaps());
+    say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}. Export after certification to find the original activation.`);
+    return;
+  }
+  const tokenInfo = await env.certified(trust => discoverIssuer(env.evm, trust, n, token, hints));
+  const details = { chainId: n.chainId.toString(), genesis: hx(n.executionGenesis), token: checksumAddress(token), vault: checksumAddress(tokenInfo.vault),
+    recovery: checksumAddress(tokenInfo.recovery), domain: hx(tokenInfo.domain), template: tokenInfo.template,
+    name: tokenInfo.name ?? null, symbol: tokenInfo.symbol ?? null, decimals: tokenInfo.decimals, initialSupply: tokenInfo.args.initialSupply.toString(), liabilityCap: tokenInfo.cfg.Qmax.toString(),
+    ...(tokenInfo.args.mint ? { cap: tokenInfo.args.mint.cap.toString(), minter: checksumAddress(tokenInfo.args.mint.minter) } : {}),
+    creationTx: hx(tokenInfo.creationTx), activationTx: hx(tokenInfo.activationTx) };
+  if (cmd !== 'issuer-import') {
+    say(JSON.stringify(details, null, 2));
+    return;
+  }
+  localIssuerRelease(tokenInfo, env.policy, profile);
+  const release = {schema: 'unicity-nb2-issuer-wallet-v1', issuerProfileSha256: profile.sha256,
+    token: hx(tokenInfo.token), creationTx: hx(tokenInfo.creationTx), activationTx: hx(tokenInfo.activationTx)};
+  mkdirSync(dir, {recursive: true, mode: 0o700});
+  const file = resolve(join(dir, 'issuer-deployment.json'));
+  const bytes = JSON.stringify(release, null, 2) + '\n';
+  try { writeFileSync(file, bytes, {flag: 'wx', mode: 0o600}); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || readFileSync(file, 'utf8') !== bytes) throw error; }
+  const cfg: WalletConfig = { ...connectionOf({release: file, rpc, trustBundle: env.trustBundle, trustPin: env.trustPin, aggregator}), issuerProfile: profile };
+  using wallet = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
+  say(JSON.stringify({...details, payer: checksumAddress(wallet.signer.address)}, null, 2));
+}
+
+function txLocator(value?: string): Uint8Array | undefined {
+  if (value === undefined) return;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(value)) throw new Error('an issuer transaction locator is a 32-byte hash');
+  return unhex(value);
+}
+
+function issuerUnits(value: string) {
+  if (!/^(0|[1-9][0-9]{0,77})$/.test(value)) throw new Error('issuer supplies and caps are uint256 base units');
+  return BigInt(value);
+}
+
 async function init(dir: string, args: string[]): Promise<void> {
   const release = option(args, '--release');
   const rpc = option(args, '--rpc');
@@ -95,7 +211,7 @@ async function init(dir: string, args: string[]): Promise<void> {
   const cfg: WalletConfig = { ...connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'),
     aggregator: option(args, '--aggregator'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin') }), ...(keyEnv ? { keyEnv } : {}) };
   // the installation check (the chain ID, config() against the pinned Γ, the vault's runtime code hash) passes before anything is written
-  const w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
+  using w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
   say(`wallet ${resolve(dir)} for the ${w.pins.build} vault ${hx(w.bridge.cfg.vault)} on chain ${w.bridge.cfg.chainId}`);
   say(`installation check passed: chain ID, config() = the pinned Γ, the vault's runtime code hash`);
   const e = w.bridge.cfg.erc20;
@@ -105,13 +221,35 @@ async function init(dir: string, args: string[]): Promise<void> {
 
 /** The commands that read only: every other one runs the installation check first. */
 const READ_ONLY = new Set(['address', 'tokens', 'status']);
+const PAYER_CERTIFICATION_WAIT_MS = 120_000;
+const PAYOUT_POLL_MS = 2_000;
 
 async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, ordinary: boolean, cold = false): Promise<void> {
-  const formatAmount = await assetDisplay(w);
+  const formatAmount = assetDisplay(w);
   const consent = restoredFeeConsent(policy);
   if (consent) say(consent);
+  const settlementLimit = 1 + (w.pins.b1Admission?.envelope?.bounds?.settlementRetries ?? 0);
+  let failedSettlements = 0;
+  let waitingFor: string | undefined;
+  let payerDeadline: number | undefined;
   for (;;) {
-    const result = await resumePayout(w, rec, policy, ordinary, cold);
+    let result: Awaited<ReturnType<typeof resumePayout>>;
+    try {
+      result = await resumePayout(w, rec, policy, ordinary, cold);
+    } catch (error) {
+      if (!(error instanceof PayerCertificationPendingError)) throw error;
+      const now = performance.now();
+      if (payerDeadline === undefined) {
+        payerDeadline = now + PAYER_CERTIFICATION_WAIT_MS;
+        say("waiting for the payer's newer transaction to be certified");
+      }
+      if (now >= payerDeadline) {
+        throw new Error("The payer's newer transaction still awaits certification after two minutes. The burn is still valid. Repeat the command to continue recovery.", { cause: error });
+      }
+      await sleep(Math.min(PAYOUT_POLL_MS, payerDeadline - now));
+      continue;
+    }
+    payerDeadline = undefined;
     if (result.state === 'paid') {
       say(`paid ${formatAmount(rec.amount)} to ${rec.recipient} in block ${result.blockNumber}, tx ${hx(result.txHash)}`);
       return;
@@ -122,11 +260,23 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
     if (result.state === 'not-paid') throw new Error('no certified payment is available');
     if (result.state === 'checkpoint') {
       say(`certified recovery checkpoint ${hx(result.txHash)}`);
+      waitingFor = undefined;
       continue;
     }
-    say(result.state === 'pending' ? `waiting for certification of ${hx(result.txHash)}; repeat this command` :
-      `certified failed transaction ${hx(result.txHash)}; repeat this command to replan`);
-    return;
+    if (result.state === 'retry') {
+      if (result.packet === 'settle' && ++failedSettlements >= settlementLimit) {
+        throw new Error(`Reached the ${settlementLimit}-attempt settlement limit for this command (last transaction ${hx(result.txHash)}). The burn is still valid. Repeat the command to continue recovery.`);
+      }
+      say(`certified failed transaction ${hx(result.txHash)}; replanning the return`);
+      waitingFor = undefined;
+      continue;
+    }
+    const hash = hx(result.txHash);
+    if (hash !== waitingFor) {
+      say(`waiting for certification of ${hash}`);
+      waitingFor = hash;
+    }
+    await sleep(PAYOUT_POLL_MS);
   }
 }
 
@@ -136,10 +286,16 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
   const payerEnv = option(args, '--payer-env');
   const key = payerEnv && process.env[payerEnv];
   if (!release || !rpc || !key) throw new Error('resume requires --release FILE --rpc URL --payer-env NAME with the relayer payer key');
-  const conn = connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin'),
-    aggregator: option(args, '--aggregator') });
+  const network = option(args, '--network');
+  const networkSha256 = option(args, '--network-sha256');
+  if ((network === undefined) !== (networkSha256 === undefined)) throw new Error('use --network and --network-sha256 together');
+  const profile = network && networkSha256 ? {path: resolve(network), sha256: networkSha256} : undefined;
+  const conn = connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'),
+    trustBundle: option(args, '--trust-bundle') ?? (profile && resolve(profile.path, '../trust-base.bundle.cbor')),
+    trustPin: option(args, '--trust-pin') ?? (profile && resolve(profile.path, '../trust-base.genesis.entryid')),
+    issuerProfile: profile, aggregator: option(args, '--aggregator') });
   need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE [--release-sha256 HEX]');
-  const w = await new Wallet(dir, unhex(key), conn).open();
+  using w = await new Wallet(dir, unhex(key), conn).open();
   w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);
   await continueReturn(w, rec, policy, ordinary, cold);
@@ -150,6 +306,9 @@ async function main(): Promise<void> {
   const dir = option(args, '--wallet') ?? 'nb2-wallet';
   const [cmd, ...rest] = args;
   if (cmd === 'init') return init(dir, rest);
+  if (['issuer-deploy', 'issuer-activate', 'issuer-export', 'issuer-import', 'issuer-inspect'].includes(cmd)) {
+    return issuerCommand(cmd, dir, rest);
+  }
   const recipientOpt = option(rest, '--recipient');
   const minCreditOpt = option(rest, '--min-credit');
   const toKeyOpt = option(rest, '--to-key');
@@ -167,15 +326,27 @@ async function main(): Promise<void> {
   const all = flag(rest, '--all');
   const recoverProof = flag(rest, '--recover-proof');
   if (recoverProof && cmd !== 'mint' && cmd !== 'transfer') throw new Error('--recover-proof requires mint or transfer');
+  const allowUnreturnable = flag(rest, '--allow-unreturnable');
+  const circulation = cmd === 'receive' || cmd === 'transfer' || cmd === 'split';
+  if (allowUnreturnable && !circulation) throw new Error('--allow-unreturnable requires receive, transfer or split');
+  const acceptCirculation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try { return await operation(); }
+    catch (error) {
+      if (!allowUnreturnable && error instanceof Nb2Error && error.rule === 'CapacityPreflight') {
+        throw new Error(`${error.detail ?? error.message}. To continue on Unicity with this issuer token, explicitly rerun with --allow-unreturnable.`);
+      }
+      throw error;
+    }
+  };
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
   // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
   // another vault behind them, and the saved manifest is then not that deployment's
-  const w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
+  using w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
   w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;
   if (minCreditOpt !== undefined && (!erc20 || cmd !== 'deposit')) throw new Error('--min-credit requires an ERC20 deposit');
   const parseAssetAmount = erc20 ? baseUnits : parseAmount;
-  const formatAmount = await assetDisplay(w);
+  const formatAmount = assetDisplay(w);
   switch (cmd) {
     case 'address': {
       say(`EVM address ${hx(w.signer.address)}: ${formatUct(await w.bridge.evm.balance(w.signer.address))}`);
@@ -188,7 +359,6 @@ async function main(): Promise<void> {
       if (!w.has(name)) {
         need(rest, 2, 'deposit NAME AMOUNT');
         if (erc20) {
-          say(ERC20_DEPOSIT_RISKS);
           if (minCreditOpt === undefined) throw new Error('ERC20 deposit requires --min-credit in base units');
         }
         const minimum = minCreditOpt === undefined ? undefined : baseUnits(minCreditOpt);
@@ -201,7 +371,6 @@ async function main(): Promise<void> {
         const requested = BigInt(e.requested ?? e.amount);
         if (amount !== undefined && parseAssetAmount(amount) !== requested) throw new Error(`${name} requested ${formatAmount(requested)}`);
         if (minCreditOpt !== undefined && e.minCredit !== String(baseUnits(minCreditOpt))) throw new Error('minimum credit differs from the saved intent');
-        if (erc20) say(ERC20_DEPOSIT_RISKS);
       }
       const r = await sendDeposit(w, name);
       say(`deposit ${r.depositNumber} in block ${r.blockNumber} (tx ${hx(r.txHash)})`);
@@ -219,13 +388,13 @@ async function main(): Promise<void> {
       const owner = Number(option(rest, '--owner') ?? '0');
       if (!Number.isSafeInteger(owner) || owner < 0) throw new Error('owner index must be a nonnegative integer');
       need(rest, 2, 'receive NAME TOKEN_FILE [--owner INDEX]');
-      say(await receive(w, rest[0], Uint8Array.from(readFileSync(rest[1])), owner));
+      say(await acceptCirculation(() => receive(w, rest[0], Uint8Array.from(readFileSync(rest[1])), owner, allowUnreturnable)));
       return;
     }
     case 'transfer': {
       need(rest, 2, 'transfer NAME NEW [--to-key KEY] [--recover-proof]');
       const own = (w.entry(rest[0]).owner + 1) % 4;
-      const token = await transfer(w, rest[0], rest[1], own, toKeyOpt ? unhex(toKeyOpt) : undefined, recoverProof);
+      const token = await acceptCirculation(() => transfer(w, rest[0], rest[1], own, toKeyOpt ? unhex(toKeyOpt) : undefined, recoverProof, allowUnreturnable));
       say(await returnHeadroom(w, token));
       if (toKeyOpt) say(`transferred ${rest[0]} to ${toKeyOpt}: hand ${resolve(w.dir, 'tokens', w.entry(rest[1]).file)} to its owner`);
       else say(`transferred ${rest[0]} as ${rest[1]} to the wallet's owner key ${own}`);
@@ -238,8 +407,9 @@ async function main(): Promise<void> {
         if (!label || !amount) throw new Error(`a part is NEW=AMOUNT: ${s}`);
         return { label, amount: parseAssetAmount(amount) };
       });
-      await split(w, rest[0], w.entry(rest[0]).owner, parts);
+      const children = await acceptCirculation(() => split(w, rest[0], w.entry(rest[0]).owner, parts, allowUnreturnable));
       say(`split ${rest[0]} into ${parts.map((p) => `${p.label} (${formatAmount(p.amount)})`).join(' + ')}`);
+      if (erc20) children.forEach((token, index) => say(`${parts[index].label} ${issuerHeadroomText(w, token)}`));
       return;
     }
     case 'plan-return': {
@@ -265,7 +435,7 @@ async function main(): Promise<void> {
     }
     case 'burn': {
       need(rest, 1, 'burn NAME [--recipient ADDR]');
-      if (erc20) say(ERC20_RETURN_RISKS);
+      if (erc20) say('The signed burn fixes this recipient. Keep the private backup to resume that return.');
       if (!w.pins.b1Admission) say(RETURN_MARKET_FEES);
       const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
         say(`Before signing, keep ${price.totalFee} wei in reserve for up to ${price.calls} transactions. At current fees they cost about ${price.estimatedFee} wei.`);
@@ -307,7 +477,7 @@ async function main(): Promise<void> {
       else if (r.state === 'needs-archive') archiveRequired(r.txHash, r.missing);
       else if (r.state === 'vanished') paymentVanished(r.txHash);
       else if (r.state === 'route-blocked') routeRequired(r);
-      else if (r.state === 'pending') say(`sent (tx ${hx(r.txHash)}), not certified yet: run redeem ${rest[0]} again to reconcile`);
+      else if (r.state === 'pending') throw new Error(`Payout transaction ${hx(r.txHash)} awaits certification. Run redeem ${rest[0]} again to reconcile.`);
       else throw new Error(`${rest[0]} is not paid${r.lastFailure ? `: ${r.lastFailure.action}, ${r.lastFailure.error?.rule ?? 'no revert data'}` : ''}. The burn is intact; see status`);
       return;
     }
@@ -315,9 +485,11 @@ async function main(): Promise<void> {
       // the tokens the wallet holds; --all also lists the spent ones (split, transferred, sent, burned) and deposits not minted yet
       for (const l of w.labels()) {
         const e = w.entry(l);
-        const minted = w.token(l).length > 0;
+        const token = w.token(l);
+        const minted = token.length > 0;
         if (!all && (e.spent || !minted)) continue;
         say(`${l}: ${formatAmount(e.amount)}${e.spent ? ` (spent: ${e.spent})` : !minted ? ' (deposit, not minted)' : ''}`);
+        if (erc20 && minted && !e.spent) say(`  ${issuerHeadroomText(w, token)}`);
       }
       return;
     }

@@ -605,23 +605,39 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         address: &[u8; 20],
         slots: &[u64],
     ) -> Result<AccountProof> {
+        let keys: Vec<_> = slots
+            .iter()
+            .map(|slot| super::util::u256_64(*slot))
+            .collect();
+        self.proof_at_keys(block, address, &keys, None)
+    }
+
+    fn proof_at_keys(
+        &self,
+        block: &CertifiedBlock,
+        address: &[u8; 20],
+        slots: &[[u8; 32]],
+        issuer_children: Option<&[[u8; 20]]>,
+    ) -> Result<AccountProof> {
         let invalid = || {
             super::errors::wallet_err(
                 WalletReason::ProviderFault,
                 "certified state proof does not verify",
             )
         };
-        let keys: Vec<_> = slots
-            .iter()
-            .map(|slot| hex0x(&super::util::u256_64(*slot)))
-            .collect();
-        let proof = call(
-            &*self.rpc,
-            "eth_getProof",
-            json!([
-                hex0x(address), keys, {"blockHash": hex0x(&block.hash), "requireCanonical": true}
-            ]),
-        )?;
+        let keys: Vec<_> = slots.iter().map(|slot| hex0x(slot)).collect();
+        let mut params = vec![
+            json!(hex0x(address)),
+            json!(keys),
+            json!({"blockHash": hex0x(&block.hash), "requireCanonical": true}),
+        ];
+        if let Some(children) = issuer_children {
+            params.push(json!(children
+                .iter()
+                .map(|child| hex0x(child))
+                .collect::<Vec<_>>()));
+        }
+        let proof = call(&*self.rpc, "eth_getProof", json!(params))?;
         if proof.is_null() {
             return refuse(
                 WalletReason::EvidenceMissing,
@@ -680,16 +696,16 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         let words = slots
             .iter()
             .map(|slot| {
-                let row = rows
-                    .iter()
-                    .find(|row| qty64(&row["key"], "storage key").ok() == Some(*slot))
-                    .ok_or_else(invalid)?;
-                let value = mpt_lookup(
-                    account.kids[2].str,
-                    &he(&[&super::util::u256_64(*slot)]),
-                    &nodes(&row["proof"])?,
-                )
-                .map_err(|_| invalid())?;
+                let expected = BigUint::from_bytes_be(slot);
+                let mut matches = rows.iter().filter(|row| {
+                    qty_of(&row["key"], "storage key").ok().as_ref() == Some(&expected)
+                });
+                let row = matches.next().ok_or_else(invalid)?;
+                if matches.next().is_some() {
+                    return Err(invalid());
+                }
+                let value = mpt_lookup(account.kids[2].str, &he(&[slot]), &nodes(&row["proof"])?)
+                    .map_err(|_| invalid())?;
                 value.map_or(Ok(BigUint::default()), |value| {
                     rlp_uint(&rlp_decode(&value).map_err(|_| invalid())?, 32).ok_or_else(invalid)
                 })
@@ -720,6 +736,25 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             balance,
             code_hash,
         })
+    }
+
+    /// Authenticate the pinned account and its storage under one certified state root.
+    pub fn storage_at(
+        &self,
+        block: &CertifiedBlock,
+        address: &[u8; 20],
+        runtime: &[u8; 32],
+        slots: &[[u8; 32]],
+        issuer_children: &[[u8; 20]],
+    ) -> Result<Vec<BigUint>> {
+        let proof = self.proof_at_keys(block, address, slots, Some(issuer_children))?;
+        if proof.code_hash.as_deref() != Some(runtime.as_slice()) {
+            return refuse(
+                WalletReason::BadDeployment,
+                "certified account runtime differs from its network pin",
+            );
+        }
+        Ok(proof.words)
     }
 
     /// Open certified vault storage, including the last seal height required by the deployment's seal spacing.
@@ -956,11 +991,29 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                 "the failed receipt is not committed in the certified block",
             ));
         }
+        self.transaction_in(&header, &hash, index, tx_hash)?;
+        Ok(())
+    }
+
+    /// Read the exact signed transaction at an independently certified block and receipt index.
+    pub fn transaction_at(&self, hash: &[u8], index: u64, tx_hash: &[u8; 32]) -> Result<Vec<u8>> {
+        let (header, _) = self.header_by_hash(hash)?;
+        self.transaction_in(&header, hash, index, tx_hash)
+    }
+
+    fn transaction_in(
+        &self,
+        header: &Header,
+        hash: &[u8],
+        index: u64,
+        tx_hash: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        let invalid = |what: &str| super::errors::wallet_err(WalletReason::ProviderFault, what);
         // A receipt does not name its transaction, so the whole block body has to hash to the certified root.
         let body = call(
             &*self.rpc,
             "eth_getBlockByHash",
-            json!([hex0x(&hash), false]),
+            json!([hex0x(hash), false]),
         )?;
         let Some(transactions) = body["transactions"].as_array() else {
             return fail_d(
@@ -968,7 +1021,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                 "the certified block body is unavailable",
             );
         };
-        if transactions.len() as u64 > header.gas_limit / 21_000 + 16 {
+        if transactions.len() as u64 > header.gas_limit / 21_000 + 16
+            || index >= transactions.len() as u64
+        {
             return Err(invalid("the block body has too many transactions"));
         }
         let mut entries = Vec::with_capacity(transactions.len());
@@ -976,7 +1031,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             let wire = call(
                 &*self.rpc,
                 "eth_getRawTransactionByBlockHashAndIndex",
-                json!([hex0x(&hash), qty(at)]),
+                json!([hex0x(hash), qty(at)]),
             )?;
             if wire.is_null() || wire == "0x" {
                 return fail_d(
@@ -987,16 +1042,22 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             entries.push((rlp_index_key(at), bytes_of(&wire, "raw transaction")?));
         }
         let (root, _) = build_trie(&entries, None);
-        let found = usize::try_from(index)
-            .ok()
-            .and_then(|index| entries.get(index))
-            .is_some_and(|(_, raw)| he(&[raw]) == *tx_hash);
-        if root.as_slice() != header.transactions_root.as_slice() || !found {
+        let (_, raw) = entries.swap_remove(index as usize);
+        if root.as_slice() != header.transactions_root.as_slice() || he(&[&raw]) != *tx_hash {
             return Err(invalid(
-                "the failed transaction is not committed in the certified block",
+                "the transaction is not committed in the certified block",
             ));
         }
-        Ok(())
+        Ok(raw)
+    }
+
+    pub(crate) fn issuer_creation_receipt(
+        &self,
+        tx: &[u8; 32],
+        token: &[u8; 20],
+        transfer: &[u8; 32],
+    ) -> Result<ReceiptProof> {
+        self.receipt_proof_mode(tx, token, transfer, None, ReceiptWitness::Mint)
     }
 
     /// The DepositProof container for the first log of `tx_hash` emitted by `emitter` with `topic0`.
