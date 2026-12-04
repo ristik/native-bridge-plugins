@@ -123,6 +123,13 @@ export class SealTooSoonError extends WalletError {
   }
 }
 
+/** The payer's latest nonce is ahead of its certified nonce. */
+export class PayerCertificationPendingError extends WalletError {
+  public constructor() {
+    super('NotPending', 'the payer has a newer transaction that is not certified yet. Wait for its certified result');
+  }
+}
+
 export function refuse(reason: WalletReason, detail?: string, cause?: unknown): never {
   throw new WalletError(reason, detail, cause);
 }
