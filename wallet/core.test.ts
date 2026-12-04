@@ -294,14 +294,19 @@ test('the wallet lock excludes another handle in the same process and keeps the 
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.ppid, host: hostname(), at: 'then' }));
   assert.throws(() => lockWallet(d), /in use by process/);
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), at: 'then' }));
-  lockWallet(d);
+  const release = lockWallet(d);
   assert.equal(JSON.parse(readFileSync(join(d, 'lock'), 'utf8')).pid, process.pid);
   assert.throws(() => lockWallet(d), /already open in this process/);
+  release();
+  const releaseAgain = lockWallet(d);
+  release();
+  assert.throws(() => lockWallet(d), /already open in this process/);
+  releaseAgain();
   writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 1, host: 'another-host', at: 'then' }));
   assert.throws(() => lockWallet(d), /delete .*lock/);
 
   const x = await world();
-  const first = await x.openAt(undefined, { lock: true });
+  using first = await x.openAt(undefined, { lock: true });
   const j = first.bridge.journal;
   assert.ok(await j.store.putIf('large record', null, 'x'.repeat(1024 * 1024)));
   const id = hex(key('return id'));
@@ -312,7 +317,11 @@ test('the wallet lock excludes another handle in the same process and keeps the 
   await j.stageB1Payout(id, staged);
   await j.indexDurableSend(packet.raw);
   await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
-  const reopened = new Journal(new FileJournalStore(join(x.dir, 'journal.json')), first.bridge.domain);
+  first.close();
+  const failingRpc = { call: async () => { throw new Error('RPC failed during wallet open'); } };
+  await assert.rejects(x.openAt(undefined, { lock: true, check: true, rpc: failingRpc }), /RPC failed during wallet open/);
+  using reopenedWallet = await x.openAt(undefined, { lock: true });
+  const reopened = reopenedWallet.bridge.journal;
   assert.deepEqual(await reopened.stagedB1Payout(id), staged);
   assert.equal((await reopened.indexedPayerSends(request.chainId, first.signer.address)).get(request.nonce),
     request.gas * request.maxFeePerGas);
