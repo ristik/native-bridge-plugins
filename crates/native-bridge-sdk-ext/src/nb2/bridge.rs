@@ -4987,6 +4987,7 @@ impl NativeBridgeV2 {
     }
 
     /// Replay the admitted recovery prefix and publish it for wallets sharing this payer store.
+    /// For a qualified return the first receipt may be a portable Complete, followed by its Advances.
     pub fn index_erc20_recovery_progress(
         &self,
         return_id: &[u8; 32],
@@ -5610,11 +5611,12 @@ impl NativeBridgeV2 {
                 );
             }
             let mut from = 0;
+            let mut completed = 0;
             let mut prior = None;
             let mut cursor: Option<GapCursor> = None;
             let mut verified = Vec::new();
-            for (index, checkpoint) in checkpoints.iter().enumerate() {
-                let event = if let Some(cut) = cuts.get(index) {
+            for checkpoint in checkpoints {
+                let event = if let Some(cut) = cuts.get(completed) {
                     if !checkpoint.gaps.is_empty() {
                         return fail_d(Rule::CapacityPreflight, "Run checkpoint has gap witnesses");
                     }
@@ -5657,11 +5659,32 @@ impl NativeBridgeV2 {
                     });
                     packet.event.expect("Advance has a checkpoint")
                 };
+                let (receipt, complete_sequence) = if self.holder_commitment && completed == 0 {
+                    session.verify_first_checkpoint(trust, checkpoint.receipt, &event)?
+                } else {
+                    (
+                        session.verify_event(trust, checkpoint.receipt, &event)?,
+                        None,
+                    )
+                };
+                let sequence = if let Some(sequence) = complete_sequence {
+                    from = session.operation_count();
+                    completed = cuts.len();
+                    sequence
+                } else {
+                    completed += 1;
+                    prior.map_or(1, |(seq, _)| seq + 1)
+                };
                 verified.push((
-                    session.verify_event(trust, checkpoint.receipt, &event)?,
-                    cursor.as_ref().map(|cursor| cursor.next),
+                    receipt,
+                    RecoveryProgress {
+                        completed: completed as u64,
+                        sequence: Some(sequence),
+                        continuation_gas: None,
+                        covered: cursor.as_ref().map(|cursor| cursor.next),
+                    },
                 ));
-                prior = Some((index as u64 + 1, checkpoint.receipt));
+                prior = Some((sequence, checkpoint.receipt));
             }
             Ok(verified)
         })?;
@@ -5756,27 +5779,22 @@ impl NativeBridgeV2 {
             })
         };
         if index_progress {
-            for (index, (receipt, covered)) in receipts.iter().enumerate() {
-                let completed = index + 1;
-                let gas = price(completed, *covered).map(|(_, gas)| gas);
+            for (receipt, mut progress) in receipts {
+                progress.continuation_gas =
+                    price(progress.completed as usize, progress.covered).map(|(_, gas)| gas);
                 self.journal.index_recovery_progress(
                     self.cfg.chain_id,
                     &record,
-                    receipt,
-                    RecoveryProgress {
-                        completed: completed as u64,
-                        sequence: Some(completed as u64),
-                        continuation_gas: gas,
-                        covered: *covered,
-                    },
+                    &receipt,
+                    progress,
                 )?;
             }
             return Ok(None);
         }
-        if let Some((calls, gas)) = price(
-            receipts.len(),
-            receipts.last().and_then(|(_, covered)| *covered),
-        ) {
+        let (completed, covered) = receipts.last().map_or((0, None), |(_, progress)| {
+            (progress.completed as usize, progress.covered)
+        });
+        if let Some((calls, gas)) = price(completed, covered) {
             return Ok(Some(RestoredHolderPrice {
                 calls,
                 total_fee: gas * undec(saved_bid.unwrap_or(""))?,

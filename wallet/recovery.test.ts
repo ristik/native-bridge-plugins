@@ -1254,7 +1254,7 @@ for (const mixed of [false, true]) test(mixed ? 'an ordinary payout after a fail
 });
 
 test('a repartitioned portable Complete indexes its receipt sequence and the original accounting count', async (t) => {
-  const { holder, open, chain, cfg, deployment, rec, dir, file, policy } = await burned(t, { advanceBatch: 3 });
+  const { holder, open, chain, cfg, deployment, rec, dir, file, policy, paidEvents } = await burned(t, { advanceBatch: 3 });
   assert.deepEqual(rec.recovery!.runCuts, [2]);
   const peer = await open('peer');
   chain.fund(peer.signer.address, 10n ** 18n);
@@ -1295,6 +1295,10 @@ test('a repartitioned portable Complete indexes its receipt sequence and the ori
     (block, hash) => reader.bridge.evm.isFinalizedBlock(block, hash));
   assert.equal(latest?.completed, 2n);
   assert.equal(latest?.sequence, 3n);
+  const reopened = await open('holder');
+  assert.equal((await recoverStep(reopened, restored, policy)).state, 'paid');
+  assert.equal((await recoverStep(reopened, restored, policy)).state, 'paid');
+  assert.equal(paidEvents(), 1);
 });
 
 test('after a peer Complete, the wallet restarts after a long gap, rebids its exact lower Run and reads every signed hash', { timeout: 120_000 }, async (t) => {

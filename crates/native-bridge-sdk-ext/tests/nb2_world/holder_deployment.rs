@@ -1352,6 +1352,161 @@ fn a_recovered_return_pauses_continues_and_pays_once() {
     }
 }
 
+#[test]
+fn a_portable_complete_indexes_advances_and_pays_with_either_partition() {
+    for (wuct, admitted, peer_cuts) in [(false, 1, &[1, 1][..]), (true, 2, &[2][..])] {
+        let holder = Holder::new(wuct);
+        let (id, record) = holder.burned();
+        holder.world.chain.with(|state| state.auto_mine = false);
+        let route = Route::new(&holder, id, record);
+        let saved_cuts = route.record.extra["recovery"]["runCuts"].clone();
+        assert_eq!(route.cuts.len(), admitted);
+        let trust = &holder.world.root.trust;
+        let peer = holder.world.evm_account("peer recovery payer");
+        let recovery = holder.deployment.recovery;
+        let mut from = 0;
+        let mut sequence = 0;
+        let mut predecessor = Vec::new();
+        for &cut in peer_cuts {
+            let run = route
+                .session
+                .run(
+                    from,
+                    cut,
+                    trust,
+                    (sequence != 0).then_some((sequence, predecessor.as_slice())),
+                )
+                .unwrap();
+            let mut request = holder.request(sequence, recovery, run.calldata);
+            request.max_fee_per_gas = FEE_CAP.into();
+            request.max_priority_fee_per_gas = 1u8.into();
+            predecessor = holder.accept(&sign_tx(&peer, &request).unwrap(), &run.event);
+            from = run.end;
+            sequence += 1;
+        }
+        assert_eq!(from, route.session.operation_count());
+
+        let complete = predecessor.clone();
+        let mut advances = Vec::new();
+        let complete_checkpoint = Erc20RecoveryCheckpoint {
+            receipt: &complete,
+            gaps: &[],
+        };
+        holder
+            .open()
+            .index_erc20_recovery_progress(&id, std::slice::from_ref(&complete_checkpoint))
+            .unwrap();
+        let check_progress = |completed: usize, sequence: u64, covered: Option<u64>| {
+            let completed = completed.to_string();
+            let sequence = sequence.to_string();
+            let covered = covered.map(|end| end.to_string());
+            let rows = holder.store.list("nb2/payer-progress/v2/").unwrap();
+            let progress: Vec<Value> = rows
+                .iter()
+                .map(|key| serde_json::from_str(&holder.store.get(key).unwrap().unwrap()).unwrap())
+                .collect();
+            assert!(
+                progress
+                    .iter()
+                    .any(|row| row["completed"].as_str() == Some(completed.as_str())
+                        && row["sequence"].as_str() == Some(sequence.as_str())
+                        && row["covered"].as_str() == covered.as_deref()),
+                "{progress:?}"
+            );
+        };
+        check_progress(admitted, sequence, None);
+
+        for _ in 0..2 * BATCH {
+            holder.seal(&route.eta(), false);
+        }
+        let terms = holder.terms(&id);
+        let offer = |bridge: &NativeBridgeV2, signed: &SignedTx| {
+            let earlier = route.signed_before(signed.request.nonce);
+            let earlier: Vec<_> = earlier.iter().map(Vec::as_slice).collect();
+            assert!(bridge
+                .offer_holder_recovery(&id, &signed.raw, &earlier, Some(&terms))
+                .unwrap());
+        };
+        let mut cursor: Option<GapCursor> = None;
+        let witnesses = holder.gaps.lock().unwrap().clone();
+        for (index, gaps) in witnesses.chunks_exact(BATCH).enumerate() {
+            let packet = route
+                .session
+                .gaps(
+                    GapEntry::Advance,
+                    trust,
+                    &GapPredecessor {
+                        seq: sequence,
+                        receipt: &predecessor,
+                        cursor,
+                    },
+                    gaps,
+                    (index == 0).then(|| arr(&unhex(&route.record.start_head).unwrap())),
+                )
+                .unwrap();
+            let bridge = holder.open();
+            let request = holder.request(index as u64 + 1, recovery, packet.calldata);
+            let signed = route.sign(&bridge, request, &[], Some(&terms)).unwrap();
+            offer(&bridge, &signed);
+            predecessor = holder.accept(&signed, &packet.event.unwrap());
+            sequence += 1;
+            cursor = Some(GapCursor {
+                next: packet.next,
+                head: packet.head.unwrap(),
+            });
+            advances.push((predecessor.clone(), gaps));
+            let checkpoints: Vec<_> = std::iter::once(Erc20RecoveryCheckpoint {
+                receipt: &complete,
+                gaps: &[],
+            })
+            .chain(
+                advances
+                    .iter()
+                    .map(|(receipt, gaps)| Erc20RecoveryCheckpoint { receipt, gaps }),
+            )
+            .collect();
+            bridge
+                .index_erc20_recovery_progress(&id, &checkpoints)
+                .unwrap();
+            check_progress(admitted + index + 1, sequence, Some(packet.next));
+            let price = bridge
+                .quote_restored_holder_work(&id, &checkpoints)
+                .unwrap();
+            assert_eq!(price.calls, 2 - index as u64);
+        }
+
+        let settlement = route
+            .session
+            .gaps(
+                GapEntry::Redeem,
+                trust,
+                &GapPredecessor {
+                    seq: sequence,
+                    receipt: &predecessor,
+                    cursor,
+                },
+                &[],
+                None,
+            )
+            .unwrap();
+        let bridge = holder.open();
+        let request = holder.request(3, holder.world.cfg.vault, settlement.calldata);
+        let signed = route.sign(&bridge, request, &[], Some(&terms)).unwrap();
+        offer(&bridge, &signed);
+        holder.pay(&signed, &route.record);
+        let reopened = holder.open();
+        assert_eq!(reopened.reconcile(&id).unwrap().state(), "paid");
+        refused(
+            reopened.offer_holder_recovery(&id, &signed.raw, &[], Some(&terms)),
+            Rule::CapacityPreflight,
+            "unpaid holder burn",
+        );
+        let paid = reopened.journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(paid.extra["recovery"]["runCuts"], saved_cuts);
+        assert_eq!(route.paid_count(), 1);
+    }
+}
+
 /// Certified progress made by another account overtakes this payer's signed Run. Its nonce still has to be used.
 #[test]
 fn a_superseded_run_can_only_be_rebid_or_replayed() {
