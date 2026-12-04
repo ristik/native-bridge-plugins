@@ -613,6 +613,7 @@ impl RecoverySession {
             run_cuts,
             advance_gaps,
             completed,
+            sequence,
             covered,
             start_head,
         } = *plan;
@@ -646,7 +647,7 @@ impl RecoverySession {
                 let Some(receipt) = receipt else {
                     return mismatch();
                 };
-                Some((completed as u64, receipt))
+                Some((sequence, receipt))
             };
             self.run(from, run_cuts[completed], trust, prior)?.calldata
         } else if settle || calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
@@ -739,7 +740,7 @@ impl RecoverySession {
                 }
             }
             let prior = GapPredecessor {
-                seq: completed as u64,
+                seq: sequence,
                 receipt,
                 cursor,
             };
@@ -1077,6 +1078,7 @@ pub(crate) struct CheckpointPlan<'a> {
     pub run_cuts: &'a [usize],
     pub advance_gaps: usize,
     pub completed: usize,
+    pub sequence: u64,
     pub covered: Option<u64>,
     pub start_head: Hash,
 }

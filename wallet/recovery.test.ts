@@ -1253,6 +1253,50 @@ for (const mixed of [false, true]) test(mixed ? 'an ordinary payout after a fail
   assert.deepEqual(replay.mock.calls[0].arguments[0], send.mock.calls[0].arguments[0]);
 });
 
+test('a repartitioned portable Complete indexes its receipt sequence and the original accounting count', async (t) => {
+  const { holder, open, chain, cfg, deployment, rec, dir, file, policy } = await burned(t, { advanceBatch: 3 });
+  assert.deepEqual(rec.recovery!.runCuts, [2]);
+  const peer = await open('peer');
+  chain.fund(peer.signer.address, 10n ** 18n);
+  const session = await RecoverySession.create(chain.gamma, evidenceOf(unhex(rec.burned!)),
+    new RecoveryAuthority(holder.trust, async () => undefined), PRODUCTION_PARAMS, deployment);
+  const certifyRun = async (nonce: bigint, packet: Awaited<ReturnType<RecoverySession['run']>>) => {
+    const tx = await signTx(peer.signer, { chainId: cfg.chainId, nonce, to: deployment.recovery, data: packet.calldata,
+      gas: 1_000_000n, value: 0n, maxFeePerGas: 20n, maxPriorityFeePerGas: 2n });
+    await chain.mine([tx.raw]);
+    await chain.mine([]);
+    const proof = await recoveryRpcSource(holder.bridge.evm, tx.hash)(deployment.recovery, packet.event);
+    return { tx, proof };
+  };
+  const progress = await certifyRun(0n, await session.run(0, 1, holder.trust));
+  const complete = await certifyRun(1n, await session.run(1, 1, holder.trust, { seq: 1n, receipt: progress.proof }));
+  const proof = await session.verifyComplete(holder.trust, complete.proof, 2n);
+  const portable = join(dir, 'repartitioned-complete.json');
+  writeFileSync(portable, JSON.stringify({
+    ...JSON.parse(readFileSync(file, 'utf8')),
+    terminal: rec.burned,
+    complete: { seq: '2', location: { txHash: hx(complete.tx.hash), blockNumber: String(proof.blockNumber),
+      blockHash: hx(proof.blockHash), txIndex: String(proof.txIndex), logIndex: String(proof.logIndex), proof: hx(proof.encoded) } },
+  }), { mode: 0o600 });
+  const reader = await open('holder');
+  const restored = await restoreReturn(reader, portable, policy);
+  await sealOthers(chain, await open('unrelated sealer'), 3);
+  assert.equal((await recoverStep(reader, restored, policy)).state, 'checkpoint');
+  const store = reader.bridge.journal.store;
+  const keys = await store.list('nb2/payer-progress/v2/');
+  const index = await Promise.all(keys.map(async (key) => JSON.parse((await store.get(key))!)));
+  const [completeRow, advanceRow] = index.sort((a, b) => Number(a.completed) - Number(b.completed));
+  assert.equal(completeRow.completed, '1');
+  assert.equal(completeRow.sequence, '2');
+  assert.equal(advanceRow.completed, '2');
+  assert.equal(advanceRow.sequence, '3');
+  assert.equal(advanceRow.covered, '3');
+  const latest = await reader.bridge.journal.finalizedRecoveryProgress(cfg.chainId, restored,
+    (block, hash) => reader.bridge.evm.isFinalizedBlock(block, hash));
+  assert.equal(latest?.completed, 2n);
+  assert.equal(latest?.sequence, 3n);
+});
+
 test('after a peer Complete, the wallet restarts after a long gap, rebids its exact lower Run and reads every signed hash', { timeout: 120_000 }, async (t) => {
   const { holder, open, chain, rec, file, policy, dir, rpcOn, paidEvents } = await burned(t, { maxReplacementsPerNonce: 1, settlementRetries: 4 });
   const first = t.mock.method(holder.bridge.evm, 'sendRaw');

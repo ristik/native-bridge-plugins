@@ -524,6 +524,8 @@ pub(crate) fn remaining_recovery_calls(
 struct StoredRecoveryProgress {
     completed: Dec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sequence: Option<Dec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     covered: Option<Dec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation_gas: Option<Dec>,
@@ -531,6 +533,7 @@ struct StoredRecoveryProgress {
 
 pub(crate) struct RecoveryProgress {
     pub completed: u64,
+    pub sequence: Option<u64>,
     pub covered: Option<u64>,
     pub continuation_gas: Option<BigUint>,
 }
@@ -541,18 +544,24 @@ impl RecoveryProgress {
             serde_json::from_str(value).map_err(|e| Error::Other(e.to_string()))?;
         Ok(Self {
             completed: undec64(&saved.completed)?,
+            sequence: saved.sequence.as_deref().map(undec64).transpose()?,
             covered: saved.covered.as_deref().map(undec64).transpose()?,
             continuation_gas: saved.continuation_gas.as_deref().map(undec).transpose()?,
         })
     }
 
     fn preferred_to(&self, previous: &Self) -> bool {
-        (self.completed, self.covered, &self.continuation_gas)
-            > (
-                previous.completed,
-                previous.covered,
-                &previous.continuation_gas,
-            )
+        (
+            self.completed,
+            self.covered,
+            &self.continuation_gas,
+            self.sequence,
+        ) > (
+            previous.completed,
+            previous.covered,
+            &previous.continuation_gas,
+            previous.sequence,
+        )
     }
 }
 
@@ -1592,10 +1601,8 @@ impl Journal {
         &self,
         chain_id: u64,
         record: &ReturnRecord,
-        completed: u64,
         receipt: &super::recovery::RecoveryReceipt,
-        continuation_gas: Option<BigUint>,
-        covered: Option<u64>,
+        progress: RecoveryProgress,
     ) -> Result<()> {
         let path = self.recovery_progress_path(chain_id, record)?;
         let key = format!(
@@ -1603,14 +1610,10 @@ impl Journal {
             receipt.block_number,
             to_hex(&receipt.block_hash)
         );
-        let progress = RecoveryProgress {
-            completed,
-            continuation_gas,
-            covered,
-        };
         let value = serde_json::to_string(&StoredRecoveryProgress {
-            completed: dec(completed),
-            covered: covered.map(dec),
+            completed: dec(progress.completed),
+            sequence: progress.sequence.map(dec),
+            covered: progress.covered.map(dec),
             continuation_gas: progress.continuation_gas.as_ref().map(dec),
         })
         .expect("recovery progress encodes");

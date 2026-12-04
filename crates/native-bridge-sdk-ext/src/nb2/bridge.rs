@@ -5312,6 +5312,9 @@ impl NativeBridgeV2 {
             advance_gaps: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
             completed: usize::try_from(progress.as_ref().map_or(0, |p| p.completed))
                 .map_err(|_| Error::Other("invalid recovery checkpoint count".into()))?,
+            sequence: progress
+                .as_ref()
+                .map_or(0, |p| p.sequence.unwrap_or(p.completed)),
             covered: progress.as_ref().and_then(|p| p.covered),
             start_head: unhex_n(&record.start_head)?,
         };
@@ -5758,10 +5761,13 @@ impl NativeBridgeV2 {
                 self.journal.index_recovery_progress(
                     self.cfg.chain_id,
                     &record,
-                    completed as u64,
                     receipt,
-                    gas,
-                    *covered,
+                    RecoveryProgress {
+                        completed: completed as u64,
+                        sequence: Some(completed as u64),
+                        continuation_gas: gas,
+                        covered: *covered,
+                    },
                 )?;
             }
             return Ok(None);

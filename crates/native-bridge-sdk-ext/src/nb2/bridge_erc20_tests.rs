@@ -1758,7 +1758,6 @@ fn finalized_runs_free_exact_nonce_and_balance_windows_for_both_funded_returns()
             .index_recovery_progress(
                 chain_id,
                 &record,
-                1,
                 &RecoveryReceipt {
                     encoded: vec![],
                     block_number: 20 + nonce,
@@ -1766,8 +1765,12 @@ fn finalized_runs_free_exact_nonce_and_balance_windows_for_both_funded_returns()
                     tx_index: 0,
                     log_index: 0,
                 },
-                Some(80u64.into()),
-                None,
+                RecoveryProgress {
+                    completed: 1,
+                    sequence: Some(1),
+                    continuation_gas: Some(80u64.into()),
+                    covered: None,
+                },
             )
             .unwrap();
         record
@@ -1929,7 +1932,121 @@ fn the_sdk_publishes_only_authenticated_recovery_checkpoints() {
     let progress: Value =
         serde_json::from_str(&bridge.journal.store.get(&keys[0]).unwrap().unwrap()).unwrap();
     assert_eq!(progress["completed"], "1");
+    assert_eq!(progress["sequence"], "1");
     assert!(undec(progress["continuationGas"].as_str().unwrap()).unwrap() > BigUint::default());
+}
+
+#[test]
+fn advance_after_portable_complete_uses_the_receipt_sequence() {
+    use super::super::recovery::GapPredecessor;
+    use super::super::segment::{next_head, segment_sealed_data, GapTree};
+    use super::super::verify::verify_return;
+    let (doc, gamma, trust) = vector();
+    let cfg = decode_config(&gamma, &build_params(Build::Production)).unwrap();
+    let asset = &doc["Assets"][0];
+    let evidence = bytes(&asset["Evidence"]);
+    let recovery = arr(&bytes(&asset["Recovery"]));
+    let erc20 = cfg.erc20.as_ref().unwrap();
+    let deployment = RecoveryDeployment {
+        salt: erc20.generation,
+        recovery,
+        runtime_hash: he(&[b"erc20-recovery-runtime"]),
+        pins: erc20.pins,
+        vault_runtime_hash: None,
+    };
+    let session = RecoverySession::create(
+        &gamma,
+        &evidence,
+        RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+        &build_params(Build::Production),
+        deployment,
+    )
+    .unwrap();
+    assert_eq!(session.operation_count(), 4);
+    let payout = bytes(&asset["ReturnProof"]);
+    let receipt_start = 68 + 42 + 1 + 4;
+    let width = u32::from_be_bytes(arr(&payout[receipt_start - 4..receipt_start])) as usize;
+    let receipt = &payout[receipt_start..receipt_start + width];
+    let verdict =
+        verify_return(&gamma, &evidence, &trust, &build_params(Build::Production)).unwrap();
+    let ids: Vec<[u8; 32]> = (0..cfg.k).map(|i| [i as u8; 32]).collect();
+    let tree = GapTree::build(&ids).unwrap();
+    let start = verdict.min_segment;
+    let start_head = [3; 32];
+    let end = next_head(&verdict.domain, start, &start_head, &tree.root());
+    let advance = session
+        .gaps(
+            GapEntry::Advance,
+            &trust,
+            &GapPredecessor {
+                seq: 1,
+                receipt,
+                cursor: None,
+            },
+            &[tree.prove(&verdict.eta).unwrap()],
+            Some(start_head),
+        )
+        .unwrap();
+    // The local schedule used two Runs. The portable Complete used one batch.
+    let (bridge, _, held) = return_bridge(
+        24_000_000,
+        10u64.pow(12),
+        10u64.pow(12),
+        Arc::new(NeverSign),
+    );
+    let mut record = bridge
+        .plan_return(&held, &[0xab; 20], &[0xcd; 20], Some(0))
+        .unwrap()
+        .record;
+    record.extra["recovery"]["runCuts"] = json!([2, 2]);
+    let event = session.run(0, 4, &trust, None).unwrap().event;
+    let certified = session.verify_event(&trust, receipt, &event).unwrap();
+    let journal = &bridge.journal;
+    journal
+        .index_recovery_progress(
+            cfg.chain_id,
+            &record,
+            &certified,
+            RecoveryProgress {
+                completed: 2,
+                sequence: Some(1),
+                covered: None,
+                continuation_gas: None,
+            },
+        )
+        .unwrap();
+    let progress = journal
+        .finalized_recovery_progress(
+            cfg.chain_id,
+            &record,
+            Some(&|number, hash| {
+                Ok(number == certified.block_number && hash == &certified.block_hash)
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let plan = CheckpointPlan {
+        run_cuts: &[2, 2],
+        advance_gaps: 1,
+        completed: progress.completed as usize,
+        sequence: progress.sequence.unwrap(),
+        covered: progress.covered,
+        start_head,
+    };
+    let archive = |from, _: &TrustInput| {
+        assert_eq!(from, start);
+        Ok(ArchivedSeals {
+            logs: vec![(start, segment_sealed_data(&start_head, &end, &ids))],
+            segment: start + 1,
+            head: end,
+        })
+    };
+    assert_eq!(
+        session
+            .check_checkpoint(&trust, &advance.calldata, &plan, &archive)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -2184,7 +2301,6 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
         .index_recovery_progress(
             chain,
             &first,
-            1,
             &RecoveryReceipt {
                 encoded: vec![],
                 block_number: 20,
@@ -2192,8 +2308,12 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
                 tx_index: 0,
                 log_index: 0,
             },
-            None,
-            None,
+            RecoveryProgress {
+                completed: 1,
+                sequence: Some(1),
+                continuation_gas: None,
+                covered: None,
+            },
         )
         .unwrap();
     let plan = &first.extra["recovery"];
@@ -2335,7 +2455,6 @@ fn finalized_runs_keep_ordinary_retries_reserved_until_their_nonces_are_used() {
         .index_recovery_progress(
             chain_id,
             &b,
-            1,
             &RecoveryReceipt {
                 encoded: vec![],
                 block_number: 20,
@@ -2343,8 +2462,12 @@ fn finalized_runs_keep_ordinary_retries_reserved_until_their_nonces_are_used() {
                 tx_index: 0,
                 log_index: 0,
             },
-            Some(80u64.into()),
-            None,
+            RecoveryProgress {
+                completed: 1,
+                sequence: Some(1),
+                continuation_gas: Some(80u64.into()),
+                covered: None,
+            },
         )
         .unwrap();
     let commitments = || {
