@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  erc20SigningReserve, quoteErc20Call, quoteRecovery, quoteRunCut, recoveryCatchUpCalls, scheduleRecoveryRuns,
+  erc20SigningReserve, quoteB1RunSchedule, quoteErc20Call, quoteRecovery, quoteRunCut, recoveryCatchUpCalls, scheduleRecoveryRuns,
   type Erc20SigningBounds, type RecoveryBacklog, type RecoveryShape,
 } from '../../src/nb2/recovery-cost.js';
 
@@ -37,6 +37,20 @@ test('ERC20 builds a whole schedule with capped Resume cuts and refuses an indiv
   assert.equal(quoteRecovery(max.shape, calibration, { ...exact, maxTransactionFee: max.fee - 1n }, true), null);
   const over24M = { ...calibration, ranges: calibration.ranges.map((range) => ({ ...range, execution: 20_000_000n })) };
   assert.equal(quoteRecovery(max.shape, over24M, { ...limits, gas: 40_000_000n }, true), null);
+});
+
+test('issuer batching saves calls within the single-Run gas reserve and leaves legacy cuts intact', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../../../tests/erc20-admission/batch-schedule.json', import.meta.url), 'utf8'));
+  for (const { operations, batchGas, legacyCuts, measuredCuts, startRequiresSingle } of cases) {
+    const quote = (from: number, end: number) => {
+      const n = end - from;
+      if ((from === 0 && startRequiresSingle && n > 1) || batchGas[n] === undefined) return null;
+      const gas = BigInt(batchGas[n]);
+      return { shape: { ...shape, operations: n }, gas, fee: gas, signedBytes: 100 };
+    };
+    assert.deepEqual(quoteB1RunSchedule(operations, quote, true, operations).map(q => q.shape.operations), legacyCuts);
+    assert.deepEqual(quoteB1RunSchedule(operations, quote, true, operations, true).map(q => q.shape.operations), measuredCuts);
+  }
 });
 
 test('ERC20 uses net progress and reserves the larger route plus bounded attempts at the fee ceiling', () => {

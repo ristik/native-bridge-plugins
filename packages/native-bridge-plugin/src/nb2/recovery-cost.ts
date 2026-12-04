@@ -91,7 +91,9 @@ const RECEIPT_BYTES = 65_536;
 const SPARSE = 8_224;
 const SEAL_RESERVE = 500_000n;
 const GAS_LIMIT = 24_000_000n;
-/** Wallet admission policy for the ERC20 release. The continuation wire still accepts 16 Resume operations. */
+/** Maximum operations in the shared Run wire format. */
+export const MAX_RUN_OPERATIONS = 16;
+/** Legacy standalone wallet cap. Qualified releases use the measured rows. */
 export const ERC20_RESUME_OPERATIONS = 8;
 const U64_MAX = (1n << 64n) - 1n;
 const U256_MAX = (1n << 256n) - 1n;
@@ -103,17 +105,17 @@ export function validRecoveryLimits(limits: RecoveryLimits): boolean {
     && (limits.maxTransactionFee === undefined || (typeof limits.maxTransactionFee === 'bigint' && limits.maxTransactionFee >= 0n));
 }
 
-export function quoteRecovery(shape: RecoveryShape, calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): RecoveryQuote | null {
+export function quoteRecovery(shape: RecoveryShape, calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false): RecoveryQuote | null {
+  if (legacyIssuer && shape.entry === 'run' && shape.receiptBytes > 0 && shape.operations > ERC20_RESUME_OPERATIONS) return null;
   const snapshot = { ...limits };
-  return validRecoveryLimits(snapshot) ? quoteRange(shape, shape.receiptBytes, calibration, snapshot, erc20) : null;
+  return validRecoveryLimits(snapshot) ? quoteRange(shape, shape.receiptBytes, calibration, snapshot) : null;
 }
 
-function quoteRange(shape: RecoveryShape, minReceiptBytes: number, calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false): RecoveryQuote | null {
+function quoteRange(shape: RecoveryShape, minReceiptBytes: number, calibration: RecoveryCalibration, limits: RecoveryLimits): RecoveryQuote | null {
   const { calldataBytes: n } = shape;
   if (!Number.isSafeInteger(n) || n < 68 || n > Math.min(CALLDATA_BYTES, limits.calldataBytes)) return null;
-  if (erc20 && shape.entry === 'run' && shape.receiptBytes > 0 && shape.operations > ERC20_RESUME_OPERATIONS) return null;
   if (![shape.operations, shape.pages, shape.gaps, shape.receiptBytes, shape.openingBytes].every((v) => Number.isSafeInteger(v) && v >= 0)
-    || shape.operations > 16 || shape.pages > 32 || shape.gaps > 1024 || shape.receiptBytes > RECEIPT_BYTES) return null;
+    || shape.operations > MAX_RUN_OPERATIONS || shape.pages > 32 || shape.gaps > 1024 || shape.receiptBytes > RECEIPT_BYTES) return null;
   let best: RecoveryQuote | null = null;
   for (const range of calibration.ranges ?? []) {
     const { max } = range;
@@ -354,9 +356,9 @@ function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibra
 
 /** Price the current lineage or its largest possible next records at network limits. */
 export function checkCirculationRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
-  limits: RecoveryLimits, maxRunCalls: number, erc20: boolean, additional: readonly number[] = []): number {
-  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, erc20, token, B1_RECEIPT_BYTES, additional);
-  const maximum = erc20 ? Math.min(MAX_QUALIFIED_OPERATIONS, maxRunCalls) : MAX_QUALIFIED_OPERATIONS;
+  limits: RecoveryLimits, maxRunCalls: number, erc20: boolean, additional: readonly number[] = [], issuerBatches = false): number {
+  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, additional);
+  const maximum = erc20 && !issuerBatches ? Math.min(MAX_QUALIFIED_OPERATIONS, maxRunCalls) : MAX_QUALIFIED_OPERATIONS;
   if (operations > maximum) fail('CapacityPreflight', `${operations} recovery operations would exceed the limit of ${maximum}`);
   if (additional.length) {
     // Future certificates choose the offset of every following record. Price the
@@ -367,7 +369,7 @@ export function checkCirculationRunWidths(held: Uint8Array, token: ReturnType<ty
       fail('CapacityPreflight', 'a future recovery operation could exceed the measured Run width');
     }
   }
-  return quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls).length;
+  return quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls, issuerBatches).length;
 }
 
 export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
@@ -376,11 +378,12 @@ export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof 
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > 16) return null;
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > MAX_RUN_OPERATIONS) return null;
+  if (legacyIssuer && from > 0 && end - from > ERC20_RESUME_OPERATIONS) return null;
   const opening = spans.slice(from, end).reduce((sum, op, offset) => {
     // Keep the full-width quote for single-operation fallback packets.
-    if (erc20 || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
+    if (legacyIssuer || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
     // A nonempty sibling needs a distinct prior leaf. Each operation adds
     // one SID and at most one claim besides the initial mint's second claim.
     const prior = from + offset;
@@ -389,7 +392,7 @@ export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end
     return sum + sid + op.claims * (34 + claim);
   }, 0);
   const shape = runShape(spans, from, end, evidenceBytes, from === 0 ? 0 : receiptBytes, opening);
-  return shape === null ? null : quoteRange(shape, from === 0 ? 0 : 1, calibration, limits, erc20);
+  return shape === null ? null : quoteRange(shape, from === 0 ? 0 : 1, calibration, limits);
 }
 
 /** Price each remaining scheduled run at the same bounds used at admission. */
@@ -427,7 +430,7 @@ export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
-  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, true, receiptBytes);
+  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, receiptBytes === RECEIPT_BYTES, receiptBytes);
   const width = gapProofLen(K);
   const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
   if (!settle) fail('CapacityPreflight', 'admitted settlement suffix is outside the release limits');
@@ -454,24 +457,31 @@ export function scheduleRecoveryRuns(operations: number, quote: (from: number, e
 
 /** Complete B1 schedule. A constrained cut can change page alignment at its successor. */
 export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof decodeToken>, K: bigint, batch: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number) {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number, issuerBatches = false) {
   if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
-  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20, token, B1_RECEIPT_BYTES);
-  const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls);
+  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES);
+  const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls, issuerBatches);
   const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
   if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');
   return { run, ...gaps };
 }
 
-export function quoteB1RunSchedule(operations: number, quoted: (from: number, end: number) => RecoveryQuote | null, erc20: boolean, maxRunCalls: number) {
+export function quoteB1RunSchedule(operations: number, quoted: (from: number, end: number) => RecoveryQuote | null,
+  erc20: boolean, maxRunCalls: number, issuerBatches = false) {
   const best = new Array<{ calls: number; quote: RecoveryQuote } | undefined>(operations);
+  const singleFees = new Array<bigint>(operations + 1);
+  singleFees[operations] = 0n;
   for (let from = operations - 1; from >= 0; from--) {
-    if (!quoted(from, from + 1)) fail('CapacityPreflight', 'indivisible Run operation');
-    const last = Math.min(operations, from + (erc20 ? 1 : 16));
+    const single = quoted(from, from + 1);
+    if (!single) fail('CapacityPreflight', 'indivisible Run operation');
+    singleFees[from] = single.fee + singleFees[from + 1];
+    const last = Math.min(operations, from + (erc20 && !issuerBatches ? 1 : MAX_RUN_OPERATIONS));
     for (let end = last; end > from; end--) {
       const successor = end === operations ? 0 : best[end]?.calls;
       if (successor === undefined || (best[from] && best[from]!.calls <= successor + 1)) continue;
-      const quote = quoted(from, end);
+      const quote = end === from + 1 ? single : quoted(from, end);
+      // An issuer batch must save calls without raising the previous single-Run reserve.
+      if (erc20 && quote && quote.fee > singleFees[from] - singleFees[end]) continue;
       if (quote) best[from] = { calls: successor + 1, quote };
     }
   }

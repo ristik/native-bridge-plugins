@@ -51,6 +51,7 @@ use super::gas::{
 use super::issuer::{
     derive_issuer_admission, discover_issuer, CirculationAdmission, IssuerActivation,
     IssuerAdmission, IssuerLocators, IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
+    LEGACY_ISSUER_PLANNER,
 };
 use super::journal::*;
 use super::recovery::{
@@ -61,7 +62,7 @@ use super::recovery_cost::{
     admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
     preflight_recovery_with_signing_bounds, quote_erc20_call, quote_qualified_recovery,
     AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds, RecoveryBacklog, RecoveryCalibration,
-    RecoveryLimits, RecoverySuffix, MAX_QUALIFIED_OPERATIONS,
+    RecoveryLimits, RecoverySuffix, RunBatchPolicy, MAX_QUALIFIED_OPERATIONS,
 };
 use super::rpc::{
     CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
@@ -2137,7 +2138,7 @@ impl NativeBridgeV2 {
     fn circulation_admission(&self) -> Result<Option<CirculationAdmission<'_>>> {
         if let Some(admission) = &self.issuer_admission {
             self.check_issuer_planner()?;
-            return Ok(Some(admission.circulation()));
+            return Ok(Some(admission.circulation(self.run_batch_policy())));
         }
         let Some(policy) = self
             .erc20_return_recovery
@@ -2196,7 +2197,7 @@ impl NativeBridgeV2 {
                 fee_budget: BigUint::default(),
             },
             max_runs: release.circulation_run_capacity(),
-            erc20: false,
+            batches: RunBatchPolicy::Native,
         }))
     }
 
@@ -2890,7 +2891,9 @@ impl NativeBridgeV2 {
             .erc20
             .as_ref()
             .and_then(|pins| pins.issuer.as_ref())
-            .is_some_and(|issuer| issuer.policy.planner != ISSUER_PLANNER)
+            .is_some_and(|issuer| {
+                ![ISSUER_PLANNER, LEGACY_ISSUER_PLANNER].contains(&issuer.policy.planner.as_str())
+            })
         {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -2898,6 +2901,21 @@ impl NativeBridgeV2 {
             );
         }
         Ok(())
+    }
+
+    fn run_batch_policy(&self) -> RunBatchPolicy {
+        match self.pins.erc20.as_ref() {
+            Some(pins)
+                if pins
+                    .issuer
+                    .as_ref()
+                    .is_some_and(|issuer| issuer.policy.planner == ISSUER_PLANNER) =>
+            {
+                RunBatchPolicy::IssuerMeasured
+            }
+            Some(_) => RunBatchPolicy::IssuerSingle,
+            None => RunBatchPolicy::Native,
+        }
     }
 
     /// Price a qualified return from one certified block: the whole recovered route and the offered ordinary settlements at
@@ -2973,7 +2991,7 @@ impl NativeBridgeV2 {
             bounds.advance_batch,
             &*policy.calibration,
             &limits,
-            bounds.erc20,
+            self.run_batch_policy(),
         )?;
         if route.run.len() > bounds.max_run_calls {
             return fail_d(
@@ -5978,7 +5996,7 @@ impl NativeBridgeV2 {
                         .unwrap_or(0),
                     advances,
                     b1: self.holder_commitment,
-                    erc20: true,
+                    erc20: self.cfg.erc20.is_some(),
                 },
                 self.cfg.k,
                 &*policy.calibration,

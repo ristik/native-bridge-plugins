@@ -22,8 +22,9 @@ use super::recovery::RecoveryDeployment;
 use super::recovery_cost::{
     check_circulation_run_widths, check_issuer_gap_ranges, check_qualified_lineage,
     qualified_lineage_counts, quote_erc20_recovery, RecoveryCalibration, RecoveryCalibrationRange,
-    RecoveryEntry, RecoveryLimits, RecoveryShape, B1_RECEIPT_BYTES, ISSUER_CHILD_SPAN,
-    ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS,
+    RecoveryEntry, RecoveryLimits, RecoveryShape, RunBatchPolicy, B1_RECEIPT_BYTES,
+    ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS,
+    MAX_QUALIFIED_TRANSFERS,
 };
 use super::rpc::{EvmReader, JsonRpc};
 use super::token::decode_token;
@@ -31,7 +32,8 @@ use super::trust::{bind_trust, TrustInput};
 use super::util::{arr, cat, hex0x, u256};
 
 /// Update this identifier when issuer recovery packet widths or planning change.
-pub const ISSUER_PLANNER: &str = "3444c89fc0039115bbc335ff4dfc07c439dbba2d";
+pub const LEGACY_ISSUER_PLANNER: &str = "3444c89fc0039115bbc335ff4dfc07c439dbba2d";
+pub const ISSUER_PLANNER: &str = "80bcb180cfe310050246f84a076b44f38b52769b";
 
 pub const RECEIPT_RULE_V2: &str =
     "0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94";
@@ -355,12 +357,12 @@ impl IssuerAdmission {
         }
     }
 
-    pub(crate) fn circulation(&self) -> CirculationAdmission<'_> {
+    pub(crate) fn circulation(&self, batches: RunBatchPolicy) -> CirculationAdmission<'_> {
         CirculationAdmission {
             calibration: &self.calibration,
             limits: self.network_limits.clone(),
             max_runs: self.release.circulation_run_capacity(),
-            erc20: true,
+            batches,
         }
     }
 }
@@ -369,7 +371,7 @@ pub(crate) struct CirculationAdmission<'a> {
     pub calibration: &'a dyn RecoveryCalibration,
     pub limits: RecoveryLimits,
     pub max_runs: usize,
-    pub erc20: bool,
+    pub batches: RunBatchPolicy,
 }
 
 impl CirculationAdmission<'_> {
@@ -379,7 +381,7 @@ impl CirculationAdmission<'_> {
         next: Option<IssuerOperation>,
     ) -> Result<()> {
         let token = decode_token(held)?;
-        check_qualified_lineage(&token, self.erc20)?;
+        check_qualified_lineage(&token, self.batches != RunBatchPolicy::Native)?;
         let (transfers, splits, _) = qualified_lineage_counts(&token);
         let widths = match next {
             Some(IssuerOperation::Transfer) if transfers == MAX_QUALIFIED_TRANSFERS => {
@@ -404,7 +406,7 @@ impl CirculationAdmission<'_> {
             self.calibration,
             &self.limits,
             self.max_runs,
-            self.erc20,
+            self.batches,
             widths,
         );
         match result {
@@ -438,15 +440,15 @@ impl CirculationAdmission<'_> {
             self.calibration,
             &self.limits,
             self.max_runs,
-            self.erc20,
+            self.batches,
             &[],
         )?;
-        let maximum = if self.erc20 {
+        let mut fits = 0;
+        let maximum = if self.batches == RunBatchPolicy::IssuerSingle {
             self.max_runs
         } else {
             MAX_QUALIFIED_OPERATIONS
         };
-        let mut fits = 0;
         let mut ceiling = (maximum - operations).min(transfers + 2 * splits);
         while fits < ceiling {
             let candidate = (fits + ceiling).div_ceil(2);
@@ -459,7 +461,7 @@ impl CirculationAdmission<'_> {
                 self.calibration,
                 &self.limits,
                 self.max_runs,
-                self.erc20,
+                self.batches,
                 &widths,
             ) {
                 Ok(_) => fits = candidate,

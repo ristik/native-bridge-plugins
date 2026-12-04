@@ -1,0 +1,21 @@
+[
+  {
+    "operations": 2,
+    "batchGas": { "1": 10, "2": 21 },
+    "legacyCuts": [1, 1],
+    "measuredCuts": [1, 1]
+  },
+  {
+    "operations": 3,
+    "batchGas": { "1": 10, "2": 20 },
+    "legacyCuts": [1, 1, 1],
+    "measuredCuts": [2, 1]
+  },
+  {
+    "operations": 17,
+    "batchGas": { "1": 10, "16": 145 },
+    "legacyCuts": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    "measuredCuts": [1, 16],
+    "startRequiresSingle": true
+  }
+]

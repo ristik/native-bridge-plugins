@@ -38,8 +38,9 @@ pub(crate) const ISSUER_CHILD_SPAN: usize = MAX_ALLOCATION + MAX_CHILD_MINT + MA
 const SPARSE: usize = 8_224;
 const SEAL_RESERVE: u64 = 500_000;
 const GAS_LIMIT: u64 = 24_000_000;
-/// ERC20 release admission cap. The continuation wire still accepts 16 Resume operations.
+/// Legacy standalone wallet cap. Qualified releases use the measured rows.
 pub const ERC20_RESUME_OPERATIONS: usize = 8;
+pub const MAX_RUN_OPERATIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryEntry {
@@ -108,7 +109,7 @@ pub fn quote_recovery(
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
 ) -> Option<RecoveryQuote> {
-    quote_range(shape, shape.receipt_bytes, calibration, limits, false)
+    quote_range(shape, shape.receipt_bytes, calibration, limits)
 }
 
 pub fn quote_erc20_recovery(
@@ -116,7 +117,13 @@ pub fn quote_erc20_recovery(
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
 ) -> Option<RecoveryQuote> {
-    quote_range(shape, shape.receipt_bytes, calibration, limits, true)
+    if shape.entry == RecoveryEntry::Run
+        && shape.receipt_bytes > 0
+        && shape.operations > ERC20_RESUME_OPERATIONS
+    {
+        return None;
+    }
+    quote_recovery(shape, calibration, limits)
 }
 
 fn quote_range(
@@ -124,18 +131,13 @@ fn quote_range(
     min_receipt_bytes: usize,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
-    erc20: bool,
 ) -> Option<RecoveryQuote> {
     let n = shape.calldata_bytes;
     if !(68..=CALLDATA_BYTES.min(limits.calldata_bytes)).contains(&n)
-        || shape.operations > 16
+        || shape.operations > MAX_RUN_OPERATIONS
         || shape.pages > 32
         || shape.gaps > 1024
         || shape.receipt_bytes > RECEIPT_BYTES
-        || (erc20
-            && shape.entry == RecoveryEntry::Run
-            && shape.receipt_bytes != 0
-            && shape.operations > ERC20_RESUME_OPERATIONS)
     {
         return None;
     }
@@ -195,11 +197,9 @@ pub(crate) fn check_issuer_gap_ranges(
             1,
             calibration,
             limits,
-            true,
         )
         .is_some()
-    }) && quote_settlement_suffixes(batch, width, calibration, limits, true, B1_RECEIPT_BYTES)
-        .is_some()
+    }) && quote_settlement_suffixes(batch, width, calibration, limits, B1_RECEIPT_BYTES).is_some()
 }
 
 /// Bound a zero-value Type 2 call with an empty access list and full-width signature.
@@ -301,16 +301,19 @@ fn quote_run_cut(
     cut: core::ops::Range<usize>,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
-    erc20: bool,
     receipt_bytes: usize,
+    legacy_issuer: bool,
 ) -> Option<RecoveryQuote> {
     let (from, end) = (cut.start, cut.end);
+    if legacy_issuer && from != 0 && end - from > ERC20_RESUME_OPERATIONS {
+        return None;
+    }
     let opening = spans[from..end]
         .iter()
         .enumerate()
         .map(|(offset, op)| {
             // Keep the full-width quote for single-operation fallback packets.
-            if erc20 || end == from + 1 {
+            if legacy_issuer || end == from + 1 {
                 return SPARSE + op.claims * (34 + SPARSE);
             }
             // Every nonempty sibling must contain a distinct earlier leaf.
@@ -328,7 +331,7 @@ fn quote_run_cut(
         if from == 0 { 0 } else { receipt_bytes },
         opening,
     )?;
-    quote_range(shape, usize::from(from != 0), calibration, limits, erc20)
+    quote_range(shape, usize::from(from != 0), calibration, limits)
 }
 
 fn quote_settlement_suffixes(
@@ -336,7 +339,6 @@ fn quote_settlement_suffixes(
     width: usize,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
-    erc20: bool,
     receipt_bytes: usize,
 ) -> Option<RecoveryQuote> {
     let mut best: Option<RecoveryQuote> = None;
@@ -346,7 +348,6 @@ fn quote_settlement_suffixes(
             1,
             calibration,
             limits,
-            erc20,
         )?;
         if best
             .as_ref()
@@ -409,8 +410,8 @@ pub(crate) fn admitted_recovery_gas(
                 from..end,
                 calibration,
                 limits,
-                erc20,
                 receipt_bytes,
+                erc20 && !b1,
             ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -438,7 +439,6 @@ pub(crate) fn admitted_recovery_gas(
                 1,
                 calibration,
                 limits,
-                erc20,
             ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -449,8 +449,7 @@ pub(crate) fn admitted_recovery_gas(
         }
         gas
     };
-    let Some(settle) =
-        quote_settlement_suffixes(batch, width, calibration, limits, erc20, receipt_bytes)
+    let Some(settle) = quote_settlement_suffixes(batch, width, calibration, limits, receipt_bytes)
     else {
         return fail_d(
             Rule::CapacityPreflight,
@@ -570,17 +569,25 @@ fn check_issuer_authority_width(raw: &[u8]) -> Result<()> {
 }
 
 #[cfg(feature = "host")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunBatchPolicy {
+    Native,
+    IssuerSingle,
+    IssuerMeasured,
+}
+
+#[cfg(feature = "host")]
 pub(crate) fn check_circulation_run_widths(
     held: &[u8],
     token: &Token,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
     max_runs: usize,
-    erc20: bool,
+    batches: RunBatchPolicy,
     additional: &[usize],
 ) -> Result<usize> {
     let (spans, n) = prospective_run_spans(held, token, additional);
-    let maximum = if erc20 {
+    let maximum = if batches == RunBatchPolicy::IssuerSingle {
         MAX_QUALIFIED_OPERATIONS.min(max_runs)
     } else {
         MAX_QUALIFIED_OPERATIONS
@@ -601,8 +608,8 @@ pub(crate) fn check_circulation_run_widths(
             from..end,
             calibration,
             limits,
-            erc20,
             B1_RECEIPT_BYTES,
+            batches == RunBatchPolicy::IssuerSingle,
         )
     };
     if let Some(&width) = additional.iter().max() {
@@ -625,8 +632,12 @@ pub(crate) fn check_circulation_run_widths(
             );
         }
     }
-    let runs =
-        quote_b1_run_schedule(spans.len(), |from, end| quote(&spans, n, from, end), erc20)?.len();
+    let runs = quote_b1_run_schedule(
+        spans.len(),
+        |from, end| quote(&spans, n, from, end),
+        batches,
+    )?
+    .len();
     if runs > max_runs {
         return fail_d(
             Rule::CapacityPreflight,
@@ -646,7 +657,7 @@ pub(crate) fn quote_qualified_recovery(
     batch: usize,
     calibration: &dyn RecoveryCalibration,
     limits: &RecoveryLimits,
-    erc20: bool,
+    batches: RunBatchPolicy,
 ) -> Result<QualifiedRoute> {
     let (spans, n) = prospective_run_spans(held, token, &[]);
     let quoted = |from, end| {
@@ -656,11 +667,11 @@ pub(crate) fn quote_qualified_recovery(
             from..end,
             calibration,
             limits,
-            erc20,
             B1_RECEIPT_BYTES,
+            batches == RunBatchPolicy::IssuerSingle,
         )
     };
-    let run = quote_b1_run_schedule(spans.len(), quoted, erc20)?;
+    let run = quote_b1_run_schedule(spans.len(), quoted, batches)?;
     let width = gap_proof_len(k);
     let mut advance: Option<RecoveryQuote> = None;
     for gaps in 1..=batch {
@@ -669,7 +680,6 @@ pub(crate) fn quote_qualified_recovery(
             1,
             calibration,
             limits,
-            erc20,
         ) else {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -683,8 +693,7 @@ pub(crate) fn quote_qualified_recovery(
             advance = Some(quote);
         }
     }
-    let settle =
-        quote_settlement_suffixes(batch, width, calibration, limits, erc20, B1_RECEIPT_BYTES);
+    let settle = quote_settlement_suffixes(batch, width, calibration, limits, B1_RECEIPT_BYTES);
     let (Some(advance), Some(settle)) = (advance, settle) else {
         return fail_d(
             Rule::CapacityPreflight,
@@ -702,14 +711,21 @@ pub(crate) fn quote_qualified_recovery(
 fn quote_b1_run_schedule(
     count: usize,
     quoted: impl Fn(usize, usize) -> Option<RecoveryQuote>,
-    erc20: bool,
+    batches: RunBatchPolicy,
 ) -> Result<Vec<RecoveryQuote>> {
     let mut best: Vec<Option<(usize, RecoveryQuote)>> = (0..count).map(|_| None).collect();
+    let mut single_gas = vec![0; count + 1];
     for from in (0..count).rev() {
-        if quoted(from, from + 1).is_none() {
+        let Some(single) = quoted(from, from + 1) else {
             return fail_d(Rule::CapacityPreflight, "indivisible Run operation");
-        }
-        let last = count.min(from + if erc20 { 1 } else { 16 });
+        };
+        single_gas[from] = single.gas + single_gas[from + 1];
+        let mut single = Some(single);
+        let last = if batches == RunBatchPolicy::IssuerSingle {
+            from + 1
+        } else {
+            count.min(from + MAX_RUN_OPERATIONS)
+        };
         for end in (from + 1..=last).rev() {
             let successor = if end == count {
                 0
@@ -725,7 +741,18 @@ fn quote_b1_run_schedule(
             {
                 continue;
             }
-            if let Some(quote) = quoted(from, end) {
+            let quote = if end == from + 1 {
+                single.take()
+            } else {
+                quoted(from, end)
+            };
+            if let Some(quote) = quote {
+                // An issuer batch must save calls without raising the previous single-Run reserve.
+                if batches == RunBatchPolicy::IssuerMeasured
+                    && quote.gas > single_gas[from] - single_gas[end]
+                {
+                    continue;
+                }
                 best[from] = Some((successor + 1, quote));
             }
         }
@@ -1050,8 +1077,8 @@ pub fn preflight_recovery_with_signing_bounds(
             from..end,
             ctx.calibration,
             ctx.limits,
-            erc20,
             RECEIPT_BYTES,
+            erc20,
         )
     };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
@@ -1086,7 +1113,6 @@ pub fn preflight_recovery_with_signing_bounds(
             1,
             ctx.calibration,
             ctx.limits,
-            erc20,
         )
     };
     if gap(1).is_none() {
@@ -1104,7 +1130,7 @@ pub fn preflight_recovery_with_signing_bounds(
     let advance_calls = recovery_catch_up_calls(q, backlog, None)?;
     // Every suffix smaller than the advance batch may be needed at settlement.
     let Some(settle) =
-        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, erc20, RECEIPT_BYTES)
+        quote_settlement_suffixes(q, width, ctx.calibration, ctx.limits, RECEIPT_BYTES)
     else {
         return fail_d(Rule::CapacityPreflight, "unqualified settlement suffix");
     };
@@ -1143,4 +1169,53 @@ pub fn preflight_recovery_with_signing_bounds(
         total_fee,
         prior_attempts,
     })
+}
+
+#[cfg(all(test, feature = "host"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issuer_batch_schedule_uses_the_shared_fee_and_compatibility_cases() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/erc20-admission/batch-schedule.json"
+        )))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let operations = case["operations"].as_u64().unwrap() as usize;
+            let quoted = |from: usize, end: usize| {
+                let count = end - from;
+                if from == 0 && count > 1 && case["startRequiresSingle"].as_bool() == Some(true) {
+                    return None;
+                }
+                let gas = case["batchGas"][count.to_string()].as_u64()?;
+                Some(RecoveryQuote {
+                    shape: RecoveryShape {
+                        entry: RecoveryEntry::Run,
+                        operations: count,
+                        calldata_bytes: 68,
+                        pages: 1,
+                        gaps: 0,
+                        receipt_bytes: usize::from(from != 0),
+                        opening_bytes: 0,
+                    },
+                    gas,
+                    signed_bytes: 100,
+                    fee: gas.into(),
+                })
+            };
+            for (policy, expected) in [
+                (RunBatchPolicy::IssuerSingle, "legacyCuts"),
+                (RunBatchPolicy::IssuerMeasured, "measuredCuts"),
+            ] {
+                let actual = quote_b1_run_schedule(operations, quoted, policy).unwrap();
+                let cuts = actual
+                    .iter()
+                    .map(|q| q.shape.operations)
+                    .collect::<Vec<_>>();
+                assert_eq!(serde_json::json!(cuts), case[expected]);
+            }
+        }
+    }
 }

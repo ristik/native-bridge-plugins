@@ -29,7 +29,7 @@ import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './er
 import { Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { discoverIssuer } from './issuer-rpc.js';
-import { deriveIssuerAdmission, ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
+import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
 import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -611,7 +611,7 @@ export class NativeBridgeV2 {
 
   private checkIssuerPlanner(): void {
     const issuer = this.opts.pins.erc20?.issuer;
-    if (issuer && issuer.policy.planner !== ISSUER_PLANNER) {
+    if (issuer && issuer.policy.planner !== ISSUER_PLANNER && issuer.policy.planner !== LEGACY_ISSUER_PLANNER) {
       fail('CapacityPreflight', 'issuer measurements do not match this wallet planner');
     }
   }
@@ -975,7 +975,11 @@ export class NativeBridgeV2 {
     const limits = {chainId: this.cfg.chainId, gas: BigInt(ingress.gas), calldataBytes: ingress.calldataBytes,
       signedBytes: Math.min(ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes), maxNonce: (1n << 64n) - 2n,
       maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, feeBudget: 0n, balance: 0n, worstCaseEnvelope: true};
-    return {limits, maxRuns, calibration, erc20};
+    return {limits, maxRuns, calibration, erc20, issuerBatches: this.issuerBatches()};
+  }
+
+  private issuerBatches(): boolean {
+    return this.opts.pins.erc20?.issuer?.policy.planner === ISSUER_PLANNER;
   }
 
   /** Issuer-only check retained for SDK callers. */
@@ -989,13 +993,13 @@ export class NativeBridgeV2 {
     try {
       const policy = this.circulationLimits();
       if (!policy) return;
-      const {limits, maxRuns, calibration, erc20} = policy;
+      const {limits, maxRuns, calibration, erc20, issuerBatches} = policy;
       const part = decodeB1Held(token);
       checkB1Lineage(part, erc20);
       const {transfers, splits} = b1LineageCounts(part);
       if (operation === 'transfer' && transfers >= MAX_QUALIFIED_TRANSFERS) fail('CapacityPreflight', 'the transfer limit is reached');
       if (operation === 'split' && splits >= MAX_QUALIFIED_SPLITS) fail('CapacityPreflight', 'the split limit is reached');
-      checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, next);
+      checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, next, issuerBatches);
     }
     catch (error) {
       if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
@@ -1014,12 +1018,12 @@ export class NativeBridgeV2 {
     this.checkCirculation(token);
     const policy = this.circulationLimits();
     if (!policy) return;
-    const {limits, maxRuns, calibration, erc20} = policy;
+    const {limits, maxRuns, calibration, erc20, issuerBatches} = policy;
     const part = decodeB1Held(token);
     const {operations, transfers, splits} = b1LineageCounts(part);
-    const runs = checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20);
+    const runs = checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, [], issuerBatches);
     let fits = 0;
-    let ceiling = Math.min((erc20 ? maxRuns : MAX_QUALIFIED_OPERATIONS) - operations,
+    let ceiling = Math.min((erc20 && !issuerBatches ? maxRuns : MAX_QUALIFIED_OPERATIONS) - operations,
       MAX_QUALIFIED_TRANSFERS - transfers + 2 * (MAX_QUALIFIED_SPLITS - splits));
     while (fits < ceiling) {
       const candidate = Math.ceil((fits + ceiling) / 2);
@@ -1027,7 +1031,7 @@ export class NativeBridgeV2 {
       const childSlots = Math.min(candidate, splitSlots);
       const worst = [...Array(candidate - childSlots).fill(ISSUER_TRANSFER_SPAN), ...Array(childSlots).fill(ISSUER_CHILD_SPAN)];
       try {
-        checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, worst);
+        checkCirculationRunWidths(token, part, calibration, limits, maxRuns, erc20, worst, issuerBatches);
         fits = candidate;
       } catch (error) {
         if (!(error instanceof Nb2Error) || error.rule !== 'CapacityPreflight') throw error;
@@ -1719,7 +1723,7 @@ export class NativeBridgeV2 {
     limits.worstCaseEnvelope = true;
     const market = { baseFee: block.header.baseFeePerGas, priority: (await this.evm.fees()).priority };
     const estimate = b1PayoutBid(limits, 0, market);
-    const schedule = quoteB1Recovery(source, token, this.cfg.K, bounds.advanceBatch, calibration, limits, !!erc20, bounds.maxRunCalls);
+    const schedule = quoteB1Recovery(source, token, this.cfg.K, bounds.advanceBatch, calibration, limits, !!erc20, bounds.maxRunCalls, this.issuerBatches());
     if (schedule.run.reduce((n, q) => n + q.shape.operations, 0) !== operations) fail('CapacityPreflight', 'incomplete lineage schedule');
     const pNow = c - a;
     let ordinary: NonNullable<ReturnRecord['recovery']>['ordinary'];
