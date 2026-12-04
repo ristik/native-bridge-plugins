@@ -243,8 +243,9 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       continue;
     }
     if (result.state === 'retry') {
-      say(`certified failed transaction ${hx(result.txHash)}; repeat this command to replan`);
-      return;
+      say(`certified failed transaction ${hx(result.txHash)}; replanning the return`);
+      waitingFor = undefined;
+      continue;
     }
     const hash = hx(result.txHash);
     if (hash !== waitingFor) {
