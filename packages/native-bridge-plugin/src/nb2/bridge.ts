@@ -3118,7 +3118,7 @@ export class NativeBridgeV2 {
           for (const candidate of sameNonce) requireFeeOnlyReplacement(request, decodeSignedTx(unhex(candidate.raw)).request);
         }
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
-        try { await this.evm.sendRaw(raw); }
+        try { await this.sendSavedRaw(raw); }
         catch (error) {
           if (error instanceof RpcError && error.rateLimited) return { state: 'pending', txHash };
           if (!stale && onExpired && error instanceof RpcError && /replacement transaction underpriced/i.test(error.message) &&
@@ -3359,10 +3359,14 @@ export class NativeBridgeV2 {
     return { hash: hex(tx.hash), raw: hex(tx.raw), nonce: dec(tx.request.nonce), gas: dec(tx.request.gas), at: dec(this.now()) };
   }
 
+  private sendSavedRaw(raw: Uint8Array): Promise<Uint8Array> {
+    return this.evm.sendSavedRaw(raw, (ms) => this.sleep(ms));
+  }
+
   /** Broadcast and poll the receipt of the locally computed hash; null when none arrived in time (the send stays journaled). */
   private async broadcastAndWait(tx: SignedTx): Promise<ReceiptJson | null> {
     try {
-      await this.evm.sendRaw(tx.raw);
+      await this.sendSavedRaw(tx.raw);
     } catch (e) {
       if (e instanceof RpcError && e.rateLimited) return null;
       if (!(e instanceof AmbiguousBroadcast)) throw e;
@@ -3396,7 +3400,7 @@ export class NativeBridgeV2 {
     if (mined <= undec(last.nonce)) {
       // the nonce is unused by any mined transaction: the send is alive, in a pool or lost; offer the same bytes again
       try {
-        await this.evm.sendRaw(unhex(last.raw));
+        await this.sendSavedRaw(unhex(last.raw));
       } catch (e) {
         if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e;
       }

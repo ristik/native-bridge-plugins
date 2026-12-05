@@ -49,7 +49,11 @@ test('a rate-limited ordinary redeem preserves the signed send across reopen and
     if (method === 'eth_sendRawTransaction') {
       if (savedHash) assert.ok(reads.includes(savedHash), 'check the saved receipt before a re-offer');
       sends.push(String(params[0]));
-      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+      if (sends.length <= 2) {
+        const error = new RpcError(429, 0, 'rate limit');
+        error.retryAfterMs = 60_000;
+        throw error;
+      }
     }
     return chain.call<T>(method, params);
   } };

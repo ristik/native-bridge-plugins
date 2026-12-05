@@ -167,7 +167,11 @@ test('a rate-limited ERC20 approval is reconciled before the deposit can be sent
     if (method === 'eth_sendRawTransaction') {
       const raw = String(params[0]);
       sends.push(raw);
-      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+      if (sends.length <= 2) {
+        const error = new RpcError(429, 0, 'rate limit');
+        error.retryAfterMs = 60_000;
+        throw error;
+      }
       const result = await opts.rpc.call<T>(method, params);
       if (hex(decodeSignedTx(bytes(raw)).request.to) === token) allowance = 10n;
       return result;

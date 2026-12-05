@@ -192,6 +192,28 @@ test('a standalone rate-limited send refuses once with a receipt and retry hint'
   assert.equal(g.calls.length, 1);
 });
 
+test('a saved send stops retrying after an ambiguous response', async () => {
+  const raw = Uint8Array.of(1);
+  const g = gateway([reply(429, '{}', { 'Retry-After': '1' }), ok(null), reply(503, '{}')]);
+  const evm = new EvmReader(new HttpJsonRpc('http://x', { fetch: g.fetchFn }));
+  const waits: number[] = [];
+  await assert.rejects(evm.sendSavedRaw(raw, async (ms) => { waits.push(ms); }), AmbiguousBroadcast);
+  assert.deepEqual(waits, [1_000]);
+  assert.deepEqual(g.calls.map((call) => JSON.parse(call).method),
+    ['eth_sendRawTransaction', 'eth_getTransactionReceipt', 'eth_sendRawTransaction']);
+});
+
+test('a receipt found after a saved send was throttled prevents another offer', async () => {
+  const raw = Uint8Array.of(1);
+  const hash = HE(raw);
+  const g = gateway([reply(429, '{}'), ok({ transactionHash: `0x${toHex(hash)}` })]);
+  const evm = new EvmReader(new HttpJsonRpc('http://x', { fetch: g.fetchFn }));
+  const waits: number[] = [];
+  assert.deepEqual(await evm.sendSavedRaw(raw, async (ms) => { waits.push(ms); }), hash);
+  assert.deepEqual(waits, [500]);
+  assert.deepEqual(g.calls.map((call) => JSON.parse(call).method), ['eth_sendRawTransaction', 'eth_getTransactionReceipt']);
+});
+
 test('a rate-limited deposit preserves the signed send across reopen and deposits once', async (t) => {
   const { chain, options } = await setup();
   const signer = evmAccount(chain, 'limited deposit payer');

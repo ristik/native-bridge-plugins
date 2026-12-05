@@ -1416,7 +1416,7 @@ async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, journal: Recover
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, tx.raw);
   await w.bridge.journal.indexDurableSend(tx.raw);
   await w.bridge.checkB1Payout(rec, tx.from, { ...savedCall(w, journal, tx), bid: tx.request }, payoutTerms(w, policy, attempts));
-  try { await w.bridge.evm.sendRaw(tx.raw); }
+  try { await w.bridge.evm.sendSavedRaw(tx.raw); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
 

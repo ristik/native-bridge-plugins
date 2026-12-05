@@ -65,9 +65,7 @@ use super::recovery_cost::{
     RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix, RunBatchPolicy,
     MAX_QUALIFIED_OPERATIONS,
 };
-use super::rpc::{
-    CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson, SendError,
-};
+use super::rpc::{CertifiedBlock, CertifiedVault, Estimate, EvmReader, JsonRpc, ReceiptJson};
 use super::rules::{
     burn_index, capacity_exceeded, capacity_preflight, check_state_read, topic_index,
     verify_seal_receipt, Preflight, PreflightResult, SealReceipt,
@@ -6227,11 +6225,7 @@ impl NativeBridgeV2 {
 
     /// Offer a journaled send, returning whether to poll now instead of waiting for the next invocation.
     fn send_raw_tolerant(&self, raw: &[u8]) -> Result<bool> {
-        match self.evm.send_raw(raw) {
-            Ok(_) | Err(SendError::Ambiguous { .. }) => Ok(true),
-            Err(SendError::Failed(e)) if e.reason() == Some(WalletReason::Unconfirmed) => Ok(false),
-            Err(SendError::Failed(e)) => Err(e),
-        }
+        self.evm.send_saved_raw(raw, |ms| self.sleep_ms(ms))
     }
 
     /// Broadcast and poll the receipt of the locally computed hash; None when none arrived in time (the send stays journaled).

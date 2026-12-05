@@ -900,6 +900,31 @@ export class EvmReader {
     }
     return hash;
   }
+
+  /** Offer already journaled bytes. Only a pre-relay HTTP 429 permits a retry here. */
+  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep): Promise<Uint8Array> {
+    const saved = Uint8Array.from(raw);
+    const hash = HE(saved);
+    let remainingWaitMs = 5_000;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.sendRaw(saved);
+      } catch (e) {
+        if (!(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
+        const delay = Math.max(0, e.retryAfterMs ?? BACKOFF_BASE_MS * 2 ** attempt);
+        if (!Number.isFinite(delay) || delay > remainingWaitMs) throw e;
+        remainingWaitMs -= delay;
+        await sleep(delay);
+        const receipt = await this.receipt(hash);
+        if (receipt !== null) {
+          if (typeof receipt.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hexOf(hash)) {
+            refuse('ProviderFault', 'receipt names another transaction');
+          }
+          return hash;
+        }
+      }
+    }
+  }
 }
 
 /** The revert data an RPC error carries (`data` of the error object is not kept by every client; the message may embed it). */

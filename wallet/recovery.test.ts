@@ -3198,6 +3198,7 @@ test('portable Complete restart checks archived history before rebroadcasting th
   const reopened = await open('unmined-run');
   t.mock.method(reopened.signer, 'signTransaction', async () => assert.fail('must reuse the saved lower nonce'));
   const reads = t.mock.method(reopened.bridge.evm, 'receipt');
+  const offer = reopened.bridge.evm.sendRaw.bind(reopened.bridge.evm);
   const offered = t.mock.method(reopened.bridge.evm, 'sendRaw');
   const retryMs = 30;
   const fail = throttled('rate limit', retryMs);
@@ -3208,10 +3209,13 @@ test('portable Complete restart checks archived history before rebroadcasting th
     readsAtThrottle = reads.mock.callCount();
     return fail();
   });
+  offered.mock.mockImplementationOnce(async (packet) => {
+    assert.ok(performance.now() - throttledAt >= retryMs - 1);
+    assert.ok(reads.mock.calls.slice(readsAtThrottle).some(({ arguments: [hash] }) => eq(hash, originalTx.hash)));
+    return offer(packet);
+  }, 1);
   assert.deepEqual(await recoverStep(reopened, relayed, caps), { state: 'pending', txHash: originalTx.hash });
   assert.equal(offered.mock.callCount(), 2);
-  assert.ok(performance.now() - throttledAt >= retryMs - 1);
-  assert.ok(reads.mock.calls.slice(readsAtThrottle).some(({ arguments: [hash] }) => eq(hash, originalTx.hash)));
   for (const { arguments: [packet] } of offered.mock.calls) assert.deepEqual(packet, unhex(raw));
   assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')), saved);
 });
