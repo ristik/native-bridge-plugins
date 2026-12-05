@@ -1353,6 +1353,78 @@ fn a_recovered_return_pauses_continues_and_pays_once() {
 }
 
 #[test]
+fn holder_settlement_reuses_its_exact_nonce_cap_or_waits_for_certification() {
+    for failed in [false, true] {
+        let holder = Holder::new(true);
+        let (id, record) = holder.burned();
+        let chain = &holder.world.chain;
+        chain.with(|state| state.auto_mine = false);
+        let mut route = Route::new(&holder, id, record);
+        let nonce = route.finish_runs(1, None);
+        let settlement = |nonce, count| {
+            holder.request(
+                nonce,
+                holder.world.cfg.vault,
+                route.gaps(GapEntry::Redeem, count).0,
+            )
+        };
+        let mut terms = holder.terms(&id);
+        terms.max_nonce = nonce;
+        let old = route
+            .sign(&holder.open(), settlement(nonce, 0), &[], Some(&terms))
+            .unwrap();
+        let next = if failed {
+            chain.mine_uncertified_holder_failure(old.raw.clone());
+            terms.max_nonce = nonce + 1;
+            waits(
+                route.sign(&holder.open(), settlement(nonce + 1, 0), &[], Some(&terms)),
+                WalletReason::NotPending,
+                "certified nonce",
+            );
+            nonce + 1
+        } else {
+            nonce
+        };
+
+        // New seals are within the admitted reserve and still fit in one settlement.
+        holder.seal(&route.eta(), false);
+        holder.seal(&route.eta(), false);
+        let bridge = holder.open();
+        let mut history = route.signed_before(next);
+        if !failed {
+            let retained: Vec<_> = history.iter().map(Vec::as_slice).collect();
+            let sends = holder.sends();
+            refused(
+                bridge.offer_holder_recovery(&id, &old.raw, &retained, Some(&terms)),
+                Rule::StaleEndpoint,
+                "Retry to rebuild it for the same return",
+            );
+            assert_eq!(holder.sends(), sends);
+            history.push(old.raw.clone());
+        }
+        let prior: &[&[u8]] = if failed { &[] } else { &[&old.raw] };
+        terms.max_nonce = next - 1;
+        refused(
+            route.sign(&bridge, settlement(next, 2), prior, Some(&terms)),
+            Rule::CapacityPreflight,
+            "remaining route",
+        );
+        terms.max_nonce = next;
+        let signed = route
+            .sign(&bridge, settlement(next, 2), prior, Some(&terms))
+            .unwrap();
+        assert_eq!(signed.request.nonce, terms.max_nonce);
+        let retained: Vec<_> = history.iter().map(Vec::as_slice).collect();
+        assert!(bridge
+            .offer_holder_recovery(&id, &signed.raw, &retained, Some(&terms))
+            .unwrap());
+        holder.pay(&signed, &route.record);
+        assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+        assert_eq!(route.paid_count(), 1);
+    }
+}
+
+#[test]
 fn a_portable_complete_indexes_advances_and_pays_with_either_partition() {
     for (wuct, admitted, peer_cuts) in [(false, 1, &[1, 1][..]), (true, 2, &[2][..])] {
         let holder = Holder::new(wuct);

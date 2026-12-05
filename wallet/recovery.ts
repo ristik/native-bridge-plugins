@@ -1369,12 +1369,16 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         const txHash = await rebidLowerRecovery(w, active, release, journal, cursor, lower, attempts, policy!, uint(epoch), state);
         return { record: rec, result: { state: 'pending', txHash } };
       }
-      if (state) await authorizeRecoveryReplay(w, active, release, journal, cursor, lower, state, policy, true);
       const latestStale = await savedSettlementIsStale(settlement,
         () => recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request));
       const stale = await savedSettlementIsStale(settlement,
         () => recoveryImportPreflight(w, rec, journal, lower.from, lower.request, uint(epoch)));
       if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      if (state) {
+        if (stale) throw new Nb2Error('StaleEndpoint', 'the vault sealed past this settlement');
+        // A live settlement pays at this nonce. An overtaken checkpoint still needs a separate slot.
+        await authorizeRecoveryReplay(w, active, release, journal, cursor, lower, state, policy, !settlement);
+      }
       await offerRecoveryBytes(w, rec, journal, lower, attempts, policy);
     }
     return { record: rec, result: { state: 'pending', txHash: lower.hash } as const };
@@ -1434,11 +1438,13 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   const previous = await signedBids(w, rec, from, nonce, attempts);
   const request = { ...saved, ...b1PayoutBid(limits, b1PayerCaps(rec.recovery!, renewal, limits).replacementLimit, state.market, previous) };
   checkB1RenewedPayout(request, lower.raw.length, limits);
-  const { calls } = await checkRouteFunds(w, rec, release, journal, cursor, from, request, state, policy, true);
+  const separateNonce = !eq(request.to, cfg.vault);
   await recoveryReceiptPreflight(w, rec, journal, from, request);
+  if (!separateNonce) await recoveryImportPreflight(w, rec, journal, from, request, epoch);
+  const { calls } = await checkRouteFunds(w, rec, release, journal, cursor, from, request, state, policy, separateNonce);
   if (cfg.erc20) await w.bridge.checkErc20Payer(rec, from, true, undefined, {
     nonce, remainingCalls: calls, renewedB1: !!renewal, maxNonce: limits.maxNonce,
-    beforeSigning: async () => { await checkRouteFunds(w, rec, release, journal, cursor, from, request, state, policy, true); },
+    beforeSigning: async () => { await checkRouteFunds(w, rec, release, journal, cursor, from, request, state, policy, separateNonce); },
   });
   await w.bridge.checkB1Payout(rec, from, { ...savedCall(w, journal, lower), bid: request }, payoutTerms(w, policy, attempts));
   await signedBids(w, rec, from, nonce, attempts);

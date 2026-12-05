@@ -177,12 +177,19 @@ pauses in two cases, and the burn stays valid in both:
 
 - **The market is above the caps.** Wait for fees to fall, or raise the caps.
 - **The budget or balance no longer covers the rest of the route.** Fund the payer or approve a
-  higher budget. Later seals by other users can add gap advances beyond the reserve.
+  higher budget. The seal reserve also covers seals that arrive while a failed payout is waiting
+  for certification. Before signing again, the wallet prices from the latest certified vault state.
+  If arrivals exceed the reserve, continuing can require more nonces and a renewed budget.
 
 To raise the caps or the budget after the burn, put new limits in the payer policy together with a
 `renewal` object. Only this return and its replacement count are named there. The policy's
 `maxNonce`, `maxFeePerGas`, `maxPriorityFeePerGas`, `feeBudget` and optional `maxTransactionFee` are
 the new limits, and the budget counts everything already spent or signed in this journal.
+
+The earlier deadline-based release could require a fresh-terms rescue with a base-fee cap of
+`2^62` wei per gas, plus the tip. Current qualified releases use the payer's chosen market caps
+for renewals. A stale qualified settlement that has yet to consume its nonce is rebuilt at that
+nonce, where the replacement still has to meet the market and replacement fee rules.
 
 ```json
 "feeBudget": "90000000000000",
