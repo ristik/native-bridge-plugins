@@ -44,7 +44,7 @@ import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRe
 import { AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, ProofUnavailable, RpcError, revertDataOf, type JsonRpc, type ReceiptJson } from './rpc.js';
 import type { RawLog } from './abi.js';
 import { buildHistory, checkSegmentLog, gapProofLen, genesisHead, type Segment } from './segment.js';
-import { MAX_MINT_PROOF, MAX_TRANSFER_PAIR, encodeToken, decodeToken, burnPredicate, signaturePredicate, tokenIdOf, valueData, lineageOf, parseTransfer, parseCertification, stateId, encodePredicate, encodeProof, encodeCertification } from './token.js';
+import { MAX_MINT_PROOF, encodeToken, decodeToken, burnPredicate, signaturePredicate, tokenIdOf, valueData, lineageOf, parseTransfer, parseCertification, stateId, encodePredicate, encodeProof, encodeCertification } from './token.js';
 import {
   appendTransfer, certifyChecked, headOf, childMint, freshMask, mintRequest, splitPlan, tokenOfChild, tokenOfMint, transferProofLimit, transferRequest, type Aggregator, type OwnerSigner,
 } from './tokenops.js';
@@ -1729,8 +1729,9 @@ export class NativeBridgeV2 {
     if (bounds.ordinaryAttempts > 0) {
       const attempts = min(BigInt(bounds.ordinaryAttempts), input.ordinaryAttempts);
       const proofs = c - a + BigInt(bounds.reserveSegments);
-      const evidenceBytes = evidenceOf(source).length + MAX_TRANSFER_PAIR + 4;
       if (attempts > 0n && proofs <= 1024n) {
+        const returnData = encodeReturnData({ d: this.domain, asset: this.cfg.asset, recipient, amount: undec(record.amount), minIndex: a });
+        const evidenceBytes = evidenceOf(source).length + burnPairBound(returnData.length);
         const calldataBytes = redeemCalldataLength(evidenceBytes, 32 + Number(proofs) * gapProofLen(this.cfg.K));
         const shape = { evidenceBytes, lineage: lineageOf(token), pendingTransactions: 1, proofs, K: this.cfg.K };
         const gas = quoteOrdinaryExecution(shape, input.ordinaryRanges ?? [], pins.gasReserve, limits);
@@ -2718,7 +2719,7 @@ export class NativeBridgeV2 {
           const fallback = quoteScheduledRecoveryFee(unhex(record.source), this.cfg.K, {
             cuts: plan.runCuts, completedRuns: Number(completed < runs ? completed : runs),
             batch: plan.advanceGaps, advances: advances > 0n ? advances : 0n, receiptBytes: plan.admission?.receiptBytes,
-          }, release.calibration, limits, !this.issuerBatches());
+          }, release.calibration, limits, !this.issuerBatches(), false);
           const attempts = remainingOrdinaryAttempts(plan, spentCalls);
           const ordinary = undec(plan.ordinary!.gas) * limits.maxFeePerGas;
           const allowance = attempts > 0n ? ordinary : 0n;

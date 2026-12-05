@@ -7,10 +7,10 @@ import {
   B1_ADMISSION_SCHEMA, b1Advances, b1CalibrationDigest, b1PayerRenewalId, b1PayoutBid, B1_RECEIPT_BYTES, checkB1Lineage, checkB1Market, forwardReserve,
   DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, requireB1Envelope, requirePayerBudget, wholePathPrice, type AdmissionBinding, type AdmissionBounds, type AdmissionEnvelope,
 } from '../../src/nb2/admission.js';
-import { addressWord } from '../../src/nb2/abi.js';
-import { NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
+import { addressWord, redeemCalldataLength } from '../../src/nb2/abi.js';
+import { burnPairBound, NativeBridgeV2, type ReturnAdmission } from '../../src/nb2/bridge.js';
 import { ascii, u256 } from '../../src/nb2/cbor.js';
-import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
+import { configIdentities, MAX_SEGMENT, PRODUCTION_PARAMS, QMAX_LIMIT } from '../../src/nb2/config.js';
 import { TOPIC } from '../../src/nb2/deposit.js';
 import { Journal, MemoryJournalStore, unhex, type ReturnRecord } from '../../src/nb2/journal.js';
 import { fail } from '../../src/nb2/errors.js';
@@ -19,9 +19,10 @@ import { encodeHeader, type Header } from '../../src/nb2/header.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
-import { GapTree, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
+import { GapTree, gapProofLen, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
 import { decodeToken } from '../../src/nb2/token.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
+import { encodeReturnData } from '../../src/nb2/verify.js';
 import { FakeAggregator, FakeChain, evmAccount, key, makeConfig, makeRoot } from './world.js';
 import { worldOf } from './snapshot.js';
 
@@ -158,6 +159,17 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
   const calibration = { pins: new Uint8Array(32), runtimeHash: new Uint8Array(32), ranges: rows };
   const quote = (erc20: boolean, ranges = rows, maxCalls = 32) => quoteB1Recovery(token, held, 64n, 3, { ...calibration, ranges }, bounds, erc20, maxCalls);
   assert.deepEqual(quote(false).run.map((q) => q.shape.operations), [2]);
+  const narrowRun = (operations: number, receipt: boolean, openingBytes: number): RecoveryCalibrationRange => ({
+    ...row('run', operations, 0), minReceiptBytes: receipt ? 1 : 0,
+    max: { ...row('run', operations, 0).max, receiptBytes: receipt ? B1_RECEIPT_BYTES : 0, openingBytes },
+  });
+  const start = narrowRun(1, false, 132);
+  const resume = narrowRun(1, true, 162);
+  const combined = narrowRun(2, false, 294);
+  const gaps = rows.filter(({ max }) => max.entry !== 'run');
+  assert.deepEqual(quote(false, [start, resume, combined, ...gaps]).run.map((q) => q.shape.openingBytes), [294]);
+  assert.deepEqual(quote(false, [start, resume, ...gaps]).run.map((q) => q.shape.openingBytes), [132, 162]);
+  assert.throws(() => quote(false, [start, narrowRun(1, true, 161), combined, ...gaps]), refusal);
   assert.deepEqual(quote(true).run.map((q) => q.shape.operations), [1, 1]);
   assert.throws(() => quote(true, rows, 1), refusal);
   for (const entry of rows.filter((x) => x.max.entry !== 'run' || x.max.operations === 1)) {
@@ -202,14 +214,14 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
     'LINEAGE_HASH()': runtimeHash, 'REGISTRY_HASH()': runtimeHash }).map(([selector, value]) => [hex(HE(ascii(selector)).slice(0, 4)), value]));
   for (const addr of [recovery, ...helpers]) chain.code.set(toHex(addr), code);
   /** Open the wallet with a changed release. Its binding digest follows the change unless `rebind` is false. */
-  const openWith = async (mutate: (policy: Policy) => void = () => {}, { pinned = { sealSpacingBlocks: spacing } as { sealSpacingBlocks?: number }, rebind = true } = {}) => {
+  const openWith = async (mutate: (policy: Policy) => void = () => {}, { pinned = { sealSpacingBlocks: spacing } as { sealSpacingBlocks?: number }, rebind = true, journal = opts.journal } = {}) => {
     const changed = structuredClone(policy);
     mutate(changed);
     if (rebind) {
       changed.envelope!.binding.admissionBoundsSha256 = b1CalibrationDigest(changed.envelope!.bounds);
       changed.expectedBinding = b1CalibrationDigest(changed.envelope!.binding);
     }
-    const bridge = await NativeBridgeV2.open({ ...opts, pins: { ...opts.pins, ...pinned, b1Admission: changed } });
+    const bridge = await NativeBridgeV2.open({ ...opts, journal, pins: { ...opts.pins, ...pinned, b1Admission: changed } });
     const call = bridge.evm.call.bind(bridge.evm);
     bridge.evm.call = (to, data, ...rest) => Promise.resolve(calls.get(hex(data)) ?? call(to, data, ...rest));
     return bridge;
@@ -254,6 +266,23 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
   const { recovery: saved } = admitted.record;
   assert.deepEqual(saved!.admission, { schema: B1_ADMISSION_SCHEMA, binding: policy.expectedBinding, receiptBytes: B1_RECEIPT_BYTES, maxReplacementsPerNonce: 1,
     block: String(chain.blocks.at(-2)!.header.number), blockHash: hex(chain.blocks.at(-2)!.hash), startingNonce: String(nonce + 1n) });
+  const maxReturnData = encodeReturnData({ d: chain.domain, asset: cfg.asset, recipient: payer.address,
+    amount: QMAX_LIMIT, minIndex: MAX_SEGMENT });
+  const ordinaryRanges = [{ maxEvidenceBytes: token.length + burnPairBound(maxReturnData.length), maxOperations: 2,
+    maxGaps: 8n, execution: 1_000_000n, maxGas: 24_000_000n, maxSignedBytes: 524_288 }];
+  const ordinary = await openWith(({ envelope }) => {
+    envelope!.bounds!.ordinaryAttempts = 1;
+    envelope!.binding.calibrationSha256 = b1CalibrationDigest({ ranges: rows, ordinaryRanges });
+  }, { journal: new MemoryJournalStore() });
+  const ordinaryPlan = await ordinary.planReturn(token, payer.address, payer.address, {
+    admission: { b1: { ...admission, ordinaryRanges, ordinaryAttempts: 1n } },
+  });
+  const r = encodeReturnData({ d: chain.domain, asset: cfg.asset, recipient: payer.address,
+    amount: ordinaryPlan.amount, minIndex: ordinaryPlan.a });
+  const proofs = ordinaryPlan.pNow + BigInt(release.reserveSegments);
+  assert.equal(ordinaryPlan.record.recovery?.ordinary?.calldataBytes,
+    redeemCalldataLength(token.length + burnPairBound(r.length), 32 + Number(proofs) * gapProofLen(cfg.K)));
+
   const refusedBy = async (bridge: NativeBridgeV2, message: RegExp) => {
     const expected = { rule: 'CapacityPreflight', message };
     await assert.rejects(planOn(bridge), expected);

@@ -643,7 +643,7 @@ function scheduledRuns(w: Wallet, release: ReleaseRecovery, rec: ReturnRecord, l
     limits.maxFeePerGas, limits.maxPriorityFeePerGas, limits.maxTransactionFee], (_, value) => typeof value === 'bigint' ? String(value) : value);
   const saved = cached.prices.get(key);
   if (saved && saved.from <= from) return saved;
-  const run = quoteScheduledRecoveryRuns(bytes(rec.source), runCuts, from, release.calibration, limits, legacyIssuer, admission?.receiptBytes);
+  const run = quoteScheduledRecoveryRuns(bytes(rec.source), runCuts, from, release.calibration, limits, legacyIssuer, admission?.receiptBytes, !w.bridge.cfg.erc20);
   const gas = new Array<bigint>(runCuts.length + 1);
   const fees = new Array<bigint>(runCuts.length + 1);
   gas[runCuts.length] = fees[runCuts.length] = 0n;

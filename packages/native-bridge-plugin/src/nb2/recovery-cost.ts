@@ -329,7 +329,7 @@ export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog, re
 }
 
 function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibration, limits: RecoveryLimits,
-  erc20: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES, additional: readonly number[] = []) {
+  legacyIssuer: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES, additional: readonly number[] = [], native = !legacyIssuer) {
   const view = new DataView(evidence.buffer, evidence.byteOffset, evidence.byteLength);
   const spans: RecoveryRunSpan[] = [];
   let pos = 14;
@@ -351,21 +351,22 @@ function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibra
   }
   const n = pos + MAX_TRANSFER_PAIR + 4;
   spans.push({ start: pos, end: n, claims: 1 });
-  return { operations: spans.length, n, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, erc20, receiptBytes) };
+  return { spans, operations: spans.length, n, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, legacyIssuer, receiptBytes, native) };
 }
 
 /** Price the current lineage or its largest possible next records at network limits. */
 export function checkCirculationRunWidths(held: Uint8Array, token: ReturnType<typeof decodeToken>, calibration: RecoveryCalibration,
   limits: RecoveryLimits, maxRunCalls: number, erc20: boolean, additional: readonly number[] = [], issuerBatches = false): number {
-  const {operations, n, quoted} = prospectiveRunQuotes(held, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, additional);
+  const { spans, operations, n, quoted } = prospectiveRunQuotes(held, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, additional, !erc20);
   const maximum = erc20 && !issuerBatches ? Math.min(MAX_QUALIFIED_OPERATIONS, maxRunCalls) : MAX_QUALIFIED_OPERATIONS;
   if (operations > maximum) fail('CapacityPreflight', `${operations} recovery operations would exceed the limit of ${maximum}`);
   if (additional.length) {
     // Future certificates choose the offset of every following record. Price the
     // largest projected record at the worst page offset and full page width.
     const widest = Math.max(ISSUER_TRANSFER_SPAN, ...additional);
-    const future = [{start: 0, end: 1, claims: 2}, {start: 4095, end: 4095 + widest, claims: 1}];
-    if (!quoteRunCut(future, 1, 2, Math.ceil(n / 4096) * 4096, calibration, limits, erc20, B1_RECEIPT_BYTES)) {
+    const last = spans.length - 1;
+    const future = [...spans.slice(0, last), { start: 4095, end: 4095 + widest, claims: 1 }];
+    if (!quoteRunCut(future, last, last + 1, Math.ceil(n / 4096) * 4096, calibration, limits, erc20, B1_RECEIPT_BYTES, !erc20)) {
       fail('CapacityPreflight', 'a future recovery operation could exceed the measured Run width');
     }
   }
@@ -378,27 +379,40 @@ export function checkIssuerRunWidths(held: Uint8Array, token: ReturnType<typeof 
 }
 
 export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end: number, evidenceBytes: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer: boolean, receiptBytes = RECEIPT_BYTES): RecoveryQuote | null {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer: boolean, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer): RecoveryQuote | null {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || from < 0 || end > spans.length || end <= from || end - from > MAX_RUN_OPERATIONS) return null;
   if (legacyIssuer && from > 0 && end - from > ERC20_RESUME_OPERATIONS) return null;
-  const opening = spans.slice(from, end).reduce((sum, op, offset) => {
-    // Keep the full-width quote for single-operation fallback packets.
-    if (legacyIssuer || end === from + 1) return sum + SPARSE + op.claims * (34 + SPARSE);
-    // A nonempty sibling needs a distinct prior leaf. Each operation adds
-    // one SID and at most one claim besides the initial mint's second claim.
-    const prior = from + offset;
-    const sid = 32 + 32 * Math.min(prior, 256);
-    const claim = 32 + 32 * Math.min(prior + 2, 256);
-    return sum + sid + op.claims * (34 + claim);
-  }, 0);
+  let priorClaims = 0;
+  if (native) {
+    for (let i = 0; i < from; i++) priorClaims += spans[i].claims;
+  }
+  let opening = 0;
+  for (let prior = from; prior < end; prior++) {
+    const { claims } = spans[prior];
+    if (native) {
+      // Sibling subtrees are disjoint, and each non-default sibling needs a prior leaf.
+      opening += 32 + 32 * Math.min(prior, 256);
+      for (let claim = 0; claim < claims; claim++) {
+        // A present opening carries the old leaf, leaving one fewer leaf for siblings.
+        opening += 34 + 32 * Math.min(priorClaims, 257);
+        priorClaims++;
+      }
+    } else if (legacyIssuer || end === from + 1) {
+      opening += SPARSE + claims * (34 + SPARSE);
+    } else {
+      const sid = 32 + 32 * Math.min(prior, 256);
+      const claim = 32 + 32 * Math.min(prior + 2, 256);
+      opening += sid + claims * (34 + claim);
+    }
+  }
   const shape = runShape(spans, from, end, evidenceBytes, from === 0 ? 0 : receiptBytes, opening);
   return shape === null ? null : quoteRange(shape, from === 0 ? 0 : 1, calibration, limits);
 }
 
 /** Price each remaining scheduled run at the same bounds used at admission. */
 export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false, receiptBytes = RECEIPT_BYTES): RecoveryQuote[] {
-  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, erc20, undefined, receiptBytes);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer): RecoveryQuote[] {
+  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, legacyIssuer, undefined, receiptBytes, [], native);
   const quotes: RecoveryQuote[] = [];
   let from = 0;
   for (const [index, count] of cuts.entries()) {
@@ -418,19 +432,19 @@ export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly numb
 }
 
 export function checkRemainingRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, erc20 = false, receiptBytes = RECEIPT_BYTES): bigint {
-  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, erc20, receiptBytes).reduce((fee, quote) => fee + quote.fee, 0n);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer): bigint {
+  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, legacyIssuer, receiptBytes, native).reduce((fee, quote) => fee + quote.fee, 0n);
 }
 
 /** Reprice the saved fallback, including every possible settlement suffix, at the live signing limits. */
 export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
   schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint; receiptBytes?: number },
-  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = true): bigint {
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = true, native = !legacyIssuer): bigint {
   const { cuts, completedRuns, batch, advances, receiptBytes = RECEIPT_BYTES } = schedule;
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
-  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, legacyIssuer, receiptBytes);
+  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, legacyIssuer, receiptBytes, native);
   const width = gapProofLen(K);
   const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
   if (!settle) fail('CapacityPreflight', 'admitted settlement suffix is outside the release limits');
@@ -459,7 +473,7 @@ export function scheduleRecoveryRuns(operations: number, quote: (from: number, e
 export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof decodeToken>, K: bigint, batch: number,
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number, issuerBatches = false) {
   if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
-  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES);
+  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, [], !erc20);
   const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls, issuerBatches);
   const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
   if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');

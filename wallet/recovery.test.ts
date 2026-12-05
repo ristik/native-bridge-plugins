@@ -1231,15 +1231,14 @@ for (const mixed of [false, true]) test(mixed ? 'an ordinary payout after a fail
     return;
   }
   // The refused ordinary request keeps its nonce reserved at its own fee, or the Run's cap if that is higher.
-  const signAgain = t.mock.method(restarted.signer, 'signTransaction');
   const send = t.mock.method(restarted.bridge.evm, 'sendRaw');
   let low = spent;
   let high = spent + BigInt(plan.totalFee);
   send.mock.mockImplementation(throttled('leave exact-funded bid pending'));
+  // Keep the signer closed for every probe, including those that refuse before reaching it.
+  const probe = t.mock.method(restarted.signer, 'signTransaction', async () => { throw new WalletError('SigningDeclined', 'probe'); });
   while (high - low > 1n) {
     const feeBudget = (low + high) / 2n;
-    // Probe with the signer closed, so nothing is recorded until the exact budget is known.
-    signAgain.mock.mockImplementationOnce(async () => { throw new WalletError('SigningDeclined', 'probe'); });
     const error = await recoverStep(restarted, rec, { ...replacement, feeBudget }).catch((e: Error) => e) as Error;
     if (/probe/.test(error.message)) high = feeBudget;
     else {
@@ -1247,6 +1246,7 @@ for (const mixed of [false, true]) test(mixed ? 'an ordinary payout after a fail
       low = feeBudget;
     }
   }
+  probe.mock.restore();
   const exact = { ...replacement, feeBudget: high };
   assert.equal((await recoverStep(restarted, rec, exact)).state, 'pending');
   const resumed = await open(device);

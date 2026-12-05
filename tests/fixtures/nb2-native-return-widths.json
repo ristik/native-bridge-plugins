@@ -1,0 +1,149 @@
+{
+  "ordinary": {
+    "gapProofs": 8,
+    "shortHeldBytes": 37278,
+    "maxReturnDataBytes": 122,
+    "quotedEvidenceBytes": 70509,
+    "oldEvidenceBytes": 78242,
+    "calibratedEvidenceBytes": 71002
+  },
+  "runs": [
+    {
+      "transcript": "root",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 2,
+          "quotedOpenings": 294,
+          "actualOpenings": 294
+        }
+      ]
+    },
+    {
+      "transcript": "capped-root",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 1,
+          "quotedOpenings": 132,
+          "actualOpenings": 132
+        },
+        {
+          "fromOp": 1,
+          "count": 1,
+          "quotedOpenings": 162,
+          "actualOpenings": 162
+        }
+      ]
+    },
+    {
+      "transcript": "combined-large-receipt-and-paths",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 2,
+          "quotedOpenings": 294,
+          "actualOpenings": 294
+        },
+        {
+          "fromOp": 2,
+          "count": 2,
+          "quotedOpenings": 516,
+          "actualOpenings": 452
+        }
+      ]
+    },
+    {
+      "transcript": "shared-claim",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 3,
+          "quotedOpenings": 520,
+          "actualOpenings": 262
+        },
+        {
+          "fromOp": 3,
+          "count": 2,
+          "quotedOpenings": 644,
+          "actualOpenings": 355
+        }
+      ]
+    },
+    {
+      "transcript": "depth-20",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 16,
+          "quotedOpenings": 9282,
+          "actualOpenings": 4098
+        },
+        {
+          "fromOp": 16,
+          "count": 16,
+          "quotedOpenings": 25632,
+          "actualOpenings": 6240
+        },
+        {
+          "fromOp": 32,
+          "count": 10,
+          "quotedOpenings": 24340,
+          "actualOpenings": 3988
+        }
+      ]
+    },
+    {
+      "transcript": "transfers-600",
+      "cuts": [
+        {
+          "fromOp": 0,
+          "count": 16,
+          "quotedOpenings": 9282,
+          "actualOpenings": 4386
+        },
+        {
+          "fromOp": 16,
+          "count": 16,
+          "quotedOpenings": 25632,
+          "actualOpenings": 6016
+        },
+        {
+          "fromOp": 256,
+          "count": 16,
+          "quotedOpenings": 263712,
+          "actualOpenings": 9760
+        },
+        {
+          "fromOp": 560,
+          "count": 16,
+          "quotedOpenings": 263712,
+          "actualOpenings": 11008
+        },
+        {
+          "fromOp": 592,
+          "count": 10,
+          "quotedOpenings": 164820,
+          "actualOpenings": 6708
+        }
+      ]
+    },
+    {
+      "transcript": "parent-over-32-pages",
+      "cuts": [
+        {
+          "fromOp": 560,
+          "count": 16,
+          "quotedOpenings": 263712,
+          "actualOpenings": 11008
+        },
+        {
+          "fromOp": 603,
+          "count": 1,
+          "quotedOpenings": 16482,
+          "actualOpenings": 674
+        }
+      ]
+    }
+  ]
+}

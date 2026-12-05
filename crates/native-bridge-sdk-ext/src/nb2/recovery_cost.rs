@@ -351,6 +351,14 @@ fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (V
     (spans, end)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunBatchPolicy {
+    Native,
+    IssuerSingle,
+    #[cfg(feature = "host")]
+    IssuerMeasured,
+}
+
 fn quote_run_cut(
     spans: &[Span],
     n: usize,
@@ -358,27 +366,37 @@ fn quote_run_cut(
     calibration: &dyn RecoveryCalibration,
     limits: QuoteLimits<'_>,
     receipt_bytes: usize,
-    legacy_issuer: bool,
+    batches: RunBatchPolicy,
 ) -> Option<RecoveryQuote> {
     let (from, end) = (cut.start, cut.end);
+    let legacy_issuer = batches == RunBatchPolicy::IssuerSingle;
     if legacy_issuer && from != 0 && end - from > ERC20_RESUME_OPERATIONS {
         return None;
     }
-    let opening = spans[from..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, op)| {
-            // Keep the full-width quote for single-operation fallback packets.
-            if legacy_issuer || end == from + 1 {
-                return SPARSE + op.claims * (34 + SPARSE);
+    let native = batches == RunBatchPolicy::Native;
+    let mut prior_claims = if native {
+        spans[..from].iter().map(|op| op.claims).sum::<usize>()
+    } else {
+        0
+    };
+    let mut opening = 0;
+    for (prior, op) in spans.iter().enumerate().take(end).skip(from) {
+        if native {
+            // Sibling subtrees are disjoint, and each non-default sibling needs a prior leaf.
+            opening += 32 + 32 * prior.min(256);
+            for _ in 0..op.claims {
+                // A present opening carries the old leaf, leaving one fewer leaf for siblings.
+                opening += 34 + 32 * prior_claims.min(257);
+                prior_claims += 1;
             }
-            // Every nonempty sibling must contain a distinct earlier leaf.
-            let prior = from + offset;
+        } else if legacy_issuer || end == from + 1 {
+            opening += SPARSE + op.claims * (34 + SPARSE);
+        } else {
             let sid = 32 + 32 * prior.min(256);
             let claim = 32 + 32 * (prior + 2).min(256);
-            sid + op.claims * (34 + claim)
-        })
-        .sum();
+            opening += sid + op.claims * (34 + claim);
+        }
+    }
     let shape = run_shape(
         spans,
         from,
@@ -469,7 +487,11 @@ pub(crate) fn admitted_recovery_gas(
                 calibration,
                 limits,
                 receipt_bytes,
-                erc20 && !b1,
+                match (erc20, b1) {
+                    (false, _) => RunBatchPolicy::Native,
+                    (true, false) => RunBatchPolicy::IssuerSingle,
+                    (true, true) => RunBatchPolicy::IssuerMeasured,
+                },
             ) else {
                 return fail_d(
                     Rule::CapacityPreflight,
@@ -627,14 +649,6 @@ fn check_issuer_authority_width(raw: &[u8]) -> Result<()> {
 }
 
 #[cfg(feature = "host")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunBatchPolicy {
-    Native,
-    IssuerSingle,
-    IssuerMeasured,
-}
-
-#[cfg(feature = "host")]
 pub(crate) fn check_circulation_run_widths(
     held: &[u8],
     token: &Token,
@@ -660,7 +674,7 @@ pub(crate) fn check_circulation_run_widths(
             ),
         );
     }
-    let quote = |spans: &[Span], n, from, end| {
+    let quote = |spans: &[Span], n, from, end, batches| {
         quote_run_cut(
             spans,
             n,
@@ -668,23 +682,18 @@ pub(crate) fn check_circulation_run_widths(
             calibration,
             limits,
             B1_RECEIPT_BYTES,
-            batches == RunBatchPolicy::IssuerSingle,
+            batches,
         )
     };
     if let Some(&width) = additional.iter().max() {
-        let future = [
-            Span {
-                start: 0,
-                end: 1,
-                claims: 2,
-            },
-            Span {
-                start: 4095,
-                end: 4095 + width.max(ISSUER_TRANSFER_SPAN),
-                claims: 1,
-            },
-        ];
-        if quote(&future, n.div_ceil(4096) * 4096, 1, 2).is_none() {
+        let last = spans.len() - 1;
+        let mut future = spans.clone();
+        future[last] = Span {
+            start: 4095,
+            end: 4095 + width.max(ISSUER_TRANSFER_SPAN),
+            claims: 1,
+        };
+        if quote(&future, n.div_ceil(4096) * 4096, last, last + 1, batches).is_none() {
             return fail_d(
                 Rule::CapacityPreflight,
                 "a future recovery operation could exceed the measured Run width",
@@ -693,7 +702,7 @@ pub(crate) fn check_circulation_run_widths(
     }
     let runs = quote_b1_run_schedule(
         spans.len(),
-        |from, end| quote(&spans, n, from, end),
+        |from, end| quote(&spans, n, from, end, batches),
         batches,
     )?
     .len();
@@ -728,7 +737,7 @@ pub(crate) fn quote_qualified_recovery(
             calibration,
             limits,
             B1_RECEIPT_BYTES,
-            batches == RunBatchPolicy::IssuerSingle,
+            batches,
         )
     };
     let run = quote_b1_run_schedule(spans.len(), quoted, batches)?;
@@ -1138,7 +1147,11 @@ pub fn preflight_recovery_with_signing_bounds(
             ctx.calibration,
             QuoteLimits::declared(ctx.limits),
             RECEIPT_BYTES,
-            erc20,
+            if erc20 {
+                RunBatchPolicy::IssuerSingle
+            } else {
+                RunBatchPolicy::Native
+            },
         )
     };
     if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
@@ -1238,6 +1251,92 @@ pub fn preflight_recovery_with_signing_bounds(
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_quotes_fit_shared_lineage_opening_widths() {
+        use super::super::token::encode_token;
+
+        struct Calibration(RecoveryCalibrationRange);
+        impl RecoveryCalibration for Calibration {
+            fn pins(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn runtime_hash(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn ranges(&self) -> &[RecoveryCalibrationRange] {
+                core::slice::from_ref(&self.0)
+            }
+        }
+
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/nb2-native-return-widths.json"
+        ))
+        .unwrap();
+        let limit = RecoveryLimits {
+            gas: GAS_LIMIT,
+            calldata_bytes: CALLDATA_BYTES,
+            signed_bytes: TX_BYTES,
+            chain_id: 3,
+            max_nonce: 255,
+            max_fee_per_gas: 10u8.into(),
+            max_priority_fee_per_gas: 1u8.into(),
+            max_transaction_fee: None,
+            balance: 0u8.into(),
+            fee_budget: 0u8.into(),
+        };
+        let limits = QuoteLimits::portable(&limit);
+        for case in vectors["runs"].as_array().unwrap() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../protocol/vectors/nb2-continuation-v1.1/transcripts")
+                .join(case["transcript"].as_str().unwrap())
+                .join("evidence.bin");
+            let mut token = decode_token(&std::fs::read(path).unwrap()).unwrap();
+            token.part.transfers.pop().unwrap();
+            token.part.transfers_raw.pop().unwrap();
+            token.part.proofs.pop().unwrap();
+            let held = encode_token(&token);
+            let (spans, width) = prospective_run_spans(&held, &token, &[]);
+            for cut in case["cuts"].as_array().unwrap() {
+                let number = |name| cut[name].as_u64().unwrap() as usize;
+                let from = number("fromOp");
+                let count = number("count");
+                let openings = number("quotedOpenings");
+                let range = RecoveryCalibrationRange {
+                    min_receipt_bytes: usize::from(from != 0),
+                    max: RecoveryShape {
+                        entry: RecoveryEntry::Run,
+                        calldata_bytes: CALLDATA_BYTES,
+                        operations: count,
+                        pages: 32,
+                        gaps: 0,
+                        receipt_bytes: RECEIPT_BYTES,
+                        opening_bytes: openings,
+                    },
+                    execution: 1_000_000,
+                };
+                let quote = |range| {
+                    quote_run_cut(
+                        &spans,
+                        width,
+                        from..from + count,
+                        &Calibration(range),
+                        limits,
+                        RECEIPT_BYTES,
+                        RunBatchPolicy::Native,
+                    )
+                };
+                assert_eq!(
+                    quote(range).unwrap().shape.opening_bytes,
+                    openings,
+                    "{case}"
+                );
+                let mut narrow = range;
+                narrow.max.opening_bytes -= 1;
+                assert!(quote(narrow).is_none());
+            }
+        }
+    }
 
     #[test]
     fn calibrated_issuer_resume_reserves_full_signed_width() {

@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import type { RecoveryCalibrationRange, RecoveryBacklog } from '../../src/nb2/recovery-cost.js';
+import { quoteScheduledRecoveryRuns, type RecoveryCalibrationRange, type RecoveryBacklog } from '../../src/nb2/recovery-cost.js';
+import { redeemCalldata, redeemCalldataLength } from '../../src/nb2/abi.js';
+import { burnPairBound } from '../../src/nb2/bridge.js';
+import { cArr } from '../../src/nb2/cbor.js';
+import { MAX_SEGMENT, QMAX_LIMIT } from '../../src/nb2/config.js';
+import { encodeHistory, GapTree, gapProofLen } from '../../src/nb2/segment.js';
+import { decodeToken, encodeProof, encodeToken, encodeTransfer, MAX_TRANSFER_PAIR } from '../../src/nb2/token.js';
+import { encodeReturnData, verifyReturn } from '../../src/nb2/verify.js';
 import { concat, fromHex } from '../../src/bytes.js';
 import { decodeConfig, decodeDepositProof, verifyReceiptLog, Nb2Error, PRODUCTION_PARAMS, TEST_PARAMS, RecoveryAuthority, RecoverySession, TrustInput, WalletError } from '../../src/nb2/index.js';
 
@@ -64,6 +71,22 @@ function opCount(calldata: Buffer): number {
   return raw[i];
 }
 
+const returnWidths = JSON.parse(String(await readFile(new URL('../../../../tests/fixtures/nb2-native-return-widths.json', import.meta.url)))) as {
+  ordinary: { gapProofs: number; shortHeldBytes: number; maxReturnDataBytes: number; quotedEvidenceBytes: number;
+    oldEvidenceBytes: number; calibratedEvidenceBytes: number };
+  runs: { transcript: string; cuts: { fromOp: number; count: number; quotedOpenings: number; actualOpenings: number }[] }[];
+};
+
+test('the ordinary quote fits the calibrated direct evidence class at maximal return-data and proof widths', () => {
+  const ordinary = returnWidths.ordinary;
+  const r = encodeReturnData({ d: new Uint8Array(32), asset: new Uint8Array(32), recipient: new Uint8Array(20),
+    amount: QMAX_LIMIT, minIndex: MAX_SEGMENT });
+  assert.equal(r.length, ordinary.maxReturnDataBytes);
+  assert.equal(ordinary.shortHeldBytes + MAX_TRANSFER_PAIR + 4, ordinary.oldEvidenceBytes);
+  assert.equal(ordinary.shortHeldBytes + burnPairBound(r.length), ordinary.quotedEvidenceBytes);
+  assert.ok(ordinary.quotedEvidenceBytes <= ordinary.calibratedEvidenceBytes && ordinary.calibratedEvidenceBytes < ordinary.oldEvidenceBytes);
+});
+
 for (const name of ['root', 'transfers', 'one-split', 'depth-20', 'shared-claim', 'alternate-certificate', 'transfers-600', 'capped-root', 'parent-over-32-pages', 'combined-large-receipt-and-paths']) {
   test(`recovery reproduces the prescribed ${name} packets and authenticated events`, async () => {
     const base = 'transcripts/' + name + '/';
@@ -91,15 +114,39 @@ for (const name of ['root', 'transfers', 'one-split', 'depth-20', 'shared-claim'
       assert.deepEqual(planned.packet.calldata, one.calldata);
       await assert.rejects(session.runBounded(0, trust, calibration, { ...limits, calldataBytes: one.calldata.length - 1 }), { rule: 'CapacityPreflight' });
     }
+    const packets = trace(gunzipSync(packed));
+    const widths = returnWidths.runs.find((row) => row.transcript === name);
+    const held = widths && decodeToken(evidence);
+    const burn = held?.transfers.pop();
+    const burnProof = held?.proofs.pop();
+    held?.transfersRaw.pop();
+    const encodedHeld = held && encodeToken(held);
+    const cfg = decodeConfig(gamma, PRODUCTION_PARAMS);
+    const calibration = { pins, runtimeHash: fromHex(c.RecoveryRuntimeHash)!, ranges: calibrationRanges(0) };
+    const limits = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, chainId: cfg.chainId, maxNonce: 255n,
+      maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, balance: 10n ** 18n, feeBudget: 10n ** 18n };
+    const quotes = encodedHeld && quoteScheduledRecoveryRuns(encodedHeld, packets.map(([calldata]) => opCount(calldata)), 0, calibration, limits);
     let from = 0;
     let prior: { seq: bigint; receipt: Uint8Array } | undefined;
-    for (const [calldata, , state, topics, data, receipt] of trace(gunzipSync(packed))) {
+    for (const [index, [calldata, , state, topics, data, receipt]] of packets.entries()) {
       const expectedReceiptLength = prior?.receipt.length ?? 0;
       const input = prior && { ...prior };
       const building = session.run(from, opCount(calldata), trust, input);
       if (input) input.receipt = new Uint8Array();
       const result = await building;
       assert.equal(result.shape.receiptBytes, expectedReceiptLength);
+      if (quotes) {
+        const { shape } = quotes[index];
+        assert.ok(result.shape.openingBytes <= shape.openingBytes);
+        assert.ok(result.shape.pages <= shape.pages && result.shape.receiptBytes <= shape.receiptBytes);
+        assert.ok(result.calldata.length <= shape.calldataBytes);
+        const cut = widths!.cuts.find((row) => row.fromOp === from);
+        if (cut) {
+          assert.equal(shape.operations, cut.count);
+          assert.equal(shape.openingBytes, cut.quotedOpenings);
+          assert.equal(result.shape.openingBytes, cut.actualOpenings);
+        }
+      }
       assert.deepEqual(Buffer.from(result.calldata), calldata);
       assert.deepEqual(Buffer.from(result.state ?? []), state);
       assert.deepEqual(Buffer.from(concat(...result.event.topics)), topics);
@@ -114,6 +161,26 @@ for (const name of ['root', 'transfers', 'one-split', 'depth-20', 'shared-claim'
       prior = { seq: (prior?.seq ?? 0n) + 1n, receipt };
     }
     assert.equal(from, session.operationCount);
+    if (encodedHeld && burn?.data && burnProof) {
+      const verdict = await verifyReturn(gamma, evidence, trust, PRODUCTION_PARAMS);
+      const ids = Array.from({ length: Number(cfg.K) }, (_, index) => new Uint8Array(32).fill(index));
+      const proof = GapTree.build(ids)!.prove(verdict.eta)!;
+      const history = encodeHistory(new Uint8Array(32), Array.from({ length: returnWidths.ordinary.gapProofs }, () => proof));
+      const actual = redeemCalldata(evidence, verdict.eta, verdict.minSegment, history);
+      const bound = encodedHeld.length + burnPairBound(burn.data.length);
+      assert.ok(evidence.length <= bound);
+      assert.ok(actual.length <= redeemCalldataLength(bound, 32 + returnWidths.ordinary.gapProofs * gapProofLen(cfg.K)));
+
+      if (name === 'capped-root') {
+        // Serialize the largest possible fields without claiming that the padded UC is a certificate.
+        const r = encodeReturnData({ d: cfg.rootGenesis, asset: cfg.asset, recipient: cfg.vault, amount: QMAX_LIMIT, minIndex: MAX_SEGMENT });
+        const deadline = (1n << 64n) - 1n;
+        const tx = encodeTransfer({ ...burn, data: r, deadline });
+        const inclusion = encodeProof({ ...burnProof, cd: { ...burnProof.cd, deadline, unlock: new Uint8Array(65) }, t: deadline,
+          bitmap: new Uint8Array(32).fill(255), siblings: Array.from({ length: 256 }, () => new Uint8Array(32)), uc: new Uint8Array(24 << 10) });
+        assert.ok(4 + cArr(tx, inclusion).length <= burnPairBound(r.length));
+      }
+    }
   });
 }
 
