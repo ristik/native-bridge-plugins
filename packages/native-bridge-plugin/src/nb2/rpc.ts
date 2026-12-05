@@ -915,13 +915,13 @@ export class EvmReader {
         if (!Number.isFinite(delay) || delay > remainingWaitMs) throw e;
         remainingWaitMs -= delay;
         await sleep(delay);
+        // A throttled lookup propagates to the caller's pending-send handling. Only an explicit miss permits another offer.
         const receipt = await this.receipt(hash);
-        if (receipt !== null) {
-          if (typeof receipt.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hexOf(hash)) {
-            refuse('ProviderFault', 'receipt names another transaction');
-          }
-          return hash;
+        if (receipt === null) continue;
+        if (typeof receipt?.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hexOf(hash)) {
+          refuse('ProviderFault', 'receipt names another transaction');
         }
+        return hash;
       }
     }
   }

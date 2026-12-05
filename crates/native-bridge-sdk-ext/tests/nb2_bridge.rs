@@ -255,6 +255,81 @@ fn rate_limited_journaled_deposit_retries_the_exact_transaction_with_backoff() {
 }
 
 #[test]
+fn throttled_receipt_leaves_deposit_pending_until_an_exact_miss() {
+    let w = setup();
+    let payer = w.evm_account("throttled receipt payer");
+    let store = World::store();
+    let mut options = w.options("throttled receipt wallet", store.clone());
+    options.sleep = Some(Box::new(|_| {}));
+    let bridge = NativeBridgeV2::open(options).unwrap();
+    let plan = bridge
+        .plan_deposit(
+            &big(7),
+            &local_owner(&key("throttled receipt owner")).public_key(),
+        )
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let throttled = Arc::new(AtomicUsize::new(1));
+    let lookup = throttled.clone();
+    w.chain.set_pre(Some(Box::new(move |method, params| {
+        if matches!(
+            method,
+            "eth_getTransactionReceipt" | "eth_sendRawTransaction"
+        ) {
+            seen.lock()
+                .unwrap()
+                .push(params[0].as_str().unwrap().to_owned());
+            if lookup.load(Ordering::Relaxed) == 1 {
+                return Some(Err(RpcError {
+                    status: 429,
+                    code: 0,
+                    message: "rate limited".into(),
+                    data: None,
+                }));
+            }
+        }
+        None
+    })));
+
+    assert_eq!(reason(bridge.submit_deposit(&plan, &payer)), "Unconfirmed");
+    let record = bridge.journal.deposit(plan.intent).unwrap().unwrap();
+    assert_eq!(record.status, "submitted");
+    let [saved] = record.sends.as_slice() else {
+        panic!("one signed attempt must remain durable");
+    };
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [saved.raw.clone(), saved.hash.clone()]
+    );
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 0);
+
+    throttled.store(0, Ordering::Relaxed);
+    let reopened = open(&w, "throttled receipt wallet", store);
+    assert_eq!(
+        reason(reopened.submit_deposit(&plan, &payer)),
+        "Unconfirmed"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            saved.raw.clone(),
+            saved.hash.clone(),
+            saved.hash.clone(),
+            saved.raw.clone()
+        ]
+    );
+    assert_eq!(
+        reopened
+            .submit_deposit(&plan, &payer)
+            .unwrap()
+            .deposit_number,
+        1
+    );
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 1);
+}
+
+#[test]
 fn rate_limited_deposit_is_reconciled_after_restart() {
     let w = setup();
     let payer = w.evm_account("p");

@@ -256,6 +256,49 @@ test('a rate-limited deposit preserves the signed send across reopen and deposit
   assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 1);
 });
 
+test('a throttled receipt leaves a journaled deposit pending until an exact receipt miss', async () => {
+  const { chain, options } = await setup();
+  const signer = evmAccount(chain, 'throttled receipt payer');
+  const store = new MemoryJournalStore();
+  const events: string[] = [];
+  let lookupThrottled = true;
+  const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') {
+      events.push(String(params[0]));
+      if (lookupThrottled) throw new RpcError(429, 0, 'send throttled');
+    }
+    if (method === 'eth_getTransactionReceipt') {
+      events.push(String(params[0]));
+      if (lookupThrottled) throw new RpcError(429, 0, 'receipt throttled');
+    }
+    return chain.call<T>(method, params);
+  } };
+  const open = () => NativeBridgeV2.open({ ...options('throttled receipt wallet', store), rpc, sleep: async () => {} });
+  const first = await open();
+  const plan = await first.planDeposit(4n, localOwner(key('throttled receipt owner')).publicKey);
+  await assert.rejects(first.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
+  const record = await first.journal.deposit(plan.intent);
+  assert.equal(record?.status, 'submitted');
+  assert.equal(record.sends.length, 1);
+  const { raw, hash } = record.sends[0];
+  assert.deepEqual(events, [raw, hash]);
+  assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 0);
+
+  lookupThrottled = false;
+  const reopened = await open();
+  await assert.rejects(reopened.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
+  assert.deepEqual(events, [raw, hash, hash, raw]);
+  assert.equal(`0x${toHex((await reopened.submitDeposit(plan, signer)).txHash)}`, hash);
+  assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 1);
+});
+
+test('a malformed receipt response is not an explicit miss for a saved send', async () => {
+  const g = gateway([reply(429, '{}'), reply(200, '{"jsonrpc":"2.0"}')]);
+  const evm = new EvmReader(new HttpJsonRpc('http://x', { fetch: g.fetchFn }));
+  await assert.rejects(evm.sendSavedRaw(Uint8Array.of(1), async () => {}), /missing or invalid JSON-RPC response/);
+  assert.deepEqual(g.calls.map((call) => JSON.parse(call).method), ['eth_sendRawTransaction', 'eth_getTransactionReceipt']);
+});
+
 test('a journaled deposit waits for Retry-After and retries the same bytes after reading the receipt', async () => {
   const { chain, options } = await setup();
   const signer = evmAccount(chain, 'deposit retry payer');

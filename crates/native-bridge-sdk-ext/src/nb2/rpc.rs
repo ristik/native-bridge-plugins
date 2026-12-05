@@ -211,6 +211,17 @@ impl<P: HttpPost> HttpJsonRpc<P> {
                 None,
             ));
         }
+        if method == "eth_getTransactionReceipt" && env.get("result").is_none() {
+            return Err((
+                RpcError {
+                    status: 200,
+                    code: 0,
+                    message: "missing JSON-RPC result for receipt lookup".into(),
+                    data: None,
+                },
+                None,
+            ));
+        }
         Ok(env.get("result").cloned().unwrap_or(Value::Null))
     }
 }
@@ -543,15 +554,16 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
     }
 
     pub fn receipt(&self, tx_hash: &[u8]) -> Result<Option<ReceiptJson>> {
-        let v = call(
-            &*self.rpc,
-            "eth_getTransactionReceipt",
-            json!([hex0x(tx_hash)]),
-        )?;
+        let v = self.receipt_reply(tx_hash)?;
         if v.is_null() {
             return Ok(None);
         }
         Ok(Some(ReceiptJson::parse(v)?))
+    }
+
+    fn receipt_reply(&self, tx_hash: &[u8]) -> core::result::Result<Value, RpcError> {
+        self.rpc
+            .call("eth_getTransactionReceipt", json!([hex0x(tx_hash)]))
     }
 
     /// The header of a block by hash, as its exact RLP, which must hash to the requested hash.
@@ -1614,15 +1626,20 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                     }
                     remaining_wait_ms -= delay;
                     sleep(delay);
-                    if let Some(receipt) = self.receipt(&hash)? {
-                        if !receipt.transaction_hash.eq_ignore_ascii_case(&hex0x(&hash)) {
-                            return refuse(
-                                WalletReason::ProviderFault,
-                                "receipt names another transaction",
-                            );
-                        }
-                        return Ok(true);
+                    let receipt = match self.receipt_reply(&hash) {
+                        // Only an explicit miss permits re-offering the saved bytes.
+                        Ok(Value::Null) => continue,
+                        Ok(value) => ReceiptJson::parse(value)?,
+                        Err(error) if error.status == 429 && error.code == 0 => return Ok(false),
+                        Err(error) => return Err(error.into()),
+                    };
+                    if !receipt.transaction_hash.eq_ignore_ascii_case(&hex0x(&hash)) {
+                        return refuse(
+                            WalletReason::ProviderFault,
+                            "receipt names another transaction",
+                        );
                     }
+                    return Ok(true);
                 }
                 reply => return Self::saved_send_result(hash, reply.map_err(|(error, _)| error)),
             }
@@ -1788,6 +1805,17 @@ mod saved_send_tests {
             let (status, body, retry_after) = self.0.lock().unwrap().pop_front().unwrap();
             Ok((status, body.into(), retry_after))
         }
+    }
+
+    #[test]
+    fn malformed_receipt_is_not_an_explicit_miss_for_a_saved_send() {
+        let gateway = Gateway(Mutex::new(VecDeque::from([
+            (429, "rate limit", None),
+            (200, r#"{"jsonrpc":"2.0"}"#, None),
+        ])));
+        let reader = EvmReader::new(Arc::new(HttpJsonRpc::new("http://unused", gateway)));
+        let error = reader.send_saved_raw(&[1], |_| {}).unwrap_err();
+        assert!(error.to_string().contains("missing JSON-RPC result"));
     }
 
     #[test]
