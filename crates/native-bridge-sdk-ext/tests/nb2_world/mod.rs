@@ -555,12 +555,22 @@ impl FakeChain {
     }
 
     pub fn mine_holder_failure(&self, raw: Vec<u8>, reason: Vec<u8>) {
+        self.mine_holder_failure_receipt(raw, reason, true);
+    }
+
+    pub fn mine_uncertified_holder_failure(&self, raw: Vec<u8>) {
+        self.mine_holder_failure_receipt(raw, vec![], false);
+    }
+
+    fn mine_holder_failure_receipt(&self, raw: Vec<u8>, reason: Vec<u8>, certify: bool) {
         self.with(|st| {
             let mut receipt = self.execute(st, &raw);
             assert_eq!(receipt.status, 0);
             receipt.revert = Some(reason);
             self.mine_receipts(st, &[raw], vec![receipt]);
-            self.mine(st, vec![]);
+            if certify {
+                self.mine(st, vec![]);
+            }
         });
     }
 

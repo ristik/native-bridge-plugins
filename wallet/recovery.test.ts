@@ -305,16 +305,17 @@ async function sealOthers(chain: FakeChain, sealer: Wallet, count: number, spaci
 }
 
 /** Burn the holder's token under the qualified release and script its route. */
-async function burned(t: TestContext, options: Parameters<typeof qualified>[1] = {}) {
+async function burned(t: TestContext, options: Parameters<typeof qualified>[1] = {}, payer: Partial<PayerPolicy> = {}) {
   const world = await qualified(t, options);
-  const { holder, chain, dir, policy } = world;
+  const { holder, chain, dir } = world;
+  const policy = { ...world.policy, ...payer };
   const file = join(dir, 'private.json');
   const { eta } = await burn(holder, 'coin', undefined, undefined, policy, file, () => undefined);
   const [rec] = await holder.bridge.journal.returns();
   const main = await verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), holder.trust, PRODUCTION_PARAMS);
   const route = scriptRoute(t, world, rec, main, BigInt(options.spacing ?? 0));
   const paidEvents = () => chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length;
-  return { ...world, file, eta, rec, main, route, paidEvents };
+  return { ...world, policy, file, eta, rec, main, route, paidEvents };
 }
 
 /** Advance the route until it reaches a settlement, and return its state just before that step. */
@@ -488,15 +489,23 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     await reachSettlement(holder, rec, policy);
     const offline = t.mock.method(holder.bridge.evm, 'sendRaw', throttled('offline'));
     assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
-    const saved = decodeSignedTx((offline.mock.calls[0].arguments as unknown as [Uint8Array])[0]);
+    const [raw] = offline.mock.calls[0].arguments;
+    assert.ok(raw);
+    const saved = decodeSignedTx(raw);
     // Seven seals are two Advances of three and one gap in a WUCT settlement. A native settlement carries all seven.
     await sealOthers(chain, await open('sealer'), 7, spacing);
     for (let i = 0n; i < spacing; i++) await chain.mine([]);
     const reopened = await open('holder');
     const sent = t.mock.method(reopened.bridge.evm, 'sendRaw');
-    const advances = wuct ? 2 : 0;
+    // When the failure is still uncertified, more seals can arrive before recovery resumes. For WUCT
+    // this crosses the next batch boundary and needs a third Advance under the original seal reserve.
+    const advances = wuct ? (late ? 3 : 2) : 0;
     if (late) {
-      await chain.call('eth_sendRawTransaction', [hx((offline.mock.calls[0].arguments as unknown as [Uint8Array])[0])]);
+      await chain.mine([raw]);
+      assert.equal((await reopened.bridge.evm.receipt(saved.hash))!.status, '0x0');
+      assert.equal((await recoverStep(reopened, rec, policy)).state, 'pending');
+      assert.equal(sent.mock.callCount(), 0);
+      await sealOthers(chain, await open('sealer'), 2, spacing);
       assert.equal((await reopened.bridge.evm.receipt(saved.hash))!.status, '0x0');
       assert.equal((await recoverStep(reopened, rec, policy)).state, 'retry');
       assert.equal(sent.mock.callCount(), 0);
@@ -545,8 +554,52 @@ test('a payment by someone else while the payer signs is never followed by a bro
   assert.equal(paidEvents(), 1);
 });
 
-test('seals during a slow signature keep the packet offline, and the next step rebuilds it at the same nonce', async (t) => {
-  const { holder, open, chain, rec, policy, paidEvents } = await burned(t, { spacing: 11 });
+for (const rebid of [false, true]) test(
+  `a recovered settlement whose failure disappeared can ${rebid ? 'rebid' : 'replay'} at its exact nonce cap`, async (t) => {
+    const { holder, open, chain, cfg, rec, main, policy, route, rpcOn } = await burned(t,
+      { reserveSegments: 1, settlementRetries: 0 }, { maxNonce: 2n });
+    await reachSettlement(holder, rec, policy);
+    // Start the alternate receipt view before the failed settlement. Its certified prefix and vault endpoint match.
+    const fork = chain.fork();
+    const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+    route.failSettlements = 1;
+    assert.equal((await recoverStep(holder, rec, policy)).state, 'retry');
+    const original = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+    const originalRaw = sent.mock.calls[0].arguments[0];
+    assert.equal((await holder.bridge.evm.receipt(original.hash))?.status, '0x0');
+
+    fork.coldCall = async (vault, to, data) => {
+      assert.deepEqual(to, cfg.vault);
+      assert.deepEqual(data, original.request.data);
+      vault.redeem(main.eta, main.minSegment, new Uint8Array(), { ret: verdictAbi(main) });
+      return [];
+    };
+    const reopened = await open('holder', rpcOn(fork));
+    assert.equal(await reopened.bridge.evm.receipt(original.hash), null);
+    const reoffered = t.mock.method(reopened.bridge.evm, 'sendRaw');
+    const sign = t.mock.method(reopened.signer, 'signTransaction');
+    if (rebid) {
+      const fees = reopened.bridge.evm.fees.bind(reopened.bridge.evm);
+      t.mock.method(reopened.bridge.evm, 'fees', async () => ({ ...await fees(), priority: 2n }));
+    }
+    assert.equal(original.request.nonce, policy.maxNonce);
+    assert.equal(rec.recovery!.envelope!.maxNonce, String(policy.maxNonce));
+    assert.equal((await recoverStep(reopened, rec, policy)).state, 'pending');
+    assert.equal(reoffered.mock.callCount(), 1);
+    assert.equal(sign.mock.callCount(), rebid ? 1 : 0);
+    const raw = reoffered.mock.calls[0].arguments[0];
+    const request = decodeSignedTx(raw).request;
+    if (rebid) {
+      assert.deepEqual(request, { ...original.request, maxFeePerGas: replacementBid(original.request.maxFeePerGas),
+        maxPriorityFeePerGas: replacementBid(original.request.maxPriorityFeePerGas) });
+    } else assert.deepEqual(raw, originalRaw);
+    assert.equal((await recoverStep(reopened, rec, policy)).state, 'paid');
+    assert.equal(fork.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, main.eta)).length, 1);
+  });
+
+test('seals during a slow signature keep the packet offline, and it rebuilds at the exact nonce cap', async (t) => {
+  const { holder, open, chain, rec, policy, paidEvents } = await burned(t,
+    { spacing: 11, reserveSegments: 2, settlementRetries: 0 }, { maxNonce: 2n });
   await reachSettlement(holder, rec, policy);
   const sealer = await open('sealer');
   const sign = holder.signer.signTransaction.bind(holder.signer);
@@ -563,9 +616,12 @@ test('seals during a slow signature keep the packet offline, and the next step r
     (error: unknown) => assert.ok(error instanceof Nb2Error && error.rule === 'StaleEndpoint', String(error)));
   assert.equal(signer.mock.callCount(), 1);
   assert.equal(sent.mock.callCount(), 0);
+  await assert.rejects(recoverStep(holder, rec, { ...policy, maxNonce: policy.maxNonce - 1n }), { rule: 'CapacityPreflight' });
+  assert.equal(signer.mock.callCount(), 1);
+  assert.equal(sent.mock.callCount(), 0);
   assert.equal((await recoverStep(holder, rec, policy)).state, 'paid');
   const nonces = signer.mock.calls.map((call) => call.arguments[0].nonce);
-  assert.equal(nonces[0], nonces[1]);
+  assert.deepEqual(nonces, [policy.maxNonce, policy.maxNonce]);
   assert.equal(sent.mock.callCount(), 1);
   assert.equal(paidEvents(), 1);
 });
@@ -3913,6 +3969,7 @@ test('cold and ordinary sends stay pending on an incomplete failure proof, repor
         const offered: string[] = [];
         const rolled: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
           if (method === 'eth_getTransactionReceipt' && params[0] === hx(failed.hash)) return null as T;
+          if (route === 'cold' && method === 'eth_maxPriorityFeePerGas') assert.fail('legacy replay does not quote a future bid');
           if (method === 'eth_getTransactionCount' && params[1] === 'latest' && params[0] === hx(failed.from)) return `0x${failed.request.nonce.toString(16)}` as T;
           if (method === 'eth_call' && (params[0] as { data?: string }).data === hx(failed.request.data)) return '0x' as T;
           if (method === 'eth_sendRawTransaction') { offered.push(params[0] as string); return hx(HE(unhex(params[0] as string))) as T; }
