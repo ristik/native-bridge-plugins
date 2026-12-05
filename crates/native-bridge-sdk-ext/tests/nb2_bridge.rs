@@ -194,6 +194,58 @@ fn rate_limited_standalone_send_refuses_without_transport_retries() {
 }
 
 #[test]
+fn rate_limited_journaled_deposit_retries_the_exact_transaction_with_backoff() {
+    let w = setup();
+    let payer = w.evm_account("retry payer");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sleeps = calls.clone();
+    let mut options = w.options("retry wallet", World::store());
+    options.sleep = Some(Box::new(move |ms| {
+        sleeps.lock().unwrap().push(("sleep".into(), json!(ms)));
+    }));
+    let bridge = NativeBridgeV2::open(options).unwrap();
+    let plan = bridge
+        .plan_deposit(&big(7), &local_owner(&key("retry owner")).public_key())
+        .unwrap();
+    let observed = calls.clone();
+    let retries = AtomicUsize::new(0);
+    w.chain.set_pre(Some(Box::new(move |method, params| {
+        if matches!(method, "eth_getTransactionReceipt" | "eth_sendRawTransaction") {
+            observed.lock().unwrap().push((method.into(), params[0].clone()));
+        }
+        if method == "eth_sendRawTransaction" && retries.fetch_add(1, Ordering::Relaxed) < 2 {
+            return Some(Err(RpcError {
+                status: 429,
+                code: 0,
+                message: "rate limited".into(),
+                data: None,
+            }));
+        }
+        None
+    })));
+
+    assert_eq!(bridge.submit_deposit(&plan, &payer).unwrap().deposit_number, 1);
+    let saved = bridge.journal.deposit(plan.intent).unwrap().unwrap().sends;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 1);
+    let send = ("eth_sendRawTransaction".into(), json!(saved[0].raw));
+    let receipt = ("eth_getTransactionReceipt".into(), json!(saved[0].hash));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            send.clone(),
+            ("sleep".into(), json!(500)),
+            receipt.clone(),
+            send.clone(),
+            ("sleep".into(), json!(1000)),
+            receipt.clone(),
+            send,
+            receipt,
+        ]
+    );
+}
+
+#[test]
 fn rate_limited_deposit_is_reconciled_after_restart() {
     let w = setup();
     let payer = w.evm_account("p");

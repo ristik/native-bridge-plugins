@@ -201,7 +201,11 @@ test('a rate-limited deposit preserves the signed send across reopen and deposit
   const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
     if (method === 'eth_sendRawTransaction') {
       sends.push(String(params[0]));
-      if (sends.length <= 2) throw new RpcError(429, 0, 'rate limit');
+      if (sends.length <= 2) {
+        const error = new RpcError(429, 0, 'rate limit');
+        error.retryAfterMs = 60_000;
+        throw error;
+      }
     }
     if (method === 'eth_getTransactionReceipt') receipts.push(String(params[0]));
     return chain.call<T>(method, params);
@@ -227,6 +231,37 @@ test('a rate-limited deposit preserves the signed send across reopen and deposit
   await assert.rejects(reopened.submitDeposit(plan, signer), { reason: 'Unconfirmed' });
   assert.equal(`0x${toHex((await reopened.submitDeposit(plan, signer)).txHash)}`, hash);
   assert.deepEqual(sends, [raw, raw, raw]);
+  assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 1);
+});
+
+test('a journaled deposit waits for Retry-After and retries the same bytes after reading the receipt', async () => {
+  const { chain, options } = await setup();
+  const signer = evmAccount(chain, 'deposit retry payer');
+  const store = new MemoryJournalStore();
+  const events: (string | number)[] = [];
+  const sends: string[] = [];
+  const rpc: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') {
+      sends.push(String(params[0]));
+      events.push('send');
+      if (sends.length === 1) {
+        const error = new RpcError(429, 0, 'rate limit');
+        error.retryAfterMs = 1_750;
+        throw error;
+      }
+    }
+    if (method === 'eth_getTransactionReceipt') events.push(String(params[0]));
+    return chain.call<T>(method, params);
+  } };
+  const bridge = await NativeBridgeV2.open({ ...options('deposit retry', store), rpc, sleep: async (ms) => { events.push(ms); } });
+  const plan = await bridge.planDeposit(4n, localOwner(key('deposit retry owner')).publicKey);
+  const sent = await bridge.submitDeposit(plan, signer);
+  const record = await bridge.journal.deposit(plan.intent);
+  assert.equal(record?.sends.length, 1);
+  const { raw, hash } = record.sends[0];
+  assert.deepEqual(sends, [raw, raw]);
+  assert.deepEqual(events, ['send', 1_750, hash, 'send', hash]);
+  assert.equal(`0x${toHex(sent.txHash)}`, hash);
   assert.equal(chain.vault.events.filter(({ name }) => name === 'Deposited').length, 1);
 });
 
