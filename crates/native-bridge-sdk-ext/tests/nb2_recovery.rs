@@ -196,8 +196,95 @@ fn archived_gaps_check_the_suffix_beyond_the_first_packet() {
     assert_eq!(err.rule().unwrap().rule, Rule::SealReceipt);
 }
 
+fn native_return_widths() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/nb2-native-return-widths.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn ordinary_wire_width_fits_the_prospective_bound() {
+    use native_bridge_sdk_ext::nb2::{
+        abi::{redeem_calldata, redeem_calldata_length},
+        bridge::burn_pair_bound,
+        cbor::c_arr,
+        config::MAX_SEGMENT,
+        segment::{encode_history, gap_proof_len},
+        token::{decode_token, encode_proof, encode_token, encode_transfer, MAX_TRANSFER_PAIR},
+        verify::{encode_return_data, ReturnData},
+    };
+    let widths = native_return_widths();
+    let ordinary = &widths["ordinary"];
+    let number = |name| ordinary[name].as_u64().unwrap() as usize;
+    let r = encode_return_data(&ReturnData {
+        d: [0; 32],
+        asset: [0; 32],
+        recipient: [0; 20],
+        amount: num_bigint::BigUint::from_bytes_be(&[255; 18]),
+        min_index: MAX_SEGMENT,
+    });
+    let quoted = number("shortHeldBytes") + burn_pair_bound(r.len());
+    assert_eq!(r.len(), number("maxReturnDataBytes"));
+    assert_eq!(quoted, number("quotedEvidenceBytes"));
+    assert_eq!(
+        number("shortHeldBytes") + MAX_TRANSFER_PAIR + 4,
+        number("oldEvidenceBytes")
+    );
+    assert!(quoted <= number("calibratedEvidenceBytes"));
+    assert!(number("calibratedEvidenceBytes") < number("oldEvidenceBytes"));
+
+    for name in [
+        "capped-root",
+        "combined-large-receipt-and-paths",
+        "depth-20",
+        "transfers-600",
+    ] {
+        let path = format!("transcripts/{name}");
+        let params = production_params();
+        let gamma = read(BASE, "gamma.bin");
+        let cfg = decode_config(&gamma, &params).unwrap();
+        let trust =
+            TrustInput::from_bundle(&read(BASE, &format!("{path}/utb.cbor")), &cfg.root_genesis)
+                .unwrap();
+        let evidence = read(BASE, &format!("{path}/evidence.bin"));
+        let verdict = verify_return(&gamma, &evidence, &trust, &params).unwrap();
+        let mut token = decode_token(&evidence).unwrap();
+        let mut burn = token.part.transfers.pop().unwrap();
+        let mut proof = token.part.proofs.pop().unwrap();
+        token.part.transfers_raw.pop().unwrap();
+        let held = encode_token(&token);
+
+        let ids: Vec<_> = (0..cfg.k).map(|i| [i as u8; 32]).collect();
+        let gap = GapTree::build(&ids).unwrap().prove(&verdict.eta).unwrap();
+        let history = encode_history(&[0; 32], &vec![gap; number("gapProofs")]);
+        let actual = redeem_calldata(&evidence, &verdict.eta, verdict.min_segment, &history);
+        let width = held.len() + burn_pair_bound(burn.data.as_ref().unwrap().len());
+        assert!(evidence.len() <= width);
+        assert!(
+            actual.len()
+                <= redeem_calldata_length(width, 32 + number("gapProofs") * gap_proof_len(cfg.k))
+        );
+
+        if name == "capped-root" {
+            // Exercise max-width wire framing without treating the padded UC as a certificate.
+            burn.data = Some(r.clone());
+            burn.deadline = Some(u64::MAX);
+            proof.cd.deadline = Some(u64::MAX);
+            proof.cd.unlock = vec![0; 65];
+            proof.t = u64::MAX;
+            proof.bitmap = vec![255; 32];
+            proof.siblings = vec![vec![0; 32]; 256];
+            proof.uc = vec![0; 24 << 10];
+            let widest = c_arr(&[&encode_transfer(&burn), &encode_proof(&proof)]);
+            assert!(4 + widest.len() <= burn_pair_bound(r.len()));
+        }
+    }
+}
+
 #[test]
 fn prescribed_runs_match_t1() {
+    let widths = native_return_widths();
     for (base, path) in [
         (BASE, "transcripts/root"),
         (BASE, "transcripts/transfers"),
@@ -212,6 +299,14 @@ fn prescribed_runs_match_t1() {
         (EXTRA, "b1-rollover"),
     ] {
         let (session, trust, _, _) = load(base, path);
+        let cuts = widths["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                base == BASE && path.strip_prefix("transcripts/") == row["transcript"].as_str()
+            })
+            .and_then(|row| row["cuts"].as_array());
         let trace = trace(base, path);
         let mut pos = 0;
         let mut from = 0;
@@ -228,6 +323,19 @@ fn prescribed_runs_match_t1() {
             let run = session
                 .run(from, op_count(calldata), &trust, prior)
                 .unwrap();
+            if let Some(cut) = cuts.and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["fromOp"].as_u64() == Some(from as u64))
+            }) {
+                assert_eq!(
+                    run.shape.operations as u64,
+                    cut["count"].as_u64().unwrap(),
+                    "{path}"
+                );
+                let actual = cut["actualOpenings"].as_u64().unwrap();
+                assert_eq!(run.shape.opening_bytes as u64, actual, "{path}");
+                assert!(actual <= cut["quotedOpenings"].as_u64().unwrap(), "{path}");
+            }
             assert_eq!(run.calldata, calldata, "{path}");
             assert_eq!(run.state.as_deref().unwrap_or_default(), state, "{path}");
             assert_eq!(run.event.topics.concat(), topics);
