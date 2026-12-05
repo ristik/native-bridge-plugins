@@ -283,14 +283,20 @@ function erc20RecoveryInput(w: Wallet, policy: PayerPolicy): Erc20ReturnRecovery
       inclusionMs: signingWindows?.ordinaryInclusionMs ?? 0n } };
 }
 
+export function b1WalletAdmission(release: Wallet['release'], pins: Wallet['pins'], domain: Uint8Array,
+  policy?: PayerPolicy): ReturnAdmission['b1'] {
+  const bounds = pins.b1Admission?.envelope?.bounds;
+  if (!policy || !bounds) return undefined;
+  const { deployment, calibration } = readRecoveryRelease(release, pins.vaultRuntimeCodeHash, domain);
+  return { deployment, calibration, limits: { ...policy, balance: (1n << 256n) - 1n }, ordinaryRanges: readOrdinaryRanges(release),
+    ordinaryAttempts: policy.ordinaryAttemptsBeforeFallback ?? (Number.isSafeInteger(bounds.ordinaryAttempts) ? BigInt(bounds.ordinaryAttempts) : 0n) };
+}
+
 export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string, replacing?: bigint, showPrice?: ReturnAdmission['showPrice']): ReturnAdmission {
   const beforeCertification: ReturnAdmission['beforeCertification'] = backup ? async (rec) => publishReturnBackup(w, rec, backup) : undefined;
   if (w.pins.b1Admission) {
-    const bounds = w.pins.b1Admission.envelope?.bounds;
-    if (!policy || !bounds) return { beforeCertification };
-    const { deployment, calibration } = recoveryRelease(w);
-    return { b1: { deployment, calibration, limits: { ...policy, balance: (1n << 256n) - 1n }, ordinaryRanges: readOrdinaryRanges(w.release),
-      ordinaryAttempts: policy.ordinaryAttemptsBeforeFallback ?? (Number.isSafeInteger(bounds.ordinaryAttempts) ? BigInt(bounds.ordinaryAttempts) : 0n) }, showPrice, beforeCertification };
+    const b1 = b1WalletAdmission(w.release, w.pins, w.bridge.domain, policy);
+    return b1 ? { b1, showPrice, beforeCertification } : { beforeCertification };
   }
   if (w.bridge.cfg.erc20) return {
     erc20Recovery: policy && w.release.recovery !== undefined ? erc20RecoveryInput(w, policy) : undefined, beforeCertification,

@@ -451,30 +451,37 @@ wallet reserves this amount before it asks the payer to sign.
 
 ### Offline ERC20 candidate check
 
-Run the checker against a proposed wallet manifest and the SHA-256 from the release pin.
+Run the checker against a manifest derived for a current issuer wallet, the
+independently pinned SHA-256 of those manifest bytes, and the issuer network profile
+with its trusted SHA-256. Keep the profile's pinned `b1-profile.json` beside it.
 
 ```sh
-node --import tsx tools/check_erc20_promotion.ts MANIFEST MANIFEST_SHA256 OBSERVATIONS PAYER_POLICY
+node --import tsx tools/check_erc20_promotion.ts MANIFEST MANIFEST_SHA256 OBSERVATIONS PAYER_POLICY ISSUER_PROFILE ISSUER_PROFILE_SHA256
 ```
 
-The observation JSON contains the pinned `generationProfile` and the `trustBundle` as
-lowercase hex with a `0x` prefix. It also contains `signedStart`, `certifiedSegment`,
-`nonce`, `freeBalance`, `baseFee` and `priority` as decimal strings. Use the same
-certified block for the vault and payer observations. The `returns` array contains
-`{ "held": "0x…", "recipient": "0x…" }` cases. Include a fresh mint and a case for
-each holder class and width claimed in the proposed calibration. Supply the wallet's
-usual payer policy JSON. For a wallet manifest derived from an issuer network profile,
-append the profile path and its trusted SHA-256. Keep its pinned `b1-profile.json`
-beside it. The checker uses the issuer's measured batch planner only when that
-profile matches the wallet manifest. Use offline evidence and keep the held fixtures private.
+Supply the wallet's usual payer policy JSON. The observation JSON contains
+`trustBundle` as hex with a `0x` prefix, and a `reads` array of JSON-RPC replies
+recorded while opening the issuer wallet and planning the supplied returns
+against the observed chain state. Each entry has `method`, `params` and either
+a `result` (which can be null) or an `error` with `status`, `code`, `message`
+and optional `data`. Include the vault preview's revert data. Record one reply
+per distinct request, including the finalized block and the proofs requested by
+the wallet. An omitted reply fails replay. The `returns` array contains
+`{ "held": "0x…", "recipient": "0x…", "payer": "0x…" }` cases. Include a fresh
+mint and a case for each holder class and width claimed in the proposed
+calibration. Keep the held cases and observations private.
 
-The checker verifies the exact manifest bytes, its wallet and deployment bindings,
-and the held certificates. It quotes each complete Run schedule and all Advance and
-settlement suffixes at the B1 predecessor bound. If the manifest supplies ordinary
-rows, it also checks a complete ordinary return at the declared backlog plus 64
-seals. Current qualified ERC20 issuers use recovered settlement. The result reports
-the digests and quotes for the supplied cases. Execution measurements, certified
-service windows, inclusion, and independent approval are separate release evidence.
+The checker opens the production issuer SDK and runs its return planner with an
+in-memory journal and the supplied UTB history. It authenticates the issuer template
+and activation, checks the candidate's derived deployment pins and admission
+envelope, and applies the wallet's payout receipt and complete recovery checks.
+It accepts the current recovered-only issuer admission. Historical per-token
+manifests and ordinary rows outside that issuer admission are refused.
+
+A passing result covers the supplied held cases, certified observations and payer
+caps for a fresh journal. It does not account for any other local outstanding sends.
+Qualification of live measurements, service windows, inclusion, and funding
+requires separate evidence and approval.
 
 ### Seal spacing
 

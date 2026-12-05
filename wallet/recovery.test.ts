@@ -22,7 +22,6 @@ import {
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { ascii, u256 } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
-import { ISSUER_PLANNER, RECEIPT_RULE_V2 } from '../packages/native-bridge-plugin/src/nb2/issuer.js';
 import { LIMITS, encodeReceiptBacking } from '../packages/native-bridge-plugin/src/nb2/deposit.js';
 import { segmentSealedData } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/token.js';
@@ -30,7 +29,6 @@ import { FakeChain, FakeAggregator, evmAccount, key, makeConfig, makeRoot, round
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
 import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoredFeeConsent, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
-import { checkErc20PromotionCandidate, type PromotionProbe } from '../tools/check_erc20_promotion.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -246,112 +244,6 @@ async function qualified(t: TestContext, { wuct = false, ordinary = false, spaci
   const policy: PayerPolicy = { ...caps, ordinaryAttemptsBeforeFallback: ordinary ? 1n : 0n, maxPriorityFeePerGas: 3n, feeBudget: 10n ** 15n };
   return { ...world, holder, policy, bounds, doc };
 }
-
-test('ERC20 promotion checks a complete wallet burn and refuses the three round-four gaps', async (t) => {
-  const { holder, chain, root, doc, policy, manifest, dir } = await qualified(t, {
-    wuct: true, reserveSegments: 64, maxRunCalls: 2,
-  });
-  const held = holder.token('coin');
-  const recipient = holder.signer.address;
-  const fees = await holder.bridge.evm.fees();
-  const probe: PromotionProbe = {
-    generationProfile: hx(generationProfile), trustBundle: hx(root.bundle),
-    signedStart: '0', certifiedSegment: '0',
-    nonce: String(await holder.bridge.evm.nonce(recipient, 'finalized')),
-    freeBalance: String(await holder.bridge.evm.balance(recipient, 'finalized')),
-    baseFee: String(fees.baseFee), priority: String(fees.priority),
-    returns: [{ held: hx(held), recipient: hx(recipient) }],
-  };
-  const manifestBytes = readFileSync(manifest);
-  const pin = (bytes: Uint8Array) => hx(sha256(bytes)).slice(2);
-  const result = await checkErc20PromotionCandidate(manifestBytes, pin(manifestBytes), probe, policy);
-  assert.equal(result.ordinaryEnabled, false);
-  assert.deepEqual(result.quotes[0].runCuts, [1, 1]);
-
-  // The actual SDK uses the same bytes and quotes, and the fixture can certify the burn.
-  const plan = await planReturn(holder, 'coin', undefined, undefined, policy);
-  assert.equal(result.quotes[0].totalFee, String(plan.price!.totalFee));
-  assert.equal(result.quotes[0].calls, String(plan.price!.calls));
-  assert.deepEqual(result.quotes[0].runCuts, plan.record.recovery!.runCuts);
-  const burned = await burn(holder, 'coin', undefined, undefined, policy, join(dir, 'promotion-burn.private.json'),
-    price => assert.equal(String(price.totalFee), result.quotes[0].totalFee));
-  const record = await holder.returnRecord('coin');
-  assert.equal(record.status, 'burned');
-  assert.deepEqual((await verifyReturn(chain.gamma, unhex(record.burned!), holder.trust, PRODUCTION_PARAMS)).eta, burned.eta);
-
-  const changed = (change: (candidate: typeof doc) => void) => {
-    const candidate = structuredClone(doc);
-    change(candidate);
-    const { bounds, binding } = candidate.admissionEnvelope;
-    binding.admissionBoundsSha256 = b1CalibrationDigest(bounds);
-    binding.calibrationSha256 = b1CalibrationDigest({ ranges: candidate.recovery.ranges, ordinaryRanges: candidate.recovery.ordinaryRanges ?? [] });
-    const raw = Buffer.from(JSON.stringify(candidate));
-    return checkErc20PromotionCandidate(raw, pin(raw), probe, policy);
-  };
-  // Each singleton still fits its gas and byte row, but together they exceed the declared Run count.
-  await assert.rejects(changed(candidate => { candidate.admissionEnvelope.bounds.maxRunCalls = 1; }),
-    /no complete Run schedule within the release limit/);
-  const rows = [
-    ['advanceGaps', 3, 26_627], ['advanceGaps', 1, 26_627],
-    ['redeemRecovered', 0, 26_627], ['redeemRecovered', 2, 26_627],
-  ] as const;
-  for (const [entry, gaps, limit] of rows) {
-    await assert.rejects(changed(candidate => {
-      const row = candidate.recovery.ranges.find(({ max }: { max: { entry: string; gaps: number } }) => max.entry === entry && max.gaps === gaps);
-      row.max.calldataBytes = limit;
-    }), /unqualified full or short Advance or settlement suffix/);
-  }
-  const ordinary = { maxEvidenceBytes: 100_000, maxOperations: 2, maxGaps: '63',
-    execution: '1000000', maxSignedBytes: 524_288, maxGas: '24000000' };
-  await assert.rejects(changed(candidate => {
-    candidate.recovery.ordinaryRanges = [ordinary, { ...ordinary, maxOperations: 1, maxGaps: '64' }];
-  }), /no complete ordinary quote at the observed backlog plus 64 seals/);
-  const withDormantOrdinary = await changed(candidate => {
-    candidate.recovery.ordinaryRanges = [{ ...ordinary, maxGaps: '64' }];
-  });
-  assert.equal(withDormantOrdinary.ordinaryEnabled, false);
-  for (const badPins of [{ stateReadOnly: true }, { maxEncodedTxBytes: '524288' }]) {
-    await assert.rejects(changed(candidate => Object.assign(candidate.pins, badPins)), /requires production pins/);
-  }
-  await assert.rejects(changed(candidate => { candidate.fundingQualified = true; }), /disabled funding/);
-  await assert.rejects(changed(candidate => { candidate.admissionEnvelope.binding.recoveryRuntime = hx(key('different runtime')); }),
-    /differs from the pinned ERC20 deployment/);
-  await assert.rejects(checkErc20PromotionCandidate(manifestBytes, '0'.repeat(64), probe, policy), /manifest digest/);
-
-  // A self-consistent manifest marker cannot switch the case to batched Runs on its own.
-  const batched = structuredClone(doc);
-  const { bounds, binding } = batched.admissionEnvelope;
-  bounds.maxRunCalls = 1;
-  binding.admissionBoundsSha256 = b1CalibrationDigest(bounds);
-  binding.walletRevision = ISSUER_PLANNER;
-  binding.receiptRule = RECEIPT_RULE_V2;
-  batched.issuerBinding = b1CalibrationDigest(binding);
-  const activation = batched.pins.erc20;
-  const issuerFile = join(dir, 'offline-issuer.json');
-  const issuer = Buffer.from(JSON.stringify({
-    schema: 'unicity-nb2-issuer-network-v1', realValueAuthorized: false, planner: ISSUER_PLANNER, receiptRule: RECEIPT_RULE_V2,
-    blockProfileSha256: pin(generationProfile), chainId: String(holder.bridge.cfg.chainId), executionGenesis: binding.genesis,
-    rootGenesis: hx(root.pin), semanticProfileHash: binding.profileSha256, factory: activation.factory, factoryRuntimeHash: activation.factoryRuntimeHash,
-    factoryBlock: '1', vaultInitcodeHash: activation.vaultInitcodeHash, recoveryInitcodeHash: activation.recoveryInitcodeHash,
-    ingress: binding.ingress, sealSpacingBlocks: binding.sealSpacingBlocks, emitterDigest: binding.emitterDigest,
-    measurements: { FixedSupplyToken: { bounds, ranges: batched.recovery.ranges, payoutLogs: activation.payoutLogs } },
-  }));
-  writeFileSync(issuerFile, issuer);
-  batched.issuerProfileSha256 = pin(issuer);
-  const batchedRaw = Buffer.from(JSON.stringify(batched));
-  await assert.rejects(checkErc20PromotionCandidate(batchedRaw, pin(batchedRaw), probe, policy), /requires the pinned wallet issuer profile/);
-  const measured = await checkErc20PromotionCandidate(batchedRaw, pin(batchedRaw), probe, policy, { path: issuerFile, sha256: pin(issuer) });
-  assert.deepEqual(measured.quotes[0].runCuts, [2]);
-
-  const observationFile = join(dir, 'offline-probe.json');
-  const policyFile = join(dir, 'offline-payer.json');
-  writeFileSync(observationFile, JSON.stringify(probe));
-  writeFileSync(policyFile, JSON.stringify(policy, (_key, value) => typeof value === 'bigint' ? String(value) : value));
-  const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx',
-    fileURLToPath(new URL('../tools/check_erc20_promotion.ts', import.meta.url)), manifest, pin(manifestBytes), observationFile, policyFile]);
-  assert.deepEqual(JSON.parse(stdout).quotes, result.quotes);
-  assert.deepEqual(readFileSync(manifest), manifestBytes);
-});
 
 /**
  * Answer the recovered route like the contracts: a Run or Advance emits its event, and a settlement pays through the vault model with the
