@@ -2239,7 +2239,7 @@ fn an_ordinary_payout_after_a_failed_run_stays_within_one_fee_budget() {
             .open()
             .submit_redeem_with_renewal(&id, &signer, &terms),
     );
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
     // The renewed packet is never offered under the original terms, or under a smaller budget.
     refused(
         holder.open().reconcile(&id),
@@ -2252,10 +2252,10 @@ fn an_ordinary_payout_after_a_failed_run_stays_within_one_fee_budget() {
         Rule::CapacityPreflight,
         "remaining route",
     );
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
     terms.fee_budget = exact;
     pending(holder.open().reconcile_with_renewal(&id, &terms));
-    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    assert_eq!(sends.load(Ordering::SeqCst), 6);
     assert_eq!(signer.count(), 1);
 
     // A wallet that kept only its restore name can't spend, and still reads the certified payment.

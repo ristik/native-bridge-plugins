@@ -194,6 +194,142 @@ fn rate_limited_standalone_send_refuses_without_transport_retries() {
 }
 
 #[test]
+fn rate_limited_journaled_deposit_retries_the_exact_transaction_with_backoff() {
+    let w = setup();
+    let payer = w.evm_account("retry payer");
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let sleeps = calls.clone();
+    let mut options = w.options("retry wallet", World::store());
+    options.sleep = Some(Box::new(move |ms| {
+        sleeps.lock().unwrap().push(("sleep".into(), json!(ms)));
+    }));
+    let bridge = NativeBridgeV2::open(options).unwrap();
+    let plan = bridge
+        .plan_deposit(&big(7), &local_owner(&key("retry owner")).public_key())
+        .unwrap();
+    let observed = calls.clone();
+    let retries = AtomicUsize::new(0);
+    w.chain.set_pre(Some(Box::new(move |method, params| {
+        if matches!(
+            method,
+            "eth_getTransactionReceipt" | "eth_sendRawTransaction"
+        ) {
+            observed
+                .lock()
+                .unwrap()
+                .push((method.into(), params[0].clone()));
+        }
+        if method == "eth_sendRawTransaction" && retries.fetch_add(1, Ordering::Relaxed) < 2 {
+            return Some(Err(RpcError {
+                status: 429,
+                code: 0,
+                message: "rate limited".into(),
+                data: None,
+            }));
+        }
+        None
+    })));
+
+    assert_eq!(
+        bridge.submit_deposit(&plan, &payer).unwrap().deposit_number,
+        1
+    );
+    let saved = bridge.journal.deposit(plan.intent).unwrap().unwrap().sends;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 1);
+    let send = ("eth_sendRawTransaction".into(), json!(saved[0].raw));
+    let receipt = ("eth_getTransactionReceipt".into(), json!(saved[0].hash));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            send.clone(),
+            ("sleep".into(), json!(500)),
+            receipt.clone(),
+            send.clone(),
+            ("sleep".into(), json!(1000)),
+            receipt.clone(),
+            send,
+            receipt,
+        ]
+    );
+}
+
+#[test]
+fn throttled_receipt_leaves_deposit_pending_until_an_exact_miss() {
+    let w = setup();
+    let payer = w.evm_account("throttled receipt payer");
+    let store = World::store();
+    let mut options = w.options("throttled receipt wallet", store.clone());
+    options.sleep = Some(Box::new(|_| {}));
+    let bridge = NativeBridgeV2::open(options).unwrap();
+    let plan = bridge
+        .plan_deposit(
+            &big(7),
+            &local_owner(&key("throttled receipt owner")).public_key(),
+        )
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let throttled = Arc::new(AtomicUsize::new(1));
+    let lookup = throttled.clone();
+    w.chain.set_pre(Some(Box::new(move |method, params| {
+        if matches!(
+            method,
+            "eth_getTransactionReceipt" | "eth_sendRawTransaction"
+        ) {
+            seen.lock()
+                .unwrap()
+                .push(params[0].as_str().unwrap().to_owned());
+            if lookup.load(Ordering::Relaxed) == 1 {
+                return Some(Err(RpcError {
+                    status: 429,
+                    code: 0,
+                    message: "rate limited".into(),
+                    data: None,
+                }));
+            }
+        }
+        None
+    })));
+
+    assert_eq!(reason(bridge.submit_deposit(&plan, &payer)), "Unconfirmed");
+    let record = bridge.journal.deposit(plan.intent).unwrap().unwrap();
+    assert_eq!(record.status, "submitted");
+    let [saved] = record.sends.as_slice() else {
+        panic!("one signed attempt must remain durable");
+    };
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [saved.raw.clone(), saved.hash.clone()]
+    );
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 0);
+
+    throttled.store(0, Ordering::Relaxed);
+    let reopened = open(&w, "throttled receipt wallet", store);
+    assert_eq!(
+        reason(reopened.submit_deposit(&plan, &payer)),
+        "Unconfirmed"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            saved.raw.clone(),
+            saved.hash.clone(),
+            saved.hash.clone(),
+            saved.raw.clone()
+        ]
+    );
+    assert_eq!(
+        reopened
+            .submit_deposit(&plan, &payer)
+            .unwrap()
+            .deposit_number,
+        1
+    );
+    assert_eq!(w.chain.with(|s| s.vault.state().deposits), 1);
+}
+
+#[test]
 fn rate_limited_deposit_is_reconciled_after_restart() {
     let w = setup();
     let payer = w.evm_account("p");
@@ -204,12 +340,15 @@ fn rate_limited_deposit_is_reconciled_after_restart() {
         .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = calls.clone();
+    let attempts = AtomicUsize::new(0);
     w.chain
         .set_pre(Some(Box::new(move |method, params| match method {
             "eth_getTransactionReceipt" | "eth_sendRawTransaction" => {
                 let mut observed = observed.lock().unwrap();
                 observed.push((method.to_owned(), params[0].clone()));
-                if method == "eth_sendRawTransaction" && observed.len() <= 3 {
+                if method == "eth_sendRawTransaction"
+                    && attempts.fetch_add(1, Ordering::Relaxed) < 6
+                {
                     return Some(Err(RpcError {
                         status: 429,
                         code: 0,
@@ -256,6 +395,14 @@ fn rate_limited_deposit_is_reconciled_after_restart() {
     assert_eq!(
         *calls.lock().unwrap(),
         vec![
+            send.clone(),
+            receipt.clone(),
+            send.clone(),
+            receipt.clone(),
+            send.clone(),
+            receipt.clone(),
+            send.clone(),
+            receipt.clone(),
             send.clone(),
             receipt.clone(),
             send.clone(),
@@ -909,7 +1056,7 @@ fn a_qualified_return_from_before_the_payer_budget_only_reconciles_its_certified
     refused(x.b.reconcile_with_renewal(&id, &terms));
     refused(x.b.submit_redeem(&id, &signer));
     assert_eq!(signer.1.load(Ordering::SeqCst), 1);
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
 
     x.w.chain.set_pre(None);
     let saved = x.b.journal.ret(&hex(&id)).unwrap().unwrap().sends[0]

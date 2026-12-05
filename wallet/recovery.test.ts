@@ -322,7 +322,11 @@ async function reachSettlement(w: Wallet, rec: ReturnRecord, policy: PayerPolicy
   for (let i = 0; i < rec.recovery!.runCuts.length; i++) assert.equal((await recoverStep(w, rec, policy)).state, 'checkpoint');
 }
 
-const throttled = (reason: string) => async (): Promise<never> => { throw new RpcError(429, 0, reason); };
+const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<never> => {
+  const error = new RpcError(429, 0, reason);
+  error.retryAfterMs = retryAfterMs;
+  throw error;
+};
 
 test('native circulation uses the qualified batch limit before signing', async (t) => {
   const { holder, aggregator } = await qualified(t, { maxRunCalls: 1 });
@@ -3184,7 +3188,7 @@ test('portable Complete restart checks archived history before rebroadcasting th
   chain.faults.hideSegments.clear();
   chain.autoMine = false;
   const receipt = t.mock.method(restarted.bridge.evm, 'receipt');
-  send.mock.mockImplementationOnce(async () => { throw new RpcError(429, 0, 'rate limit'); });
+  send.mock.mockImplementationOnce(throttled('rate limit'));
   assert.deepEqual(await recoverStep(restarted, relayed, caps), { state: 'pending', txHash: originalTx.hash });
   assert.equal(send.mock.callCount(), 1);
   assert.ok(receipt.mock.calls.some(({ arguments: [hash] }) => eq(hash, originalTx.hash)));
@@ -3193,10 +3197,27 @@ test('portable Complete restart checks archived history before rebroadcasting th
 
   const reopened = await open('unmined-run');
   t.mock.method(reopened.signer, 'signTransaction', async () => assert.fail('must reuse the saved lower nonce'));
+  const reads = t.mock.method(reopened.bridge.evm, 'receipt');
+  const offer = reopened.bridge.evm.sendRaw.bind(reopened.bridge.evm);
   const offered = t.mock.method(reopened.bridge.evm, 'sendRaw');
+  const retryMs = 30;
+  const fail = throttled('rate limit', retryMs);
+  let throttledAt = 0;
+  let readsAtThrottle = 0;
+  offered.mock.mockImplementationOnce(async () => {
+    throttledAt = performance.now();
+    readsAtThrottle = reads.mock.callCount();
+    return fail();
+  });
+  offered.mock.mockImplementationOnce(async (packet) => {
+    assert.ok(performance.now() - throttledAt >= retryMs - 1);
+    assert.ok(reads.mock.calls.slice(readsAtThrottle).some(({ arguments: [hash] }) => eq(hash, originalTx.hash)));
+    return offer(packet);
+  }, 1);
   assert.deepEqual(await recoverStep(reopened, relayed, caps), { state: 'pending', txHash: originalTx.hash });
-  assert.equal(offered.mock.callCount(), 1);
-  assert.deepEqual(offered.mock.calls[0].arguments[0], unhex(raw));
+  assert.equal(offered.mock.callCount(), 2);
+  for (const { arguments: [packet] } of offered.mock.calls) assert.deepEqual(packet, unhex(raw));
+  assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')), saved);
 });
 
 test('restore reconciles certified Paid before qualifying future packets', async (t) => {

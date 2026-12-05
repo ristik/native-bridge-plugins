@@ -4,7 +4,7 @@
 //!
 //! Gateway rules honoured here: `eth_getLogs` names one address and an explicit window of at most 10,000 blocks (a result-count
 //! error or the 8 MiB answer cap, HTTP 413, halves the window); reads retry 429 and a busy 503. On
-//! `eth_sendRawTransaction`, 429 leaves the send pending for receipt-first reconciliation, and 503 is ambiguous
+//! `eth_sendRawTransaction`, a saved transaction can retry a pre-relay 429 after waiting and checking its receipt. A 503 is ambiguous
 //! (the transaction may still land, #1121), so the caller polls for the receipt of the locally computed hash.
 //!
 //! This crate has no network capability: the wallet supplies the HTTP transport ([`HttpPost`]) or a whole [`JsonRpc`].
@@ -91,6 +91,15 @@ impl From<RpcError> for Error {
 /// A JSON-RPC transport: one method call.
 pub trait JsonRpc: Send + Sync {
     fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError>;
+
+    /// Also return the gateway's Retry-After delay in milliseconds, when the transport supplies it.
+    fn call_with_retry_after(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> core::result::Result<Value, (RpcError, Option<u64>)> {
+        self.call(method, params).map_err(|error| (error, None))
+    }
 }
 
 /// An HTTP POST of a JSON body: the response status and text, or a transport failure.
@@ -101,6 +110,17 @@ pub trait HttpPost: Send + Sync {
         body: &str,
         timeout_ms: u64,
     ) -> core::result::Result<(u16, String), String>;
+
+    /// Like `post`, with the Retry-After header converted from seconds or an HTTP date to milliseconds.
+    fn post_with_retry_after(
+        &self,
+        url: &str,
+        body: &str,
+        timeout_ms: u64,
+    ) -> core::result::Result<(u16, String, Option<u64>), String> {
+        self.post(url, body, timeout_ms)
+            .map(|(status, text)| (status, text, None))
+    }
 }
 
 /// The gateway client over a wallet-supplied HTTP transport.
@@ -126,18 +146,27 @@ impl<P: HttpPost> HttpJsonRpc<P> {
         }
     }
 
-    fn once(&self, method: &str, params: &Value) -> core::result::Result<Value, RpcError> {
+    fn once(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> core::result::Result<Value, (RpcError, Option<u64>)> {
         let id = self.id.fetch_add(1, Ordering::Relaxed) + 1;
         let body =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-        let (status, text) = self
+        let (status, text, retry_after) = self
             .http
-            .post(&self.url, &body, self.timeout_ms)
-            .map_err(|e| RpcError {
-                status: 0,
-                code: 0,
-                message: e,
-                data: None,
+            .post_with_retry_after(&self.url, &body, self.timeout_ms)
+            .map_err(|e| {
+                (
+                    RpcError {
+                        status: 0,
+                        code: 0,
+                        message: e,
+                        data: None,
+                    },
+                    None,
+                )
             })?;
         if status != 200 {
             let mut msg: String = text.chars().take(200).collect();
@@ -146,30 +175,52 @@ impl<P: HttpPost> HttpJsonRpc<P> {
                     msg = e.into();
                 }
             }
-            return Err(RpcError {
-                status,
-                code: 0,
-                message: msg,
-                data: None,
-            });
+            return Err((
+                RpcError {
+                    status,
+                    code: 0,
+                    message: msg,
+                    data: None,
+                },
+                retry_after,
+            ));
         }
-        let env: Value = serde_json::from_str(&text).map_err(|e| RpcError {
-            status: 200,
-            code: 0,
-            message: format!("not JSON: {e}"),
-            data: None,
+        let env: Value = serde_json::from_str(&text).map_err(|e| {
+            (
+                RpcError {
+                    status: 200,
+                    code: 0,
+                    message: format!("not JSON: {e}"),
+                    data: None,
+                },
+                None,
+            )
         })?;
         if let Some(e) = env.get("error").filter(|e| !e.is_null()) {
-            return Err(RpcError {
-                status: 200,
-                code: e.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
-                message: e
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("")
-                    .into(),
-                data: e.get("data").cloned(),
-            });
+            return Err((
+                RpcError {
+                    status: 200,
+                    code: e.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
+                    message: e
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .into(),
+                    data: e.get("data").cloned(),
+                },
+                None,
+            ));
+        }
+        if method == "eth_getTransactionReceipt" && env.get("result").is_none() {
+            return Err((
+                RpcError {
+                    status: 200,
+                    code: 0,
+                    message: "missing JSON-RPC result for receipt lookup".into(),
+                    data: None,
+                },
+                None,
+            ));
         }
         Ok(env.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -177,15 +228,24 @@ impl<P: HttpPost> HttpJsonRpc<P> {
 
 impl<P: HttpPost> JsonRpc for HttpJsonRpc<P> {
     fn call(&self, method: &str, params: Value) -> core::result::Result<Value, RpcError> {
+        self.call_with_retry_after(method, params)
+            .map_err(|(error, _)| error)
+    }
+
+    fn call_with_retry_after(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> core::result::Result<Value, (RpcError, Option<u64>)> {
         let mut attempt = 0u32;
         loop {
             match self.once(method, &params) {
                 Ok(v) => return Ok(v),
-                Err(e) => {
+                Err((e, retry_after)) => {
                     let retryable =
                         matches!(e.status, 429 | 503) && method != "eth_sendRawTransaction";
                     if !retryable || attempt >= self.retries {
-                        return Err(e);
+                        return Err((e, retry_after));
                     }
                     (self.sleep)((attempt as u64 + 1) * 500);
                     attempt += 1;
@@ -494,15 +554,16 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
     }
 
     pub fn receipt(&self, tx_hash: &[u8]) -> Result<Option<ReceiptJson>> {
-        let v = call(
-            &*self.rpc,
-            "eth_getTransactionReceipt",
-            json!([hex0x(tx_hash)]),
-        )?;
+        let v = self.receipt_reply(tx_hash)?;
         if v.is_null() {
             return Ok(None);
         }
         Ok(Some(ReceiptJson::parse(v)?))
+    }
+
+    fn receipt_reply(&self, tx_hash: &[u8]) -> core::result::Result<Value, RpcError> {
+        self.rpc
+            .call("eth_getTransactionReceipt", json!([hex0x(tx_hash)]))
     }
 
     /// The header of a block by hash, as its exact RLP, which must hash to the requested hash.
@@ -1544,7 +1605,66 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
     /// Offer a signed raw transaction once. HTTP 429 returns `Unconfirmed` with the hash to reconcile.
     pub fn send_raw(&self, raw: &[u8]) -> core::result::Result<[u8; 32], SendError> {
         let hash = he(&[raw]);
-        match self.rpc.call("eth_sendRawTransaction", json!([hex0x(raw)])) {
+        let reply = self.rpc.call("eth_sendRawTransaction", json!([hex0x(raw)]));
+        Self::send_result(hash, reply)
+    }
+
+    /// Retry an already journaled send after an explicit pre-relay refusal only.
+    pub(crate) fn send_saved_raw(&self, raw: &[u8], sleep: impl Fn(u64)) -> Result<bool> {
+        let hash = he(&[raw]);
+        let params = json!([hex0x(raw)]);
+        let mut remaining_wait_ms = 5_000;
+        for backoff in [500, 1_000] {
+            let reply = self
+                .rpc
+                .call_with_retry_after("eth_sendRawTransaction", params.clone());
+            match reply {
+                Err((error, retry_after)) if error.status == 429 && error.code == 0 => {
+                    let delay = retry_after.unwrap_or(backoff);
+                    if delay > remaining_wait_ms {
+                        return Ok(false);
+                    }
+                    remaining_wait_ms -= delay;
+                    sleep(delay);
+                    let receipt = match self.receipt_reply(&hash) {
+                        // Only an explicit miss permits re-offering the saved bytes.
+                        Ok(Value::Null) => continue,
+                        Ok(value) => ReceiptJson::parse(value)?,
+                        Err(error) if error.status == 429 && error.code == 0 => return Ok(false),
+                        Err(error) => return Err(error.into()),
+                    };
+                    if !receipt.transaction_hash.eq_ignore_ascii_case(&hex0x(&hash)) {
+                        return refuse(
+                            WalletReason::ProviderFault,
+                            "receipt names another transaction",
+                        );
+                    }
+                    return Ok(true);
+                }
+                reply => return Self::saved_send_result(hash, reply.map_err(|(error, _)| error)),
+            }
+        }
+        Self::saved_send_result(hash, self.rpc.call("eth_sendRawTransaction", params))
+    }
+
+    fn saved_send_result(
+        hash: [u8; 32],
+        reply: core::result::Result<Value, RpcError>,
+    ) -> Result<bool> {
+        match Self::send_result(hash, reply) {
+            Ok(_) | Err(SendError::Ambiguous { .. }) => Ok(true),
+            Err(SendError::Failed(error)) if error.reason() == Some(WalletReason::Unconfirmed) => {
+                Ok(false)
+            }
+            Err(SendError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn send_result(
+        hash: [u8; 32],
+        reply: core::result::Result<Value, RpcError>,
+    ) -> core::result::Result<[u8; 32], SendError> {
+        match reply {
             Ok(_) => Ok(hash),
             Err(e) if e.status == 429 && e.code == 0 => Err(SendError::Failed(Error::Wallet(
                 WalletError {
@@ -1661,6 +1781,59 @@ fn receipt_log_index(
         return Ok(Some(i));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod saved_send_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct Gateway(Mutex<VecDeque<(u16, &'static str, Option<u64>)>>);
+
+    impl HttpPost for Gateway {
+        fn post(&self, _: &str, _: &str, _: u64) -> core::result::Result<(u16, String), String> {
+            panic!("the header-aware HTTP adapter must supply the response")
+        }
+
+        fn post_with_retry_after(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> core::result::Result<(u16, String, Option<u64>), String> {
+            let (status, body, retry_after) = self.0.lock().unwrap().pop_front().unwrap();
+            Ok((status, body.into(), retry_after))
+        }
+    }
+
+    #[test]
+    fn malformed_receipt_is_not_an_explicit_miss_for_a_saved_send() {
+        let gateway = Gateway(Mutex::new(VecDeque::from([
+            (429, "rate limit", None),
+            (200, r#"{"jsonrpc":"2.0"}"#, None),
+        ])));
+        let reader = EvmReader::new(Arc::new(HttpJsonRpc::new("http://unused", gateway)));
+        let error = reader.send_saved_raw(&[1], |_| {}).unwrap_err();
+        assert!(error.to_string().contains("missing JSON-RPC result"));
+    }
+
+    #[test]
+    fn saved_send_waits_for_retry_after_and_stops_on_ambiguity() {
+        let gateway = Gateway(Mutex::new(VecDeque::from([
+            (429, "rate limit", Some(1_750)),
+            (200, r#"{"result":null}"#, None),
+            (503, "partial broadcast", None),
+        ])));
+        let rpc = Arc::new(HttpJsonRpc::new("http://unused", gateway));
+        let reader = EvmReader::new(rpc.clone());
+        let waits = Mutex::new(Vec::new());
+        assert!(reader
+            .send_saved_raw(&[1], |ms| waits.lock().unwrap().push(ms))
+            .unwrap());
+        assert_eq!(*waits.lock().unwrap(), vec![1_750]);
+        assert!(rpc.http.0.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]
