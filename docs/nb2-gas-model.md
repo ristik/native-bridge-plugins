@@ -449,6 +449,33 @@ least 1 wei. A replacement raises both fields by at least `floor(previous / 10) 
 charges `gas limit × maxFeePerGas`, with the highest bid at one nonce and the sum over nonces. The
 wallet reserves this amount before it asks the payer to sign.
 
+### Offline ERC20 candidate check
+
+Run the checker against a proposed wallet manifest and the SHA-256 from the release pin.
+
+```sh
+node --import tsx tools/check_erc20_promotion.ts MANIFEST MANIFEST_SHA256 OBSERVATIONS PAYER_POLICY
+```
+
+The observation JSON contains the pinned `generationProfile` and the `trustBundle` as
+lowercase hex with a `0x` prefix. It also contains `signedStart`, `certifiedSegment`,
+`nonce`, `freeBalance`, `baseFee` and `priority` as decimal strings. Use the same
+certified block for the vault and payer observations. The `returns` array contains
+`{ "held": "0x…", "recipient": "0x…" }` cases. Include a fresh mint and a case for
+each holder class and width claimed in the proposed calibration. Supply the wallet's
+usual payer policy JSON. For a wallet manifest derived from an issuer network profile,
+append the profile path and its trusted SHA-256. Keep its pinned `b1-profile.json`
+beside it. The checker uses the issuer's measured batch planner only when that
+profile matches the wallet manifest. Use offline evidence and keep the held fixtures private.
+
+The checker verifies the exact manifest bytes, its wallet and deployment bindings,
+and the held certificates. It quotes each complete Run schedule and all Advance and
+settlement suffixes at the B1 predecessor bound. If the manifest supplies ordinary
+rows, it also checks a complete ordinary return at the declared backlog plus 64
+seals. Current qualified ERC20 issuers use recovered settlement. The result reports
+the digests and quotes for the supplied cases. Execution measurements, certified
+service windows, inclusion, and independent approval are separate release evidence.
+
 ### Seal spacing
 
 With a seal spacing of L blocks, the vault accepts a payout that closes a segment only from block

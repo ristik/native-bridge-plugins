@@ -102,7 +102,7 @@ function localB1Identity(): { walletRevision?: string; expectedBinding?: string 
 }
 
 /** Funding flags can appear at any depth in the release. */
-function testValueFlags(value: unknown): boolean {
+export function testValueFlags(value: unknown): boolean {
   return value === null || typeof value !== 'object' || Object.entries(value).every(([key, item]) =>
     key === 'fundingQualified' || key === 'realValueAuthorized' ? item === false : testValueFlags(item));
 }

@@ -120,6 +120,14 @@ export function requirePayerBudget(schema: unknown): void {
   }
 }
 
+/** The packet limits shared by admitted returns and offline release checks. */
+export function b1IngressLimits(ingress: AdmissionBinding['ingress'],
+  { userGasLimit, maxEncodedTxBytes }: { userGasLimit: bigint; maxEncodedTxBytes: bigint }): Pick<RecoveryLimits, 'gas' | 'signedBytes' | 'calldataBytes'> {
+  const gas = BigInt(ingress.gas);
+  return { gas: gas < userGasLimit ? gas : userGasLimit, calldataBytes: ingress.calldataBytes,
+    signedBytes: Math.min(Number(maxEncodedTxBytes), ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes) };
+}
+
 /** Authenticate the exact generation profile bytes named by the approved release binding. */
 export function checkGenerationProfile(binding: AdmissionBinding, profile?: Uint8Array): void {
   if (!profile || binding.blockPolicySha256 !== '0x' + toHex(sha256(profile))) {

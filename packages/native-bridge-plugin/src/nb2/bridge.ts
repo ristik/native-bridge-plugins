@@ -13,7 +13,7 @@
  *   - a burn's exact request is journaled before it is certified, and the certified burn before success is reported;
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
-import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1LineageCounts, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
+import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1IngressLimits, b1LineageCounts, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
   checkB1Receipt, checkB1RenewedPayout, checkGenerationProfile, decodeB1Held, forwardReserve, requireB1Envelope, requirePayerBudget, RETURN_MARKET_FEES, wholePathPrice,
   type AdmissionBinding, type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
@@ -971,7 +971,7 @@ export class NativeBridgeV2 {
     }
     const advanceReserve = Math.floor(bounds.reserveSegments / bounds.advanceBatch);
     const maxRuns = Math.min(bounds.maxRunCalls, bounds.maxCalls - advanceReserve - 1 - bounds.settlementRetries - bounds.ordinaryAttempts);
-    const limits = {chainId: this.cfg.chainId, ...this.b1IngressLimits(binding.ingress), maxNonce: (1n << 64n) - 2n,
+    const limits = {chainId: this.cfg.chainId, ...b1IngressLimits(binding.ingress, this.opts.pins), maxNonce: (1n << 64n) - 2n,
       maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, feeBudget: 0n, balance: 0n, worstCaseEnvelope: true};
     return {limits, maxRuns, calibration, erc20, issuerBatches: this.issuerBatches()};
   }
@@ -1714,7 +1714,7 @@ export class NativeBridgeV2 {
     if (!validRecoveryLimits({ ...configured, chainId: this.cfg.chainId }) ||
       typeof input.ordinaryAttempts !== 'bigint' || input.ordinaryAttempts < 0n) fail('CapacityPreflight', 'invalid payer limits or ordinary attempts');
     const min = (x: bigint, y: bigint) => x < y ? x : y;
-    const ingress = this.b1IngressLimits(binding.ingress);
+    const ingress = b1IngressLimits(binding.ingress, this.opts.pins);
     const limits: RecoveryLimits = { ...configured, chainId: this.cfg.chainId, worstCaseEnvelope: true,
       calldataBytes: Math.min(configured.calldataBytes, ingress.calldataBytes),
       signedBytes: Math.min(configured.signedBytes, ingress.signedBytes), gas: min(configured.gas, ingress.gas),
@@ -2016,13 +2016,6 @@ export class NativeBridgeV2 {
     if (consent.earlierFees !== 'unknown' && (typeof consent.earlierFees !== 'bigint' || consent.earlierFees < original)) {
       fail('CapacityPreflight', `earlier attempts can cost up to ${original} wei under the original authorization. The restored-journal consent must state at least that or "unknown"`);
     }
-  }
-
-  private b1IngressLimits(ingress: AdmissionBinding['ingress']): Pick<RecoveryLimits, 'gas' | 'signedBytes' | 'calldataBytes'> {
-    const { userGasLimit, maxEncodedTxBytes } = this.opts.pins;
-    const gas = BigInt(ingress.gas);
-    return { gas: gas < userGasLimit ? gas : userGasLimit, calldataBytes: ingress.calldataBytes,
-      signedBytes: Math.min(Number(maxEncodedTxBytes), ingress.signedBytes, ingress.peerSignedBytes, ingress.frameBytes) };
   }
 
   private erc20Limits(limits: Erc20ReturnRecovery['limits']): RecoveryLimits {
