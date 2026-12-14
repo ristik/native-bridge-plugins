@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { toHex } from '../../src/bytes.js';
-import { decodeSignedTx } from '../../src/nb2/evm.js';
+import { decodeSignedTx, signTx } from '../../src/nb2/evm.js';
 import { MemoryJournalStore, type ReturnRecord } from '../../src/nb2/journal.js';
 import { CERTIFICATION_DEPTH, type JsonRpc } from '../../src/nb2/rpc.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
@@ -88,9 +88,11 @@ for (const mode of ['vanished', 'non-canonical'] as const) {
     assert.deepEqual(state.sent, [], 'near the head nothing is offered again');
     for (let i = 5n; i < 20n; i++) await chain.mine([]);
     assert.ok(BigInt(chain.blocks.length) > BigInt(seen.paidProof!.block!) + CERTIFICATION_DEPTH);
-    for (let i = 0; i < 3; i++) assert.equal((await v.reconcile(returnId)).state, 'pending');
-    assert.ok(state.sent.length >= 1);
-    assert.ok(state.sent.every((raw) => raw === signed.raw), 'only the identical signed transaction');
+    for (let i = 0; i < 3; i++) {
+      const reopened = await NativeBridgeV2.open({ ...options(seed, store), rpc });
+      assert.equal((await reopened.reconcile(returnId)).state, 'pending');
+    }
+    assert.deepEqual(state.sent, [signed.raw], 'one offer of the identical signed transaction');
     const [, after] = await record(store);
     assert.equal(after.paidProof, undefined);
     assert.equal(after.sends.length, 1, 'nothing new was signed');
@@ -100,6 +102,79 @@ for (const mode of ['vanished', 'non-canonical'] as const) {
     assert.equal((await v.reconcile(returnId)).state, 'paid');
   });
 }
+
+test('one receipt read before certification is sufficient to replay once per distinct rollback', async () => {
+  const { chain, options, store, payer, returnId, seed, w } = await burned('one receipt');
+  chain.autoMine = false;
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending');
+  const fork = chain.fork();
+  await chain.mineUncertified();
+  const { rpc, state } = rolledBack(chain, 'vanished');
+  const signed = (await record(store))[1].sends[0];
+  state.tx = signed.hash;
+  state.data = `0x${toHex(decodeSignedTx(Buffer.from(signed.raw.slice(2), 'hex')).request.data)}`;
+  state.nonce = BigInt(signed.nonce);
+  let lookupUnavailable = false;
+  const oneReceipt: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_getLogs') return [] as T;
+    if (lookupUnavailable && method === 'eth_getTransactionReceipt') throw new Error('receipt reader unavailable');
+    const result = await rpc.call<T>(method, params);
+    if (method === 'eth_getTransactionReceipt' && params[0] === state.tx) state.rollback = true;
+    return result;
+  } };
+  const open = () => NativeBridgeV2.open({ ...options(seed, store), rpc: oneReceipt });
+  assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  for (let i = 0; i < 20; i++) await chain.mine([]);
+  lookupUnavailable = true;
+  assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(state.sent, []);
+  lookupUnavailable = false;
+  for (let i = 0; i < 3; i++) assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(state.sent, [signed.raw]);
+
+  for (let i = 0; i < 21; i++) await fork.mine([]);
+  await fork.mine([Buffer.from(signed.raw.slice(2), 'hex')]);
+  const later = rolledBack(fork, 'vanished');
+  Object.assign(later.state, { tx: state.tx, nonce: state.nonce, data: state.data });
+  const openLater = () => NativeBridgeV2.open({ ...options(seed, store), rpc: later.rpc });
+  assert.equal((await (await openLater()).reconcile(returnId)).state, 'pending');
+  later.state.rollback = true;
+  for (let i = 0; i < 20; i++) await fork.mine([]);
+  for (let i = 0; i < 3; i++) assert.equal((await (await openLater()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(later.state.sent, [signed.raw]);
+});
+
+for (const savedBid of [false, true]) test(`a ${savedBid ? 'different saved bid at the same nonce' : 'mismatched transaction receipt'} cannot reopen an acknowledged send`, async () => {
+  const { chain, options, store, payer, returnId, seed, w } = await burned('wrong receipt');
+  chain.autoMine = false;
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending');
+  const { rpc, state } = rolledBack(chain, 'vanished');
+  const [recordKey, stored] = await record(store);
+  const signed = stored.sends[0];
+  state.tx = signed.hash;
+  state.nonce = BigInt(signed.nonce);
+  const { request } = decodeSignedTx(Buffer.from(signed.raw.slice(2), 'hex'));
+  const other = await signTx(payer, { ...request, maxFeePerGas: request.maxFeePerGas - 1n });
+  const otherHash = `0x${toHex(other.hash)}`;
+  if (savedBid) {
+    stored.sends.unshift({ ...signed, hash: otherHash, raw: `0x${toHex(other.raw)}` });
+    store.map.set(recordKey, JSON.stringify(stored));
+  }
+  const block = chain.blocks.at(-1)!;
+  const mismatched: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_getTransactionReceipt' && params[0] === (savedBid ? otherHash : state.tx) && !state.rollback) {
+      return { status: '0x0', transactionHash: otherHash, blockHash: `0x${toHex(block.hash)}`,
+        blockNumber: `0x${block.header.number.toString(16)}` } as T;
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const open = () => NativeBridgeV2.open({ ...options(seed, store), rpc: mismatched });
+  assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  state.rollback = true;
+  for (let i = 0; i < 20; i++) await chain.mine([]);
+  for (let i = 0; i < 2; i++) assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(state.sent, []);
+});
 
 test('a vanished log with no seen receipt leaves an acknowledged send pending without replay', async () => {
   const { chain, options, store, payer, returnId, seed, w } = await burned('log-only');
@@ -117,7 +192,7 @@ test('a vanished log with no seen receipt leaves an acknowledged send pending wi
   assert.equal((await v.reconcile(returnId)).state, 'pending');
   const [, seen] = await record(store);
   assert.ok(seen.paidProof?.block, 'the block from the log was remembered');
-  assert.equal(seen.paidProof.receiptSeen, undefined);
+  assert.equal(await v.journal.payoutReceipt(Buffer.from(signed.hash.slice(2), 'hex')), undefined);
 
   state.rollback = true;
   for (let i = 0; i < 20; i++) await chain.mine([]);
@@ -175,6 +250,8 @@ test('a reverted send whose failed receipt vanished 20 blocks later is offered a
   assert.deepEqual(state.sent, []);
   for (let i = 5; i < 20; i++) await chain.mine([]);
   assert.equal((await v.reconcile(returnId)).state, 'pending');
+  const reopened = await NativeBridgeV2.open({ ...options(seed, store), rpc });
+  assert.equal((await reopened.reconcile(returnId)).state, 'pending');
   assert.deepEqual(state.sent, [seen.sends[0].raw]);
   const [, after] = await record(store);
   assert.equal(after.sends.length, 1);

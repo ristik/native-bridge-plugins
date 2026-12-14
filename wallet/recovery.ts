@@ -8,7 +8,7 @@ import {
   AmbiguousBroadcast, CERTIFICATION_DEPTH, FAILURE_PROOF_READS, VANISHED_CLAIM_HORIZON, ProofUnavailable, EvmReader, HttpJsonRpc, Nb2Error, RpcError, RecoveryAuthority, RecoverySession, TOPIC, WalletError,
   buildParams, continuationReserve, decodeSignedTx, evidenceOf, executionPayerOf, foldHistory, preflightRecovery, quoteRecovery, quoteRecoveryGapBatch,
   quoteScheduledRecoveryRuns, recoveryCatchUpCalls, recoveryGeneration, remainingOrdinaryAttempts,
-  payerNonceLimit, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type Erc20ReturnRecovery, type Erc20SigningBounds,
+  payerNonceLimit, payoutReceiptLocation, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type PayoutReceiptLocation, type Erc20ReturnRecovery, type Erc20SigningBounds,
   type OrdinaryCalibrationRange, type GapPrior, type RecoveryBacklog, type RecoveryCalibration,
   type RecoveryDeployment, type RecoveryLimits, type RecoveryQuote, type RecoveryReceipt,
   type ReturnAdmission, type ReturnRecord, type ReconcileResult, type TrustInput, type SendRecord, type RedeemOptions, type ReturnEvidence,
@@ -1836,32 +1836,46 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   };
   const saved = { hash, raw, request, from };
   const attempts = recoveryNonceAttempts(w, rec, journal, w.bridge.cfg.chainId, saved);
+  const settlement = pending.cut.kind === 'settle';
   let successfulHash = hash;
   let pruned = false;
   let missing: string | undefined;
-  let failed = false;
-  let failedAt: bigint | undefined;
+  let exactReadsComplete = true;
+  let observedReceipt: PayoutReceiptLocation | undefined;
+  let failureReceipt: PayoutReceiptLocation | undefined;
+  let certifiedFailure: PayoutReceiptLocation | undefined;
   const outcome = async (): Promise<'missing' | 'pending' | 'success' | 'earlier-paid' | 'failed'> => {
+    exactReadsComplete = true;
     let seen = false;
     let success = false;
     for (const candidate of attempts) for (const reader of archive) {
       const tx = candidate.hash;
+      const current = eq(tx, hash);
+      let located = false;
       try {
         const receipt = await reader.receipt(tx);
         if (!receipt) continue;
         seen = true;
-        if (BigInt(receipt.status) === 1n) {
-          if (!eq(tx, hash) && (pending.cut.kind === 'settle' || !eq(candidate.request.to, request.to) ||
+        const location = payoutReceiptLocation(tx, receipt);
+        if (!location) {
+          if (current) exactReadsComplete = false;
+          continue;
+        }
+        located = true;
+        if (current && (!observedReceipt || uint(location.blockNumber) > uint(observedReceipt.blockNumber))) observedReceipt = location;
+        if (location.status === 1) {
+          if (!current && (settlement || !eq(candidate.request.to, request.to) ||
               !eq(candidate.request.data, request.data))) return 'earlier-paid';
           successfulHash = tx;
           success = true;
           continue;
         }
-        failed = true;
-        failedAt = BigInt(receipt.blockNumber);
+        if (current && (!failureReceipt || uint(location.blockNumber) > uint(failureReceipt.blockNumber))) failureReceipt = location;
         await w.bridge.verifyWithTrust((trust) => reader.verifyFailedReceipt(tx, w.bridge.cfg, trust, receipt, archive));
+        if (current) certifiedFailure = location;
         return 'failed';
       } catch (e) {
+        if (current && !located) exactReadsComplete = false;
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
         if (e instanceof RpcError && e.retryable) throw e; // a transport failure is not an absence of evidence
         if (e instanceof ProofUnavailable && e.pruned || e instanceof Nb2Error && e.rule === 'EvidencePruned') {
@@ -1874,17 +1888,25 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     return success ? 'success' : seen ? 'pending' : 'missing';
   };
   let mined = await outcome();
-  // A failed receipt seen before and gone from the chain CERTIFICATION_DEPTH blocks on, its nonce unused: the packet is alive again
-  if (mined === 'missing' && pending.failureProofReads !== undefined && pending.failureBlock !== undefined &&
-      await w.bridge.evm.saneHead() >= BigInt(pending.failureBlock) + CERTIFICATION_DEPTH && await w.bridge.evm.nonce(from, 'latest') <= request.nonce) {
-    if (pending.cut.kind === 'settle') await w.bridge.journal.clearPayoutAcknowledgement(hash);
-    delete pending.failureProofReads;
-    delete pending.failureBlock;
-    saveRecovery(w, rec, journal);
+  if (mined === 'missing' && exactReadsComplete) {
+    // A seen receipt can disappear on a replaced branch. Wait for depth and an unused nonce before replay.
+    const observed = settlement ? await w.bridge.journal.payoutReceipt(hash) : undefined;
+    const block = observed?.blockNumber ?? pending.failureBlock;
+    if (block !== undefined) {
+      const depth = uint(block) + CERTIFICATION_DEPTH;
+      const heads = await Promise.all(archive.map(reader => reader.saneHead()));
+      if (heads.every(head => head >= depth) && await w.bridge.evm.nonce(from, 'latest') <= request.nonce) {
+        if (observed) await w.bridge.journal.reopenPayout(observed);
+        if (pending.failureProofReads !== undefined || pending.failureBlock !== undefined) {
+          delete pending.failureProofReads;
+          delete pending.failureBlock;
+          saveRecovery(w, rec, journal);
+        }
+      }
+    }
   }
   const b1 = rec.recovery?.admission;
-  const settlement = pending.cut.kind === 'settle';
-  if (mined === 'missing' && reconcile && pending.failureProofReads === undefined &&
+  if (mined === 'missing' && exactReadsComplete && reconcile && pending.failureProofReads === undefined &&
       !(settlement && await w.bridge.journal.hasPayoutAcknowledgement(hash)) &&
       (!b1 || (!pruned && await w.bridge.evm.nonce(from, 'latest') === request.nonce))) {
     checkReplacements(w, rec, request, attempts);
@@ -1934,11 +1956,12 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     }
     mined = await outcome();
   }
+  if (settlement && observedReceipt) await w.bridge.journal.rememberPayoutReceipt(observedReceipt);
   const unresolved = async (): Promise<RecoveryResult> => {
     // a marker that a failed receipt was seen (no blind resend), not a budget: a failure not certified yet stays pending
-    if (failed || pending.failureProofReads !== undefined) {
+    if (failureReceipt || pending.failureProofReads !== undefined) {
       const reads = Math.min((pending.failureProofReads ?? 0) + 1, FAILURE_PROOF_READS);
-      const block = failed && failedAt !== undefined ? String(failedAt) : pending.failureBlock;
+      const block = failureReceipt?.blockNumber ?? pending.failureBlock;
       if (reads !== pending.failureProofReads || block !== pending.failureBlock) {
         pending.failureProofReads = reads;
         if (block !== undefined) pending.failureBlock = block;
@@ -1950,9 +1973,10 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   };
   if (mined === 'missing' || mined === 'pending') return unresolved();
   if (mined === 'failed') {
-    if (settlement) {
+    if (settlement && certifiedFailure) {
       // The certified failure ends this wait. If its branch is later replaced, the existing nonce recovery can offer again.
-      await w.bridge.journal.clearPayoutAcknowledgement(hash);
+      await w.bridge.journal.rememberPayoutReceipt(certifiedFailure);
+      await w.bridge.journal.reopenPayout(certifiedFailure);
     }
     (journal.attempts ??= []).push(pending.raw);
     delete journal.pending;

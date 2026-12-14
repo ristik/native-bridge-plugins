@@ -17,6 +17,7 @@ import { HE, HU } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
+import type { PayoutReceiptLocation } from './journal.js';
 import { checkCompanion } from './rules.js';
 import { array, isBytes, isUint, scanNative, u256 } from './cbor.js';
 
@@ -274,6 +275,17 @@ export interface ReceiptJson {
   transactionHash: string;
   gasUsed?: string;
   effectiveGasPrice?: string;
+}
+
+/** A receipt's location is usable as a hint only for the exact requested transaction. */
+export function payoutReceiptLocation(txHash: Uint8Array, receipt: ReceiptJson): PayoutReceiptLocation | undefined {
+  const hash = hexOf(txHash);
+  if (typeof receipt.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hash ||
+      typeof receipt.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(receipt.blockHash) ||
+      typeof receipt.blockNumber !== 'string' || !/^0x[0-9a-f]+$/i.test(receipt.blockNumber) ||
+      typeof receipt.status !== 'string' || !/^0x0*[01]$/.test(receipt.status)) return;
+  return { txHash: hash, blockHash: receipt.blockHash.toLowerCase(), blockNumber: BigInt(receipt.blockNumber).toString(),
+    status: BigInt(receipt.status) === 0n ? 0 : 1 };
 }
 
 /** The consensus encoding of a receipt: a legacy RLP list, or type || RLP(...) for types 1..3. */
@@ -548,7 +560,8 @@ export class EvmReader {
   /** The DepositProof container for a receipt log matching the emitter, topic and any supplied fields. */
   public async receiptProof(txHash: Uint8Array, emitter: Uint8Array, topic0: Uint8Array, bindTechnicalRecord = false,
     expected?: { topics: readonly Uint8Array[]; data?: Uint8Array }, archives: readonly EvmReader[] = [],
-    authenticate?: (raw: Uint8Array, uc: Uint8Array) => Promise<void>, bindMintWitness = false): Promise<ReceiptProof> {
+    authenticate?: (raw: Uint8Array, uc: Uint8Array) => Promise<void>, bindMintWitness = false,
+    onReceipt?: (location: PayoutReceiptLocation) => Promise<void>): Promise<ReceiptProof> {
     const r = await this.receipt(txHash);
     if (r === null) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} has no receipt on this node (pending, unknown or pruned)`);
     if (qtyOf(r!.status, 'status') !== 1n) refuse('Reverted', `transaction 0x${toHex(txHash)} failed: its logs never count`);
@@ -557,6 +570,11 @@ export class EvmReader {
         l.topics.length === expected.topics.length && l.topics.every((topic, i) => eq(bytesOf(topic, 'topic'), expected.topics[i]))
         && (expected.data === undefined || eq(bytesOf(l.data, 'log data'), expected.data)))));
     if (idx < 0) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} emitted no such log from 0x${toHex(emitter)}`);
+    if (onReceipt) {
+      const location = payoutReceiptLocation(txHash, r!);
+      if (!location) refuse('ProviderFault', 'invalid receipt location for the requested payout');
+      await onReceipt(location!);
+    }
     const blockHash = fixedOf(r!.blockHash, 32, 'blockHash');
     const sources = archives.length ? [...new Set([this, ...archives])] : undefined;
     const { header, raw } = sources

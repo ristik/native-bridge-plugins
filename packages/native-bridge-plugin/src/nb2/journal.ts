@@ -54,6 +54,14 @@ export class MemoryJournalStore implements JournalStore {
 export type Hex = string; // 0x-prefixed lowercase
 export type Dec = string; // decimal
 
+export interface PayoutReceiptLocation { txHash: Hex; blockNumber: Dec; blockHash: Hex; status: 0 | 1 }
+
+interface PayoutOffer {
+  acknowledged?: true;
+  receipt?: PayoutReceiptLocation;
+  reopened?: PayoutReceiptLocation;
+}
+
 /** A signed EVM transaction the wallet broadcast (or is about to). */
 export interface SendRecord {
   renewals?: string[];
@@ -200,7 +208,7 @@ export interface ReturnRecord extends Base {
   /** The payer of the first durable payout send, shared by both routes. */
   executionPayer?: Hex;
   /** A mined payment hint whose certified proof is still being fetched. */
-  paidProof?: { txHash: Hex; reads: number; block?: Dec; receiptSeen?: true };
+  paidProof?: { txHash: Hex; reads: number; block?: Dec };
   /**
    * A payout simulation the bridge-receipt limit refused (bft-core#1355): the exact inputs' digest, so the same transaction is not tried
    * again until the caller asks (the burn, its recipient and its checkpoints stay as they are).
@@ -467,21 +475,54 @@ export class Journal {
 
   /** Remember the wire acknowledgement of these exact payout bytes across wallet opens. */
   public async recordPayoutAcknowledgement(hash: Uint8Array): Promise<void> {
-    const key = this.key('payout-ack', toHex(hash));
-    const previous = await this.store.get(key);
-    if (previous === '1') return;
-    await this.store.putIf(key, previous, '1');
-    if (await this.store.get(key) !== '1') refuse('JournalNotPersisted', 'the payout acknowledgement did not read back');
+    await this.updatePayoutOffer(hex(hash), (offer) => offer.acknowledged ? offer : { ...offer, acknowledged: true });
   }
 
   public async hasPayoutAcknowledgement(hash: Uint8Array): Promise<boolean> {
-    return await this.store.get(this.key('payout-ack', toHex(hash))) === '1';
+    return this.payoutOffer(await this.store.get(this.key('payout-ack', toHex(hash)))).acknowledged === true;
   }
 
-  public async clearPayoutAcknowledgement(hash: Uint8Array): Promise<void> {
-    const key = this.key('payout-ack', toHex(hash));
-    await this.store.putIf(key, '1', '');
-    if (await this.store.get(key) === '1') refuse('JournalNotPersisted', 'the payout acknowledgement could not be cleared');
+  public async payoutReceipt(hash: Uint8Array): Promise<PayoutReceiptLocation | undefined> {
+    const receipt = this.payoutOffer(await this.store.get(this.key('payout-ack', toHex(hash)))).receipt;
+    return receipt?.txHash === hex(hash) ? receipt : undefined;
+  }
+
+  public async rememberPayoutReceipt(receipt: PayoutReceiptLocation): Promise<void> {
+    await this.updatePayoutOffer(receipt.txHash, (offer) => {
+      const { reopened, receipt: previous } = offer;
+      const number = undec(receipt.blockNumber);
+      if (reopened && (number <= undec(reopened.blockNumber) || receipt.blockHash === reopened.blockHash)) return offer;
+      if (previous && number <= undec(previous.blockNumber)) return offer;
+      return { ...offer, receipt };
+    });
+  }
+
+  /** Consume the observed receipt when its branch disappears or its exact failure is certified. */
+  public async reopenPayout(receipt: PayoutReceiptLocation): Promise<void> {
+    await this.updatePayoutOffer(receipt.txHash, (offer) => {
+      const previous = offer.receipt;
+      if (previous?.txHash !== receipt.txHash || previous.blockHash !== receipt.blockHash || previous.blockNumber !== receipt.blockNumber) return offer;
+      return { reopened: previous };
+    });
+  }
+
+  private payoutOffer(raw: string | null): PayoutOffer {
+    if (raw === '1') return { acknowledged: true };
+    return raw ? JSON.parse(raw) as PayoutOffer : {};
+  }
+
+  private async updatePayoutOffer(hash: Hex, change: (offer: PayoutOffer) => PayoutOffer): Promise<void> {
+    const key = this.key('payout-ack', hash.slice(2));
+    for (;;) {
+      const prior = await this.store.get(key);
+      const offer = this.payoutOffer(prior);
+      const next = change(offer);
+      if (next === offer) return;
+      const encoded = JSON.stringify(next);
+      if (!await this.store.putIf(key, prior, encoded)) continue;
+      if (await this.store.get(key) !== encoded) refuse('JournalNotPersisted', 'the payout offer did not read back');
+      return;
+    }
   }
 
   private async readSharedReturn(key: string, domain: string, id: string): Promise<ReturnRecord> {

@@ -34,14 +34,14 @@ import { bindHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
   Journal, continuationReserve, dec, executionPayerOf, hex, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
-  type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
+  type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type PayoutReceiptLocation, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type RecoveryDeployment } from './recovery.js';
 import { checkCirculationRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
   validRecoveryLimits, type Erc20SigningBounds, type OrdinaryCalibrationRange,
   type RecoveryBacklog, type RecoveryCalibration, type RecoveryLimits } from './recovery-cost.js';
 import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRead, verifySealReceipt, type SealReceipt } from './rules.js';
-import { AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, ProofUnavailable, RpcError, revertDataOf, type JsonRpc, type ReceiptJson } from './rpc.js';
+import { AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, ProofUnavailable, RpcError, payoutReceiptLocation, revertDataOf, type JsonRpc, type ReceiptJson } from './rpc.js';
 import type { RawLog } from './abi.js';
 import { buildHistory, checkSegmentLog, gapProofLen, genesisHead, type Segment } from './segment.js';
 import { MAX_MINT_PROOF, encodeToken, decodeToken, burnPredicate, signaturePredicate, tokenIdOf, valueData, lineageOf, parseTransfer, parseCertification, stateId, encodePredicate, encodeProof, encodeCertification } from './token.js';
@@ -2636,7 +2636,7 @@ export class NativeBridgeV2 {
         await this.checkB1Payout(fresh, signer.address, { nonce: tx.request.nonce, to: this.cfg.vault, bid: tx.request, ordinary: rtx.calldata },
           { ...terms, known: [...known, { hash: tx.hash, to: this.cfg.vault }] });
       }
-      const r = await this.broadcastAndWait(tx, (hash) => this.journal.recordPayoutAcknowledgement(hash));
+      const r = await this.broadcastAndWait(tx, { payout: true });
       if (r === null) return { state: 'pending', txHash: tx.hash };
       const outcome = await this.reconcileRecord(fresh, archives, { readOnly: true, pending });
       if (outcome.state !== 'not-paid') return outcome;
@@ -2834,36 +2834,44 @@ export class NativeBridgeV2 {
     let available = false;
     let unavailable: unknown;
     const candidates = new Map<string, Uint8Array>();
+    const own = new Map((evidence?.own ?? []).map((raw) => { const signed = decodeSignedTx(raw); return [hex(signed.hash), signed] as const; }));
     // pruned: a reader answered in this call that it no longer holds part of the proof (missing names it)
     // block: the latest block the claim was seen in (receipt or log); gone: a peer claim no reader holds on its canonical chain any more
-    const hinted = new Map<string, { tx: Uint8Array; pruned: boolean; missing?: string; block?: bigint; gone?: boolean; receiptSeen?: true }>();
-    const addHint = (tx: Uint8Array, pruned = false, missing?: string, block?: bigint, receiptSeen?: true) => {
+    const hinted = new Map<string, { tx: Uint8Array; pruned: boolean; missing?: string; block?: bigint; gone?: boolean }>();
+    const addHint = (tx: Uint8Array, pruned = false, missing?: string, block?: bigint) => {
       const key = hex(tx);
       const prior = hinted.get(key);
       const seen = prior?.block === undefined || (block !== undefined && block > prior.block) ? block : prior.block;
-      hinted.set(key, { tx, pruned: pruned || prior?.pruned === true, missing: prior?.missing ?? missing,
-        block: seen ?? prior?.block, receiptSeen: receiptSeen ?? prior?.receiptSeen });
+      hinted.set(key, { tx, pruned: pruned || prior?.pruned === true, missing: prior?.missing ?? missing, block: seen ?? prior?.block });
     };
     if (rec.paidProof) {
       const tx = unhex(rec.paidProof.txHash);
       candidates.set(rec.paidProof.txHash, tx);
-      addHint(tx, false, undefined, optional(rec.paidProof.block), rec.paidProof.receiptSeen);
+      addHint(tx, false, undefined, optional(rec.paidProof.block));
     }
     for (const tx of evidence?.settlements ?? []) candidates.set(hex(tx), tx);
     for (const send of rec.sends) {
-      const { hash } = decodeSignedTx(unhex(send.raw));
-      candidates.set(hex(hash), hash);
+      const signed = decodeSignedTx(unhex(send.raw));
+      own.set(hex(signed.hash), signed);
+      candidates.set(hex(signed.hash), signed.hash);
     }
     const searched = new Set<string>();
     const verify = async () => {
       for (const [hash, tx] of candidates) {
         if (searched.has(hash)) continue;
         searched.add(hash);
+        const observed = own.has(hash) ? await this.journal.payoutReceipt(tx) : undefined;
+        if (observed?.status === 1) addHint(tx, false, undefined, undec(observed.blockNumber));
         for (const reader of archives) {
-          const result = await this.verifiedPaid(rec, tx, reader, persist, archives);
+          let receiptBlock: bigint | undefined;
+          const observe = own.has(hash) ? async (receipt: PayoutReceiptLocation) => {
+            receiptBlock = undec(receipt.blockNumber);
+            if (persist) await this.journal.rememberPayoutReceipt(receipt);
+          } : undefined;
+          const result = await this.verifiedPaid(rec, tx, reader, persist, archives, observe);
           if (result?.state === 'paid') return result;
-          if (result?.state === 'pending') addHint(tx);
-          if (result?.state === 'needs-archive') addHint(tx, true, result.missing);
+          if (result?.state === 'pending') addHint(tx, false, undefined, receiptBlock);
+          if (result?.state === 'needs-archive') addHint(tx, true, result.missing, receiptBlock);
         }
       }
     };
@@ -2915,16 +2923,14 @@ export class NativeBridgeV2 {
         changed = true;
       }
     }
-    const own = new Map((evidence?.own ?? []).map((raw) => { const signed = decodeSignedTx(raw); return [hex(signed.hash), signed] as const; }));
     for (const [hash, hint] of hinted) {
       const { tx } = hint;
       const send = rec.sends.find((s) => hex(decodeSignedTx(unhex(s.raw)).hash) === hash);
       const outcome = send?.failed ? undefined : await this.exactFailure(tx, archives);
       const failure = send?.failed ?? outcome?.failed;
       if (!failure) {
-        if (outcome?.receiptSeen) hint.receiptSeen = true;
         for (const at of outcome?.at ?? []) if (hint.block === undefined || at.number > hint.block) hint.block = at.number;
-        const mine = send ? decodeSignedTx(unhex(send.raw)) : own.get(hash);
+        const mine = own.get(hash);
         if (!mine && outcome) {
           peerSeen = true;
           // Another party's claim that no reader holds on its canonical chain VANISHED_CLAIM_HORIZON blocks after this return first saw
@@ -2945,7 +2951,10 @@ export class NativeBridgeV2 {
         // A vanished receipt and an unused nonce reopen the exact send. A log-only hint does not retire the acknowledgement.
         const signed = mine;
         if (await this.evm.nonce(signed.from, 'latest') > signed.request.nonce) continue; // its nonce is used: not gone, wait
-        if (persist && hint.receiptSeen) await this.journal.clearPayoutAcknowledgement(tx);
+        const observed = persist && outcome.complete ? await this.journal.payoutReceipt(tx) : undefined;
+        if (observed?.status === 1 && await this.claimGone(outcome.at, undec(observed.blockNumber), archives, heads)) {
+          await this.journal.reopenPayout(observed);
+        }
         if (rec.paidProof?.txHash === hash) delete rec.paidProof;
         changed = true;
         hinted.delete(hash);
@@ -2977,9 +2986,8 @@ export class NativeBridgeV2 {
       // A marker of the claim under proof (a resend waits for it), not a budget: only this read's pruned answer means needs-archive.
       const reads = Math.min(FAILURE_PROOF_READS, (rec.paidProof?.txHash === txHash ? rec.paidProof.reads : 0) + 1);
       const block = next.block === undefined ? undefined : dec(next.block);
-      if (rec.paidProof?.txHash !== txHash || rec.paidProof.reads !== reads || rec.paidProof.block !== block ||
-          rec.paidProof.receiptSeen !== next.receiptSeen) {
-        rec.paidProof = { txHash, reads, ...(block === undefined ? {} : { block }), ...(next.receiptSeen ? { receiptSeen: true } : {}) };
+      if (rec.paidProof?.txHash !== txHash || rec.paidProof.reads !== reads || rec.paidProof.block !== block) {
+        rec.paidProof = { txHash, reads, ...(block === undefined ? {} : { block }) };
         changed = true;
       }
       if (changed && persist) await this.journal.putReturn(rec);
@@ -3000,7 +3008,8 @@ export class NativeBridgeV2 {
     if (hex(txHash) !== send.hash || request.nonce !== undec(send.nonce)) refuse('BadInput', 'ordinary send hash does not match its signed transaction');
     // A certified failure of any replacement at this nonce rules out all the others.
     const sameNonce = rec.sends.filter((prior) => prior.nonce === send.nonce).reverse();
-    let evidence: { seen: boolean; pruned: boolean; attempted: boolean; missing?: string; at: SeenReceipt[] } | undefined;
+    let evidence: { seen: boolean; pruned: boolean; attempted: boolean; complete: boolean; missing?: string; at: SeenReceipt[] } | undefined;
+    let exact: Awaited<ReturnType<NativeBridgeV2['exactFailure']>> | undefined;
     for (const prior of sameNonce) {
       const signed = decodeSignedTx(unhex(prior.raw));
       if (!eq(signed.from, from) || signed.request.nonce !== request.nonce || hex(signed.hash) !== prior.hash) {
@@ -3011,6 +3020,10 @@ export class NativeBridgeV2 {
         return { state: 'not-paid' };
       }
       const outcome = await this.exactFailure(signed.hash, archives);
+      if (prior === send) {
+        exact = outcome;
+        if (outcome.failureReceipt) await this.journal.rememberPayoutReceipt(outcome.failureReceipt);
+      }
       if (outcome.failed) {
         prior.failed = outcome.failed;
         delete send.failureProofReads;
@@ -3021,6 +3034,7 @@ export class NativeBridgeV2 {
         seen: Boolean(evidence?.seen || outcome.seen),
         pruned: Boolean(evidence?.pruned || outcome.pruned),
         attempted: Boolean(evidence?.attempted || outcome.attempted),
+        complete: (evidence?.complete ?? true) && outcome.complete,
         missing: evidence?.missing ?? outcome.missing,
         at: [...(evidence?.at ?? []), ...outcome.at],
       };
@@ -3029,10 +3043,14 @@ export class NativeBridgeV2 {
     const { missing, at } = evidence!;
     // A receipt seen before and gone from the chain (rolled back, or only in a block that is not canonical; its nonce unused): the send
     // is alive again, and the same bytes are offered again
-    if (seen || send.failureProofReads !== undefined) {
+    if (evidence!.complete && (seen || send.failureProofReads !== undefined)) {
       const ref = send.failureBlock !== undefined ? undec(send.failureBlock) : optional(rec.firstSendBlock);
-      if (await this.claimGone(at, ref, archives, new Map()) && await this.evm.nonce(from, 'latest') <= request.nonce) {
-        if (send.failureBlock !== undefined) await this.journal.clearPayoutAcknowledgement(txHash);
+      const heads = new Map<EvmReader, bigint>();
+      if (await this.claimGone(at, ref, archives, heads) && await this.evm.nonce(from, 'latest') <= request.nonce) {
+        const observed = await this.journal.payoutReceipt(txHash);
+        if (observed?.status === 0 && exact?.complete && await this.claimGone(exact.at, undec(observed.blockNumber), archives, heads)) {
+          await this.journal.reopenPayout(observed);
+        }
         if (send.failureProofReads !== undefined || send.failureBlock !== undefined) {
           delete send.failureProofReads;
           delete send.failureBlock;
@@ -3053,7 +3071,7 @@ export class NativeBridgeV2 {
       }
     }
     if (pruned) return { state: 'needs-archive', txHash, missing };
-    if (!seen && (resubmit || onExpired) && send.failureProofReads === undefined) {
+    if (evidence!.complete && !seen && (resubmit || onExpired) && send.failureProofReads === undefined) {
       // An acknowledged offer stays receipt-only while its outcome is still unknown.
       if (await this.journal.hasPayoutAcknowledgement(txHash)) return { state: 'pending', txHash };
       // the same durable bridge-receipt guard as a fresh payout before the signed bytes go out again: a recorded refusal of these
@@ -3191,23 +3209,33 @@ export class NativeBridgeV2 {
   private async exactFailure(txHash: Uint8Array, archives: readonly EvmReader[]) {
     const expectedHash = hex(txHash);
     let seen = false;
-    let receiptSeen = false;
+    let complete = true;
+    let failureReceipt: PayoutReceiptLocation | undefined;
     let attempted = false;
     let pruned = false;
     let missing: string | undefined;
     const at: SeenReceipt[] = [];
     for (const reader of archives) {
+      let located = false;
       try {
         const receipt = await reader.receipt(txHash);
         if (!receipt) continue;
         seen = true;
-        if (typeof receipt.transactionHash === 'string' && receipt.transactionHash.toLowerCase() === expectedHash) receiptSeen = true;
-        at.push({ reader, number: BigInt(receipt.blockNumber), hash: unhex(receipt.blockHash) });
-        if (BigInt(receipt.status) !== 0n) continue;
+        const location = payoutReceiptLocation(txHash, receipt);
+        if (!location) {
+          complete = false;
+          continue;
+        }
+        located = true;
+        const number = undec(location.blockNumber);
+        at.push({ reader, number, hash: unhex(location.blockHash) });
+        if (location.status === 1) continue;
         attempted = true;
+        if (!failureReceipt || number > undec(failureReceipt.blockNumber)) failureReceipt = location;
         await this.retryingTrust((trust) => reader.verifyFailedReceipt(txHash, this.cfg, trust, receipt, archives));
-        return { seen, receiptSeen, attempted, pruned, missing, at, failed: { txHash: expectedHash, blockHash: hex(unhex(receipt.blockHash)) } };
+        return { seen, complete, failureReceipt, attempted, pruned, missing, at, failed: { txHash: expectedHash, blockHash: location.blockHash } };
       } catch (e) {
+        if (!located) complete = false;
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
         if (e instanceof RpcError && e.retryable) throw e; // a transport failure is not an absence of evidence
         if (e instanceof ProofUnavailable && e.pruned || e instanceof Nb2Error && e.rule === 'EvidencePruned') {
@@ -3216,7 +3244,7 @@ export class NativeBridgeV2 {
         }
       }
     }
-    return { seen, receiptSeen, attempted, pruned, missing, at, failed: undefined };
+    return { seen, complete, failureReceipt, attempted, pruned, missing, at, failed: undefined };
   }
 
   /**
@@ -3265,7 +3293,8 @@ export class NativeBridgeV2 {
    * in a receipt verified under the block's certificate. Journals `paid` and returns it; 'pending' while the block is not certified yet;
    * null when the claim does not verify (it is ignored).
    */
-  private async verifiedPaid(rec: ReturnRecord, tx: Uint8Array, reader = this.evm, persist = true, archives: readonly EvmReader[] = []): Promise<ReconcileResult | null> {
+  private async verifiedPaid(rec: ReturnRecord, tx: Uint8Array, reader = this.evm, persist = true, archives: readonly EvmReader[] = [],
+    onReceipt?: (location: PayoutReceiptLocation) => Promise<void>): Promise<ReconcileResult | null> {
     const eta = unhex(rec.eta!);
     let receipt: Uint8Array;
     try {
@@ -3275,10 +3304,10 @@ export class NativeBridgeV2 {
       }, archives, (raw, encoded) => this.retryingTrust(async (trust) => {
         const uc = await verifyEvmUc(trust, encoded, this.cfg);
         bindHeader(raw, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
-      }));
+      }), false, onReceipt);
       receipt = rp.encoded;
     } catch (e) {
-      if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
+      if (e instanceof WalletError && (e.reason === 'TrustInput' || e.reason === 'JournalConflict' || e.reason === 'JournalNotPersisted')) throw e;
       if (e instanceof RpcError && e.retryable) throw e;
       // not certified yet (no child, companion unknown) is pending; only a node's pruned answer is needs-archive
       if (e instanceof ProofUnavailable) return e.pruned ? { state: 'needs-archive', txHash: tx, missing: missingOf(e) } : { state: 'pending', txHash: tx };
@@ -3367,9 +3396,9 @@ export class NativeBridgeV2 {
   }
 
   /** Broadcast and poll the receipt of the locally computed hash; null when none arrived in time (the send stays journaled). */
-  private async broadcastAndWait(tx: SignedTx, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<ReceiptJson | null> {
+  private async broadcastAndWait(tx: SignedTx, { payout = false } = {}): Promise<ReceiptJson | null> {
     try {
-      await this.sendSavedRaw(tx.raw, onAcknowledged);
+      await this.sendSavedRaw(tx.raw, payout ? (hash) => this.journal.recordPayoutAcknowledgement(hash) : undefined);
     } catch (e) {
       if (e instanceof RpcError && e.rateLimited) return null;
       if (!(e instanceof AmbiguousBroadcast)) throw e;
@@ -3377,7 +3406,14 @@ export class NativeBridgeV2 {
     const deadline = this.now() + (this.opts.receiptTimeoutMs ?? 60_000);
     for (;;) {
       const r = await this.evm.receipt(tx.hash);
-      if (r !== null) return r;
+      if (r !== null) {
+        if (payout) {
+          const location = payoutReceiptLocation(tx.hash, r);
+          if (!location) return null;
+          await this.journal.rememberPayoutReceipt(location);
+        }
+        return r;
+      }
       if (this.now() >= deadline) return null;
       await this.sleep(this.opts.pollMs ?? 1_000);
     }
