@@ -181,7 +181,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const payer = signer();
     const caps = feeCaps();
     checkArgs();
-    const located = await env.certified(trust => inspectIssuerCreation(env.evm, trust, n, token, hints.creationTx));
+    const located = await env.certified((reader, trust) => inspectIssuerCreation(reader, trust, n, token, hints.creationTx));
     const [vaultCode, recoveryCode] = await issuerActivationCode(profile, n, env.evm, located.head.hash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
@@ -191,7 +191,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     return;
   }
   checkArgs();
-  const tokenInfo = await env.certified(trust => discoverIssuer(env.evm, trust, n, token, hints));
+  const tokenInfo = await env.certified((reader, trust) => discoverIssuer(reader, trust, n, token, hints));
   const details = { chainId: n.chainId.toString(), genesis: hx(n.executionGenesis), token: checksumAddress(token), vault: checksumAddress(tokenInfo.vault),
     recovery: checksumAddress(tokenInfo.recovery), domain: hx(tokenInfo.domain), template: tokenInfo.template,
     name: tokenInfo.name ?? null, symbol: tokenInfo.symbol ?? null, decimals: tokenInfo.decimals, initialSupply: tokenInfo.args.initialSupply.toString(), liabilityCap: tokenInfo.cfg.Qmax.toString(),

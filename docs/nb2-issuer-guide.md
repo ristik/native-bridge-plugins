@@ -52,12 +52,13 @@ export ISSUER_KEY
 To deploy `CappedMintToken`, use that template name and pass `--cap` in base units and `--minter` with the fixed mint authority’s EVM address. The cap must cover the initial supply. Both signing commands wait up to one minute for finality. If a transaction is still pending, keep the printed details and continue with the next command once it finalizes.
 
 Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
+If the creation has finalized and its certificate is still pending, the CLI waits up to one minute for an authenticated head covering it before signing activation.
 
 ```bash
 "${wallet[@]}" issuer-activate "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX"
 ```
 
-After activation finalizes, export the token’s public details. The wallet verifies the original activation certificate.
+After activation finalizes, export the token’s public details. Export, import, and inspection wait up to one minute for an authenticated head covering the activation and verify its original certificate.
 
 ```bash
 "${wallet[@]}" issuer-export "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX" > issuer-token.json

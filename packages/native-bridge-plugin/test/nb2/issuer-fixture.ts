@@ -68,10 +68,11 @@ export async function certifiedIssuerFixture() {
   chain.fund(payer.address, 100_000_000n);
   const initcode = bytes(artifacts[issuer.template].initcode);
   const tokenRuntime = initcode.subarray(initcode.length - artifacts[issuer.template].runtimeBytes);
-  chain.code.set(toHex(token), tokenRuntime);
   chain.code.set(toHex(cfg.verifier), verifierCode);
   chain.code.set(toHex(factory), factoryCode);
-  chain.code.set(toHex(recovery), recoveryCode);
+  chain.blocks.pop();
+  await chain.mine([]); // The factory and verifier are deployed before the issuer creates a token.
+  chain.code.set(toHex(token), tokenRuntime);
   const mintTopic = HE(new TextEncoder().encode('Transfer(address,address,uint256)'));
   const creation = bytes(issuer.raw);
   chain.coldCall = async () => [{address: token, topics: [mintTopic, new Uint8Array(32), addressWord(bytes(issuer.args.holder))],
@@ -80,6 +81,7 @@ export async function certifiedIssuerFixture() {
   const slot = (address: Uint8Array) => beInt(HE(addressWord(address), new Uint8Array(32)));
   const roles = new Map([[slot(vault), 3n], [slot(recovery), 4n]]);
   chain.accountSlots.set(toHex(factory), roles);
+  chain.code.set(toHex(recovery), recoveryCode);
   const activation = await signTx(payer, {chainId: cfg.chainId, nonce: 1n, gas: 900_000n, to: factory, data: Uint8Array.of(1),
     value: 0n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n});
   chain.coldCall = async () => [{address: factory, topics: [TOPIC.ERC20Activated, addressWord(token), addressWord(vault), addressWord(recovery)],
