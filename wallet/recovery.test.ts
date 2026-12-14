@@ -16,7 +16,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
+  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -521,6 +521,150 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     assert.equal(route.settlements, late ? 2 : 1);
     assert.equal(paidEvents(), 1);
   });
+
+for (const ordinary of [false, true]) test(`an acknowledged ${ordinary ? 'ordinary' : 'WUCT recovery'} payout waits for certification without a second wire send`, async (t) => {
+  const recovery = ordinary ? undefined : await burned(t, { wuct: true });
+  const { chain, open, rpc, w } = recovery ?? await setup(t, true);
+  const holder = recovery?.holder ?? w;
+  const policy = recovery?.policy ?? caps;
+  if (ordinary) await burn(holder, 'coin', undefined, undefined, policy);
+  const rec = await holder.returnRecord('coin');
+  if (!ordinary) await reachSettlement(holder, rec, policy);
+  chain.autoMine = false;
+
+  let now = Date.now();
+  let initialReceiptWait = true;
+  const sends: string[] = [];
+  const tracked: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') sends.push(params[0] as string);
+    if (ordinary && initialReceiptWait && sends.length === 1 && method === 'eth_getTransactionReceipt') {
+      now += 180_001; // expire the initial receipt wait without mining the payout
+      initialReceiptWait = false;
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const reopen = () => open('holder', tracked, ordinary ? { now: () => now } : undefined);
+  const original = await reopen();
+  const originalSign = t.mock.method(original.signer, 'signTransaction');
+  const first = await resumePayout(original, rec, policy, ordinary);
+  assert.equal(first.state, 'pending');
+  assert.equal(sends.length, 1);
+  assert.deepEqual(decodeSignedTx(unhex(sends[0])).hash, first.txHash);
+
+  assert.deepEqual(await resumePayout(original, rec, policy, ordinary), first);
+  const restarted = await reopen();
+  const restartedSign = t.mock.method(restarted.signer, 'signTransaction');
+  assert.deepEqual(await resumePayout(restarted, rec, policy, ordinary), first);
+  assert.equal(sends.length, 1);
+
+  const blockNumber = BigInt(chain.blocks.length);
+  await chain.flush();
+  assert.deepEqual(await resumePayout(restarted, rec, policy, ordinary), { state: 'paid', txHash: first.txHash, blockNumber });
+  assert.equal(sends.length, 1);
+  assert.equal(originalSign.mock.callCount(), 1);
+  assert.equal(restartedSign.mock.callCount(), 0);
+});
+
+test('a different transaction receipt cannot reopen an acknowledged WUCT settlement', async (t) => {
+  const { holder, chain, rec, policy, open, rpc } = await burned(t, { wuct: true });
+  await reachSettlement(holder, rec, policy);
+  chain.autoMine = false;
+  let packet: string | undefined;
+  let wrongReceipt: { status: string; transactionHash: string; blockHash: string; blockNumber: string } | undefined;
+  let payoutHash: string | undefined;
+  const sends: string[] = [];
+  const tracked: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') {
+      packet = params[0] as string;
+      sends.push(packet);
+    }
+    if (method === 'eth_getTransactionReceipt' && params[0] === payoutHash && wrongReceipt) return wrongReceipt as T;
+    return rpc.call<T>(method, params);
+  } };
+  const reopen = () => open('holder', tracked);
+  const first = await resumePayout(await reopen(), rec, policy);
+  assert.equal(first.state, 'pending');
+  payoutHash = hx(first.txHash);
+  const request = decodeSignedTx(unhex(packet!)).request;
+  const other = await signTx(holder.signer, { ...request, maxFeePerGas: request.maxFeePerGas + 1n });
+  const block = chain.blocks.at(-1)!;
+  wrongReceipt = { status: '0x0', transactionHash: hx(other.hash), blockHash: hx(block.hash), blockNumber: `0x${block.header.number.toString(16)}` };
+  assert.deepEqual(await resumePayout(await reopen(), rec, policy), first);
+
+  wrongReceipt = undefined;
+  for (let i = 0; i < 20; i++) await chain.mine([]);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await resumePayout(await reopen(), rec, policy), first);
+  assert.equal(sends.length, 1);
+  const blockNumber = BigInt(chain.blocks.length);
+  await chain.flush();
+  assert.deepEqual(await resumePayout(await reopen(), rec, policy), { state: 'paid', txHash: first.txHash, blockNumber });
+  assert.equal(sends.length, 1);
+});
+
+test('the wallet confirms its ambiguous payout when finalized simulation sees it before the receipt proof', async (t) => {
+  const { holder, chain, cfg, rec, policy, rpc, paidEvents } = await burned(t, { wuct: true });
+  await reachSettlement(holder, rec, policy);
+  chain.autoMine = false;
+  const rpcCall = rpc.call.bind(rpc);
+  const firstReply = t.mock.method(rpc, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
+    const result = await rpcCall<T>(method, params);
+    if (method === 'eth_sendRawTransaction') throw new RpcError(503, 0, 'payout accepted but its reply was lost');
+    return result;
+  });
+  const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+  const first = await resumePayout(holder, rec, policy);
+  firstReply.mock.restore();
+  assert.equal(first.state, 'pending');
+  assert.equal(sent.mock.callCount(), 1);
+  await assert.rejects(sent.mock.calls[0].result!, AmbiguousBroadcast);
+  const { request } = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+  assert.equal(paidEvents(), 0);
+
+  let simulatingPayout = false;
+  let sawPaidRevert = false;
+  t.mock.method(rpc, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_call') {
+      const { to, data } = params[0] as { to: string; data: string };
+      if (to === hx(cfg.vault) && data === hx(request.data)) {
+        if (typeof params[1] !== 'object') simulatingPayout = true;
+        else {
+          // Use the real vault-model verdict for the finalized simulation.
+          try { return await chain.call<T>(method, params); }
+          catch (error) {
+            sawPaidRevert = error instanceof RpcError && typeof error.data === 'string' &&
+              error.data.startsWith(selector('AlreadyPaid(bytes32)'));
+            throw error;
+          }
+        }
+      }
+    }
+    if (simulatingPayout && paidEvents() === 0 && method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+      // The receipt and nonce reads for this poll have already run. The payout lands before the finalized simulation.
+      await chain.mineUncertified();
+      assert.equal(paidEvents(), 1);
+    }
+    return rpcCall<T>(method, params);
+  });
+  let waitedForProof = false;
+  const putReturn = holder.bridge.journal.putReturn.bind(holder.bridge.journal);
+  t.mock.method(holder.bridge.journal, 'putReturn', async (record: ReturnRecord) => {
+    await putReturn(record);
+    if (record.paidProof?.txHash === hx(first.txHash) && !waitedForProof) {
+      assert.equal(sawPaidRevert, true);
+      assert.equal(record.paid, undefined);
+      waitedForProof = true;
+      await chain.mine([]); // publish the child carrying the payout block's certificate
+    }
+  });
+  const sign = t.mock.method(holder.signer, 'signTransaction');
+  const blockNumber = BigInt(chain.blocks.length);
+  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'paid', txHash: first.txHash, blockNumber });
+  assert.equal(waitedForProof, true);
+  assert.equal((await holder.bridge.journal.ret(rec.returnId))?.paid?.txHash, hx(first.txHash));
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(sent.mock.callCount(), 1);
+  assert.equal(paidEvents(), 1);
+});
 
 test('a payment by someone else while the payer signs is never followed by a broadcast', async (t) => {
   const { holder, open, chain, cfg, rec, policy, main, paidEvents, eta, file } = await burned(t, { spacing: 11 });
@@ -3981,8 +4125,11 @@ test('cold and ordinary sends stay pending on an incomplete failure proof, repor
         for (let i = 0; i < 20; i++) await chain.mine([]);
         const late = await open('rolled-back', rolled, { seed: key('holder') });
         assert.equal((await run(late)).state, 'pending');
-        assert.ok(offered.length >= 1 && offered.every((raw) => raw === failedRaw), 'only the identical signed bytes');
-        if (route === 'ordinary') assert.equal((await late.returnRecord('coin')).sends.length, (await first.returnRecord('coin')).sends.length);
+        if (route === 'ordinary') {
+          assert.equal((await run(await open('rolled-back', rolled, { seed: key('holder') }))).state, 'pending');
+          assert.equal((await late.returnRecord('coin')).sends.length, (await first.returnRecord('coin')).sends.length);
+        }
+        assert.deepEqual(offered, [failedRaw], 'one offer of the identical signed bytes');
       }
       const missing: JsonRpc = { call: <T>(method: string, params: unknown[]): Promise<T> =>
         method === 'eth_getRawTransactionByBlockHashAndIndex' ? Promise.resolve(null as T) : incomplete.call<T>(method, params) };
@@ -4082,7 +4229,7 @@ async function partialProofReader(t: TestContext, read: (method: string, params:
   return { policy: { ...caps, archives: [`http://127.0.0.1:${(server.address() as { port: number }).port}`] }, requests: () => requests };
 }
 
-test('the wallet\'s own cold-route settle packet whose seen Paid block is replaced is offered again as the same bytes, never vanished', async (t) => {
+for (const acknowledged of [false, true]) test(`the wallet's own ${acknowledged ? 'acknowledged' : 'uncertain'} cold settlement replays once after its Paid block is replaced`, async (t) => {
   const { w, chain, cfg, deployment, open, rpc } = await setup(t, false);
   await burn(w, 'coin', undefined, undefined, caps);
   const rec = await w.returnRecord('coin');
@@ -4097,18 +4244,21 @@ test('the wallet\'s own cold-route settle packet whose seen Paid block is replac
     return [];
   };
   assert.equal((await recoverStep(w, rec, caps)).state, 'checkpoint');
+  chain.autoMine = false;
   let raw!: Uint8Array;
   const interrupted: JsonRpc = { call: <T>(method: string, params: unknown[]): Promise<T> => {
     if (method === 'eth_sendRawTransaction') {
       raw = unhex(params[0] as string);
-      throw new Error('offline after signing payout');
+      if (!acknowledged) throw new Error('offline after signing payout');
     }
     return rpc.call<T>(method, params);
   } };
-  await assert.rejects(resumePayout(await open('holder', interrupted), rec, caps, false), /offline after signing payout/);
+  const offer = await open('holder', interrupted);
+  if (acknowledged) assert.equal((await resumePayout(offer, rec, caps, false)).state, 'pending');
+  else await assert.rejects(resumePayout(offer, rec, caps, false), /offline after signing payout/);
   const settle = decodeSignedTx(raw);
-  await chain.mineUncertified(); // nothing pooled: the packet was never broadcast
-  await chain.mine([raw]); // the settle packet pays, in a block not certified yet
+  if (acknowledged) await chain.mineUncertified();
+  else await chain.mine([raw]);
   const state = { rollback: false, offered: [] as string[] };
   const rolled: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
     if (!state.rollback) {
@@ -4133,10 +4283,8 @@ test('the wallet\'s own cold-route settle packet whose seen Paid block is replac
   assert.equal((await resumePayout(await open('holder', rolled), rec, caps, false)).state, 'pending');
   assert.deepEqual(state.offered, [], 'near the head nothing is offered again');
   for (let i = 5; i < 20; i++) await chain.mine([]);
-  const late = await resumePayout(await open('holder', rolled), rec, caps, false);
-  assert.notEqual(late.state, 'vanished', 'the wallet\'s own packet is never another party\'s payment');
-  assert.equal(late.state, 'pending');
-  assert.ok(state.offered.length >= 1 && state.offered.every((sent) => sent === hx(raw)), 'only the identical settle bytes');
+  for (let i = 0; i < 3; i++) assert.equal((await resumePayout(await open('holder', rolled), rec, caps, false)).state, 'pending');
+  assert.deepEqual(state.offered, [hx(raw)], 'one offer of the identical settle bytes');
   assert.equal((await holder.returnRecord('coin')).paidProof, undefined);
   state.rollback = false; // it lands again (the original block is still the fake chain's)
   assert.equal((await resumePayout(await open('holder', rolled), rec, caps, false)).state, 'paid');

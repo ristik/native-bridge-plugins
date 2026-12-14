@@ -17,6 +17,7 @@ import { HE, HU } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
 import type { Config } from './config.js';
+import type { PayoutReceiptLocation } from './journal.js';
 import { checkCompanion } from './rules.js';
 import { array, isBytes, isUint, scanNative, u256 } from './cbor.js';
 
@@ -274,6 +275,17 @@ export interface ReceiptJson {
   transactionHash: string;
   gasUsed?: string;
   effectiveGasPrice?: string;
+}
+
+/** A receipt's location is usable as a hint only for the exact requested transaction. */
+export function payoutReceiptLocation(txHash: Uint8Array, receipt: ReceiptJson): PayoutReceiptLocation | undefined {
+  const hash = hexOf(txHash);
+  if (typeof receipt.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hash ||
+      typeof receipt.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(receipt.blockHash) ||
+      typeof receipt.blockNumber !== 'string' || !/^0x[0-9a-f]+$/i.test(receipt.blockNumber) ||
+      typeof receipt.status !== 'string' || !/^0x0*[01]$/.test(receipt.status)) return;
+  return { txHash: hash, blockHash: receipt.blockHash.toLowerCase(), blockNumber: BigInt(receipt.blockNumber).toString(),
+    status: BigInt(receipt.status) === 0n ? 0 : 1 };
 }
 
 /** The consensus encoding of a receipt: a legacy RLP list, or type || RLP(...) for types 1..3. */
@@ -548,15 +560,28 @@ export class EvmReader {
   /** The DepositProof container for a receipt log matching the emitter, topic and any supplied fields. */
   public async receiptProof(txHash: Uint8Array, emitter: Uint8Array, topic0: Uint8Array, bindTechnicalRecord = false,
     expected?: { topics: readonly Uint8Array[]; data?: Uint8Array }, archives: readonly EvmReader[] = [],
-    authenticate?: (raw: Uint8Array, uc: Uint8Array) => Promise<void>, bindMintWitness = false): Promise<ReceiptProof> {
+    authenticate?: (raw: Uint8Array, uc: Uint8Array) => Promise<void>, bindMintWitness = false,
+    onReceipt?: (location: PayoutReceiptLocation) => Promise<void>): Promise<ReceiptProof> {
     const r = await this.receipt(txHash);
     if (r === null) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} has no receipt on this node (pending, unknown or pruned)`);
-    if (qtyOf(r!.status, 'status') !== 1n) refuse('Reverted', `transaction 0x${toHex(txHash)} failed: its logs never count`);
+    if (qtyOf(r!.status, 'status') !== 1n) {
+      // Remember an exact failed receipt for rollback tracking. Certification is checked separately.
+      if (onReceipt) {
+        const location = payoutReceiptLocation(txHash, r!);
+        if (location) await onReceipt(location);
+      }
+      refuse('Reverted', `transaction 0x${toHex(txHash)} failed: its logs never count`);
+    }
     const idx = r!.logs.findIndex((l) => eq(bytesOf(l.address, 'address'), emitter) && l.topics.length > 0
       && eq(bytesOf(l.topics[0], 'topic'), topic0) && (expected === undefined || (
         l.topics.length === expected.topics.length && l.topics.every((topic, i) => eq(bytesOf(topic, 'topic'), expected.topics[i]))
         && (expected.data === undefined || eq(bytesOf(l.data, 'log data'), expected.data)))));
     if (idx < 0) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} emitted no such log from 0x${toHex(emitter)}`);
+    if (onReceipt) {
+      const location = payoutReceiptLocation(txHash, r!);
+      if (!location) refuse('ProviderFault', 'invalid receipt location for the requested payout');
+      await onReceipt(location!);
+    }
     const blockHash = fixedOf(r!.blockHash, 32, 'blockHash');
     const sources = archives.length ? [...new Set([this, ...archives])] : undefined;
     const { header, raw } = sources
@@ -878,8 +903,8 @@ export class EvmReader {
     }
   }
 
-  /** Submit a signed raw transaction and verify that a successful reply acknowledges its local hash. */
-  public async sendRaw(raw: Uint8Array): Promise<Uint8Array> {
+  /** Offer signed bytes. Notify the caller only when the RPC explicitly acknowledges the exact hash. */
+  public async sendRaw(raw: Uint8Array, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
     const hash = HE(raw);
     let ack: unknown;
     try {
@@ -898,19 +923,25 @@ export class EvmReader {
     if (typeof ack !== 'string' || ack.toLowerCase() !== hexOf(hash)) {
       throw new AmbiguousBroadcast(hash, 'RPC reply did not acknowledge the expected transaction hash');
     }
+    await onAcknowledged?.(hash.slice());
     return hash;
   }
 
   /** Offer already journaled bytes. Only a pre-relay HTTP 429 permits a retry here. */
-  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep): Promise<Uint8Array> {
+  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
     const saved = Uint8Array.from(raw);
     const hash = HE(saved);
     let remainingWaitMs = 5_000;
+    let acknowledged = false;
+    const notify = onAcknowledged && (async (hash: Uint8Array) => {
+      acknowledged = true;
+      await onAcknowledged(hash);
+    });
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.sendRaw(saved);
+        return await this.sendRaw(saved, notify);
       } catch (e) {
-        if (!(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
+        if (acknowledged || !(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
         const delay = Math.max(0, e.retryAfterMs ?? BACKOFF_BASE_MS * 2 ** attempt);
         if (!Number.isFinite(delay) || delay > remainingWaitMs) throw e;
         remainingWaitMs -= delay;

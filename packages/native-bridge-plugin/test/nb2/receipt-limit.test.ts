@@ -219,7 +219,8 @@ test('a resumed signed ordinary payout runs the exact checks before rebroadcast 
   const { chain, w, owner, payer, returnId, refuse, calls } = await planned('resume');
   await w.burn(returnId, owner);
   chain.autoMine = false;
-  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending', 'signed and broadcast, not mined');
+  chain.faults.ambiguousSends = 1;
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending', 'the send has no wire acknowledgement');
   // the node now refuses the signed bytes at the finalized head: the resume simulates them exactly and records the refusal
   refuse(0n, 'finalized');
   const exact = () => calls.filter((m) => m.startsWith('simulateSigned')).length;
@@ -276,11 +277,12 @@ test('settlement: the same callback logs pay a Paid-only payout and stop the EVM
   assert.equal(chain.vault.state().population, cfg.K - 1n, 'nothing settled');
 });
 
-/** A signed ordinary payout, broadcast and not mined, that the node then refuses at the finalized head: refused once, and recorded. */
+/** A signed ordinary payout with uncertain delivery that finalized simulation refuses and the wallet records. */
 async function refusedPending(seed: string) {
   const x = await planned(seed);
   await x.w.burn(x.returnId, x.owner);
   x.chain.autoMine = false;
+  x.chain.faults.ambiguousSends = 1;
   assert.equal((await x.w.submitRedeem(x.returnId, x.payer)).state, 'pending');
   x.refuse(0n, 'finalized');
   await assert.rejects(x.w.submitRedeem(x.returnId, x.payer), (e: unknown) => e instanceof WalletError && e.reason === 'ReceiptLimit');
