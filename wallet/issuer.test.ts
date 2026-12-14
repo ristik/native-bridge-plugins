@@ -33,6 +33,58 @@ test('issuer commands wait for a certified head covering creation and activation
   assert.deepEqual(exported.activationTx, activation.hash);
 });
 
+test('issuer commands retry an older head even when the receipt is already certified', async t => {
+  const {root, rpc, network, token, creation, activation} = await certifiedIssuerFixture();
+  const creationTx = HE(creation);
+  for (const [phase, height] of [['creation', 2n], ['activation', 3n]] as const) {
+    await t.test(phase, async t => {
+      const evm = new EvmReader(rpc);
+      const currentHeight = evm.blockNumber.bind(evm);
+      let samples = 0;
+      t.mock.method(evm, 'blockNumber', () => ++samples === 1 ? Promise.resolve(height) : currentHeight());
+      const result = await waitForIssuerEvidence(async () => {
+        try {
+          return await (phase === 'creation'
+            ? inspectIssuerCreation(evm, root.trust, network, token, creationTx)
+            : discoverIssuer(evm, root.trust, network, token));
+        } catch (error) {
+          assert(error instanceof WalletError);
+          assert.equal(error.reason, 'Unconfirmed');
+          assert.match(error.message, new RegExp(`authenticated head has not reached ${phase} block ${height}`));
+          throw error;
+        }
+      }, 10_000, 0);
+      // The old head was sampled while the original receipt and its certifying child were both served.
+      assert.equal(samples, 2);
+      if ('head' in result) {
+        assert.equal(result.creationBlock, height);
+        assert(result.head.header.number >= height);
+      } else {
+        assert.equal(result.activationBlock, height);
+        assert.deepEqual(result.activationTx, activation.hash);
+      }
+    });
+  }
+});
+
+test('a valid certificate for a different block fails issuer inspection without retrying', async () => {
+  const {root, chain, cfg, rpc, network, token, creation} = await certifiedIssuerFixture();
+  const evm = new EvmReader(rpc);
+  const wrongBlock = chain.blocks[1];
+  assert.deepEqual((await evm.certifiedExecutionAt(cfg, root.trust, 1n)).hash, wrongBlock.hash);
+  assert(wrongBlock.uc);
+  chain.blocks.splice(3);
+  await chain.mine([], wrongBlock.uc); // The child commits a valid UC for block 1 instead of creation block 2.
+  await chain.mine([]);
+
+  let reads = 0;
+  await assert.rejects(waitForIssuerEvidence(() => {
+    reads++;
+    return inspectIssuerCreation(evm, root.trust, network, token, HE(creation));
+  }, 10_000), {rule: 'DepositHeader', message: /not the certified block/});
+  assert.equal(reads, 1);
+});
+
 test('the issuer evidence deadline interrupts both a pending retry and an in-flight read', async () => {
   const pending = new WalletError('CompanionUnknown', 'block 12 has no canonical child');
   await assert.rejects(waitForIssuerEvidence(async () => { throw pending; }, 10, 30_000),
