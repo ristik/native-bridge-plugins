@@ -200,7 +200,7 @@ export interface ReturnRecord extends Base {
   /** The payer of the first durable payout send, shared by both routes. */
   executionPayer?: Hex;
   /** A mined payment hint whose certified proof is still being fetched. */
-  paidProof?: { txHash: Hex; reads: number; block?: Dec };
+  paidProof?: { txHash: Hex; reads: number; block?: Dec; receiptSeen?: true };
   /**
    * A payout simulation the bridge-receipt limit refused (bft-core#1355): the exact inputs' digest, so the same transaction is not tried
    * again until the caller asks (the burn, its recipient and its checkpoints stay as they are).
@@ -468,12 +468,20 @@ export class Journal {
   /** Remember the wire acknowledgement of these exact payout bytes across wallet opens. */
   public async recordPayoutAcknowledgement(hash: Uint8Array): Promise<void> {
     const key = this.key('payout-ack', toHex(hash));
-    await this.store.putIf(key, null, '1');
+    const previous = await this.store.get(key);
+    if (previous === '1') return;
+    await this.store.putIf(key, previous, '1');
     if (await this.store.get(key) !== '1') refuse('JournalNotPersisted', 'the payout acknowledgement did not read back');
   }
 
   public async hasPayoutAcknowledgement(hash: Uint8Array): Promise<boolean> {
     return await this.store.get(this.key('payout-ack', toHex(hash))) === '1';
+  }
+
+  public async clearPayoutAcknowledgement(hash: Uint8Array): Promise<void> {
+    const key = this.key('payout-ack', toHex(hash));
+    await this.store.putIf(key, '1', '');
+    if (await this.store.get(key) === '1') refuse('JournalNotPersisted', 'the payout acknowledgement could not be cleared');
   }
 
   private async readSharedReturn(key: string, domain: string, id: string): Promise<ReturnRecord> {

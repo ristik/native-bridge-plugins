@@ -2836,17 +2836,18 @@ export class NativeBridgeV2 {
     const candidates = new Map<string, Uint8Array>();
     // pruned: a reader answered in this call that it no longer holds part of the proof (missing names it)
     // block: the latest block the claim was seen in (receipt or log); gone: a peer claim no reader holds on its canonical chain any more
-    const hinted = new Map<string, { tx: Uint8Array; pruned: boolean; missing?: string; block?: bigint; gone?: boolean }>();
-    const addHint = (tx: Uint8Array, pruned = false, missing?: string, block?: bigint) => {
+    const hinted = new Map<string, { tx: Uint8Array; pruned: boolean; missing?: string; block?: bigint; gone?: boolean; receiptSeen?: true }>();
+    const addHint = (tx: Uint8Array, pruned = false, missing?: string, block?: bigint, receiptSeen?: true) => {
       const key = hex(tx);
       const prior = hinted.get(key);
       const seen = prior?.block === undefined || (block !== undefined && block > prior.block) ? block : prior.block;
-      hinted.set(key, { tx, pruned: pruned || prior?.pruned === true, missing: prior?.missing ?? missing, block: seen ?? prior?.block });
+      hinted.set(key, { tx, pruned: pruned || prior?.pruned === true, missing: prior?.missing ?? missing,
+        block: seen ?? prior?.block, receiptSeen: receiptSeen ?? prior?.receiptSeen });
     };
     if (rec.paidProof) {
       const tx = unhex(rec.paidProof.txHash);
       candidates.set(rec.paidProof.txHash, tx);
-      addHint(tx, false, undefined, rec.paidProof.block === undefined ? undefined : undec(rec.paidProof.block));
+      addHint(tx, false, undefined, optional(rec.paidProof.block), rec.paidProof.receiptSeen);
     }
     for (const tx of evidence?.settlements ?? []) candidates.set(hex(tx), tx);
     for (const send of rec.sends) {
@@ -2921,6 +2922,7 @@ export class NativeBridgeV2 {
       const outcome = send?.failed ? undefined : await this.exactFailure(tx, archives);
       const failure = send?.failed ?? outcome?.failed;
       if (!failure) {
+        if (outcome?.receiptSeen) hint.receiptSeen = true;
         for (const at of outcome?.at ?? []) if (hint.block === undefined || at.number > hint.block) hint.block = at.number;
         const mine = send ? decodeSignedTx(unhex(send.raw)) : own.get(hash);
         if (!mine && outcome) {
@@ -2940,10 +2942,10 @@ export class NativeBridgeV2 {
           hint.gone = true; // another party's payment: report it, sign nothing
           continue;
         }
-        // this wallet's own send or packet is gone from the chain: forget the observation; reconcileSend (or the continuation route's
-        // pending packet) offers the identical bytes again
+        // A vanished receipt and an unused nonce reopen the exact send. A log-only hint does not retire the acknowledgement.
         const signed = mine;
         if (await this.evm.nonce(signed.from, 'latest') > signed.request.nonce) continue; // its nonce is used: not gone, wait
+        if (persist && hint.receiptSeen) await this.journal.clearPayoutAcknowledgement(tx);
         if (rec.paidProof?.txHash === hash) delete rec.paidProof;
         changed = true;
         hinted.delete(hash);
@@ -2975,8 +2977,9 @@ export class NativeBridgeV2 {
       // A marker of the claim under proof (a resend waits for it), not a budget: only this read's pruned answer means needs-archive.
       const reads = Math.min(FAILURE_PROOF_READS, (rec.paidProof?.txHash === txHash ? rec.paidProof.reads : 0) + 1);
       const block = next.block === undefined ? undefined : dec(next.block);
-      if (rec.paidProof?.txHash !== txHash || rec.paidProof.reads !== reads || rec.paidProof.block !== block) {
-        rec.paidProof = { txHash, reads, ...(block === undefined ? {} : { block }) };
+      if (rec.paidProof?.txHash !== txHash || rec.paidProof.reads !== reads || rec.paidProof.block !== block ||
+          rec.paidProof.receiptSeen !== next.receiptSeen) {
+        rec.paidProof = { txHash, reads, ...(block === undefined ? {} : { block }), ...(next.receiptSeen ? { receiptSeen: true } : {}) };
         changed = true;
       }
       if (changed && persist) await this.journal.putReturn(rec);
@@ -3029,6 +3032,7 @@ export class NativeBridgeV2 {
     if (seen || send.failureProofReads !== undefined) {
       const ref = send.failureBlock !== undefined ? undec(send.failureBlock) : optional(rec.firstSendBlock);
       if (await this.claimGone(at, ref, archives, new Map()) && await this.evm.nonce(from, 'latest') <= request.nonce) {
+        if (send.failureBlock !== undefined) await this.journal.clearPayoutAcknowledgement(txHash);
         if (send.failureProofReads !== undefined || send.failureBlock !== undefined) {
           delete send.failureProofReads;
           delete send.failureBlock;
@@ -3185,7 +3189,9 @@ export class NativeBridgeV2 {
   }
 
   private async exactFailure(txHash: Uint8Array, archives: readonly EvmReader[]) {
+    const expectedHash = hex(txHash);
     let seen = false;
+    let receiptSeen = false;
     let attempted = false;
     let pruned = false;
     let missing: string | undefined;
@@ -3195,11 +3201,12 @@ export class NativeBridgeV2 {
         const receipt = await reader.receipt(txHash);
         if (!receipt) continue;
         seen = true;
+        if (typeof receipt.transactionHash === 'string' && receipt.transactionHash.toLowerCase() === expectedHash) receiptSeen = true;
         at.push({ reader, number: BigInt(receipt.blockNumber), hash: unhex(receipt.blockHash) });
         if (BigInt(receipt.status) !== 0n) continue;
         attempted = true;
         await this.retryingTrust((trust) => reader.verifyFailedReceipt(txHash, this.cfg, trust, receipt, archives));
-        return { seen, attempted, pruned, missing, at, failed: { txHash: hex(txHash), blockHash: hex(unhex(receipt.blockHash)) } };
+        return { seen, receiptSeen, attempted, pruned, missing, at, failed: { txHash: expectedHash, blockHash: hex(unhex(receipt.blockHash)) } };
       } catch (e) {
         if (e instanceof WalletError && e.reason === 'TrustInput') throw e;
         if (e instanceof RpcError && e.retryable) throw e; // a transport failure is not an absence of evidence
@@ -3209,7 +3216,7 @@ export class NativeBridgeV2 {
         }
       }
     }
-    return { seen, attempted, pruned, missing, at, failed: undefined };
+    return { seen, receiptSeen, attempted, pruned, missing, at, failed: undefined };
   }
 
   /**

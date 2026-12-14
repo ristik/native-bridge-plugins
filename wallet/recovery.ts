@@ -1877,6 +1877,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   // A failed receipt seen before and gone from the chain CERTIFICATION_DEPTH blocks on, its nonce unused: the packet is alive again
   if (mined === 'missing' && pending.failureProofReads !== undefined && pending.failureBlock !== undefined &&
       await w.bridge.evm.saneHead() >= BigInt(pending.failureBlock) + CERTIFICATION_DEPTH && await w.bridge.evm.nonce(from, 'latest') <= request.nonce) {
+    if (pending.cut.kind === 'settle') await w.bridge.journal.clearPayoutAcknowledgement(hash);
     delete pending.failureProofReads;
     delete pending.failureBlock;
     saveRecovery(w, rec, journal);
@@ -1949,6 +1950,10 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
   };
   if (mined === 'missing' || mined === 'pending') return unresolved();
   if (mined === 'failed') {
+    if (settlement) {
+      // The certified failure ends this wait. If its branch is later replaced, the existing nonce recovery can offer again.
+      await w.bridge.journal.clearPayoutAcknowledgement(hash);
+    }
     (journal.attempts ??= []).push(pending.raw);
     delete journal.pending;
     saveRecovery(w, rec, journal);

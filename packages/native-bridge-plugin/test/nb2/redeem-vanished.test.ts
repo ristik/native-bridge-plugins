@@ -101,6 +101,31 @@ for (const mode of ['vanished', 'non-canonical'] as const) {
   });
 }
 
+test('a vanished log with no seen receipt leaves an acknowledged send pending without replay', async () => {
+  const { chain, options, store, payer, returnId, seed, w } = await burned('log-only');
+  chain.autoMine = false;
+  assert.equal((await w.submitRedeem(returnId, payer)).state, 'pending');
+  await chain.mineUncertified();
+  const { rpc, state } = rolledBack(chain, 'vanished');
+  const signed = (await record(store))[1].sends[0];
+  state.tx = signed.hash;
+  state.data = `0x${toHex(decodeSignedTx(Buffer.from(signed.raw.slice(2), 'hex')).request.data)}`;
+  state.nonce = BigInt(signed.nonce);
+  const withoutReceipt: JsonRpc = { call: <T>(method: string, params: unknown[]): Promise<T> =>
+    method === 'eth_getTransactionReceipt' && params[0] === state.tx ? Promise.resolve(null as T) : rpc.call<T>(method, params) };
+  const v = await NativeBridgeV2.open({ ...options(seed, store), rpc: withoutReceipt });
+  assert.equal((await v.reconcile(returnId)).state, 'pending');
+  const [, seen] = await record(store);
+  assert.ok(seen.paidProof?.block, 'the block from the log was remembered');
+  assert.equal(seen.paidProof.receiptSeen, undefined);
+
+  state.rollback = true;
+  for (let i = 0; i < 20; i++) await chain.mine([]);
+  assert.equal((await v.reconcile(returnId)).state, 'pending');
+  assert.equal((await record(store))[1].paidProof, undefined, 'the vanished log was dropped');
+  assert.deepEqual(state.sent, []);
+});
+
 test('another party\'s payment that vanished 20 blocks later is reported as vanished, signs nothing, and is paid if it lands again', async () => {
   const { chain, options, store, payer, returnId, seed, w } = await burned('peer');
   chain.autoMine = false;
