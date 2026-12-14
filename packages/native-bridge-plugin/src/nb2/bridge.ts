@@ -3041,15 +3041,18 @@ export class NativeBridgeV2 {
     }
     let { seen, pruned, attempted } = evidence!;
     const { missing, at } = evidence!;
-    // A receipt seen before and gone from the chain (rolled back, or only in a block that is not canonical; its nonce unused): the send
-    // is alive again, and the same bytes are offered again
-    if (evidence!.complete && (seen || send.failureProofReads !== undefined)) {
-      const ref = send.failureBlock !== undefined ? undec(send.failureBlock) : optional(rec.firstSendBlock);
+    const observed = await this.journal.payoutReceipt(txHash);
+    let failedReceipt = observed?.status === 0 ? observed : undefined;
+    // A failed receipt can disappear before the proof reader has ever recorded a failure attempt.
+    if (evidence!.complete && (seen || send.failureProofReads !== undefined || failedReceipt)) {
+      const ref = optional(send.failureBlock ?? failedReceipt?.blockNumber ?? rec.firstSendBlock);
       const heads = new Map<EvmReader, bigint>();
-      if (await this.claimGone(at, ref, archives, heads) && await this.evm.nonce(from, 'latest') <= request.nonce) {
-        const observed = await this.journal.payoutReceipt(txHash);
-        if (observed?.status === 0 && exact?.complete && await this.claimGone(exact.at, undec(observed.blockNumber), archives, heads)) {
-          await this.journal.reopenPayout(observed);
+      if (await this.claimGone(at, ref, archives, heads) &&
+          (!failedReceipt || exact?.complete && await this.claimGone(exact.at, undec(failedReceipt.blockNumber), archives, heads)) &&
+          await this.evm.nonce(from, 'latest') <= request.nonce) {
+        if (failedReceipt) {
+          await this.journal.reopenPayout(failedReceipt);
+          failedReceipt = undefined;
         }
         if (send.failureProofReads !== undefined || send.failureBlock !== undefined) {
           delete send.failureProofReads;
@@ -3071,7 +3074,7 @@ export class NativeBridgeV2 {
       }
     }
     if (pruned) return { state: 'needs-archive', txHash, missing };
-    if (evidence!.complete && !seen && (resubmit || onExpired) && send.failureProofReads === undefined) {
+    if (evidence!.complete && !seen && (resubmit || onExpired) && send.failureProofReads === undefined && !failedReceipt) {
       // An acknowledged offer stays receipt-only while its outcome is still unknown.
       if (await this.journal.hasPayoutAcknowledgement(txHash)) return { state: 'pending', txHash };
       // the same durable bridge-receipt guard as a fresh payout before the signed bytes go out again: a recorded refusal of these

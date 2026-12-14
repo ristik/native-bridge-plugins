@@ -564,7 +564,14 @@ export class EvmReader {
     onReceipt?: (location: PayoutReceiptLocation) => Promise<void>): Promise<ReceiptProof> {
     const r = await this.receipt(txHash);
     if (r === null) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} has no receipt on this node (pending, unknown or pruned)`);
-    if (qtyOf(r!.status, 'status') !== 1n) refuse('Reverted', `transaction 0x${toHex(txHash)} failed: its logs never count`);
+    if (qtyOf(r!.status, 'status') !== 1n) {
+      // Remember an exact failed receipt for rollback tracking. Certification is checked separately.
+      if (onReceipt) {
+        const location = payoutReceiptLocation(txHash, r!);
+        if (location) await onReceipt(location);
+      }
+      refuse('Reverted', `transaction 0x${toHex(txHash)} failed: its logs never count`);
+    }
     const idx = r!.logs.findIndex((l) => eq(bytesOf(l.address, 'address'), emitter) && l.topics.length > 0
       && eq(bytesOf(l.topics[0], 'topic'), topic0) && (expected === undefined || (
         l.topics.length === expected.topics.length && l.topics.every((topic, i) => eq(bytesOf(topic, 'topic'), expected.topics[i]))

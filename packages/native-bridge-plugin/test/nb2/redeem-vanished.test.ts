@@ -12,7 +12,7 @@ import { HE } from '../../src/nb2/crypto.js';
 import { toHex } from '../../src/bytes.js';
 import { decodeSignedTx, signTx } from '../../src/nb2/evm.js';
 import { MemoryJournalStore, type ReturnRecord } from '../../src/nb2/journal.js';
-import { CERTIFICATION_DEPTH, type JsonRpc } from '../../src/nb2/rpc.js';
+import { CERTIFICATION_DEPTH, type JsonRpc, type ReceiptJson } from '../../src/nb2/rpc.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { evmAccount, key, setup } from './world.js';
 
@@ -142,6 +142,54 @@ test('one receipt read before certification is sufficient to replay once per dis
   for (let i = 0; i < 20; i++) await fork.mine([]);
   for (let i = 0; i < 3; i++) assert.equal((await (await openLater()).reconcile(returnId)).state, 'pending');
   assert.deepEqual(later.state.sent, [signed.raw]);
+});
+
+for (const phase of ['submission', 'reconciliation'] as const) test(`one failed receipt during ${phase} allows one replay after rollback`, async () => {
+  const { chain, options, store, payer, returnId, seed } = await burned(`single failed receipt during ${phase}`);
+  chain.autoMine = false;
+  const failAndMine = async () => {
+    chain.faults.recipients.set(toHex(HE(key(`${seed} r`)).slice(12)), 'reverts');
+    await chain.mineUncertified();
+  };
+  const { rpc, state } = rolledBack(chain, 'vanished');
+  const receipts: ReceiptJson[] = [];
+  const oneReceipt: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    const result = await rpc.call<T>(method, params);
+    if (method === 'eth_sendRawTransaction' && !state.tx) {
+      const { hash, request } = decodeSignedTx(Buffer.from((params[0] as string).slice(2), 'hex'));
+      state.tx = `0x${toHex(hash)}`;
+      state.nonce = request.nonce;
+      state.data = `0x${toHex(request.data)}`;
+      if (phase === 'submission') await failAndMine();
+    }
+    if (method === 'eth_getTransactionReceipt' && params[0] === state.tx && result !== null) {
+      receipts.push(result as ReceiptJson);
+      state.rollback = true;
+    }
+    return result;
+  } };
+  const open = () => NativeBridgeV2.open({ ...options(seed, store), rpc: oneReceipt });
+  const wallet = await open();
+  assert.equal((await wallet.submitRedeem(returnId, payer)).state, 'pending');
+  if (phase === 'reconciliation') {
+    assert.deepEqual(receipts, []);
+    await failAndMine();
+    assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  }
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].transactionHash, state.tx);
+  assert.equal(receipts[0].status, '0x0');
+  const [send] = (await record(store))[1].sends;
+  assert.equal(send.failed, undefined);
+  assert.equal(send.failureProofReads, undefined);
+
+  for (let i = 0; i < 5; i++) await chain.mine([]);
+  assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(state.sent, []);
+  for (let i = 5; i < 20; i++) await chain.mine([]);
+  for (let i = 0; i < 3; i++) assert.equal((await (await open()).reconcile(returnId)).state, 'pending');
+  assert.deepEqual(state.sent, [send.raw]);
+  assert.equal((await record(store))[1].sends[0].failed, undefined);
 });
 
 for (const savedBid of [false, true]) test(`a ${savedBid ? 'different saved bid at the same nonce' : 'mismatched transaction receipt'} cannot reopen an acknowledged send`, async () => {
