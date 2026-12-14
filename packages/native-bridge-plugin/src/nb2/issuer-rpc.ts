@@ -18,8 +18,10 @@ const transfer = HE(ascii('Transfer(address,address,uint256)'));
 const zero = new Uint8Array(32);
 const roleSlot = (address: Uint8Array) => beInt(HE(addressWord(address), zero));
 
-async function locate(evm: EvmReader, emitter: Uint8Array, topics: string[], from: bigint, through: bigint) {
-  // An RPC can withhold history, but only a verified receipt can establish membership.
+async function locate(evm: EvmReader, emitter: Uint8Array, topics: string[], from: bigint, certifiedHeight: bigint) {
+  // Include the execution tip so a transaction in its block can be found before its certifying child arrives.
+  // The log search gives only a locator. The receipt and state proofs below establish the facts.
+  const through = certifiedHeight + 1n;
   for (let start = from; start <= through; start += 10_000n) {
     const end = start + 9_999n < through ? start + 9_999n : through;
     const hits = await evm.logs(emitter, topics, start, end);
@@ -54,6 +56,16 @@ export async function inspectIssuerCreation(evm: EvmReader, trust: TrustInput, n
   }
   bindTrust(trust, cfg);
   const head = await evm.certifiedExecutionHead(cfg, trust);
+  const creationTx = creationHint ?? await locate(evm, token, [hex(transfer), hex(zero)], 0n, head.header.number);
+  const created = await evm.receiptProof(creationTx, token, transfer, false, undefined, [], undefined, true);
+  const minted = await verifyReceiptLog(cfg, trust, created.proof, token);
+  const creationBlockHash = HE(created.proof.header);
+  if (minted.header.number > head.header.number) {
+    return refuse('Unconfirmed', `issuer token: the authenticated head has not reached creation block ${minted.header.number}`);
+  }
+  if (!await evm.isFinalizedBlock(minted.header.number, creationBlockHash)) {
+    return refuse('Unconfirmed', 'issuer token: the certified creation is not finalized');
+  }
   const [tokenAccount, , verifier] = await Promise.all([
     evm.accountAt(head, token), evm.storageAt(head, network.factory, network.factoryRuntimeHash, []), evm.accountAt(head, cfg.verifier),
   ]);
@@ -62,13 +74,6 @@ export async function inspectIssuerCreation(evm: EvmReader, trust: TrustInput, n
     return reject('runtime is outside the published templates');
   }
   if (!verifier.codeHash || !eq(verifier.codeHash, cfg.verifierCodeHash)) return reject('certified verifier runtime differs from the factory configuration');
-  const creationTx = creationHint ?? await locate(evm, token, [hex(transfer), hex(zero)], 0n, head.header.number);
-  const created = await evm.receiptProof(creationTx, token, transfer, false, undefined, [], undefined, true);
-  const minted = await verifyReceiptLog(cfg, trust, created.proof, token);
-  const creationBlockHash = HE(created.proof.header);
-  if (minted.header.number > head.header.number || !await evm.isFinalizedBlock(minted.header.number, creationBlockHash)) {
-    return refuse('Unconfirmed', 'issuer token: the certified creation is not finalized');
-  }
   const raw = await evm.transactionAt(creationBlockHash, created.proof.txIndex, creationTx);
   const {template, args} = verifyIssuerCreation(raw, chain, token, tokenRuntime);
   const mintTopics = [transfer, zero, addressWord(args.holder)];
@@ -86,6 +91,17 @@ export async function discoverIssuer(evm: EvmReader, trust: TrustInput, network:
   const { cfg, gamma, tokenRuntime, template, args, vault, recovery, creationTx, creationBlock, creationIndex, head } =
     await inspectIssuerCreation(evm, trust, network, token, hints.creationTx);
   token = cfg.erc20!.token;
+  const topics = [TOPIC.ERC20Activated, addressWord(token), addressWord(vault), addressWord(recovery)];
+  const activationTx = hints.activationTx ?? await locate(evm, network.factory, topics.map(hex), network.factoryBlock, head.header.number);
+  const activation = await evm.receiptProof(activationTx, network.factory, topics[0], false, {topics}, [], undefined, true);
+  const activated = await verifyReceiptLog(cfg, trust, activation.proof, network.factory);
+  const activationBlockHash = HE(activation.proof.header);
+  if (activated.header.number > head.header.number) {
+    return refuse('Unconfirmed', `issuer token: the authenticated head has not reached activation block ${activated.header.number}`);
+  }
+  if (!await evm.isFinalizedBlock(activated.header.number, activationBlockHash)) {
+    return refuse('Unconfirmed', 'issuer token: the certified activation is not finalized');
+  }
   const [roles, vaultAccount, recoveryAccount] = await Promise.all([
     evm.storageAt(head, network.factory, network.factoryRuntimeHash, [roleSlot(vault), roleSlot(recovery)], [vault, recovery]),
     evm.accountAt(head, vault), evm.accountAt(head, recovery),
@@ -96,18 +112,10 @@ export async function discoverIssuer(evm: EvmReader, trust: TrustInput, network:
     return reject('the predicted bridge pair is not registered at the pinned factory');
   }
 
-  const topics = [TOPIC.ERC20Activated, addressWord(token), addressWord(vault), addressWord(recovery)];
-  const activationTx = hints.activationTx ?? await locate(evm, network.factory, topics.map(hex), network.factoryBlock, head.header.number);
-  const activation = await evm.receiptProof(activationTx, network.factory, topics[0], false, {topics}, [], undefined, true);
-  const activated = await verifyReceiptLog(cfg, trust, activation.proof, network.factory);
   const domain = domainOf(gamma);
-  if (activated.header.number < network.factoryBlock || activated.header.number > head.header.number || activated.topics.length !== topics.length ||
+  if (activated.header.number < network.factoryBlock || activated.topics.length !== topics.length ||
       activated.topics.some((t, i) => !eq(t, topics[i])) || !eq(activated.data, concat(domain, vaultRuntime, recoveryRuntime))) {
     return reject('certified factory activation differs from the predicted pair or domain');
-  }
-  const activationBlockHash = HE(activation.proof.header);
-  if (!await evm.isFinalizedBlock(activated.header.number, activationBlockHash)) {
-    return refuse('Unconfirmed', 'issuer token: the certified activation is not finalized');
   }
   await evm.transactionAt(activationBlockHash, activation.proof.txIndex, activationTx);
 

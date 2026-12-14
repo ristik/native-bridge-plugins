@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/AggregatorClient.js';
 
 import { eq } from '../packages/native-bridge-plugin/src/bytes.js';
@@ -8,7 +9,7 @@ import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { refreshAll } from './trust.js';
 
-import { b1CalibrationDigest, deriveIssuerAdmission, EvmReader, HttpJsonRpc, RECEIPT_RULE_V2, TrustInput,
+import { b1CalibrationDigest, deriveIssuerAdmission, EvmReader, HttpJsonRpc, RECEIPT_RULE_V2, TrustInput, WalletError,
   type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerMeasurement, type IssuerNetwork, type IssuerTemplate } from '../packages/native-bridge-plugin/src/nb2/index.js';
 
 export interface IssuerProfilePin { path: string; sha256: string }
@@ -66,15 +67,48 @@ export async function issuerReader(pin: IssuerProfilePin, rpc: string, aggregato
     throw new Error('RPC serves another issuer network');
   }
   const source = new AggregatorClient(aggregator ?? `${new URL(rpc).origin}/aggregator`);
-  const certified = async <T>(read: (trust: TrustInput) => Promise<T>): Promise<T> => {
-    try { return await read(trust); }
+  const certified = <T>(read: (reader: EvmReader, trust: TrustInput) => Promise<T>): Promise<T> => waitForIssuerEvidence(async signal => {
+    const reader = new EvmReader(new HttpJsonRpc(rpc, {
+      fetch: (input, init) => fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }),
+      sleep: ms => delay(ms, undefined, {signal}),
+    }));
+    try { return await read(reader, trust); }
     catch (error) {
       if (!isCertificationTrustPending(error)) throw error;
-      await refreshAll(trust, source, 64, () => undefined, AbortSignal.timeout(15_000));
-      return read(trust);
+      await refreshAll(trust, source, 64, () => undefined, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+      return read(reader, trust);
     }
-  };
+  });
   return {policy, certified, evm, trustBundle, trustPin};
+}
+
+/** Wait only for missing certification or finality. The read and its I/O share the polling deadline. */
+export async function waitForIssuerEvidence<T>(read: (signal: AbortSignal) => Promise<T>, waitMs = 60_000, pollMs = 2_000): Promise<T> {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const timer = setTimeout(() => controller.abort(), waitMs);
+  let pending: WalletError | undefined;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        const result = await read(signal);
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (!(error instanceof WalletError) || (error.reason !== 'CompanionUnknown' && error.reason !== 'Unconfirmed')) throw error;
+        pending = error;
+      }
+      await delay(pollMs, undefined, {signal});
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    const detail = pending ? ` (${pending.message})` : '';
+    throw new Error(`Timed out after ${waitMs / 1_000}s waiting for an authenticated head covering the issuer transaction${detail}.`,
+      {cause: pending ?? error});
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Load the release files only after authenticating the factory at the selected head. */
