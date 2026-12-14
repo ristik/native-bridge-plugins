@@ -203,6 +203,22 @@ test('a saved send stops retrying after an ambiguous response', async () => {
     ['eth_sendRawTransaction', 'eth_getTransactionReceipt', 'eth_sendRawTransaction']);
 });
 
+test('only a wire reply with the exact hash acknowledges a saved send', async () => {
+  const raw = Uint8Array.of(1);
+  const hash = HE(raw);
+  const refused = (message: string) => reply(200, JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message } }));
+  const g = gateway([refused('nonce too low'), refused('already known'), reply(503, '{}'), ok(`0x${toHex(hash)}`)]);
+  const evm = new EvmReader(new HttpJsonRpc('http://x', { fetch: g.fetchFn }));
+  const acknowledgements: Uint8Array[] = [];
+  const send = () => evm.sendSavedRaw(raw, undefined, async (ack) => { acknowledgements.push(ack); });
+  assert.deepEqual(await send(), hash);
+  assert.deepEqual(await send(), hash);
+  await assert.rejects(send(), AmbiguousBroadcast);
+  assert.deepEqual(acknowledgements, []);
+  assert.deepEqual(await send(), hash);
+  assert.deepEqual(acknowledgements, [hash]);
+});
+
 test('a receipt found after a saved send was throttled prevents another offer', async () => {
   const raw = Uint8Array.of(1);
   const hash = HE(raw);

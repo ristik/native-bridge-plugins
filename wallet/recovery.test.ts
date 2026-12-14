@@ -16,7 +16,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
+  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, domainOf,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -522,21 +522,70 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     assert.equal(paidEvents(), 1);
   });
 
-test('the wallet confirms its acknowledged payout when finalized simulation sees it before the receipt proof', async (t) => {
+for (const ordinary of [false, true]) test(`an acknowledged ${ordinary ? 'ordinary' : 'WUCT recovery'} payout waits for certification without a second wire send`, async (t) => {
+  const recovery = ordinary ? undefined : await burned(t, { wuct: true });
+  const { chain, open, rpc, w } = recovery ?? await setup(t, true);
+  const holder = recovery?.holder ?? w;
+  const policy = recovery?.policy ?? caps;
+  if (ordinary) await burn(holder, 'coin', undefined, undefined, policy);
+  const rec = await holder.returnRecord('coin');
+  if (!ordinary) await reachSettlement(holder, rec, policy);
+  chain.autoMine = false;
+
+  let now = Date.now();
+  let initialReceiptWait = true;
+  const sends: string[] = [];
+  const tracked: JsonRpc = { call: async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_sendRawTransaction') sends.push(params[0] as string);
+    if (ordinary && initialReceiptWait && sends.length === 1 && method === 'eth_getTransactionReceipt') {
+      now += 180_001; // expire the initial receipt wait without mining the payout
+      initialReceiptWait = false;
+    }
+    return rpc.call<T>(method, params);
+  } };
+  const reopen = () => open('holder', tracked, ordinary ? { now: () => now } : undefined);
+  const original = await reopen();
+  const originalSign = t.mock.method(original.signer, 'signTransaction');
+  const first = await resumePayout(original, rec, policy, ordinary);
+  assert.equal(first.state, 'pending');
+  assert.equal(sends.length, 1);
+  assert.deepEqual(decodeSignedTx(unhex(sends[0])).hash, first.txHash);
+
+  assert.deepEqual(await resumePayout(original, rec, policy, ordinary), first);
+  const restarted = await reopen();
+  const restartedSign = t.mock.method(restarted.signer, 'signTransaction');
+  assert.deepEqual(await resumePayout(restarted, rec, policy, ordinary), first);
+  assert.equal(sends.length, 1);
+
+  const blockNumber = BigInt(chain.blocks.length);
+  await chain.flush();
+  assert.deepEqual(await resumePayout(restarted, rec, policy, ordinary), { state: 'paid', txHash: first.txHash, blockNumber });
+  assert.equal(sends.length, 1);
+  assert.equal(originalSign.mock.callCount(), 1);
+  assert.equal(restartedSign.mock.callCount(), 0);
+});
+
+test('the wallet confirms its ambiguous payout when finalized simulation sees it before the receipt proof', async (t) => {
   const { holder, chain, cfg, rec, policy, rpc, paidEvents } = await burned(t, { wuct: true });
   await reachSettlement(holder, rec, policy);
   chain.autoMine = false;
+  const rpcCall = rpc.call.bind(rpc);
+  const firstReply = t.mock.method(rpc, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
+    const result = await rpcCall<T>(method, params);
+    if (method === 'eth_sendRawTransaction') throw new RpcError(503, 0, 'payout accepted but its reply was lost');
+    return result;
+  });
   const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
   const first = await resumePayout(holder, rec, policy);
+  firstReply.mock.restore();
   assert.equal(first.state, 'pending');
   assert.equal(sent.mock.callCount(), 1);
-  assert.deepEqual(await sent.mock.calls[0].result, first.txHash);
+  await assert.rejects(sent.mock.calls[0].result!, AmbiguousBroadcast);
   const { request } = decodeSignedTx(sent.mock.calls[0].arguments[0]);
   assert.equal(paidEvents(), 0);
 
   let simulatingPayout = false;
   let sawPaidRevert = false;
-  const rpcCall = rpc.call.bind(rpc);
   t.mock.method(rpc, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
     if (method === 'eth_call') {
       const { to, data } = params[0] as { to: string; data: string };

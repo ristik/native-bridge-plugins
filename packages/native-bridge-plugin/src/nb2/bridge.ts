@@ -2636,7 +2636,7 @@ export class NativeBridgeV2 {
         await this.checkB1Payout(fresh, signer.address, { nonce: tx.request.nonce, to: this.cfg.vault, bid: tx.request, ordinary: rtx.calldata },
           { ...terms, known: [...known, { hash: tx.hash, to: this.cfg.vault }] });
       }
-      const r = await this.broadcastAndWait(tx);
+      const r = await this.broadcastAndWait(tx, (hash) => this.journal.recordPayoutAcknowledgement(hash));
       if (r === null) return { state: 'pending', txHash: tx.hash };
       const outcome = await this.reconcileRecord(fresh, archives, { readOnly: true, pending });
       if (outcome.state !== 'not-paid') return outcome;
@@ -3050,6 +3050,8 @@ export class NativeBridgeV2 {
     }
     if (pruned) return { state: 'needs-archive', txHash, missing };
     if (!seen && (resubmit || onExpired) && send.failureProofReads === undefined) {
+      // An acknowledged offer stays receipt-only while its outcome is still unknown.
+      if (await this.journal.hasPayoutAcknowledgement(txHash)) return { state: 'pending', txHash };
       // the same durable bridge-receipt guard as a fresh payout before the signed bytes go out again: a recorded refusal of these
       // exact inputs is repeated locally, the exact latest-state simulation of the signed type and fees runs and records, and so
       // does the finalized check below (bft-core#1355)
@@ -3112,7 +3114,7 @@ export class NativeBridgeV2 {
           for (const candidate of sameNonce) requireFeeOnlyReplacement(request, decodeSignedTx(unhex(candidate.raw)).request);
         }
         if (this.cfg.erc20) await this.journal.preparePayerBroadcast(rec, this.cfg.chainId, raw);
-        try { await this.sendSavedRaw(raw); }
+        try { await this.sendSavedRaw(raw, (hash) => this.journal.recordPayoutAcknowledgement(hash)); }
         catch (error) {
           if (error instanceof RpcError && error.rateLimited) return { state: 'pending', txHash };
           if (!stale && onExpired && error instanceof RpcError && /replacement transaction underpriced/i.test(error.message) &&
@@ -3353,14 +3355,14 @@ export class NativeBridgeV2 {
     return { hash: hex(tx.hash), raw: hex(tx.raw), nonce: dec(tx.request.nonce), gas: dec(tx.request.gas), at: dec(this.now()) };
   }
 
-  private sendSavedRaw(raw: Uint8Array): Promise<Uint8Array> {
-    return this.evm.sendSavedRaw(raw, (ms) => this.sleep(ms));
+  private sendSavedRaw(raw: Uint8Array, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
+    return this.evm.sendSavedRaw(raw, (ms) => this.sleep(ms), onAcknowledged);
   }
 
   /** Broadcast and poll the receipt of the locally computed hash; null when none arrived in time (the send stays journaled). */
-  private async broadcastAndWait(tx: SignedTx): Promise<ReceiptJson | null> {
+  private async broadcastAndWait(tx: SignedTx, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<ReceiptJson | null> {
     try {
-      await this.sendSavedRaw(tx.raw);
+      await this.sendSavedRaw(tx.raw, onAcknowledged);
     } catch (e) {
       if (e instanceof RpcError && e.rateLimited) return null;
       if (!(e instanceof AmbiguousBroadcast)) throw e;

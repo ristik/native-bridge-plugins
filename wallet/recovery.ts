@@ -1340,6 +1340,9 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       const result: RouteBlocked = { state: 'route-blocked', route: 'recovery', txHash: lower.hash };
       return { record: rec, result };
     }
+    if (eq(lower.request.to, w.bridge.cfg.vault) && await w.bridge.journal.hasPayoutAcknowledgement(lower.hash)) {
+      return { record: rec, result: { state: 'pending', txHash: lower.hash } };
+    }
     // An earlier bid may still win this nonce. Read every attempt before offering another.
     const archive = policy ? readers(w, policy) : [w.bridge.evm];
     const attempts = rec.recovery?.admission ? recoveryNonceAttempts(w, rec, journal, w.bridge.cfg.chainId, lower) : [lower];
@@ -1426,7 +1429,9 @@ async function offerRecoveryBytes(w: Wallet, rec: ReturnRecord, journal: Recover
   if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, tx.raw);
   await w.bridge.journal.indexDurableSend(tx.raw);
   await w.bridge.checkB1Payout(rec, tx.from, { ...savedCall(w, journal, tx), bid: tx.request }, payoutTerms(w, policy, attempts));
-  try { await w.bridge.evm.sendSavedRaw(tx.raw); }
+  const acknowledge = eq(tx.request.to, w.bridge.cfg.vault)
+    ? (hash: Uint8Array) => w.bridge.journal.recordPayoutAcknowledgement(hash) : undefined;
+  try { await w.bridge.evm.sendSavedRaw(tx.raw, undefined, acknowledge); }
   catch (e) { if (!(e instanceof AmbiguousBroadcast || e instanceof RpcError && e.rateLimited)) throw e; }
 }
 
@@ -1877,9 +1882,10 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     saveRecovery(w, rec, journal);
   }
   const b1 = rec.recovery?.admission;
+  const settlement = pending.cut.kind === 'settle';
   if (mined === 'missing' && reconcile && pending.failureProofReads === undefined &&
+      !(settlement && await w.bridge.journal.hasPayoutAcknowledgement(hash)) &&
       (!b1 || (!pruned && await w.bridge.evm.nonce(from, 'latest') === request.nonce))) {
-    const settlement = pending.cut.kind === 'settle';
     checkReplacements(w, rec, request, attempts);
     // Right after signing, this is the refresh that follows a possibly slow approval.
     const state = await w.bridge.checkB1Payout(rec, from, request, payoutTerms(w, policy, attempts));
@@ -1918,7 +1924,8 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (state) await authorizeRecoveryReplay(w, rec, release, journal, cursor, saved, state, policy);
     await w.bridge.journal.indexDurableSend(raw);
     if (w.bridge.cfg.erc20) await w.bridge.journal.preparePayerBroadcast(rec, w.bridge.cfg.chainId, raw);
-    try { await w.bridge.evm.sendRaw(raw); }
+    const acknowledge = settlement ? (tx: Uint8Array) => w.bridge.journal.recordPayoutAcknowledgement(tx) : undefined;
+    try { await w.bridge.evm.sendRaw(raw, acknowledge); }
     catch (e) {
       // Keep the signed packet for the caller's next receipt-first poll when the gateway throttles the send.
       if (e instanceof RpcError && e.rateLimited) return { state: 'pending', txHash: hash };

@@ -465,6 +465,17 @@ export class Journal {
     return out;
   }
 
+  /** Remember the wire acknowledgement of these exact payout bytes across wallet opens. */
+  public async recordPayoutAcknowledgement(hash: Uint8Array): Promise<void> {
+    const key = this.key('payout-ack', toHex(hash));
+    await this.store.putIf(key, null, '1');
+    if (await this.store.get(key) !== '1') refuse('JournalNotPersisted', 'the payout acknowledgement did not read back');
+  }
+
+  public async hasPayoutAcknowledgement(hash: Uint8Array): Promise<boolean> {
+    return await this.store.get(this.key('payout-ack', toHex(hash))) === '1';
+  }
+
   private async readSharedReturn(key: string, domain: string, id: string): Promise<ReturnRecord> {
     const raw = await this.store.get(key);
     if (raw === null) refuse('JournalNotPersisted', 'return disappeared during payer reconciliation');

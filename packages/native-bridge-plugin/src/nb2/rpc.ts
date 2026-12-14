@@ -878,8 +878,8 @@ export class EvmReader {
     }
   }
 
-  /** Submit a signed raw transaction and verify that a successful reply acknowledges its local hash. */
-  public async sendRaw(raw: Uint8Array): Promise<Uint8Array> {
+  /** Offer signed bytes. Notify the caller only when the RPC explicitly acknowledges the exact hash. */
+  public async sendRaw(raw: Uint8Array, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
     const hash = HE(raw);
     let ack: unknown;
     try {
@@ -898,19 +898,25 @@ export class EvmReader {
     if (typeof ack !== 'string' || ack.toLowerCase() !== hexOf(hash)) {
       throw new AmbiguousBroadcast(hash, 'RPC reply did not acknowledge the expected transaction hash');
     }
+    await onAcknowledged?.(hash.slice());
     return hash;
   }
 
   /** Offer already journaled bytes. Only a pre-relay HTTP 429 permits a retry here. */
-  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep): Promise<Uint8Array> {
+  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
     const saved = Uint8Array.from(raw);
     const hash = HE(saved);
     let remainingWaitMs = 5_000;
+    let acknowledged = false;
+    const notify = onAcknowledged && (async (hash: Uint8Array) => {
+      acknowledged = true;
+      await onAcknowledged(hash);
+    });
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.sendRaw(saved);
+        return await this.sendRaw(saved, notify);
       } catch (e) {
-        if (!(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
+        if (acknowledged || !(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
         const delay = Math.max(0, e.retryAfterMs ?? BACKOFF_BASE_MS * 2 ** attempt);
         if (!Number.isFinite(delay) || delay > remainingWaitMs) throw e;
         remainingWaitMs -= delay;
