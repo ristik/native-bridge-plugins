@@ -522,6 +522,65 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     assert.equal(paidEvents(), 1);
   });
 
+test('the wallet confirms its acknowledged payout when finalized simulation sees it before the receipt proof', async (t) => {
+  const { holder, chain, cfg, rec, policy, rpc, paidEvents } = await burned(t, { wuct: true });
+  await reachSettlement(holder, rec, policy);
+  chain.autoMine = false;
+  const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+  const first = await resumePayout(holder, rec, policy);
+  assert.equal(first.state, 'pending');
+  assert.equal(sent.mock.callCount(), 1);
+  assert.deepEqual(await sent.mock.calls[0].result, first.txHash);
+  const { request } = decodeSignedTx(sent.mock.calls[0].arguments[0]);
+  assert.equal(paidEvents(), 0);
+
+  let simulatingPayout = false;
+  let sawPaidRevert = false;
+  const rpcCall = rpc.call.bind(rpc);
+  t.mock.method(rpc, 'call', async <T>(method: string, params: unknown[]): Promise<T> => {
+    if (method === 'eth_call') {
+      const { to, data } = params[0] as { to: string; data: string };
+      if (to === hx(cfg.vault) && data === hx(request.data)) {
+        if (typeof params[1] !== 'object') simulatingPayout = true;
+        else {
+          // Use the real vault-model verdict for the finalized simulation.
+          try { return await chain.call<T>(method, params); }
+          catch (error) {
+            sawPaidRevert = error instanceof RpcError && typeof error.data === 'string' &&
+              error.data.startsWith(selector('AlreadyPaid(bytes32)'));
+            throw error;
+          }
+        }
+      }
+    }
+    if (simulatingPayout && paidEvents() === 0 && method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+      // The receipt and nonce reads for this poll have already run. The payout lands before the finalized simulation.
+      await chain.mineUncertified();
+      assert.equal(paidEvents(), 1);
+    }
+    return rpcCall<T>(method, params);
+  });
+  let waitedForProof = false;
+  const putReturn = holder.bridge.journal.putReturn.bind(holder.bridge.journal);
+  t.mock.method(holder.bridge.journal, 'putReturn', async (record: ReturnRecord) => {
+    await putReturn(record);
+    if (record.paidProof?.txHash === hx(first.txHash) && !waitedForProof) {
+      assert.equal(sawPaidRevert, true);
+      assert.equal(record.paid, undefined);
+      waitedForProof = true;
+      await chain.mine([]); // publish the child carrying the payout block's certificate
+    }
+  });
+  const sign = t.mock.method(holder.signer, 'signTransaction');
+  const blockNumber = BigInt(chain.blocks.length);
+  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'paid', txHash: first.txHash, blockNumber });
+  assert.equal(waitedForProof, true);
+  assert.equal((await holder.bridge.journal.ret(rec.returnId))?.paid?.txHash, hx(first.txHash));
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(sent.mock.callCount(), 1);
+  assert.equal(paidEvents(), 1);
+});
+
 test('a payment by someone else while the payer signs is never followed by a broadcast', async (t) => {
   const { holder, open, chain, cfg, rec, policy, main, paidEvents, eta, file } = await burned(t, { spacing: 11 });
   await reachSettlement(holder, rec, policy);

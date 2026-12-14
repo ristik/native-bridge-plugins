@@ -48,7 +48,7 @@ import { isCertificationTrustPending } from '../packages/native-bridge-plugin/sr
 import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/verify.js';
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
-import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
+import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, reconcileReturn, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -1203,7 +1203,23 @@ export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPo
   const used = new Set(rec.sends.map(({ nonce }) => nonce)).size;
   const ordinaryExhausted = rec.recovery?.admission && used >= Number(rec.recovery.ordinary?.attemptsBeforeFallback ?? '0');
   const preferRecovery = cold || hasPeerComplete(w, rec) || ordinaryExhausted || (rec.recovery && !rec.recovery.ordinary);
-  return preferRecovery && !ordinary ? recoverStep(w, rec, policy) : redeemOrdinary(w, rec, policy);
+  try {
+    return await (preferRecovery && !ordinary ? recoverStep(w, rec, policy) : redeemOrdinary(w, rec, policy));
+  } catch (error) {
+    const alreadyPaid = error instanceof WalletError && error.reason === 'AlreadyPaid' ||
+      error instanceof Nb2Error && error.rule === 'AlreadyPaid';
+    if (!alreadyPaid) throw error;
+    // The payout may have landed between the receipt read and the simulation. Wait for its proof without offering any more bytes.
+    const deadline = performance.now() + 120_000;
+    do {
+      const { result } = await reconcileReturn(w, rec, policy, undefined, false);
+      if (result.state !== 'pending' && result.state !== 'not-paid') return result;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(2_000, remaining));
+    } while (performance.now() < deadline);
+    throw new WalletError('Unconfirmed', 'the vault reports a payment, but its certified Paid receipt is still unavailable. Repeat the command to continue reconciliation', error);
+  }
 }
 
 /** Receive and verify the complete held lineage before adding it to spendable storage. */
