@@ -4,20 +4,34 @@ The wallet accepts `FixedSupplyToken` and `CappedMintToken` from the published [
 
 ## Set up the wallet
 
-Use Bash, Node.js 22 or later, and `git`, `curl`, `jq` and `shasum`. Confirm the wallet commit and
-`issuer-network.json` SHA-256 against the [pins in the demo repository README](https://github.com/ristik/unicity-pos-demo#public-testnet).
-The scoped public RPC below serves the certified receipts, raw transactions, historical logs and state proofs the wallet needs.
-The CLI uses `/aggregator` on the RPC origin. On a different deployment, use its operator-published pins and add
-`--aggregator URL` to `net` if its aggregator uses a different URL.
+For regen12, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Confirm the network identity, wallet revision and
+issuer profile digest against the [published pins](https://github.com/ristik/unicity-pos-demo#public-testnet).
+The example uses `https://pos.staging.unicity.network/rpc/1451541132` and the default `/aggregator` on the same origin.
+It checks the network API and the [wallet index](https://pos.staging.unicity.network/release/wallet/index.json) before setup.
+Stop if either check fails. Use new wallet directories and disposable test keys for this generation.
+For a different deployment, use its operator’s pins and add `--aggregator URL` to `net` if the aggregator uses a different address.
+
+Use [`issuer-network.json`](https://pos.staging.unicity.network/release/issuer-network.json) for the commands below.
+The optional [`issuer-network-batches.json`](https://pos.staging.unicity.network/release/issuer-network-batches.json) profile has SHA-256
+`4f6c127eaa0ca5ba5f218d95ae683b28916b7b9efe47a0914fc2e179becc2dd5`.
+Keep the original file and digest with each wallet and return backup. The [native UCT setup](nb2-wallet-guide.md#connect-the-cli-to-the-public-testnet) uses `nb2-release.json` instead.
 
 ```bash
 set -euo pipefail
 SITE=https://pos.staging.unicity.network
+CHAIN_ID=1451541132
+GENESIS=0x750fe4c6e92e067101d428d1a753b9bf027e76dd78c556d7b3052f85e49bba4b
+TRUST_PIN=0xeccee8b870b02a78a8fb24f4e71e51a74b95cb6e55e51a39e086577485fd6d69
+WALLET_REV=72fda6d09f9b0ce74f44a1711f7091393e68c675
 RELEASE_URL="$SITE/release/"
-RPC=$(curl -fsS "$SITE/api/network" | jq -er --arg expected "$SITE/rpc/1634792822" \
-  '.rpc_url | select(. == $expected)')
-ISSUER_NETWORK_SHA256=e2ca29b7d7e55422d493ec8e6c5a5a8a5a33cacb5237fedf89ea078f0fa14d00
-WALLET_REV=8dd9b913db342420233f5dbe2f48df8cbc90ba53
+ISSUER_NETWORK_SHA256=782a20fe52399e848724960b4c19ebe9a255035f8c679c6f72d622b83128591c
+
+NETWORK=$(curl -fsS "$SITE/api/network")
+RPC=$(jq -er --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg expected "$SITE/rpc/$CHAIN_ID" '
+  select(.chain_id == $chain and .genesis_hash == $genesis) | .rpc_url | select(. == $expected)
+' <<<"$NETWORK")
+curl -fsS "$SITE/release/wallet/index.json" | jq -e --arg rev "$WALLET_REV" \
+  '.revision == $rev' >/dev/null
 
 git clone https://github.com/ristik/native-bridge-plugins.git issuer-cli
 cd issuer-cli
@@ -29,6 +43,12 @@ for f in issuer-network.json b1-profile.json trust-base.bundle.cbor trust-base.g
   curl -fsS "${RELEASE_URL%/}/$f" -o "issuer-release/$f"
 done
 printf '%s  issuer-release/issuer-network.json\n' "$ISSUER_NETWORK_SHA256" | shasum -a 256 -c -
+DOWNLOADED_PIN=$(cat issuer-release/trust-base.genesis.entryid)
+test "0x${DOWNLOADED_PIN#0x}" = "$TRUST_PIN"
+jq -e --arg chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg pin "$TRUST_PIN" '
+  .chainId == $chain and .executionGenesis == $genesis and
+  .rootGenesis == $pin and .realValueAuthorized == false
+' issuer-release/issuer-network.json >/dev/null
 wallet=(node --import tsx wallet/nb2-wallet.ts)
 net=(--network ./issuer-release/issuer-network.json --network-sha256 "$ISSUER_NETWORK_SHA256" --rpc "$RPC")
 ```
