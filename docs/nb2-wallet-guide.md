@@ -51,22 +51,28 @@ Finish pending wallet operations before updating the wallet.
 
 ### Connect the CLI to the public testnet
 
-Use Bash, Node.js 22 or later, and `git`, `curl`, `jq` and `shasum`. Confirm the release digest and UTB pin in the
-[demo repository README](https://github.com/ristik/unicity-pos-demo#public-testnet). The release inventory is a download check.
-The current scoped RPC URL is derived from [the network API](https://pos.staging.unicity.network/api/network) and checked against the pinned chain ID.
-The CLI uses `/aggregator` on the same origin. On a regeneration, use a fresh wallet directory for the new generation.
+For regen12, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Check the wallet revision, execution genesis,
+NB2 digest and trust-base genesis EntryID against the [published pins](https://github.com/ristik/unicity-pos-demo#public-testnet).
+The example checks the [network API](https://pos.staging.unicity.network/api/network) and [wallet index](https://pos.staging.unicity.network/release/wallet/index.json)
+before connecting to `https://pos.staging.unicity.network/rpc/1451541132`. Stop on any mismatch. Use a fresh directory for each generation.
 
 ```bash
 set -euo pipefail
 SITE=https://pos.staging.unicity.network
-GENERATION=tn-public-regen10
-CHAIN_ID=1634792822
-RELEASE_SHA256=2334542364ef95dca04ccfd45afe24a582b7f0820b7fb3fe55b0626e1d89809e
-TRUST_PIN=0x8a6d5f37808d8a0156524131e896004f4da93e6c1eef16b2bc31d8693119e2d8
-WALLET_REV=8dd9b913db342420233f5dbe2f48df8cbc90ba53
+CHAIN_ID=1451541132
+GENESIS=0x750fe4c6e92e067101d428d1a753b9bf027e76dd78c556d7b3052f85e49bba4b
+TRUST_PIN=0xeccee8b870b02a78a8fb24f4e71e51a74b95cb6e55e51a39e086577485fd6d69
+WALLET_REV=72fda6d09f9b0ce74f44a1711f7091393e68c675
+GENERATION=tn-public-regen12
+RELEASE_SHA256=5a54561deae6b96f0f84cf347984e9f02faff9341632a9dfd6de8a73c653e13d
 
 NETWORK=$(curl -fsS "$SITE/api/network")
-RPC=$(jq -er --arg expected "$SITE/rpc/$CHAIN_ID" '.rpc_url | select(. == $expected)' <<<"$NETWORK")
+RPC=$(jq -er --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg expected "$SITE/rpc/$CHAIN_ID" '
+  select(.chain_id == $chain and .genesis_hash == $genesis) | .rpc_url | select(. == $expected)
+' <<<"$NETWORK")
+curl -fsS "$SITE/release/wallet/index.json" | jq -e --arg rev "$WALLET_REV" \
+  --arg sha "$RELEASE_SHA256" '.revision == $rev and .manifestSha256 == $sha' >/dev/null
+
 git clone https://github.com/ristik/native-bridge-plugins.git wallet-cli
 cd wallet-cli
 git checkout --detach "$WALLET_REV"
@@ -78,11 +84,12 @@ done
 printf '%s  release/nb2-release.json\n' "$RELEASE_SHA256" | shasum -a 256 -c -
 DOWNLOADED_PIN=$(cat release/trust-base.genesis.entryid)
 test "0x${DOWNLOADED_PIN#0x}" = "$TRUST_PIN"
-jq -e --arg generation "$GENERATION" --argjson chain "$CHAIN_ID" --argjson network "$NETWORK" \
+jq -e --arg generation "$GENERATION" --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg rpc "$RPC" \
   --arg pin "$TRUST_PIN" --arg rev "$WALLET_REV" '
     .package.generation == $generation and
-    .package.chainId == $chain and $network.chain_id == $chain and
-    .package.genesisHash == $network.genesis_hash and .trust.genesisEntryId == $pin and
+    .package.chainId == $chain and .package.rpcUrl == $rpc and
+    .package.genesisHash == $genesis and .trust.genesisEntryId == $pin and
+    .trust.bundle == "trust-base.bundle.cbor" and .realValueAuthorized == false and
     .bridge.sources["native-bridge-plugins"] == $rev
   ' release/nb2-release.json >/dev/null
 npx tsx wallet/nb2-wallet.ts --wallet ./testnet-wallet init \
@@ -93,7 +100,8 @@ npx tsx wallet/nb2-wallet.ts --wallet ./testnet-wallet init \
 Fund the printed EVM address at the [testnet faucet](https://pos.staging.unicity.network/faucet/) or send it test UCT
 from another funded account on this chain. The faucet requires a human CAPTCHA. Keep `--wallet ./testnet-wallet` on
 later commands so they use the saved pins. The release manifest also records the vault, runtime hash and operating limits.
-Keep `b1-profile.json` beside it for qualified burns. The wallet verifies the profile against the release's admission binding.
+Keep `b1-profile.json` and both trust files beside `nb2-release.json`. Regen12 uses the test-only release with unqualified admission.
+The CLI uses `/aggregator` on the RPC origin and refreshes signed history from `/api/v1/trustbases`. The release sets a 15-minute freshness window.
 
 Every command is `npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...`, written `nb2-wallet` below. The wallet stores
 an unencrypted test key. Keep the wallet directory private. For another deployment, use its operator-published pins and CLI revision.

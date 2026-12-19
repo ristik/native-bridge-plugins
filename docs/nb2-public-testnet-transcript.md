@@ -1,6 +1,6 @@
 # Wallet guide transcript: public testnet `tn-public-20261128`
 
-> Historical record for generation `tn-public-20261128`. Use the current release manifest for live deployment values.
+> Historical record for generation `tn-public-20261128`. The unscoped gateway and release pins below belong to that run. Use the [current CLI setup](nb2-wallet-guide.md#connect-the-cli-to-the-public-testnet) for regen12.
 
 Run on 2026-11-26 (UTC) by following the guide ([`nb2-wallet-guide.md`](nb2-wallet-guide.md), "Try it: the reference wallet") literally:
 
