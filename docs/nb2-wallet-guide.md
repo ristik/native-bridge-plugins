@@ -554,8 +554,12 @@ The other commands:
   If that authorization is missing, provide the address explicitly before signing.
 - `deposit NAME` without an amount resumes a planned deposit. It never sends a second one, and it refuses a different amount.
 
-Use the independently published `--release-sha256` for native setup and deposits. Older wallets without it can
-finish existing returns under their original terms. A relayer should supply the pin with `resume`. Test releases
+Use the independently published `--release-sha256` for native setup and new deposits. To add it to an older native wallet,
+run `npx tsx wallet/nb2-wallet.ts --wallet DIR pin-release --release-sha256 "$RELEASE_SHA256"`. This checks the
+exact file and refuses to replace an existing pin. Without the digest you can still receive after the certified bridge
+check, finish a return under its original terms, or run `deposit NAME` and `mint NAME` to finish an earlier send.
+Without verified bridge evidence, the wallet refuses incoming payments and sends no deposit transactions.
+A relayer should supply the pin with `resume`. Test releases
 that require a pin for cold recovery still require it. A supplied digest must always match the exact file.
 The release sets the gas and return limits. The chain identifies the bridge. On first open, the wallet checks a certified
 EVM header for partition 8, shard `0x80`. It matches the immutable table’s storage root against the three addresses and

@@ -12,7 +12,7 @@ import { encodeConfig } from '../packages/native-bridge-plugin/src/nb2/config.js
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import type { JsonRpc } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { FakeChain, key, setup, WORLD_GAS } from '../packages/native-bridge-plugin/test/nb2/world.js';
-import { Wallet, burn, connectionOf, hx, mint, planDeposit, redeem, sendDeposit } from './core.js';
+import { Wallet, burn, connectionOf, hx, mint, planDeposit, receive, redeem, sendDeposit, transfer } from './core.js';
 import { publishTable, tableKey } from './table-fixture.js';
 
 async function fixture(t: TestContext) {
@@ -154,7 +154,62 @@ for (const damage of ['truncated', 'missing read']) test(`return repairs ${damag
   assert.equal((await redeem(recovered, 'coin', 0, 0)).state, 'paid');
 });
 
-test('an existing native wallet without a release digest pays a burn but cannot start or submit deposits', async t => {
+test('a native wallet without a digest still checks the bridge before accepting an incoming token', async t => {
+  const {chain, dir, publish, table, wallet, agg, recovery, factory} = await fixture(t);
+  await table();
+  const payer = await wallet();
+  chain.fund(payer.signer.address, 10n ** 24n);
+  await planDeposit(payer, 'coin', 10n);
+  await sendDeposit(payer, 'coin');
+  await mint(payer, 'coin');
+  const legacy = {...publish(), releaseSha256: undefined};
+  const bob = new Wallet(join(dir, 'bob'), key('bob'), legacy);
+  const token = await transfer(payer, 'coin', 'sent', 0, bob.ownerPub(0));
+  const open = () => bob.open({rpc: chain, aggregator: agg, gas: WORLD_GAS, lock: false});
+  await publishTable(chain, new Uint8Array(20).fill(0x55), recovery, factory);
+  await assert.rejects(receive(await open(), 'pay', token, 0, true), /genesis bridge table/);
+  assert.equal(bob.has('pay'), false);
+  await table();
+  assert.match(await receive(await open(), 'pay', token, 0), /Ownership verified/);
+  await assert.rejects(planDeposit(bob, 'new', 1n), /independent SHA-256 pin/);
+});
+
+test('a deposit sent before the upgrade can be reconciled and minted without a digest or another broadcast', async t => {
+  const {chain, wallet, publish, table} = await fixture(t);
+  await table();
+  let lost = true, broadcasts = 0;
+  const rpc: JsonRpc = { call<T>(method: string, params: unknown[]) {
+    if (method === 'eth_sendRawTransaction') broadcasts++;
+    if (lost && method === 'eth_getTransactionReceipt') throw new Error('connection lost');
+    return chain.call<T>(method, params);
+  }};
+  const w = await wallet(rpc);
+  chain.fund(w.signer.address, 10n ** 24n);
+  const plan = await planDeposit(w, 'coin', 10n);
+  await assert.rejects(sendDeposit(w, 'coin'), /connection lost/);
+  assert.equal((await w.bridge.journal.deposit(plan.intent))?.status, 'submitted');
+  lost = false;
+  await chain.mine([]);
+  await chain.mine([]);
+  const reopened = await wallet(rpc, {...publish(), releaseSha256: undefined});
+  await sendDeposit(reopened, 'coin');
+  assert.equal((await mint(reopened, 'coin')).amount, 10n);
+  assert.equal(broadcasts, 1);
+});
+
+test('pin-release checks the exact file and only adds a missing digest', async t => {
+  const {dir, publish} = await fixture(t);
+  const {releaseSha256, ...legacy} = publish();
+  const config = join(dir, 'config.json');
+  writeFileSync(config, JSON.stringify(legacy));
+  assert.throws(() => Wallet.pinRelease(dir, '0'.repeat(64)), /does not match/);
+  assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')), legacy);
+  Wallet.pinRelease(dir, releaseSha256!);
+  assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')), {...legacy, releaseSha256});
+  assert.throws(() => Wallet.pinRelease(dir, releaseSha256!), /unpinned/);
+});
+
+test('an existing native wallet without a release digest pays a burn but cannot start or broadcast deposits', async t => {
   const {chain, wallet, publish, file, dir} = await burned(t);
   await planDeposit(await wallet(), 'planned', 1n);
   rmSync(file);

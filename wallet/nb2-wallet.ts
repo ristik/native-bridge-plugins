@@ -9,6 +9,7 @@
  *   issuer-deploy | issuer-activate | issuer-export   publish one of the pinned ERC20 templates
  *   issuer-import | issuer-inspect                    verify an ERC20 by network and token address
  *   address                    the EVM address, its balance, and the wallet's Unicity owner key
+ *   pin-release --release-sha256 HEX   add the published digest to an older native wallet
  *   deposit NAME AMOUNT        plan a deposit of AMOUNT UCT (the secret and its backup first), then send it to the vault; again with
  *                              NAME (AMOUNT optional) it reconciles the planned deposit and never sends a second one
  *   mint NAME                  wait for the deposit block's certificate, build the receipt proof and mint the token NAME
@@ -341,6 +342,12 @@ async function main(): Promise<void> {
   const dir = option(args, '--wallet') ?? 'nb2-wallet';
   const [cmd, ...rest] = args;
   if (cmd === 'init') return init(dir, rest);
+  if (cmd === 'pin-release') {
+    const digest = option(rest, '--release-sha256');
+    if (!digest || rest.length) throw new Error('usage: pin-release --release-sha256 HEX');
+    Wallet.pinRelease(dir, digest);
+    return say('Pinned the native release. New deposits still require the certified bridge check.');
+  }
   if (['issuer-deploy', 'issuer-activate', 'issuer-export', 'issuer-import', 'issuer-inspect'].includes(cmd)) {
     return issuerCommand(cmd, dir, rest);
   }
@@ -375,7 +382,7 @@ async function main(): Promise<void> {
   };
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
   // Deposits need the certified installation and a live endpoint check. A missing table proof must not strand a return.
-  const allowReturnsOnly = ['plan-return', 'burn', 'backup-return', 'redeem'].includes(cmd);
+  const allowReturnsOnly = ['deposit', 'mint', 'plan-return', 'burn', 'backup-return', 'redeem'].includes(cmd);
   using w = await Wallet.load(dir).open({ allowReturnsOnly });
   w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;

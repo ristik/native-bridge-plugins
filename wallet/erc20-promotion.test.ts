@@ -144,6 +144,7 @@ test('an issuer wallet without the native release can finish a burn and explains
   for (const file of readdirSync(holder.dir)) if (file.startsWith('bridge-evidence-')) rmSync(join(holder.dir, file));
   const resumed = await open(rpc);
   await assert.rejects(planDeposit(resumed, 'new', 1n, 1n), /nb2-release.json.*curl -fsS/);
+  await assert.rejects(resumed.bridge.verifyReceivedToken(new Uint8Array(), {allowUnreturnable: true}), /nb2-release.json/);
 
   // The issuer fixture has one Run and no intervening seals. Apply its checkpoint and payout in the vault model.
   const run = RecoverySession.prototype.run;

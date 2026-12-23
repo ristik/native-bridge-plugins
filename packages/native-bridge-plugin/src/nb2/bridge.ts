@@ -219,8 +219,10 @@ export interface DeploymentPins {
 }
 
 export interface BridgeOptions {
-  /** A wallet can reopen for returns without authorizing new or previously planned deposits. */
+  /** Allow reconciliation of prior deposits, but no planning, signing or broadcasting. */
   depositsDisabled?: string;
+  /** Without verified bridge evidence, keep existing holdings separate from new payments. */
+  receiveDisabled?: string;
   pins: DeploymentPins;
   trust: TrustInput;
   rpc: JsonRpc;
@@ -700,7 +702,6 @@ export class NativeBridgeV2 {
    * already carries this rho (another device on the same backup), so a retry never deposits twice.
    */
   public submitDeposit(plan: DepositPlan | bigint, signer: EvmSigner): Promise<{ txHash: Uint8Array; depositNumber: bigint; blockNumber: bigint }> {
-    if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
     const i = typeof plan === 'bigint' ? plan : plan.intent;
     const submit = () => this.locked(`deposit/${i}`, async () => {
       const rec = await this.journal.depositForUpdate(i);
@@ -720,6 +721,7 @@ export class NativeBridgeV2 {
         const seen = await this.depositsWithRho(unhex(rec!.rho), rec!.plannedBlock === undefined ? this.opts.pins.deploymentBlock : undec(rec!.plannedBlock));
         if (seen.length > 0) return this.adoptDeposits(rec!, seen);
       }
+      if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
       this.checkIssuerPlanner();
       const erc20 = this.cfg.erc20;
       const value = erc20 ? 0n : undec(rec!.amount);
@@ -1070,6 +1072,7 @@ export class NativeBridgeV2 {
 
   /** Verify incoming lineage and bind its receipt to the paired RPC's canonical child. */
   public async verifyReceivedToken(token: Uint8Array, options?: Pick<ProofRecoveryOptions, 'allowUnreturnable'>): ReturnType<NativeBridgeV2['verifyToken']> {
+    if (this.opts.receiveDisabled) refuse('BadDeployment', this.opts.receiveDisabled);
     if (!options?.allowUnreturnable) this.checkCirculation(token);
     if (!this.cfg.erc20 && toHex(this.cfg.semanticProfileHash) !== IMPORTED_TIP_PROFILE_HASH) return this.verifyToken(token);
     token = Uint8Array.from(token);
@@ -3455,6 +3458,7 @@ export class NativeBridgeV2 {
       if (r !== null && BigInt(r.status) === 1n) return r;
     }
     if (mined <= undec(last.nonce)) {
+      if (this.opts.depositsDisabled) return 'pending';
       // the nonce is unused by any mined transaction: the send is alive, in a pool or lost; offer the same bytes again
       try {
         await this.sendSavedRaw(unhex(last.raw));

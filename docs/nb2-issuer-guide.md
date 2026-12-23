@@ -20,7 +20,8 @@ The wallet verifies the table against certified state before activation or impor
 with the wallet so a return can reopen without repeating those network reads.
 
 **Upgrading an existing issuer wallet.** Without the native file you can still finish a return using your pinned
-issuer profile. To enable deposits, set `RELEASE_URL` to the operator’s release directory for the same generation,
+issuer profile or reconcile a deposit already sent. Accepting payments requires verified table evidence.
+To enable new deposits, set `RELEASE_URL` to the operator’s release directory for the same generation,
 then run this command in the directory containing the profile and reopen the wallet.
 
 ```bash

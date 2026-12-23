@@ -528,7 +528,7 @@ const tag = (s: string): Uint8Array => new TextEncoder().encode(s);
 export interface OpenOptions {
   now?: () => number;
   trustFreshnessMs?: number;
-  /** A return command can proceed with the original endpoint checks when table verification is unavailable. */
+  /** Permit returns and reconciliation when table verification is unavailable. */
   allowReturnsOnly?: boolean;
   /** Require a deposit-capable wallet on creation. False never disables verification. */
   check?: boolean;
@@ -610,6 +610,20 @@ export class Wallet {
     if (!existsSync(f)) throw new Error(`${dir} is not a wallet: run init first`);
     const c = JSON.parse(readFileSync(f, 'utf8')) as WalletConfig;
     return new Wallet(dir, Wallet.secretOf(dir, c), c);
+  }
+
+  /** Add an independently supplied pin to a legacy native wallet. Never replace a pin. */
+  public static pinRelease(dir: string, digest: string): void {
+    const unlock = lockWallet(dir);
+    try {
+      const path = join(dir, 'config.json');
+      const config = JSON.parse(readFileSync(path, 'utf8')) as WalletConfig;
+      if (config.issuerProfile || config.releaseSha256 !== undefined) throw new Error('pin-release requires an unpinned native wallet');
+      if (!/^[0-9a-f]{64}$/.test(digest) || digest !== toHex(sha256(readFileSync(config.release)))) {
+        throw new WalletError('BadDeployment', 'release manifest SHA-256 does not match the supplied pin');
+      }
+      writeDurable(path, JSON.stringify({...config, releaseSha256: digest}, null, 2) + '\n');
+    } finally { unlock(); }
   }
 
   /**
@@ -737,10 +751,10 @@ export class Wallet {
     const file = join(this.dir, `bridge-evidence-${id}.json`);
     const disabled = this.#issuerLocator || this.pins.erc20
       ? missingNativeRelease(this.conn.issuerProfile?.path ?? this.conn.release)
-      : this.conn.releaseSha256 !== this.#manifestDigest ? 'Native deposits require the independent SHA-256 pin for the release (--release-sha256)' : undefined;
+      : this.conn.releaseSha256 !== this.#manifestDigest ? 'Native deposits require the independent SHA-256 pin for the release. Use pin-release --release-sha256 HEX.' : undefined;
     if (disabled && opts.check) throw new WalletError('BadDeployment', disabled);
 
-    const install = async (cached?: DeploymentEvidence, depositsDisabled?: string) => {
+    const install = async (cached?: DeploymentEvidence, unverified?: string) => {
       const rpc = new Installation(live, cached);
       const evm = new EvmReader(rpc);
       const certified = async <T>(read: (trust: TrustInput) => Promise<T>): Promise<T> => {
@@ -760,11 +774,13 @@ export class Wallet {
         this.#pins.erc20!.issuer = {policy, creationTx};
         Object.assign(this.#pins.b1Admission!, {walletRevision: policy.planner, expectedBinding: this.#release.issuerBinding});
       }
-      const native = this.pins.erc20 && !depositsDisabled
+      // The digest pins release limits. The table proof has its own trust anchor.
+      const native = this.pins.erc20 && !unverified
         ? cached?.native ?? nativeAddresses(this.conn.issuerProfile?.path ?? this.conn.release) : undefined;
-      if (!depositsDisabled) await certified(trust => verifyDeployment(evm, trust, this.pins, this.release, native));
+      if (!unverified) await certified(trust => verifyDeployment(evm, trust, this.pins, this.release, native));
       this.bridge = await NativeBridgeV2.open({
-        depositsDisabled, pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
+        depositsDisabled: disabled ?? unverified, receiveDisabled: unverified,
+        pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
         journal: new FileJournalStore(join(this.dir, 'journal.json')),
         bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
         // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal
@@ -776,14 +792,14 @@ export class Wallet {
         receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
       });
       const evidence = rpc.finish(native);
-      return depositsDisabled ? undefined : evidence;
+      return unverified ? undefined : evidence;
     };
 
     let opened = false;
     if (existsSync(file)) {
       try {
         const saved = JSON.parse(readFileSync(file, 'utf8')) as DeploymentEvidence;
-        await install(saved, disabled);
+        await install(saved);
         opened = true;
       } catch {
         // A torn file, failed proof or changed read set is a cache miss. Never mix old and new replies.
@@ -792,10 +808,10 @@ export class Wallet {
     if (!opened) {
       let evidence: DeploymentEvidence | undefined;
       try {
-        evidence = await install(undefined, disabled);
+        evidence = await install();
       } catch (error) {
-        if (disabled || !opts.allowReturnsOnly || opts.check) throw error;
-        await install(undefined, 'Bridge verification unavailable. Reopen with a verified deployment to deposit.');
+        if (opts.check || (!disabled && !opts.allowReturnsOnly)) throw error;
+        await install(undefined, `Bridge verification unavailable. Reopen with a verified deployment to deposit or receive. ${String(error)}`);
       }
       if (evidence) writeDurable(file, JSON.stringify(evidence));
     }
