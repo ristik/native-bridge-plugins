@@ -19,6 +19,16 @@ The current reference wallet uses its two native addresses to reconstruct the ge
 The wallet verifies the table against certified state before activation or import. Keep the saved `bridge-evidence-*.json`
 with the wallet so a return can reopen without repeating those network reads.
 
+**Upgrading an existing issuer wallet.** Without the native file you can still finish a return using your pinned
+issuer profile. To enable deposits, set `RELEASE_URL` to the operator’s release directory for the same generation,
+then run this command in the directory containing the profile and reopen the wallet.
+
+```bash
+curl -fsS "$RELEASE_URL/nb2-release.json" -o nb2-release.json
+```
+
+For a fresh installation use the following steps.
+
 ```bash
 set -euo pipefail
 SITE=https://pos.staging.unicity.network

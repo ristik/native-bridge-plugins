@@ -2539,7 +2539,7 @@ test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a
     '--payer-env', 'FIXTURE_RELAY_PAYER', '--return-policy', policyFile, '--recover', ...flags]);
   const fresh = new Wallet(join(dir, 'CLI payer address'), payer, conn);
   chain.fund(fresh.signer.address, 10n ** 18n);
-  await assert.rejects(command('CLI without pin', []), { stderr: /independent SHA-256 pin/ });
+  await assert.rejects(command('CLI without pin', []), { stderr: /qualified recovery and payer bounds are required|native cold recovery requires/ });
   assert.equal(submissions, 0, 'a neighboring checksum must not authorize recovery');
   const result = await command('fresh CLI wallet', ['--release-sha256', pin]);
   assert.match(result.stdout, /certified recovery checkpoint/);

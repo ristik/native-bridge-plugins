@@ -50,7 +50,8 @@ import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/v
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, reconcileReturn, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
-import { Installation, nativeAddresses, verifyDeployment, type DeploymentEvidence } from './deployment.js';
+import { Installation, verifyDeployment, type DeploymentEvidence } from '../packages/native-bridge-plugin/src/nb2/deployment.js';
+import { missingNativeRelease, nativeAddresses } from './deployment.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -527,7 +528,9 @@ const tag = (s: string): Uint8Array => new TextEncoder().encode(s);
 export interface OpenOptions {
   now?: () => number;
   trustFreshnessMs?: number;
-  /** Retained for existing callers. Deployment verification always runs, using saved evidence when available. */
+  /** A return command can proceed with the original endpoint checks when table verification is unavailable. */
+  allowReturnsOnly?: boolean;
+  /** Require a deposit-capable wallet on creation. False never disables verification. */
   check?: boolean;
   /** Take the wallet directory's exclusive lock. Defaults to true. */
   lock?: boolean;
@@ -690,9 +693,6 @@ export class Wallet {
     if (!this.#issuerLocator && this.pins.erc20 && !opts.rpc) {
       throw new Nb2Error('CapacityPreflight', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
-    if (!this.#issuerLocator && this.conn.releaseSha256 !== this.#manifestDigest) {
-      throw new WalletError('BadDeployment', 'the native release needs its independent SHA-256 pin (--release-sha256)');
-    }
     if (this.#unlock) throw new Error(`the wallet ${this.dir} is already open in this process`);
     const unlock = (opts.lock ?? true) ? lockWallet(this.dir) : undefined;
     try {
@@ -735,42 +735,70 @@ export class Wallet {
     const live = opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http);
     const id = toHex(sha256(concat(pin, tag(this.#manifestDigest))));
     const file = join(this.dir, `bridge-evidence-${id}.json`);
-    const cached: DeploymentEvidence | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
-    const rpc = new Installation(live, cached);
-    const evm = new EvmReader(rpc);
-    const certified = async <T>(read: (trust: TrustInput) => Promise<T>): Promise<T> => {
-      try { return await read(this.trust); }
-      catch (error) {
-        if (cached || !isCertificationTrustPending(error)) throw error;
-        return read(await this.refreshAuthority());
+    const disabled = this.#issuerLocator || this.pins.erc20
+      ? missingNativeRelease(this.conn.issuerProfile?.path ?? this.conn.release)
+      : this.conn.releaseSha256 !== this.#manifestDigest ? 'Native deposits require the independent SHA-256 pin for the release (--release-sha256)' : undefined;
+    if (disabled && opts.check) throw new WalletError('BadDeployment', disabled);
+
+    const install = async (cached?: DeploymentEvidence, depositsDisabled?: string) => {
+      const rpc = new Installation(live, cached);
+      const evm = new EvmReader(rpc);
+      const certified = async <T>(read: (trust: TrustInput) => Promise<T>): Promise<T> => {
+        try { return await read(this.trust); }
+        catch (error) {
+          if (cached || !isCertificationTrustPending(error)) throw error;
+          return read(await this.refreshAuthority());
+        }
+      };
+      if (this.#issuerLocator && this.conn.issuerProfile) {
+        const policy = readIssuerPolicy(this.conn.issuerProfile);
+        const { token, creationTx, activationTx } = this.#issuerLocator;
+        const discover = (trust: TrustInput) => discoverIssuer(evm, trust, policy.network, token, {creationTx, activationTx});
+        const identity = await certified(discover);
+        this.#release = localIssuerRelease(identity, policy, this.conn.issuerProfile);
+        this.#pins = pinsOf(this.#release, policy.generationProfile);
+        this.#pins.erc20!.issuer = {policy, creationTx};
+        Object.assign(this.#pins.b1Admission!, {walletRevision: policy.planner, expectedBinding: this.#release.issuerBinding});
       }
+      const native = this.pins.erc20 && !depositsDisabled
+        ? cached?.native ?? nativeAddresses(this.conn.issuerProfile?.path ?? this.conn.release) : undefined;
+      if (!depositsDisabled) await certified(trust => verifyDeployment(evm, trust, this.pins, this.release, native));
+      this.bridge = await NativeBridgeV2.open({
+        depositsDisabled, pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
+        journal: new FileJournalStore(join(this.dir, 'journal.json')),
+        bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
+        // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal
+        backup: async (intents) => saveIntentsBackup(this.dir, intents),
+        refreshTrust: () => this.refreshAuthority(),
+        unsafeTestTrust: !!opts.rpc, now: opts.now,
+        trustFreshnessMs: opts.trustFreshnessMs ?? (opts.rpc ? undefined :
+          this.release.status === 'testnet-provisional' ? TESTNET_TRUST_FRESHNESS_MS : PRODUCTION_TRUST_FRESHNESS_MS),
+        receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
+      });
+      const evidence = rpc.finish(native);
+      return depositsDisabled ? undefined : evidence;
     };
-    if (this.#issuerLocator && this.conn.issuerProfile) {
-      const policy = readIssuerPolicy(this.conn.issuerProfile);
-      const { token, creationTx, activationTx } = this.#issuerLocator;
-      const discover = (trust: TrustInput) => discoverIssuer(evm, trust, policy.network, token, {creationTx, activationTx});
-      const identity = await certified(discover);
-      this.#release = localIssuerRelease(identity, policy, this.conn.issuerProfile);
-      this.#pins = pinsOf(this.#release, policy.generationProfile);
-      this.#pins.erc20!.issuer = {policy, creationTx};
-      Object.assign(this.#pins.b1Admission!, {walletRevision: policy.planner, expectedBinding: this.#release.issuerBinding});
+
+    let opened = false;
+    if (existsSync(file)) {
+      try {
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as DeploymentEvidence;
+        await install(saved, disabled);
+        opened = true;
+      } catch {
+        // A torn file, failed proof or changed read set is a cache miss. Never mix old and new replies.
+      }
     }
-    const native = this.pins.erc20 ? cached?.native ?? nativeAddresses(this.conn.issuerProfile?.path ?? this.conn.release) : undefined;
-    await certified(trust => verifyDeployment(evm, trust, this.pins, this.release, native));
-    this.bridge = await NativeBridgeV2.open({
-      pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
-      journal: new FileJournalStore(join(this.dir, 'journal.json')),
-      bridgeKey: deriveBridgeKey(sha256(concat(tag('nb2-reference-wallet/seed/'), this.secret))),
-      // the intent high-water mark goes with the seed backup before any deposit is sent (section 12.1): here a file beside the journal
-      backup: async (intents) => saveIntentsBackup(this.dir, intents),
-      refreshTrust: () => this.refreshAuthority(),
-      unsafeTestTrust: !!opts.rpc, now: opts.now,
-      trustFreshnessMs: opts.trustFreshnessMs ?? (opts.rpc ? undefined :
-        this.release.status === 'testnet-provisional' ? TESTNET_TRUST_FRESHNESS_MS : PRODUCTION_TRUST_FRESHNESS_MS),
-      receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
-    });
-    const evidence = rpc.finish(native);
-    if (evidence) writeDurable(file, JSON.stringify(evidence));
+    if (!opened) {
+      let evidence: DeploymentEvidence | undefined;
+      try {
+        evidence = await install(undefined, disabled);
+      } catch (error) {
+        if (disabled || !opts.allowReturnsOnly || opts.check) throw error;
+        await install(undefined, 'Bridge verification unavailable. Reopen with a verified deployment to deposit.');
+      }
+      if (evidence) writeDurable(file, JSON.stringify(evidence));
+    }
     if (this.bridge.cfg.erc20 || this.pins.b1Admission) await checkLocalRecoverySends(this);
     const legacyFile = join(this.dir, 'backup.json');
     const legacy = readIntentsBackup(legacyFile);

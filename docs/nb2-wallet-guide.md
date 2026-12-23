@@ -554,14 +554,17 @@ The other commands:
   If that authorization is missing, provide the address explicitly before signing.
 - `deposit NAME` without an amount resumes a planned deposit. It never sends a second one, and it refuses a different amount.
 
-The current reference wallet requires the independently published `--release-sha256` for native setup and restore.
+Use the independently published `--release-sha256` for native setup and deposits. Older wallets without it can
+finish existing returns under their original terms. A relayer should supply the pin with `resume`. Test releases
+that require a pin for cold recovery still require it. A supplied digest must always match the exact file.
 The release sets the gas and return limits. The chain identifies the bridge. On first open, the wallet checks a certified
 EVM header for partition 8, shard `0x80`. It matches the immutable table’s storage root against the three addresses and
 their roles, then checks the vault code against its certified account and looks for SHA-256 of Γ in that code.
 
 Keep `bridge-evidence-*.json` with the wallet. Reopening verifies the saved proofs under the same trust pin and exact
 release without contacting the gateway. A different release needs its own check. New deposits also check the live
-endpoint before sending. You can reopen an existing burn offline. Sending and confirming payment still need connectivity.
+endpoint before sending. A damaged or incomplete file prompts a full live check. The wallet replaces it only after
+that check succeeds. With intact evidence you can reopen an existing burn offline. Sending and confirming payment still need connectivity.
 
 One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
 runs on the same host is taken over.

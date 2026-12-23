@@ -127,6 +127,58 @@ test('a different certified state root cannot supply the account path', async t 
   await assert.rejects(wallet(rpc), /certified state proof does not verify/);
 });
 
+async function burned(t: TestContext) {
+  const f = await fixture(t);
+  await f.table();
+  const w = await f.wallet();
+  f.chain.fund(w.signer.address, 10n ** 24n);
+  await planDeposit(w, 'coin', 10n);
+  await sendDeposit(w, 'coin');
+  await mint(w, 'coin');
+  await burn(w, 'coin');
+  const file = join(f.dir, readdirSync(f.dir).find(name => name.startsWith('bridge-evidence-'))!);
+  return {...f, file};
+}
+
+for (const damage of ['truncated', 'missing read']) test(`return repairs ${damage} installation evidence before payout`, async t => {
+  const {file, wallet} = await burned(t);
+  const bytes = readFileSync(file, 'utf8');
+  const saved = JSON.parse(bytes);
+  const key = Object.keys(saved.reads).find(k => k.includes('eth_chainId'))!;
+  assert.ok(key);
+  delete saved.reads[key];
+  writeFileSync(file, damage === 'truncated' ? bytes.slice(0, 100) : JSON.stringify(saved));
+  const recovered = await wallet();
+  assert.ok(Object.hasOwn(JSON.parse(readFileSync(file, 'utf8')).reads, key));
+  await wallet({call: async () => assert.fail('the repaired evidence needs no RPC')});
+  assert.equal((await redeem(recovered, 'coin', 0, 0)).state, 'paid');
+});
+
+test('an existing native wallet without a release digest pays a burn but cannot start or submit deposits', async t => {
+  const {chain, wallet, publish, file, dir} = await burned(t);
+  await planDeposit(await wallet(), 'planned', 1n);
+  rmSync(file);
+  const legacy = {...publish(), releaseSha256: undefined};
+  const reopened = await wallet(chain, legacy);
+  await assert.rejects(planDeposit(reopened, 'new', 1n), /independent SHA-256 pin/);
+  await assert.rejects(sendDeposit(reopened, 'planned'), /independent SHA-256 pin/);
+  await assert.rejects(Wallet.create(join(dir, 'fresh'), legacy, () => key('new'), {rpc: chain}), /independent SHA-256 pin/);
+  assert.equal((await redeem(reopened, 'coin', 0, 0)).state, 'paid');
+});
+
+test('a return can proceed without a saved or live table proof, deposits remain disabled', async t => {
+  const {chain, file, dir, publish, agg} = await burned(t);
+  rmSync(file);
+  const rpc: JsonRpc = { call<T>(method: string, params: unknown[]) {
+    if (params[0] === '0x' + tableKey) throw new Error('proof unavailable');
+    return chain.call<T>(method, params);
+  }};
+  const w = await new Wallet(dir, key('table fixture'), publish()).open({rpc, aggregator: agg, gas: WORLD_GAS, allowReturnsOnly: true});
+  await assert.rejects(planDeposit(w, 'new', 1n), /verification unavailable/);
+  assert.equal((await redeem(w, 'coin', 0, 0)).state, 'paid');
+  assert.ok(!readdirSync(dir).some(f => f.startsWith('bridge-evidence-')));
+});
+
 test('a saved check reopens a burned return offline and the payout needs no table RPC', async t => {
   const { chain, wallet, table } = await fixture(t);
   await table();
@@ -163,5 +215,5 @@ test('saved evidence is verified again and cannot authorize a deposit on a reset
   const proof = Object.keys(saved.reads).find(k => k.includes(tableKey))!;
   saved.reads[proof].accountProof = [];
   writeFileSync(file, JSON.stringify(saved));
-  await assert.rejects(wallet(), /certified state proof does not verify/);
+  await assert.rejects(wallet(), /vault code does not match/);
 });

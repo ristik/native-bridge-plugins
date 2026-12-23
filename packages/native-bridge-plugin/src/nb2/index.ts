@@ -6,6 +6,7 @@
 export * from './errors.js';
 export * from './config.js';
 export * from './bridge.js';
+export * from './deployment.js';
 export * from './journal.js';
 export * from './gas.js';
 export * from './evm.js';

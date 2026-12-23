@@ -41,7 +41,8 @@ import {
 } from './core.js';
 import { archiveRequired, circulationHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
-import { nativeAddresses, verifyTable, verifyVault } from './deployment.js';
+import { verifyTable, verifyVault } from '../packages/native-bridge-plugin/src/nb2/deployment.js';
+import { nativeAddresses } from './deployment.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
@@ -329,7 +330,7 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
     trustPin: option(args, '--trust-pin') ?? (profile && resolve(profile.path, '../trust-base.genesis.entryid')),
     issuerProfile: profile, aggregator: option(args, '--aggregator') });
   need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE [--release-sha256 HEX]');
-  using w = await new Wallet(dir, unhex(key), conn).open();
+  using w = await new Wallet(dir, unhex(key), conn).open({ allowReturnsOnly: true });
   w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);
   await continueReturn(w, rec, policy, ordinary, cold);
@@ -373,9 +374,9 @@ async function main(): Promise<void> {
     }
   };
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
-  // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
-  // another vault behind them, and the saved manifest is then not that deployment's
-  using w = await Wallet.load(dir).open();
+  // Deposits need the certified installation and a live endpoint check. A missing table proof must not strand a return.
+  const allowReturnsOnly = ['plan-return', 'burn', 'backup-return', 'redeem'].includes(cmd);
+  using w = await Wallet.load(dir).open({ allowReturnsOnly });
   w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;
   if (minCreditOpt !== undefined && (!erc20 || cmd !== 'deposit')) throw new Error('--min-credit requires an ERC20 deposit');

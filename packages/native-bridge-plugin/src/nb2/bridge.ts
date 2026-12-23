@@ -219,6 +219,8 @@ export interface DeploymentPins {
 }
 
 export interface BridgeOptions {
+  /** A wallet can reopen for returns without authorizing new or previously planned deposits. */
+  depositsDisabled?: string;
   pins: DeploymentPins;
   trust: TrustInput;
   rpc: JsonRpc;
@@ -565,6 +567,7 @@ export class NativeBridgeV2 {
    * journal the plan with the new high-water mark, which is handed to the backup. Serialized: two plans never share an intent.
    */
   public planDeposit(amount: bigint, ownerKey: Uint8Array, minCredit?: bigint): Promise<DepositPlan> {
+    if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
     if (amount <= 0n || amount >= 1n << 256n) refuse('BadInput', 'a deposit amount is a positive uint256');
     const erc20 = this.cfg.erc20;
     if (erc20 ? (minCredit === undefined || minCredit <= 0n || minCredit > amount) : minCredit !== undefined) {
@@ -697,6 +700,7 @@ export class NativeBridgeV2 {
    * already carries this rho (another device on the same backup), so a retry never deposits twice.
    */
   public submitDeposit(plan: DepositPlan | bigint, signer: EvmSigner): Promise<{ txHash: Uint8Array; depositNumber: bigint; blockNumber: bigint }> {
+    if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
     const i = typeof plan === 'bigint' ? plan : plan.intent;
     const submit = () => this.locked(`deposit/${i}`, async () => {
       const rec = await this.journal.depositForUpdate(i);
