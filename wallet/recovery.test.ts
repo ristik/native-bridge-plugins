@@ -3365,12 +3365,14 @@ test('portable Complete restart checks archived history before rebroadcasting th
   const stale = JSON.parse(installed);
   stale.recovery.address = hx(new Uint8Array(20).fill(0x61));
   writeFileSync(manifest, JSON.stringify(stale));
-  const staleWallet = await open('unmined-run');
-  const staleSend = t.mock.method(staleWallet.bridge.evm, 'sendRaw');
-  const staleSimulation = t.mock.method(staleWallet.bridge.evm, 'checkReturnImport');
-  await assert.rejects(recoverStep(staleWallet, relayed, caps), { reason: 'BadDeployment' });
+  // The certified table rejects the changed recovery before a packet can be resumed.
+  const staleSend = t.mock.method(EvmReader.prototype, 'sendRaw');
+  const staleSimulation = t.mock.method(EvmReader.prototype, 'checkReturnImport');
+  await assert.rejects(open('unmined-run'), { reason: 'BadDeployment', message: /certified genesis bridge table/ });
   assert.equal(staleSimulation.mock.callCount(), 0);
   assert.equal(staleSend.mock.callCount(), 0);
+  staleSimulation.mock.restore();
+  staleSend.mock.restore();
   assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')).superseded, [raw]);
   writeFileSync(manifest, installed);
   const restarted = await open('unmined-run');
