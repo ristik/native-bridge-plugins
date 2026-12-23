@@ -6,7 +6,6 @@
 export * from './errors.js';
 export * from './config.js';
 export * from './bridge.js';
-export * from './deployment.js';
 export * from './journal.js';
 export * from './gas.js';
 export * from './evm.js';
@@ -23,7 +22,7 @@ export {
   verifyDepositEvidence, verifyReceiptLog, type DepositProof, type ReceiptBacking,
 } from './deposit.js';
 export { decodeToken, encodeToken, type Token, type LineageLevel } from './token.js';
-export { TrustInput, verifyEvmUc } from './trust.js';
+export { TrustInput, verifyEvmUc, isCertificationTrustPending } from './trust.js';
 export { VaultModel } from './vaultmodel.js';
 export { parentLink, splitOutputCommitment, decodeSplitJustification, decodeSumProof, type SumStep } from './split.js';
 

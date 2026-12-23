@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { refuse } from '../packages/native-bridge-plugin/src/nb2/errors.js';
-import type { NativeAddresses } from '../packages/native-bridge-plugin/src/nb2/deployment.js';
+import type { NativeAddresses } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 
 /** The issuer profile has only the factory. The two native address hints come from the public file beside it. */
 export function missingNativeRelease(profilePath: string): string | undefined {

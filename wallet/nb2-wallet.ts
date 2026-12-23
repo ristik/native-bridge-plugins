@@ -41,7 +41,7 @@ import {
 } from './core.js';
 import { archiveRequired, circulationHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
-import { verifyTable, verifyVault } from '../packages/native-bridge-plugin/src/nb2/deployment.js';
+import { verifyTable, verifyVault } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { nativeAddresses } from './deployment.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 

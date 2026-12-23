@@ -50,7 +50,7 @@ import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/v
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, reconcileReturn, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
-import { Installation, verifyDeployment, type DeploymentEvidence } from '../packages/native-bridge-plugin/src/nb2/deployment.js';
+import { Installation, verifyDeployment, type DeploymentEvidence } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { missingNativeRelease, nativeAddresses } from './deployment.js';
 import { refreshAll } from './trust.js';
 
