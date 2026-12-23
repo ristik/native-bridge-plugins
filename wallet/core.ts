@@ -10,6 +10,7 @@
  *   backup-<D>.json      the seed backup's issuance high-water mark for redemption domain D
  *   tokens.json          the wallet's names for its tokens; the token bytes in tokens/<name>.cbor
  *   tokens/<name>.pending.json   a transfer between its request and its saved result (the one step the plug-in does not journal)
+ *   bridge-evidence-<id>.json   public installation proofs scoped to the trust pin and exact release or issuer locator
  *   trust-history.cbor   the trust-base history, the shipped bundle extended by refreshes
  *   lock                 held by the one process that uses the wallet
  *
@@ -49,6 +50,7 @@ import { verifyCertifiedSpend } from '../packages/native-bridge-plugin/src/nb2/v
 import { TrustInput } from '../packages/native-bridge-plugin/src/trust.js';
 import { localIssuerRelease, pinnedBytes, readIssuerPolicy, type IssuerProfilePin } from './issuer.js';
 import { hasPeerComplete, checkLocalRecoverySends, pollOrdinaryPayout, readOrdinaryRanges, readRecoveryRelease, reconcileReturn, redeemOrdinary, recoverStep, retainTerminal, returnHeadroom, walletAdmission, type PayerPolicy, type RecoveryResult } from './recovery.js';
+import { Installation, nativeAddresses, verifyDeployment, type DeploymentEvidence } from './deployment.js';
 import { refreshAll } from './trust.js';
 
 export const unhex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s.trim().replace(/^0x/, ''), 'hex'));
@@ -190,7 +192,7 @@ export function pinsOf(release: { pins: Record<string, unknown>; [key: string]: 
 export interface Connection {
   /** nb2-release.json, as the operator publishes it */
   release: string;
-  /** Independently pinned SHA-256 of the exact release bytes for native test admission. */
+  /** Required for native wallets. Issuer wallets instead pin their network profile. */
   releaseSha256?: string;
   /** the trust-base bundle and its genesis EntryID pin, published beside the manifest */
   trustBundle: string;
@@ -525,7 +527,7 @@ const tag = (s: string): Uint8Array => new TextEncoder().encode(s);
 export interface OpenOptions {
   now?: () => number;
   trustFreshnessMs?: number;
-  /** run the installation check (chain ID, config() = Γ, the vault's runtime code hash); default true */
+  /** Retained for existing callers. Deployment verification always runs, using saved evidence when available. */
   check?: boolean;
   /** Take the wallet directory's exclusive lock. Defaults to true. */
   lock?: boolean;
@@ -545,6 +547,7 @@ export class Wallet {
   public aggregator!: Aggregator;
   #pins!: DeploymentPins;
   #release!: Record<string, unknown> & { pins: Record<string, unknown> };
+  readonly #manifestDigest: string;
   #issuerLocator?: {token: Uint8Array; creationTx: Uint8Array; activationTx: Uint8Array};
   #unlock?: () => void;
 
@@ -561,6 +564,7 @@ export class Wallet {
   public constructor(public readonly dir: string, private readonly secret: Uint8Array, public readonly conn: Connection) {
     if (secret.length !== 32) throw new Error('the wallet secret is 32 bytes');
     const manifest = readFileSync(conn.release);
+    this.#manifestDigest = toHex(sha256(manifest));
     const file = JSON.parse(manifest.toString('utf8'));
     if (conn.issuerProfile) {
       if (file.schema !== 'unicity-nb2-issuer-wallet-v1' || file.issuerProfileSha256 !== conn.issuerProfile.sha256) {
@@ -572,7 +576,7 @@ export class Wallet {
       this.#release = file;
       const profilePath = join(dirname(conn.release), 'b1-profile.json');
       this.#pins = pinsOf(file, existsSync(profilePath) ? readFileSync(profilePath) : undefined,
-        conn.releaseSha256 === undefined ? undefined : toHex(sha256(manifest)), conn.releaseSha256);
+        this.#manifestDigest, conn.releaseSha256);
     }
     const created = mkdirSync(join(dir, 'tokens'), { recursive: true, mode: 0o700 });
     if (created !== undefined) {
@@ -686,6 +690,9 @@ export class Wallet {
     if (!this.#issuerLocator && this.pins.erc20 && !opts.rpc) {
       throw new Nb2Error('CapacityPreflight', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
+    if (!this.#issuerLocator && this.conn.releaseSha256 !== this.#manifestDigest) {
+      throw new WalletError('BadDeployment', 'the native release needs its independent SHA-256 pin (--release-sha256)');
+    }
     if (this.#unlock) throw new Error(`the wallet ${this.dir} is already open in this process`);
     const unlock = (opts.lock ?? true) ? lockWallet(this.dir) : undefined;
     try {
@@ -725,21 +732,31 @@ export class Wallet {
     this.source = opts.trustSource ?? new AggregatorClient(this.conn.aggregator);
     const http = new HttpJsonRpc(this.conn.rpc, { timeoutMs: 120_000 });
     this.aggregator = opts.aggregator ?? new GatewayAggregator(this.conn.aggregator);
-    const rpc = opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http);
+    const live = opts.rpc ?? readRetrying(opts.wrapRpc ? opts.wrapRpc(http) : http);
+    const id = toHex(sha256(concat(pin, tag(this.#manifestDigest))));
+    const file = join(this.dir, `bridge-evidence-${id}.json`);
+    const cached: DeploymentEvidence | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+    const rpc = new Installation(live, cached);
+    const evm = new EvmReader(rpc);
+    const certified = async <T>(read: (trust: TrustInput) => Promise<T>): Promise<T> => {
+      try { return await read(this.trust); }
+      catch (error) {
+        if (cached || !isCertificationTrustPending(error)) throw error;
+        return read(await this.refreshAuthority());
+      }
+    };
     if (this.#issuerLocator && this.conn.issuerProfile) {
       const policy = readIssuerPolicy(this.conn.issuerProfile);
-      const evm = new EvmReader(rpc);
       const { token, creationTx, activationTx } = this.#issuerLocator;
       const discover = (trust: TrustInput) => discoverIssuer(evm, trust, policy.network, token, {creationTx, activationTx});
-      const identity = await discover(this.trust).catch(async (error: unknown) => {
-        if (!isCertificationTrustPending(error)) throw error;
-        return discover(await this.refreshAuthority());
-      });
+      const identity = await certified(discover);
       this.#release = localIssuerRelease(identity, policy, this.conn.issuerProfile);
       this.#pins = pinsOf(this.#release, policy.generationProfile);
       this.#pins.erc20!.issuer = {policy, creationTx};
       Object.assign(this.#pins.b1Admission!, {walletRevision: policy.planner, expectedBinding: this.#release.issuerBinding});
     }
+    const native = this.pins.erc20 ? cached?.native ?? nativeAddresses(this.conn.issuerProfile?.path ?? this.conn.release) : undefined;
+    await certified(trust => verifyDeployment(evm, trust, this.pins, this.release, native));
     this.bridge = await NativeBridgeV2.open({
       pins: this.pins, trust: this.trust, rpc, aggregator: this.aggregator,
       journal: new FileJournalStore(join(this.dir, 'journal.json')),
@@ -751,7 +768,9 @@ export class Wallet {
       trustFreshnessMs: opts.trustFreshnessMs ?? (opts.rpc ? undefined :
         this.release.status === 'testnet-provisional' ? TESTNET_TRUST_FRESHNESS_MS : PRODUCTION_TRUST_FRESHNESS_MS),
       receiptTimeoutMs: 180_000, pollMs: 1_000, ...(opts.gas ? { gas: opts.gas } : {}),
-    }, opts.check ?? true);
+    });
+    const evidence = rpc.finish(native);
+    if (evidence) writeDurable(file, JSON.stringify(evidence));
     if (this.bridge.cfg.erc20 || this.pins.b1Admission) await checkLocalRecoverySends(this);
     const legacyFile = join(this.dir, 'backup.json');
     const legacy = readIntentsBackup(legacyFile);
@@ -965,6 +984,8 @@ export async function planDeposit(w: Wallet, label: string, amount: bigint, minC
 export async function sendDeposit(w: Wallet, label: string): Promise<{ txHash: Uint8Array; depositNumber: bigint; blockNumber: bigint }> {
   const e = w.entry(label);
   if (e.intent === undefined) throw new Error(`${label} is not a deposit`);
+  // A reset can reuse a chain ID and vault address. Check the connected node before sending new value.
+  await w.bridge.checkEndpoint();
   const r = await w.bridge.submitDeposit(BigInt(e.intent), w.signer);
   const rec = await w.bridge.journal.deposit(BigInt(e.intent));
   w.update(label, { note: 'deposited', ...(rec ? { amount: rec.amount } : {}) });

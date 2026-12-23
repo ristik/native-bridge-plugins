@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+
+import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
+import { abiEncode } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import { NativeBridgeV2 } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
+import { encodeConfig } from '../packages/native-bridge-plugin/src/nb2/config.js';
+import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
+import type { JsonRpc } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
+import { FakeChain, key, setup, WORLD_GAS } from '../packages/native-bridge-plugin/test/nb2/world.js';
+import { Wallet, burn, connectionOf, hx, mint, planDeposit, redeem, sendDeposit } from './core.js';
+import { publishTable, tableKey } from './table-fixture.js';
+
+async function fixture(t: TestContext) {
+  const s = await setup(undefined, true);
+  const { chain, cfg, root } = s;
+  const dir = mkdtempSync(join(tmpdir(), 'wallet-table-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
+  writeFileSync(join(dir, 'trust-base.genesis.entryid'), hx(root.pin));
+  const recovery = new Uint8Array(20).fill(7);
+  const factory = new Uint8Array(20).fill(8);
+  const manifest = {
+    pins: { gamma: hx(chain.gamma), build: 'test', vaultAddress: hx(cfg.vault), vaultRuntimeCodeHash: hx(HE(chain.vaultCode)),
+      maxEncodedTxBytes: 524288, userGasLimit: '60000000', gasReserve: '500000', returnReserveSegments: 64,
+      deploymentBlock: 1, stateReadOnly: false },
+    deployment: { contracts: { recovery: { address: hx(recovery) } }, erc20: { factory: hx(factory) } },
+  };
+  const release = join(dir, 'nb2-release.json');
+  function publish() {
+    const bytes = JSON.stringify(manifest);
+    writeFileSync(release, bytes);
+    return connectionOf({release, rpc: 'http://127.0.0.1:9', releaseSha256: createHash('sha256').update(bytes).digest('hex')});
+  }
+  const wallet = (rpc: JsonRpc = chain, conn = publish()) => new Wallet(dir, key('table fixture'), conn)
+    .open({rpc, aggregator: s.agg, gas: WORLD_GAS, lock: false});
+  const table = () => publishTable(chain, cfg.vault, recovery, factory);
+  return {...s, dir, manifest, publish, wallet, table, recovery, factory};
+}
+
+test('two valid vaults at one certified head under one trust pin, only the listed vault opens', async t => {
+  const { root, chain, cfg, options, pins, manifest, table, wallet } = await fixture(t);
+  const second = { ...cfg, vault: new Uint8Array(20).fill(0xbb) };
+  const other = await FakeChain.create(root, second, undefined, true);
+  chain.code.set(toHex(second.vault), other.vaultCode);
+  await table();
+  const rpc: JsonRpc = { async call<T>(method: string, params: unknown[]) {
+    if (method === 'eth_call' && (params[0] as {to: string}).to === hx(second.vault)) return hx(abiEncode([{bytes: other.gamma}])) as T;
+    if (method === 'eth_getProof') assert.deepEqual(params[1], [], 'the gateway allows only account proofs for the table');
+    return chain.call<T>(method, params);
+  }};
+  // Both pass the original install checks and have code accounts in this state.
+  await NativeBridgeV2.open({...options('a'), rpc});
+  await NativeBridgeV2.open({...options('b'), rpc, pins: {...pins, gamma: other.gamma, vaultRuntimeCodeHash: HE(other.vaultCode)}});
+  const listed = await wallet(rpc);
+  assert.deepEqual(listed.bridge.cfg.vault, cfg.vault);
+  const head = await listed.bridge.evm.certifiedExecutionHead(cfg, root.trust);
+  assert.deepEqual((await listed.bridge.evm.accountAt(head, second.vault)).codeHash, HE(other.vaultCode));
+  Object.assign(manifest.pins, {gamma: hx(other.gamma), vaultAddress: hx(second.vault), vaultRuntimeCodeHash: hx(HE(other.vaultCode))});
+  await assert.rejects(wallet(rpc), /certified genesis bridge table/);
+});
+
+test('the certified runtime binds the configuration even when config() agrees with a false release', async t => {
+  const { cfg, chain, manifest, table, wallet, publish } = await fixture(t);
+  await table();
+  const pinned = publish();
+  const gamma = encodeConfig({...cfg, Qmax: cfg.Qmax - 1n});
+  manifest.pins.gamma = hx(gamma);
+  publish();
+  await assert.rejects(async () => wallet(chain, pinned), /SHA-256/);
+  const rpc: JsonRpc = { async call<T>(method: string, params: unknown[]) {
+    if (method === 'eth_call') return hx(abiEncode([{bytes: gamma}])) as T;
+    return chain.call<T>(method, params);
+  }};
+  await assert.rejects(wallet(rpc), /certified account and configuration/);
+  manifest.pins.gamma = hx(chain.gamma);
+  chain.code.set(toHex(cfg.vault), Uint8Array.of(0xfe));
+  await assert.rejects(wallet(), /certified account and configuration/);
+});
+
+test('the release cannot select an EVM partition or shard', async t => {
+  const { cfg, manifest, wallet } = await fixture(t);
+  for (const change of [{evmPartition: 18}, {evmShard: Uint8Array.of(0x40)}]) {
+    manifest.pins.gamma = hx(encodeConfig({...cfg, ...change}));
+    await assert.rejects(wallet(), /partition 8 and shard 0x80/);
+  }
+});
+
+test('missing table, wrong entries, extra slot and mutable table code fail closed', async t => {
+  const { chain, cfg, recovery, factory, table, wallet, dir } = await fixture(t);
+  const certify = async () => { await chain.mine([]); await chain.mine([]); };
+  const rejected = async () => {
+    await assert.rejects(wallet(), /certified genesis bridge table/);
+    assert.ok(!readdirSync(dir).some(f => f.startsWith('bridge-evidence')));
+  };
+  await certify();
+  await rejected();
+  await publishTable(chain, cfg.vault, factory, recovery);
+  await rejected();
+  await table();
+  const slots = chain.accountSlots.get(tableKey)!;
+  slots.set(4n, 1n);
+  await certify();
+  await rejected();
+  slots.delete(4n);
+  chain.code.set(tableKey, Uint8Array.of(0x00));
+  await certify();
+  await rejected();
+});
+
+test('a different certified state root cannot supply the account path', async t => {
+  const { chain, table, wallet } = await fixture(t);
+  await table();
+  const old = chain.blocks.at(-2)!;
+  chain.fund(new Uint8Array(20).fill(0x55), 1n);
+  await chain.mine([]);
+  await chain.mine([]);
+  assert.notDeepEqual(chain.blocks.at(-2)!.header.stateRoot, old.header.stateRoot);
+  const rpc: JsonRpc = { async call<T>(method: string, params: unknown[]) {
+    if (method === 'eth_getProof') return chain.call<T>(method, [params[0], [], {blockHash: hx(old.hash), requireCanonical: true}]);
+    return chain.call<T>(method, params);
+  }};
+  await assert.rejects(wallet(rpc), /certified state proof does not verify/);
+});
+
+test('a saved check reopens a burned return offline and the payout needs no table RPC', async t => {
+  const { chain, wallet, table } = await fixture(t);
+  await table();
+  const w = await wallet();
+  chain.fund(w.signer.address, 10n ** 24n);
+  await planDeposit(w, 'coin', 10n);
+  await sendDeposit(w, 'coin');
+  await mint(w, 'coin');
+  const original = await burn(w, 'coin');
+  let offline = true;
+  const rpc: JsonRpc = { async call<T>(method: string, params: unknown[]) {
+    if (offline || params[0] === '0x' + tableKey) throw new Error('RPC unavailable');
+    return chain.call<T>(method, params);
+  }};
+  const reopened = await wallet(rpc);
+  assert.deepEqual((await burn(reopened, 'coin')).burned, original.burned);
+  offline = false;
+  assert.equal((await redeem(reopened, 'coin', 0, 0)).state, 'paid');
+});
+
+test('saved evidence is verified again and cannot authorize a deposit on a reset endpoint', async t => {
+  const { dir, chain, cfg, table, wallet } = await fixture(t);
+  await table();
+  await wallet();
+  const reopened = await wallet();
+  chain.fund(reopened.signer.address, 10n ** 24n);
+  await planDeposit(reopened, 'coin', 10n);
+  chain.code.set(toHex(cfg.vault), Uint8Array.of(0));
+  await assert.rejects(sendDeposit(reopened, 'coin'), /runtime code hash/);
+  assert.ok(!chain.calls.includes('eth_sendRawTransaction'));
+
+  const file = join(dir, readdirSync(dir).find(f => f.startsWith('bridge-evidence-'))!);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  const proof = Object.keys(saved.reads).find(k => k.includes(tableKey))!;
+  saved.reads[proof].accountProof = [];
+  writeFileSync(file, JSON.stringify(saved));
+  await assert.rejects(wallet(), /certified state proof does not verify/);
+});

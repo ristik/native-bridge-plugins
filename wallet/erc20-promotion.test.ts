@@ -1,3 +1,4 @@
+import { issuerTable } from './table-fixture.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -32,6 +33,7 @@ async function issuerWallet(t: TestContext) {
   const {root, chain, cfg, network, token, creation, activation, gammaResult, vault, recovery} = await certifiedIssuerFixture();
   const dir = mkdtempSync(join(tmpdir(), 'nb2-promotion-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
+  await issuerTable(chain, dir, network.factory);
   const {policy} = admissionFixture();
   policy.network = network;
   policy.planner = ISSUER_PLANNER;
@@ -91,14 +93,8 @@ async function issuerWallet(t: TestContext) {
   } };
   const aggregator = new FakeAggregator(root);
   const conn = connectionOf({release: locatorPath, rpc: 'http://127.0.0.1:9', issuerProfile: profile});
-  const open = (transport: JsonRpc) => new Wallet(join(dir, 'holder'), key('issuer promotion holder'), conn)
+  const open = (transport: JsonRpc, name = 'holder') => new Wallet(join(dir, name), key('issuer promotion holder'), conn)
     .open({lock: false, rpc: transport, aggregator, gas: {name: 'fixture', depositGasLimit: () => 1_000_000n, redeemGasLimit: () => null}});
-  const funded = await open(rpc);
-  chain.fund(funded.signer.address, 10n ** 18n);
-  await planDeposit(funded, 'coin', 19n, 19n);
-  await sendDeposit(funded, 'coin');
-  await mint(funded, 'coin');
-
   const reads = new Map<string, RecordedRead>();
   const recording: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
     assert.ok(isReadRpcMethod(method), method);
@@ -113,6 +109,14 @@ async function issuerWallet(t: TestContext) {
       throw error;
     }
   } };
+  const funded = await open(rpc);
+  chain.fund(funded.signer.address, 10n ** 18n);
+  await planDeposit(funded, 'coin', 19n, 19n);
+  await sendDeposit(funded, 'coin');
+  await mint(funded, 'coin');
+
+  // The offline probe needs installation and return proofs at the same head.
+  await open(recording, 'probe');
   const holder = await open(recording);
   const payer: PayerPolicy = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, maxNonce: 10_000n,
     maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };

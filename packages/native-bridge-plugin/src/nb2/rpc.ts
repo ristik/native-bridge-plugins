@@ -784,16 +784,16 @@ export class EvmReader {
         if (word === null || (value !== null && word === 0n)) throw new Error('noncanonical storage value');
         return word;
       });
-      return { nonce: uintOf(nonce), balance: uintOf(balance), codeHash: codeHash?.str, words };
+      return { nonce: uintOf(nonce), balance: uintOf(balance), codeHash: codeHash?.str, storageRoot: storageRoot?.str, words };
     } catch (e) {
       return refuse('ProviderFault', `certified state proof does not verify: ${(e as Error).message}`);
     }
   }
 
-  /** An account's nonce, balance and code hash at a certified block. An account that does not exist has no code hash. */
-  public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint; codeHash?: Uint8Array }> {
-    const { nonce, balance, codeHash } = await this.proofAt(block, address, []);
-    return { nonce, balance, codeHash };
+  /** Account fields from the authenticated leaf. An absent account has neither hash. */
+  public async accountAt(block: { header: Header; hash: Uint8Array }, address: Uint8Array): Promise<{ nonce: bigint; balance: bigint; codeHash?: Uint8Array; storageRoot?: Uint8Array }> {
+    const { nonce, balance, codeHash, storageRoot } = await this.proofAt(block, address, []);
+    return { nonce, balance, codeHash, storageRoot };
   }
 
   /** Authenticate the pinned account and its storage together at one certified state root. */

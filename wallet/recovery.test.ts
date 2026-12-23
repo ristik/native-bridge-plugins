@@ -1,3 +1,4 @@
+import { issuerTable, publishTable } from './table-fixture.js';
 import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, type AdmissionBounds } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
@@ -58,7 +59,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
     cfg.executionGenesis = (await FakeChain.create(root, cfg, PRODUCTION_PARAMS)).blocks[0].hash;
     Object.assign(cfg, configIdentities(cfg));
   }
-  const chain = await FakeChain.create(root, cfg, production ? PRODUCTION_PARAMS : TEST_PARAMS);
+  const chain = await FakeChain.create(root, cfg, production ? PRODUCTION_PARAMS : TEST_PARAMS, true);
   const aggregator = new FakeAggregator(root);
   const recovery = wuct ? erc20Create2(factory, HE(addressWord(token)), recoveryInitcodeHash) : new Uint8Array(20).fill(7);
   const recoveryCode = ascii('simulated recovery');
@@ -131,9 +132,11 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
     return view.call<T>(method, params);
   } });
   const rpc = rpcOn(chain);
+  if (wuct) await issuerTable(chain, dir, factory);
+  else await publishTable(chain, cfg.vault, recovery, unhex('d36bec157d39eab36bad8c688a2a339c7a255ab4'));
   const manifest = join(dir, 'release.json');
   writeFileSync(manifest, JSON.stringify({
-    status: 'testnet-provisional', realValueAuthorized: false,
+    status: 'testnet-provisional', realValueAuthorized: false, deployment: {deployer: '0x3085c430c478cdf4b5c47d5728ce1e0c1181922e'},
     pins: { gamma: hx(chain.gamma), build: production ? 'production' : 'test', vaultRuntimeCodeHash: hx(deployment.vaultRuntimeHash), sealSpacingBlocks: 0,
       maxEncodedTxBytes: 524288, userGasLimit: '24000000', gasReserve: '500000', returnReserveSegments: 64,
       deploymentBlock: activation?.block ?? 1, stateReadOnly: false,
@@ -155,7 +158,8 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   writeFileSync(join(dir, 'trust-base.genesis.entryid'), hx(root.pin));
   const conn = connectionOf({ release: manifest, rpc: 'http://127.0.0.1:9' });
   const open = (name: string, override: JsonRpc = rpc, opts: { aggregator?: Aggregator; trustSource?: ITrustBaseSource; seed?: Uint8Array; now?: () => number; } = {}) => {
-    const wallet = new Wallet(join(dir, name), opts.seed ?? key(name), conn);
+    const wallet = new Wallet(join(dir, name), opts.seed ?? key(name),
+      { ...conn, releaseSha256: hx(sha256(readFileSync(manifest))).slice(2) });
     const envelope = wallet.pins.b1Admission;
     if (production && envelope?.envelope) {
       envelope.walletRevision = 'a'.repeat(40);
@@ -2433,7 +2437,7 @@ test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a
   const envelope = { qualification: 'unqualified', bounds: null, binding: { specification } };
   const raw = Buffer.from(JSON.stringify({ ...release, status: 'testnet-provisional', realValueAuthorized: false,
     bridge: { sources: { 'native-bridge-plugins': 'f153a9914c12d12382bef8de5a6da62908b86a3c' } },
-    deployment: { fundingQualified: false }, profile: { specification }, feeEnvelope: envelope, peakWindowEnvelope: envelope,
+    deployment: { ...release.deployment, fundingQualified: false }, profile: { specification }, feeEnvelope: envelope, peakWindowEnvelope: envelope,
     pins: { ...release.pins, sealSpacingBlocks: 11 } }));
   writeFileSync(manifest, raw);
   const connection = { release: manifest, rpc: 'http://127.0.0.1:9' };
@@ -2464,7 +2468,7 @@ test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a
 
   const unmarked = join(dir, 'unmarked-release.json');
   writeFileSync(unmarked, JSON.stringify({ ...release, status: undefined }));
-  const readOnly = await open('read-only device', connectionOf({ ...connection, release: unmarked }));
+  const readOnly = await open('read-only device', connectionOf({ ...connection, release: unmarked, releaseSha256: hx(sha256(readFileSync(unmarked))).slice(2) }));
   chain.fund(readOnly.signer.address, 10n ** 18n);
   assert.equal(readOnly.pins.disposableTestnet, undefined);
   assert.equal(readOnly.pins.b1Admission, undefined);
@@ -2535,7 +2539,7 @@ test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a
     '--payer-env', 'FIXTURE_RELAY_PAYER', '--return-policy', policyFile, '--recover', ...flags]);
   const fresh = new Wallet(join(dir, 'CLI payer address'), payer, conn);
   chain.fund(fresh.signer.address, 10n ** 18n);
-  await assert.rejects(command('CLI without pin', []), { stderr: /qualified recovery and payer bounds are required|native cold recovery requires/ });
+  await assert.rejects(command('CLI without pin', []), { stderr: /independent SHA-256 pin/ });
   assert.equal(submissions, 0, 'a neighboring checksum must not authorize recovery');
   const result = await command('fresh CLI wallet', ['--release-sha256', pin]);
   assert.match(result.stdout, /certified recovery checkpoint/);
@@ -2547,11 +2551,9 @@ test('a pinned native test release at f153a9914 lets a fresh CLI wallet finish a
   assert.ok((await readOnly.bridge.journal.ret(restored.returnId))?.paid?.receipt);
   assert.equal(sign.mock.callCount(), 0);
   assert.equal(send.mock.callCount(), 0);
-  for (const [device, sha256] of [['init with pin', pin], ['init without pin', undefined]] as const) {
-    await cli(device, ['init', '--key-env', 'FIXTURE_RELAY_PAYER', ...(sha256 ? ['--release-sha256', sha256] : [])]);
-    const config = JSON.parse(readFileSync(join(dir, device, 'config.json'), 'utf8'));
-    assert.equal(config.releaseSha256, sha256);
-  }
+  await assert.rejects(cli('init without pin', ['init', '--key-env', 'FIXTURE_RELAY_PAYER']), { stderr: /independent SHA-256 pin/ });
+  await cli('init with pin', ['init', '--key-env', 'FIXTURE_RELAY_PAYER', '--release-sha256', pin]);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'init with pin', 'config.json'), 'utf8')).releaseSha256, pin);
 });
 
 test('a private backup made before submission restores the exact signed burn without the holder key', async (t) => {

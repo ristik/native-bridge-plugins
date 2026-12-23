@@ -254,7 +254,7 @@ the holder's signed burn.
 
 ```sh
 nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb2-release.json \
-  --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
+  --release-sha256 "$RELEASE_SHA256" --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
 
 #### Continue a return from a backup
@@ -554,9 +554,16 @@ The other commands:
   If that authorization is missing, provide the address explicitly before signing.
 - `deposit NAME` without an amount resumes a planned deposit. It never sends a second one, and it refuses a different amount.
 
-Every command that moves value runs the installation check again first; only `address`, `tokens` and `status` skip it. A network reset can
-keep the chain ID and the vault address while another vault sits behind them, and a stale manifest would then deposit into the wrong
-deployment. One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
+The current reference wallet requires the independently published `--release-sha256` for native setup and restore.
+The release sets the gas and return limits. The chain identifies the bridge. On first open, the wallet checks a certified
+EVM header for partition 8, shard `0x80`. It matches the immutable table’s storage root against the three addresses and
+their roles, then checks the vault code against its certified account and looks for SHA-256 of Γ in that code.
+
+Keep `bridge-evidence-*.json` with the wallet. Reopening verifies the saved proofs under the same trust pin and exact
+release without contacting the gateway. A different release needs its own check. New deposits also check the live
+endpoint before sending. You can reopen an existing burn offline. Sending and confirming payment still need connectivity.
+
+One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
 runs on the same host is taken over.
 
 ## The two flows

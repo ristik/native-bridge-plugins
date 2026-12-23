@@ -470,9 +470,7 @@ export class NativeBridgeV2 {
       return refuse('BadDeployment', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
     if (b.cfg.erc20 ? opts.unsafeTestTrust : check) {
-      if ((await b.evm.chainId()) !== b.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
-      if (!eq(await b.evm.vaultConfig(b.cfg.vault), opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
-      if (!eq(HE(await b.evm.code(b.cfg.vault)), opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
+      await b.checkEndpoint();
     }
     if (b.cfg.erc20) {
       const pins = b.opts.pins;
@@ -488,6 +486,13 @@ export class NativeBridgeV2 {
     return b;
   }
 
+  /** Check that the selected RPC still serves the installed deployment before depositing. */
+  public async checkEndpoint(): Promise<void> {
+    if ((await this.evm.chainId()) !== this.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
+    if (!eq(await this.evm.vaultConfig(this.cfg.vault), this.opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
+    if (!eq(HE(await this.evm.code(this.cfg.vault)), this.opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
+  }
+
   private async authenticateIssuer(pins: Erc20ActivationPins): Promise<void> {
     if (!pins.issuer) {
       return refuse('BadDeployment', 'issuer token: import the token against a trusted receipt-rule-v2 network profile before depositing');
@@ -497,8 +502,14 @@ export class NativeBridgeV2 {
         !eq(pins.vaultInitcodeHash, policy.network.vaultInitcodeHash) || !eq(pins.recoveryInitcodeHash, policy.network.recoveryInitcodeHash)) {
       return refuse('BadDeployment', 'issuer token: wallet factory pins differ from the trusted network');
     }
-    const identity = await this.retryingTrust(trust => discoverIssuer(this.evm, trust, policy.network, this.cfg.erc20!.token,
-      {creationTx, activationTx: pins.activationTx}));
+    // Creation and activation are immutable. Recheck retained proofs against the installed history
+    // without requiring a network refresh on reopen. Spending keeps its own freshness gate.
+    const discover = (trust: TrustInput) => discoverIssuer(this.evm, trust, policy.network, this.cfg.erc20!.token,
+      {creationTx, activationTx: pins.activationTx});
+    const identity = await discover(this.opts.trust).catch((error: unknown) => {
+      if (!this.trustBehind(error)) throw error;
+      return this.retryingTrust(discover);
+    });
     const admission = deriveIssuerAdmission(identity, policy);
     const { userGasLimit, maxEncodedTxBytes, returnReserveSegments, stateReadOnly } = this.opts.pins;
     if (stateReadOnly || userGasLimit !== BigInt(policy.ingress.gas) || maxEncodedTxBytes !== BigInt(policy.ingress.signedBytes) ||

@@ -14,7 +14,10 @@ For a different deployment, use its operator’s pins and add `--aggregator URL`
 Use [`issuer-network.json`](https://pos.staging.unicity.network/release/issuer-network.json) for the commands below.
 The optional [`issuer-network-batches.json`](https://pos.staging.unicity.network/release/issuer-network-batches.json) profile has SHA-256
 `4f6c127eaa0ca5ba5f218d95ae683b28916b7b9efe47a0914fc2e179becc2dd5`.
-Keep the original file and digest with each wallet and return backup. The [native UCT setup](nb2-wallet-guide.md#connect-the-cli-to-the-public-testnet) uses `nb2-release.json` instead.
+Keep the original file and digest with each wallet and return backup. Keep [`nb2-release.json`](nb2-wallet-guide.md#connect-the-cli-to-the-public-testnet) beside the profile.
+The current reference wallet uses its two native addresses to reconstruct the genesis table with the profile’s factory.
+The wallet verifies the table against certified state before activation or import. Keep the saved `bridge-evidence-*.json`
+with the wallet so a return can reopen without repeating those network reads.
 
 ```bash
 set -euo pipefail
@@ -38,7 +41,7 @@ cd issuer-cli
 git checkout --detach "$WALLET_REV"
 npm ci
 mkdir -p issuer-release
-for f in issuer-network.json b1-profile.json trust-base.bundle.cbor trust-base.genesis.entryid \
+for f in issuer-network.json nb2-release.json b1-profile.json trust-base.bundle.cbor trust-base.genesis.entryid \
   erc20-vault.initcode erc20-recovery.initcode; do
   curl -fsS "${RELEASE_URL%/}/$f" -o "issuer-release/$f"
 done

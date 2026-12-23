@@ -184,7 +184,7 @@ export class FakeChain implements JsonRpc {
   public readonly code = new Map<string, Uint8Array>();
   public readonly accountSlots = new Map<string, Map<bigint, bigint>>();
   public readonly faults: Faults = { ambiguousSends: 0, hideSegments: new Set(), hideAllSeals: false, recipients: new Map() };
-  public readonly vaultCode = ascii('fake vault runtime');
+  public readonly vaultCode: Uint8Array;
   public calls: string[] = [];
   public autoMine = true;
   /** True while an eth_call or eth_estimateGas runs: a test's coldCall can tell a simulation from a mined execution. */
@@ -201,13 +201,15 @@ export class FakeChain implements JsonRpc {
   public coldCall?: (vault: VaultModel, to: Uint8Array, data: Uint8Array) => Promise<Log[] | undefined>;
   private pool: Uint8Array[] = [];
 
-  private constructor(public readonly root: Root, public readonly gamma: Uint8Array, private readonly cfg: Config, vault?: VaultModel, params = TEST_PARAMS) {
+  private constructor(public readonly root: Root, public readonly gamma: Uint8Array, private readonly cfg: Config, vault?: VaultModel, params = TEST_PARAMS, private readonly bindDomain = false) {
     this.vault = vault ?? new VaultModel(gamma, { address: cfg.vault, chainId: CHAIN_ID, verifierCodeHash: cfg.verifierCodeHash }, params);
+    // Keep the runtime used by the shared Rust/TS snapshots unless simulating a wallet installation.
+    this.vaultCode = bindDomain ? concat(ascii('fake vault runtime'), domainOf(gamma)) : ascii('fake vault runtime');
     this.code.set(toHex(cfg.vault), this.vaultCode);
   }
 
-  public static async create(root: Root, cfg: Config, params = TEST_PARAMS): Promise<FakeChain> {
-    const c = new FakeChain(root, encodeConfig(cfg), cfg, undefined, params);
+  public static async create(root: Root, cfg: Config, params = TEST_PARAMS, bindDomain = false): Promise<FakeChain> {
+    const c = new FakeChain(root, encodeConfig(cfg), cfg, undefined, params, bindDomain);
     await c.mine([]); // genesis
     await c.mine([]); // the deployment block
     return c;
@@ -215,7 +217,7 @@ export class FakeChain implements JsonRpc {
 
   /** Independent simulator view from the same certified history. */
   public fork(): FakeChain {
-    const copy = new FakeChain(this.root, this.gamma, this.cfg, this.vault.copy());
+    const copy = new FakeChain(this.root, this.gamma, this.cfg, this.vault.copy(), undefined, this.bindDomain);
     copy.blocks.push(...this.blocks.map((block) => ({ ...block })));
     for (const [address, balance] of this.balances) copy.balances.set(address, balance);
     for (const [address, nonce] of this.nonces) copy.nonces.set(address, nonce);
@@ -552,11 +554,11 @@ export class FakeChain implements JsonRpc {
 const BOUND = new MeasuredGasModel();
 export const WORLD_GAS: GasModel = { name: BOUND.name, redeemGasLimit: (s) => BOUND.redeemGasLimit(s), depositGasLimit: () => BOUND.depositGasLimit() };
 
-export async function setup(semanticProfileHash?: Uint8Array) {
+export async function setup(semanticProfileHash?: Uint8Array, bindDomain = false) {
   const root = await makeRoot();
   const cfg = makeConfig(root);
   if (semanticProfileHash) cfg.semanticProfileHash = semanticProfileHash;
-  const chain = await FakeChain.create(root, cfg);
+  const chain = await FakeChain.create(root, cfg, TEST_PARAMS, bindDomain);
   const agg = new FakeAggregator(root);
   const pins = {
     gamma: chain.gamma, build: 'test' as const, vaultRuntimeCodeHash: HE(chain.vaultCode), maxEncodedTxBytes: 524_288n, userGasLimit: 60_000_000n,
