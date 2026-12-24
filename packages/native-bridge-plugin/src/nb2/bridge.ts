@@ -3458,7 +3458,9 @@ export class NativeBridgeV2 {
       if (r !== null && BigInt(r.status) === 1n) return r;
     }
     if (mined <= undec(last.nonce)) {
-      if (this.opts.depositsDisabled) return 'pending';
+      if (this.opts.depositsDisabled) {
+        refuse('Unconfirmed', `An earlier transaction is pending. The wallet cannot rebroadcast it. ${this.opts.depositsDisabled}`);
+      }
       // the nonce is unused by any mined transaction: the send is alive, in a pool or lost; offer the same bytes again
       try {
         await this.sendSavedRaw(unhex(last.raw));
