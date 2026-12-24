@@ -1,7 +1,8 @@
+import { issuerTable } from './table-fixture.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -14,13 +15,14 @@ import { encodeConfig, PRODUCTION_PARAMS } from '../packages/native-bridge-plugi
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type IssuerAdmissionPolicy } from '../packages/native-bridge-plugin/src/nb2/issuer.js';
 import { isReadRpcMethod, RpcError, type JsonRpc } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
+import { ASSET_UCT, RecoverySession, verdictAbi, type RecoveryEvent } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { verifyReturn } from '../packages/native-bridge-plugin/src/nb2/verify.js';
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { FakeAggregator, key } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { checkErc20PromotionCandidate, type PromotionProbe, type RecordedRead } from '../tools/check_erc20_promotion.js';
-import { burn, connectionOf, hx, mint, planDeposit, planReturn, sendDeposit, unhex, Wallet } from './core.js';
+import { burn, connectionOf, hx, mint, planDeposit, planReturn, resumePayout, sendDeposit, unhex, Wallet } from './core.js';
 import { type localIssuerRelease } from './issuer.js';
-import { type PayerPolicy } from './recovery.js';
+import { readRecoveryRelease, type PayerPolicy } from './recovery.js';
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const json = (value: unknown) => JSON.stringify(value,
@@ -32,6 +34,7 @@ async function issuerWallet(t: TestContext) {
   const {root, chain, cfg, network, token, creation, activation, gammaResult, vault, recovery} = await certifiedIssuerFixture();
   const dir = mkdtempSync(join(tmpdir(), 'nb2-promotion-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
+  await issuerTable(chain, dir, network.factory);
   const {policy} = admissionFixture();
   policy.network = network;
   policy.planner = ISSUER_PLANNER;
@@ -64,6 +67,7 @@ async function issuerWallet(t: TestContext) {
   writeFileSync(locatorPath, json(locator));
 
   const getters = new Map<string, string>();
+  const vaultViews = new Map<string, string>();
   for (const [name, address] of [
     ['RECEIPTS', new Uint8Array(20).fill(8)],
     ['LINEAGE', new Uint8Array(20).fill(9)],
@@ -82,6 +86,7 @@ async function issuerWallet(t: TestContext) {
         return gammaResult(chain.gamma) as T;
       }
       if (to === hx(token) && data.startsWith(hx(SELECTOR.allowance))) return hx(u256(19n)) as T;
+      if (to === hx(vault) && vaultViews.has(data)) return vaultViews.get(data) as T;
       if (to === hx(recovery) && getters.has(data)) return getters.get(data) as T;
       if (to === hx(vault) && data.startsWith(selector('previewPayout(address,uint256)'))) {
         throw new RpcError(200, 3, 'execution reverted', selector('PayoutPreviewPassed()'));
@@ -91,14 +96,8 @@ async function issuerWallet(t: TestContext) {
   } };
   const aggregator = new FakeAggregator(root);
   const conn = connectionOf({release: locatorPath, rpc: 'http://127.0.0.1:9', issuerProfile: profile});
-  const open = (transport: JsonRpc) => new Wallet(join(dir, 'holder'), key('issuer promotion holder'), conn)
+  const open = (transport: JsonRpc, name = 'holder') => new Wallet(join(dir, name), key('issuer promotion holder'), conn)
     .open({lock: false, rpc: transport, aggregator, gas: {name: 'fixture', depositGasLimit: () => 1_000_000n, redeemGasLimit: () => null}});
-  const funded = await open(rpc);
-  chain.fund(funded.signer.address, 10n ** 18n);
-  await planDeposit(funded, 'coin', 19n, 19n);
-  await sendDeposit(funded, 'coin');
-  await mint(funded, 'coin');
-
   const reads = new Map<string, RecordedRead>();
   const recording: JsonRpc = { async call<T>(method: string, params: unknown[]): Promise<T> {
     assert.ok(isReadRpcMethod(method), method);
@@ -113,6 +112,19 @@ async function issuerWallet(t: TestContext) {
       throw error;
     }
   } };
+  const funded = await open(rpc);
+  const graph = readRecoveryRelease(funded.release, funded.pins.vaultRuntimeCodeHash, funded.bridge.domain);
+  vaultViews.set(selector('RECOVERY()'), hx(addressWord(recovery)));
+  vaultViews.set(selector('RECOVERY_RUNTIME()'), hx(graph.deployment.runtimeHash));
+  vaultViews.set(selector('RECOVERY_GENERATION()'), hx(graph.generation));
+  vaultViews.set(selector('RECOVERY_PINS()'), hx(graph.deployment.pins));
+  chain.fund(funded.signer.address, 10n ** 18n);
+  await planDeposit(funded, 'coin', 19n, 19n);
+  await sendDeposit(funded, 'coin');
+  await mint(funded, 'coin');
+
+  // The offline probe needs installation and return proofs at the same head.
+  await open(recording, 'probe');
   const holder = await open(recording);
   const payer: PayerPolicy = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, maxNonce: 10_000n,
     maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -120,8 +132,42 @@ async function issuerWallet(t: TestContext) {
   const probe: PromotionProbe = { trustBundle: hx(root.bundle), reads: [...reads.values()],
     returns: [{ held: hx(holder.token('coin')), payer: hx(holder.signer.address), recipient: hx(holder.signer.address) }] };
   const candidate = structuredClone(holder.release) as Candidate;
-  return {cfg, chain, holder, plan, dir, payer, policy, probe, profile, profileOf, candidate};
+  return {cfg, chain, holder, plan, dir, payer, policy, probe, profile, profileOf, candidate, open, rpc, recovery};
 }
+
+test('an issuer wallet without the native release can finish a burn and explains how to restore deposits', async t => {
+  const {holder, dir, payer, open, rpc, chain, cfg, recovery} = await issuerWallet(t);
+  await burn(holder, 'coin', undefined, undefined, payer, join(dir, 'return.private.json'), () => undefined);
+  const rec = await holder.returnRecord('coin');
+  const main = await verifyReturn(chain.gamma, unhex(rec.burned!), holder.trust, PRODUCTION_PARAMS);
+  rmSync(join(dir, 'nb2-release.json'));
+  for (const file of readdirSync(holder.dir)) if (file.startsWith('bridge-evidence-')) rmSync(join(holder.dir, file));
+  const resumed = await open(rpc);
+  await assert.rejects(planDeposit(resumed, 'new', 1n, 1n), /nb2-release.json.*curl -fsS/);
+  await assert.rejects(resumed.bridge.verifyReceivedToken(new Uint8Array(), {allowUnreturnable: true}), /nb2-release.json/);
+
+  // The issuer fixture has one Run and no intervening seals. Apply its checkpoint and payout in the vault model.
+  const run = RecoverySession.prototype.run;
+  const events = new Map<string, RecoveryEvent>();
+  t.mock.method(RecoverySession.prototype, 'run', async function (this: RecoverySession, ...args: Parameters<typeof run>) {
+    const packet = await run.apply(this, args);
+    events.set(hx(packet.calldata), packet.event);
+    return packet;
+  });
+  chain.coldCall = async (vault, to, data) => {
+    if (hx(to) === hx(recovery)) {
+      const event = events.get(hx(data))!;
+      return [{address: to, topics: event.topics, data: event.data}];
+    }
+    if (hx(to) !== hx(cfg.vault)) return;
+    const start = BigInt(rec.a);
+    vault.redeem(main.eta, start, new Uint8Array(), {ret: verdictAbi({...main, asset: ASSET_UCT, minSegment: start})});
+    return [];
+  };
+  assert.equal((await resumePayout(resumed, rec, payer)).state, 'checkpoint');
+  assert.equal((await resumePayout(resumed, rec, payer)).state, 'paid');
+  assert.equal(chain.vault.events.filter(e => e.name === 'Paid').length, 1);
+});
 
 test('ERC20 promotion replays batched production admission through the wallet burn', async (t) => {
   const f = await issuerWallet(t);

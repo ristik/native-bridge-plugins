@@ -1,3 +1,4 @@
+import { publishTable, issuerTable } from './table-fixture.js';
 /**
  * The reference wallet's core against the plug-in's offline simulator (packages/native-bridge-plugin/test/nb2/world.ts): the transfer
  * journal, the durable store under a power loss, the wallet lock and the installation check at init (the review of nbp#79).
@@ -86,16 +87,20 @@ class Flaky implements Aggregator {
 
 /** A simulated deployment, its published files, and a wallet directory on it with one minted 10-unit token `coin`. */
 async function world(opts: { badCodeHash?: boolean; profile?: Uint8Array } = {}) {
-  const s = await setup(opts.profile);
+  const s = await setup(opts.profile, true);
   const pub = tmp();
   const pins = {
     gamma: hex(s.pins.gamma), build: 'test', vaultRuntimeCodeHash: opts.badCodeHash ? `0x${'11'.repeat(32)}` : hex(s.pins.vaultRuntimeCodeHash),
     maxEncodedTxBytes: 524288, userGasLimit: '60000000', gasReserve: '500000', returnReserveSegments: 64, deploymentBlock: 1, stateReadOnly: false,
   };
-  writeFileSync(join(pub, 'nb2-release.json'), JSON.stringify({ pins, trust: { bundle: 'trust-base.bundle.cbor', origin: { usableEpoch: '1', rootRound: '1000000' } } }));
+  const recovery = new Uint8Array(20).fill(7), factory = new Uint8Array(20).fill(8);
+  await publishTable(s.chain, s.cfg.vault, recovery, factory);
+  writeFileSync(join(pub, 'nb2-release.json'), JSON.stringify({ pins,
+    deployment: {contracts: {recovery: {address: hex(recovery)}}, erc20: {factory: hex(factory)}}, trust: { bundle: 'trust-base.bundle.cbor', origin: { usableEpoch: '1', rootRound: '1000000' } } }));
   writeFileSync(join(pub, 'trust-base.bundle.cbor'), s.root.bundle);
   writeFileSync(join(pub, 'trust-base.genesis.entryid'), `${hex(s.root.pin)}\n`);
-  const config: WalletConfig = connectionOf({ release: join(pub, 'nb2-release.json'), rpc: 'http://127.0.0.1:9/unused' });
+  const config: WalletConfig = connectionOf({ release: join(pub, 'nb2-release.json'),
+    releaseSha256: createHash('sha256').update(readFileSync(join(pub, 'nb2-release.json'))).digest('hex'), rpc: 'http://127.0.0.1:9/unused' });
   const agg = new Flaky(s.agg);
   const dir = join(tmp(), 'w');
   const secret = key('wallet secret');
@@ -319,7 +324,9 @@ test('the wallet lock excludes another handle in the same process and keeps the 
   await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
   first.close();
   const failingRpc = { call: async () => { throw new Error('RPC failed during wallet open'); } };
-  await assert.rejects(x.openAt(undefined, { lock: true, check: true, rpc: failingRpc }), /RPC failed during wallet open/);
+  const fresh = tmp();
+  await assert.rejects(x.openAt(fresh, { lock: true, check: true, rpc: failingRpc }), /RPC failed during wallet open/);
+  lockWallet(fresh)();
   using reopenedWallet = await x.openAt(undefined, { lock: true });
   const reopened = reopenedWallet.bridge.journal;
   assert.deepEqual(await reopened.stagedB1Payout(id), staged);
@@ -603,9 +610,10 @@ test('ERC20 manifest build and issuer profile are checked before wallet creation
 });
 
 test('a reopened issuer wallet derives recovery even if its locator file adds forged release fields', async () => {
-  const {root, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
+  const {root, chain, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
   const {policy} = admissionFixture();
   const dir = tmp();
+  await issuerTable(chain, dir, network.factory);
   const profile = join(dir, 'issuer-network.json');
   const release = join(dir, 'issuer-deployment.json');
   writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
@@ -620,8 +628,8 @@ test('a reopened issuer wallet derives recovery even if its locator file adds fo
   const locator = {schema: 'unicity-nb2-issuer-wallet-v1', issuerProfileSha256: issuerProfile.sha256,
     token: hex(token), creationTx: hex(HE(creation)), activationTx: hex(activation.hash)};
   const config = connectionOf({release: writeLocator(locator), rpc: 'http://127.0.0.1:9', issuerProfile});
-  async function open() {
-    return new Wallet(join(dir, 'wallet'), key('issuer wallet'), config).open({lock: false, rpc});
+  async function open(name = 'wallet', transport = rpc) {
+    return new Wallet(join(dir, name), key('issuer wallet'), config).open({lock: false, rpc: transport});
   }
   function writeLocator(value: object) {
     writeFileSync(release, JSON.stringify(value));
@@ -631,6 +639,10 @@ test('a reopened issuer wallet derives recovery even if its locator file adds fo
   const calibration = readRecoveryRelease(wallet.release, wallet.pins.vaultRuntimeCodeHash, wallet.bridge.domain).calibration;
   writeLocator({...locator, recovery: {ranges: []}, admissionEnvelope: {binding: {}}, pins: {}, issuerBinding: 'changed'});
   const resumed = await open();
+  const offline = await open('wallet', {call: async () => assert.fail('issuer reopen contacted the RPC')});
+  assert.deepEqual(offline.bridge.domain, wallet.bridge.domain);
+  await issuerTable(chain, dir, new Uint8Array(20).fill(0x66));
+  await assert.rejects(open('wrong-factory'), /certified genesis bridge table/);
   assert.equal(wallet.pins.b1Admission?.expectedBinding, resumed.pins.b1Admission?.expectedBinding);
   assert.deepEqual(readRecoveryRelease(resumed.release, resumed.pins.vaultRuntimeCodeHash, resumed.bridge.domain).calibration, calibration);
 });

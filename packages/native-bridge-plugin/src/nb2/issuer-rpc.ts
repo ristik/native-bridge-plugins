@@ -10,7 +10,7 @@ import { refuse } from './errors.js';
 import { ISSUER_TEMPLATES, issuerDisplay, verifyIssuerCreation } from './issuer-template.js';
 import { RECEIPT_RULE_V2, type IssuerIdentity, type IssuerLocators, type IssuerNetwork } from './issuer.js';
 import type { EvmReader } from './rpc.js';
-import { bindTrust, type TrustInput } from './trust.js';
+import { bindTrust, requireWalletEvm, type TrustInput } from './trust.js';
 
 const hex = (b: Uint8Array) => '0x' + toHex(b);
 const selector = (s: string) => HE(ascii(s)).subarray(0, 4);
@@ -47,6 +47,7 @@ export async function inspectIssuerCreation(evm: EvmReader, trust: TrustInput, n
   const recovery = erc20Create2(network.factory, HE(tokenWord), network.recoveryInitcodeHash);
   const gamma = decodeBytesReturn(await evm.call(network.factory, concat(selector('config(address)'), tokenWord)));
   const cfg = decodeConfig(gamma, PRODUCTION_PARAMS);
+  requireWalletEvm(cfg);
   if (!cfg.erc20 || cfg.chainId !== chain || !eq(cfg.executionGenesis, network.executionGenesis) ||
       !eq(cfg.rootGenesis, network.rootGenesis) || !eq(cfg.erc20.token, token) || !eq(cfg.vault, vault) ||
       !eq(cfg.semanticProfileHash, network.semanticProfileHash)) return reject('the factory returned a different bridge configuration');

@@ -219,6 +219,10 @@ export interface DeploymentPins {
 }
 
 export interface BridgeOptions {
+  /** Allow reconciliation of prior deposits, but no planning, signing or broadcasting. */
+  depositsDisabled?: string;
+  /** Without verified bridge evidence, keep existing holdings separate from new payments. */
+  receiveDisabled?: string;
   pins: DeploymentPins;
   trust: TrustInput;
   rpc: JsonRpc;
@@ -470,9 +474,7 @@ export class NativeBridgeV2 {
       return refuse('BadDeployment', 'issuer token: import by address with a pinned receipt-rule-v2 network profile');
     }
     if (b.cfg.erc20 ? opts.unsafeTestTrust : check) {
-      if ((await b.evm.chainId()) !== b.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
-      if (!eq(await b.evm.vaultConfig(b.cfg.vault), opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
-      if (!eq(HE(await b.evm.code(b.cfg.vault)), opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
+      await b.checkEndpoint();
     }
     if (b.cfg.erc20) {
       const pins = b.opts.pins;
@@ -488,6 +490,13 @@ export class NativeBridgeV2 {
     return b;
   }
 
+  /** Check that the selected RPC still serves the installed deployment before depositing. */
+  public async checkEndpoint(): Promise<void> {
+    if ((await this.evm.chainId()) !== this.cfg.chainId) refuse('BadDeployment', 'the RPC serves another chain');
+    if (!eq(await this.evm.vaultConfig(this.cfg.vault), this.opts.pins.gamma)) refuse('BadDeployment', 'the vault\'s config() is not the pinned Γ');
+    if (!eq(HE(await this.evm.code(this.cfg.vault)), this.opts.pins.vaultRuntimeCodeHash)) refuse('BadDeployment', 'the vault runtime code hash is not the pinned one');
+  }
+
   private async authenticateIssuer(pins: Erc20ActivationPins): Promise<void> {
     if (!pins.issuer) {
       return refuse('BadDeployment', 'issuer token: import the token against a trusted receipt-rule-v2 network profile before depositing');
@@ -497,8 +506,14 @@ export class NativeBridgeV2 {
         !eq(pins.vaultInitcodeHash, policy.network.vaultInitcodeHash) || !eq(pins.recoveryInitcodeHash, policy.network.recoveryInitcodeHash)) {
       return refuse('BadDeployment', 'issuer token: wallet factory pins differ from the trusted network');
     }
-    const identity = await this.retryingTrust(trust => discoverIssuer(this.evm, trust, policy.network, this.cfg.erc20!.token,
-      {creationTx, activationTx: pins.activationTx}));
+    // Creation and activation are immutable. Recheck retained proofs against the installed history
+    // without requiring a network refresh on reopen. Spending keeps its own freshness gate.
+    const discover = (trust: TrustInput) => discoverIssuer(this.evm, trust, policy.network, this.cfg.erc20!.token,
+      {creationTx, activationTx: pins.activationTx});
+    const identity = await discover(this.opts.trust).catch((error: unknown) => {
+      if (!this.trustBehind(error)) throw error;
+      return this.retryingTrust(discover);
+    });
     const admission = deriveIssuerAdmission(identity, policy);
     const { userGasLimit, maxEncodedTxBytes, returnReserveSegments, stateReadOnly } = this.opts.pins;
     if (stateReadOnly || userGasLimit !== BigInt(policy.ingress.gas) || maxEncodedTxBytes !== BigInt(policy.ingress.signedBytes) ||
@@ -554,6 +569,7 @@ export class NativeBridgeV2 {
    * journal the plan with the new high-water mark, which is handed to the backup. Serialized: two plans never share an intent.
    */
   public planDeposit(amount: bigint, ownerKey: Uint8Array, minCredit?: bigint): Promise<DepositPlan> {
+    if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
     if (amount <= 0n || amount >= 1n << 256n) refuse('BadInput', 'a deposit amount is a positive uint256');
     const erc20 = this.cfg.erc20;
     if (erc20 ? (minCredit === undefined || minCredit <= 0n || minCredit > amount) : minCredit !== undefined) {
@@ -705,6 +721,7 @@ export class NativeBridgeV2 {
         const seen = await this.depositsWithRho(unhex(rec!.rho), rec!.plannedBlock === undefined ? this.opts.pins.deploymentBlock : undec(rec!.plannedBlock));
         if (seen.length > 0) return this.adoptDeposits(rec!, seen);
       }
+      if (this.opts.depositsDisabled) refuse('BadDeployment', this.opts.depositsDisabled);
       this.checkIssuerPlanner();
       const erc20 = this.cfg.erc20;
       const value = erc20 ? 0n : undec(rec!.amount);
@@ -1055,6 +1072,7 @@ export class NativeBridgeV2 {
 
   /** Verify incoming lineage and bind its receipt to the paired RPC's canonical child. */
   public async verifyReceivedToken(token: Uint8Array, options?: Pick<ProofRecoveryOptions, 'allowUnreturnable'>): ReturnType<NativeBridgeV2['verifyToken']> {
+    if (this.opts.receiveDisabled) refuse('BadDeployment', this.opts.receiveDisabled);
     if (!options?.allowUnreturnable) this.checkCirculation(token);
     if (!this.cfg.erc20 && toHex(this.cfg.semanticProfileHash) !== IMPORTED_TIP_PROFILE_HASH) return this.verifyToken(token);
     token = Uint8Array.from(token);
@@ -3440,6 +3458,7 @@ export class NativeBridgeV2 {
       if (r !== null && BigInt(r.status) === 1n) return r;
     }
     if (mined <= undec(last.nonce)) {
+      if (this.opts.depositsDisabled) return 'pending';
       // the nonce is unused by any mined transaction: the send is alive, in a pool or lost; offer the same bytes again
       try {
         await this.sendSavedRaw(unhex(last.raw));

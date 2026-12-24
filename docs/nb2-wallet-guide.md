@@ -254,7 +254,7 @@ the holder's signed burn.
 
 ```sh
 nb2-wallet --wallet ./relay-state resume coin.private.json --release /release/nb2-release.json \
-  --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
+  --release-sha256 "$RELEASE_SHA256" --rpc "$RPC" --payer-env RELAY_PAYER --return-policy relay-payer.json
 ```
 
 #### Continue a return from a backup
@@ -554,9 +554,23 @@ The other commands:
   If that authorization is missing, provide the address explicitly before signing.
 - `deposit NAME` without an amount resumes a planned deposit. It never sends a second one, and it refuses a different amount.
 
-Every command that moves value runs the installation check again first; only `address`, `tokens` and `status` skip it. A network reset can
-keep the chain ID and the vault address while another vault sits behind them, and a stale manifest would then deposit into the wrong
-deployment. One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
+Use the independently published `--release-sha256` for native setup and new deposits. To add it to an older native wallet,
+run `npx tsx wallet/nb2-wallet.ts --wallet DIR pin-release --release-sha256 "$RELEASE_SHA256"`. This checks the
+exact file and refuses to replace an existing pin. Without the digest you can still receive after the certified bridge
+check, finish a return under its original terms, or run `deposit NAME` and `mint NAME` to finish an earlier send.
+Without verified bridge evidence, the wallet refuses incoming payments and sends no deposit transactions.
+A relayer should supply the pin with `resume`. Test releases
+that require a pin for cold recovery still require it. A supplied digest must always match the exact file.
+The release sets the gas and return limits. The chain identifies the bridge. On first open, the wallet checks a certified
+EVM header for partition 8, shard `0x80`. It matches the immutable table’s storage root against the three addresses and
+their roles, then checks the vault code against its certified account and looks for SHA-256 of Γ in that code.
+
+Keep `bridge-evidence-*.json` with the wallet. Reopening verifies the saved proofs under the same trust pin and exact
+release without contacting the gateway. A different release needs its own check. New deposits also check the live
+endpoint before sending. A damaged or incomplete file prompts a full live check. The wallet replaces it only after
+that check succeeds. With intact evidence you can reopen an existing burn offline. Sending and confirming payment still need connectivity.
+
+One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
 runs on the same host is taken over.
 
 ## The two flows

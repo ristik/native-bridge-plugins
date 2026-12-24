@@ -64,7 +64,7 @@ export async function certifiedIssuerFixture() {
   const preliminary = await FakeChain.create(root, {...cfg, ...configIdentities(cfg)}, PRODUCTION_PARAMS);
   cfg.executionGenesis = preliminary.blocks[0].hash;
   Object.assign(cfg, configIdentities(cfg));
-  const chain = await FakeChain.create(root, cfg, PRODUCTION_PARAMS);
+  const chain = await FakeChain.create(root, cfg, PRODUCTION_PARAMS, true);
   chain.fund(payer.address, 100_000_000n);
   const initcode = bytes(artifacts[issuer.template].initcode);
   const tokenRuntime = initcode.subarray(initcode.length - artifacts[issuer.template].runtimeBytes);

@@ -4,11 +4,12 @@
  *
  *   npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...      (DIR defaults to ./nb2-wallet)
  *
- *   init --release FILE --rpc URL [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]
+ *   init --release FILE --rpc URL --release-sha256 HEX [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]
  *                              a new wallet for the deployment in FILE (nb2-release.json); the installation check; prints the EVM address to fund
  *   issuer-deploy | issuer-activate | issuer-export   publish one of the pinned ERC20 templates
  *   issuer-import | issuer-inspect                    verify an ERC20 by network and token address
  *   address                    the EVM address, its balance, and the wallet's Unicity owner key
+ *   pin-release --release-sha256 HEX   add the published digest to an older native wallet
  *   deposit NAME AMOUNT        plan a deposit of AMOUNT UCT (the secret and its backup first), then send it to the vault; again with
  *                              NAME (AMOUNT optional) it reconciles the planned deposit and never sends a second one
  *   mint NAME                  wait for the deposit block's certificate, build the receipt proof and mint the token NAME
@@ -20,7 +21,7 @@
  *   tokens [--all]             the tokens the wallet holds (--all: also the spent ones)
  *   status                     where every deposit, transfer and return stands, and what to run next
  *
- * Every command but address, tokens and status runs the installation check first, and one process at a time uses a wallet (its lock file).
+ * Reopening verifies the saved deployment evidence. The lock admits one process per wallet.
  */
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -41,6 +42,8 @@ import {
 } from './core.js';
 import { archiveRequired, circulationHeadroomText, paymentVanished, publishReturnBackup, reconcileReturn, readPayerPolicy, restoredFeeConsent, restoreReturn, returnHeadroom, routeRequired, type PayerPolicy } from './recovery.js';
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
+import { verifyTable, verifyVault } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
+import { nativeAddresses } from './deployment.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
@@ -182,6 +185,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const caps = feeCaps();
     checkArgs();
     const located = await env.certified((reader, trust) => inspectIssuerCreation(reader, trust, n, token, hints.creationTx));
+    await verifyTable(env.evm, located.head, nativeAddresses(profile.path), n.factory);
     const [vaultCode, recoveryCode] = await issuerActivationCode(profile, n, env.evm, located.head.hash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
@@ -191,7 +195,13 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     return;
   }
   checkArgs();
-  const tokenInfo = await env.certified((reader, trust) => discoverIssuer(reader, trust, n, token, hints));
+  const tokenInfo = await env.certified(async (reader, trust) => {
+    const identity = await discoverIssuer(reader, trust, n, token, hints);
+    const head = await reader.certifiedExecutionHead(identity.cfg, trust);
+    await verifyTable(reader, head, nativeAddresses(profile.path), n.factory);
+    await verifyVault(reader, head, identity.vault, identity.gamma, identity.vaultRuntime);
+    return identity;
+  });
   const details = { chainId: n.chainId.toString(), genesis: hx(n.executionGenesis), token: checksumAddress(token), vault: checksumAddress(tokenInfo.vault),
     recovery: checksumAddress(tokenInfo.recovery), domain: hx(tokenInfo.domain), template: tokenInfo.template,
     name: tokenInfo.name ?? null, symbol: tokenInfo.symbol ?? null, decimals: tokenInfo.decimals, initialSupply: tokenInfo.args.initialSupply.toString(), liabilityCap: tokenInfo.cfg.Qmax.toString(),
@@ -228,21 +238,19 @@ function issuerUnits(value: string) {
 async function init(dir: string, args: string[]): Promise<void> {
   const release = option(args, '--release');
   const rpc = option(args, '--rpc');
-  if (!release || !rpc) throw new Error('usage: init --release FILE --rpc URL [--release-sha256 HEX] [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]');
+  if (!release || !rpc) throw new Error('usage: init --release FILE --rpc URL --release-sha256 HEX [--aggregator URL] [--trust-bundle FILE] [--trust-pin FILE] [--key-env NAME]');
   const keyEnv = option(args, '--key-env');
   const cfg: WalletConfig = { ...connectionOf({ release, rpc, releaseSha256: option(args, '--release-sha256'),
     aggregator: option(args, '--aggregator'), trustBundle: option(args, '--trust-bundle'), trustPin: option(args, '--trust-pin') }), ...(keyEnv ? { keyEnv } : {}) };
-  // the installation check (the chain ID, config() against the pinned Γ, the vault's runtime code hash) passes before anything is written
+  // Check the certified deployment before saving the wallet.
   using w = await Wallet.create(dir, cfg, () => Uint8Array.from(randomBytes(32)));
   say(`wallet ${resolve(dir)} for the ${w.pins.build} vault ${hx(w.bridge.cfg.vault)} on chain ${w.bridge.cfg.chainId}`);
-  say(`installation check passed: chain ID, config() = the pinned Γ, the vault's runtime code hash`);
+  say(`verified the genesis bridge table, vault runtime and configuration`);
   const e = w.bridge.cfg.erc20;
   say(e ? `fund ${hx(w.signer.address)} with ${hx(e.token)} for deposits and UCT for gas`
     : `fund this EVM address with UCT for deposits and gas: ${hx(w.signer.address)}`);
 }
 
-/** The commands that read only: every other one runs the installation check first. */
-const READ_ONLY = new Set(['address', 'tokens', 'status']);
 const PAYER_CERTIFICATION_WAIT_MS = 120_000;
 const PAYOUT_POLL_MS = 2_000;
 
@@ -323,7 +331,7 @@ async function relay(dir: string, args: string[], policy: PayerPolicy, ordinary:
     trustPin: option(args, '--trust-pin') ?? (profile && resolve(profile.path, '../trust-base.genesis.entryid')),
     issuerProfile: profile, aggregator: option(args, '--aggregator') });
   need(args, 1, 'resume BACKUP --release FILE --rpc URL --payer-env NAME --return-policy FILE [--release-sha256 HEX]');
-  using w = await new Wallet(dir, unhex(key), conn).open();
+  using w = await new Wallet(dir, unhex(key), conn).open({ allowReturnsOnly: true });
   w.retryReceiptLimit = retryReceiptLimit;
   const rec = await restoreReturn(w, resolve(args[0]), policy);
   await continueReturn(w, rec, policy, ordinary, cold);
@@ -334,6 +342,12 @@ async function main(): Promise<void> {
   const dir = option(args, '--wallet') ?? 'nb2-wallet';
   const [cmd, ...rest] = args;
   if (cmd === 'init') return init(dir, rest);
+  if (cmd === 'pin-release') {
+    const digest = option(rest, '--release-sha256');
+    if (!digest || rest.length) throw new Error('usage: pin-release --release-sha256 HEX');
+    Wallet.pinRelease(dir, digest);
+    return say('Pinned the native release. New deposits still require the certified bridge check.');
+  }
   if (['issuer-deploy', 'issuer-activate', 'issuer-export', 'issuer-import', 'issuer-inspect'].includes(cmd)) {
     return issuerCommand(cmd, dir, rest);
   }
@@ -367,9 +381,9 @@ async function main(): Promise<void> {
     }
   };
   const recipient = recipientOpt ? address(recipientOpt) : undefined;
-  // a command that moves value checks the deployment again first: a network reset can leave the same chain ID and vault address with
-  // another vault behind them, and the saved manifest is then not that deployment's
-  using w = await Wallet.load(dir).open({ check: !READ_ONLY.has(cmd) });
+  // Deposits need the certified installation and a live endpoint check. A missing table proof must not strand a return.
+  const allowReturnsOnly = ['deposit', 'mint', 'plan-return', 'burn', 'backup-return', 'redeem'].includes(cmd);
+  using w = await Wallet.load(dir).open({ allowReturnsOnly });
   w.retryReceiptLimit = retryReceiptLimit;
   const erc20 = w.bridge.cfg.erc20;
   if (minCreditOpt !== undefined && (!erc20 || cmd !== 'deposit')) throw new Error('--min-credit requires an ERC20 deposit');

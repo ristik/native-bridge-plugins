@@ -26,6 +26,13 @@ export { TrustInput };
 export const MAX_B1_UC_BYTES = 24_576;
 const MAX_B1_SIGNATURES = 16;
 
+/** Wallet installations use the network's fixed EVM route, independent of the candidate configuration. */
+export function requireWalletEvm(cfg: Config): void {
+  if (cfg.evmPartition !== 8 || !eq(cfg.evmShard, Uint8Array.of(0x80))) {
+    refuse('BadDeployment', 'expected EVM partition 8 and shard 0x80');
+  }
+}
+
 /** The history must be the one Γ names: its genesis EntryID is rootGenesis32 and its network Γ's. */
 export function bindTrust(t: TrustInput, c: Config): void {
   if (!eq(t.history.genesisPin, c.rootGenesis) || Number(t.network.id) !== c.network) refuse('TrustInput', 'the trust-base history is not the one Γ names');
