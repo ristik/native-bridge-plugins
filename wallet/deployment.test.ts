@@ -197,6 +197,23 @@ test('a deposit sent before the upgrade can be reconciled and minted without a d
   assert.equal(broadcasts, 1);
 });
 
+test('a dropped deposit points to pin-release before the wallet can rebroadcast it', async t => {
+  const {chain, wallet, publish, table} = await fixture(t);
+  await table();
+  let attempts = 0;
+  const rpc: JsonRpc = { call<T>(method: string, params: unknown[]) {
+    if (method === 'eth_sendRawTransaction' && ++attempts === 1) throw new Error('connection lost');
+    return chain.call<T>(method, params);
+  }};
+  const w = await wallet(rpc);
+  chain.fund(w.signer.address, 10n ** 24n);
+  await planDeposit(w, 'coin', 10n);
+  await assert.rejects(sendDeposit(w, 'coin'), /connection lost/);
+  const reopened = await wallet(rpc, {...publish(), releaseSha256: undefined});
+  await assert.rejects(sendDeposit(reopened, 'coin'), /Unconfirmed.*pending.*pin-release --release-sha256 HEX/);
+  assert.equal(attempts, 1);
+});
+
 test('pin-release checks the exact file and only adds a missing digest', async t => {
   const {dir, publish} = await fixture(t);
   const {releaseSha256, ...legacy} = publish();
