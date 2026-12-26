@@ -12,6 +12,7 @@
  * (they exceed 2^53). A record is written whole; `put` resolves only once the record is durable. The plug-in writes each record
  * BEFORE the step it enables (secret before value, burn request before certification, every signed transaction before broadcast).
  */
+import { HU } from './crypto.js';
 import { eq as eqBytes, fromHex, toHex } from '../bytes.js';
 import { decodeReceiptBacking, isNativeUctDeposit } from './deposit.js';
 import { fail, refuse } from './errors.js';
@@ -278,10 +279,19 @@ export interface RecoverySessionPlan {
   runCuts: number[]; calls: Dec; totalFee: Dec;
 }
 
+const sessionId = ({ burned }: ReturnRecord): string => toHex(HU(unhex(burned!)));
+
+/** The later session on the bytes in `burned`. A payout can have replaced its proofs, and then the next session needs another plan. */
+export function currentSession(record: ReturnRecord): RecoverySessionPlan | undefined {
+  const { recoverySession } = record;
+  return recoverySession?.id === (recoverySession && sessionId(record)) ? recoverySession : undefined;
+}
+
 /** The plan in use. The budget the payer allowed stays the one in `recovery`. */
 export function sessionPlan(record: ReturnRecord): NonNullable<ReturnRecord['recovery']> {
-  if (!record.recoverySession) return record.recovery!;
-  const { runCuts, calls, totalFee } = record.recoverySession;
+  const session = currentSession(record);
+  if (!session) return record.recovery!;
+  const { runCuts, calls, totalFee } = session;
   return { ...record.recovery!, runCuts, calls, totalFee };
 }
 
@@ -1012,7 +1022,7 @@ export class Journal {
     const plan = sessionPlan(record);
     // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
     return `nb2/payer-progress/v2/${chainId}/${record.domain.slice(2)}/${record.returnId.slice(2)}/` +
-      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/${record.recoverySession?.id ?? '0'}/`;
+      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/${record.recoverySession ? sessionId(record) : '0'}/`;
   }
 
   public async finalizedRecoveryProgress(chainId: bigint, record: ReturnRecord, finalizedBlock?: PayerCheck['finalizedBlock']): Promise<RecoveryProgress | undefined> {

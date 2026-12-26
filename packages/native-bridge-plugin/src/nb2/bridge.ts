@@ -35,7 +35,7 @@ import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type Issu
 import { decodeHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
-  Journal, continuationReserve, dec, executionPayerOf, hex, sessionPlan, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
+  Journal, continuationReserve, currentSession, dec, executionPayerOf, hex, sessionPlan, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
   type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type PayoutReceiptLocation, type RecoverySessionPlan, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type RecoveryDeployment } from './recovery.js';
@@ -2357,11 +2357,12 @@ export class NativeBridgeV2 {
     });
   }
 
-  /** Journal the same burn under other seals. */
-  private async keepBurn(rec: ReturnRecord, burned: Uint8Array, verdict: Verdict): Promise<void> {
+  /** Journal the same burn under other seals, in one write with the plan of a session on them. */
+  private async keepBurn(rec: ReturnRecord, burned: Uint8Array, verdict: Verdict, session?: RecoverySessionPlan): Promise<void> {
     if (rec.eta !== undefined && rec.eta !== hex(verdict.eta)) refuse('JournalConflict', 'certified burn does not match the journaled redemption ID');
-    if (rec.burned === hex(burned)) return;
+    if (rec.burned === hex(burned) && !session) return;
     rec.burned = hex(burned);
+    if (session) rec.recoverySession = session;
     await this.journal.putReturn(rec);
   }
 
@@ -2562,21 +2563,15 @@ export class NativeBridgeV2 {
     return this.locked(`return/${toHex(returnId)}`, async () => {
       const rec = await this.returnRecord(returnId);
       this.requireRedeemable(rec);
-      await this.settleSeals(rec, false);
-      const session = this.planSession(rec, terms);
-      if (session) {
-        rec.recoverySession = session;
-        await this.journal.putReturn(rec);
-      }
+      await this.settleSeals(rec, terms);
       return rec;
     });
   }
 
-  /** The plan of a session on `record.burned`, unless the Runs in use were already planned for these proofs. */
-  private planSession(record: ReturnRecord, { calibration, maxTransactionFee }: { calibration: RecoveryCalibration; maxTransactionFee?: bigint }): RecoverySessionPlan | undefined {
+  /** The plan of a session on `burned`, unless the Runs in use were already planned for these proofs. */
+  private planSession(record: ReturnRecord, burned: Uint8Array, { calibration, maxTransactionFee }: { calibration: RecoveryCalibration; maxTransactionFee?: bigint }): RecoverySessionPlan | undefined {
     const plan = record.recovery;
     if (!plan) return;
-    const burned = unhex(record.burned!);
     const id = toHex(HU(burned));
     if (record.recoverySession ? record.recoverySession.id === id : isBurnOf(burned, unhex(record.source))) return;
     const { admission } = plan;
@@ -2595,9 +2590,9 @@ export class NativeBridgeV2 {
   /**
    * Bring the seals of a burn to the epoch the vault's chain has imported, right before its payout is built. Aggregator proofs asked for
    * together share one certificate, which the vault checks and charges once, so a burn with several certificates is asked for again too.
-   * That last step only saves gas: the held proofs stay when it fails.
+   * That last step only saves gas: the held proofs stay when it fails. For a recovery session, `session` has the terms to plan its Runs with.
    */
-  private async settleSeals(rec: ReturnRecord, join = true): Promise<void> {
+  private async settleSeals(rec: ReturnRecord, session?: Parameters<NativeBridgeV2['settleReturnSeals']>[1]): Promise<void> {
     let { burned, verdict } = await this.verifyBurn(unhex(rec.burned!));
     const { tip } = await this.evm.finalizedImportedTip(this.cfg);
     const plan = () => planReturnSeals(tip, allSeals(sealEpochs(decodeToken(burned))));
@@ -2614,7 +2609,7 @@ export class NativeBridgeV2 {
       if (eq(burned, before)) break; // there is nothing newer, and the check before the send judges what is held
       next = plan();
     }
-    if (join && !next.wait && certificateCount(decodeToken(burned)) > 1) {
+    if (!session && !next.wait && certificateCount(decodeToken(burned)) > 1) {
       try {
         const joined = await this.verifyBurn(await renewLineage(this.opts.aggregator, this.opts.trust, decodeToken(burned)));
         const part = decodeToken(joined.burned);
@@ -2622,7 +2617,7 @@ export class NativeBridgeV2 {
         if (!seals.wait && seals.replace.length <= next.replace.length && certificateCount(part) < certificateCount(decodeToken(burned))) ({ burned, verdict } = joined);
       } catch { /* the held proofs pay as well */ }
     }
-    await this.keepBurn(rec, burned, verdict);
+    await this.keepBurn(rec, burned, verdict, session && this.planSession(rec, burned, session));
     if (next.wait) refuse('ImportLag', `waiting for finalized B1 import of epoch ${next.target}`);
   }
 
@@ -2922,8 +2917,9 @@ export class NativeBridgeV2 {
           const scheduledAdvances = undec(plan.calls) - remainingOrdinaryAttempts(plan) - 1n - runs;
           if (scheduledAdvances < 0n) fail('CapacityPreflight', 'admitted call count does not cover the recovery schedule');
           const advances = scheduledAdvances - (completed > runs ? completed - runs : 0n);
-          const fallback = quoteScheduledRecoveryFee(unhex(record.recoverySession ? record.burned! : record.source), this.cfg.K, {
-            cuts: runCuts, signed: !!record.recoverySession, completedRuns: Number(completed < runs ? completed : runs),
+          const session = currentSession(record);
+          const fallback = quoteScheduledRecoveryFee(unhex(session ? record.burned! : record.source), this.cfg.K, {
+            cuts: runCuts, signed: !!session, completedRuns: Number(completed < runs ? completed : runs),
             batch: plan.advanceGaps, advances: advances > 0n ? advances : 0n, receiptBytes: plan.admission?.receiptBytes,
           }, release.calibration, limits, !this.issuerBatches(), false);
           const attempts = remainingOrdinaryAttempts(plan, spentCalls);

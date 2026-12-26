@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
   AmbiguousBroadcast, CERTIFICATION_DEPTH, FAILURE_PROOF_READS, FeeBudgetError, VANISHED_CLAIM_HORIZON, ProofUnavailable, EvmReader, HttpJsonRpc, Nb2Error, RpcError, RecoveryAuthority, RecoverySession, TOPIC, WalletError,
-  buildParams, continuationReserve, decodeSignedTx, evidenceOf, executionPayerOf, foldHistory, preflightRecovery, quoteRecovery, quoteRecoveryGapBatch,
+  buildParams, continuationReserve, currentSession, decodeSignedTx, evidenceOf, executionPayerOf, foldHistory, preflightRecovery, quoteRecovery, quoteRecoveryGapBatch,
   quoteScheduledRecoveryRuns, recoveryCatchUpCalls, recoveryGeneration, remainingOrdinaryAttempts, sessionPlan,
   payerNonceLimit, payoutReceiptLocation, quoteErc20Call, quoteOrdinaryExecution, recoveryRpcSource, signTx, unsupportedErc20Return, verifyRecoveryDependencies, type PayerCommitments, type PayoutReceiptLocation, type Erc20ReturnRecovery, type Erc20SigningBounds,
   type OrdinaryCalibrationRange, type GapPrior, type RecoveryBacklog, type RecoveryCalibration,
@@ -638,7 +638,7 @@ const runPriceCache = new WeakMap<Wallet, { source: string; prices: Map<string, 
 
 function scheduledRuns(w: Wallet, release: ReleaseRecovery, rec: ReturnRecord, limits: RecoveryLimits, from = 0) {
   const { runCuts, admission } = sessionPlan(rec);
-  const signed = !!rec.recoverySession;
+  const signed = !!currentSession(rec);
   const source = signed ? rec.burned! : rec.source;
   if (!validRecoveryLimits(limits)) throw new Nb2Error('CapacityPreflight', 'invalid recovery payer limits');
   let cached = runPriceCache.get(w);

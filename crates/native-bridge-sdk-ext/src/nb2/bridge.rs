@@ -607,7 +607,7 @@ pub struct Erc20RecoveryCheckpoint<'a> {
 /// The lineage the Runs in use were planned on: the held token, or the burned one of a later session.
 fn session_lineage(record: &ReturnRecord) -> &str {
     match &record.burned {
-        Some(burned) if record.extra.contains_key("recoverySession") => burned,
+        Some(burned) if current_session(record).is_some() => burned,
         _ => &record.source,
     }
 }
@@ -5895,7 +5895,7 @@ impl NativeBridgeV2 {
                     advances: advances.max(1),
                     b1: true,
                     erc20: self.cfg.erc20.is_some(),
-                    signed: record.extra.contains_key("recoverySession"),
+                    signed: current_session(record).is_some(),
                 },
                 self.cfg.k,
                 &*policy.calibration,
@@ -6152,7 +6152,7 @@ impl NativeBridgeV2 {
                         advances: advances.max(u64::from(segment.is_some())),
                         b1: self.holder_commitment,
                         erc20: self.cfg.erc20.is_some(),
-                        signed: record.extra.contains_key("recoverySession"),
+                        signed: current_session(&record).is_some(),
                     },
                     self.cfg.k,
                     &*policy.calibration,
@@ -6439,7 +6439,7 @@ impl NativeBridgeV2 {
                     advances,
                     b1: self.holder_commitment,
                     erc20: self.cfg.erc20.is_some(),
-                    signed: record.extra.contains_key("recoverySession"),
+                    signed: current_session(record).is_some(),
                 },
                 self.cfg.k,
                 &*policy.calibration,

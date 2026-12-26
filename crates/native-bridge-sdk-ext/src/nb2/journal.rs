@@ -501,11 +501,22 @@ pub struct PayerCommitments {
     pub fence: Option<PayerFence>,
 }
 
+fn session_id(record: &ReturnRecord) -> Option<String> {
+    let burned = unhex(record.burned.as_deref()?).ok()?;
+    Some(to_hex(&hu(&[&burned])))
+}
+
+/// The later session on the bytes in `burned`. A payout can have replaced its proofs, and then the next session needs another plan.
+pub(crate) fn current_session(record: &ReturnRecord) -> Option<&Value> {
+    let session = record.extra.get("recoverySession")?;
+    (session["id"].as_str() == session_id(record).as_deref()).then_some(session)
+}
+
 /// The plan in use. The burn commits to `recovery`, so a later session keeps its own Runs, call count and fee reserve in
 /// `recoverySession`. The budget the payer allowed stays the one in `recovery`.
 pub(crate) fn session_plan(record: &ReturnRecord) -> Value {
     let mut plan = record.extra.get("recovery").cloned().unwrap_or(Value::Null);
-    if let Some(session) = record.extra.get("recoverySession") {
+    if let Some(session) = current_session(record) {
         for field in ["runCuts", "calls", "totalFee"] {
             plan[field] = session[field].clone();
         }
@@ -1651,11 +1662,10 @@ impl Journal {
             .collect::<Vec<_>>()
             .join(",");
         // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
-        let session = record
-            .extra
-            .get("recoverySession")
-            .and_then(|session| session["id"].as_str())
-            .unwrap_or("0");
+        let session = match record.extra.get("recoverySession") {
+            Some(_) => session_id(record).unwrap_or_default(),
+            None => "0".into(),
+        };
         Ok(format!(
             "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/{session}/",
             &record.base.domain[2..],

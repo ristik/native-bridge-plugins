@@ -17,7 +17,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, encodeToken, domainOf,
+  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, domainOf, encodeToken, sessionPlan,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -30,7 +30,7 @@ import { FakeChain, FakeAggregator, REGISTRY_CODE, evmAccount, key, makeConfig, 
 import { nextRootEpoch } from '../packages/native-bridge-plugin/test/nb2/certification-fixtures.js';
 import { nextEpoch } from '../packages/native-bridge-plugin/test/rootfixture.js';
 import { Wallet, burn, connectionOf, readRetrying, retry, transportRetry, hx, io, mint, planDeposit, planReturn, receive, redeem, resumePayout, sendDeposit, transfer, unhex } from './core.js';
-import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, qualifyExistingRecovery, recoverStep, restoredFeeConsent, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
+import { importReturn, checkLocalRecoverySends, ordinaryPayout, publishReturnBackup, readPayerPolicy, reconcileReturn, redeemOrdinary, qualifyExistingRecovery, recoverStep, restoredFeeConsent, restoreReturn, walletAdmission, type PayerPolicy } from './recovery.js';
 
 const caps: PayerPolicy = { signedBytes: 524_288, calldataBytes: 524_288, gas: 24_000_000n, maxNonce: 10_000n,
   maxFeePerGas: 30n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 9n, feeBudget: 10n ** 12n, archives: [] };
@@ -244,7 +244,7 @@ async function qualified(t: TestContext, { wuct = false, ordinary = false, spaci
     max.entry === 'run' || max.gaps < bounds.advanceBatch || max.entry === 'advanceGaps' && max.gaps === bounds.advanceBatch).map((range: any) => ({
     ...range, max: { ...range.max, receiptBytes: 26_489 }, maxSignedBytes: 524_288, maxGas: '24000000',
   }));
-  if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0], { maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
+  if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0], { maxOperations: 20, maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
   delete doc.recovery.backlog;
   delete doc.recovery.signingWindows;
   doc.pins.sealSpacingBlocks = spacing;
@@ -5146,7 +5146,7 @@ async function widen(holder: Wallet, aggregator: FakeAggregator): Promise<Uint8A
 }
 
 interface LongRoute {
-  wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'plan' | 'burn' | 'certification'; limits?: Partial<PayerPolicy>; cuts?: number[];
+  wide?: boolean; bounds?: Parameters<typeof qualified>[1]; epochsBefore?: 'plan' | 'burn' | 'certification'; limits?: Partial<PayerPolicy>; cuts?: number[];
 }
 
 /**
@@ -5324,7 +5324,7 @@ test('a new session that needs a larger budget names it, signs nothing and goes 
 });
 
 test('after a crash while a new session is journaled the progress of the old one does not count for it', async (t) => {
-  for (const [wide, planned] of [[true, true], [true, false], [false, true]]) {
+  for (const [wide, written] of [[true, true], [true, false], [false, true]]) {
     const { epochs, holder, reopen, journal, saved, step, paid, finish, progress } = await longRoute(t, true, { wide });
     assert.equal((await step()).state, 'checkpoint');
     assert.equal(await progress(), 1n);
@@ -5333,25 +5333,56 @@ test('after a crash while a new session is journaled the progress of the old one
     const { journal: returns } = holder.bridge;
     const put = returns.putReturn.bind(returns);
     returns.putReturn = async (record) => {
-      if (planned || !record.recoverySession) await put(record);
+      if (written || !record.recoverySession) await put(record);
       if (record.recoverySession) throw new Error('power lost');
     };
     await assert.rejects(step(), /power lost/);
     const { recoverySession, burned } = await saved();
-    assert.notEqual(burned, old.evidence);
-    assert.equal(!!recoverySession, planned);
-    if (planned) assert.equal(await progress(), undefined);
+    // the new bytes and their plan are one write
+    assert.equal(burned !== old.evidence, written);
+    assert.equal(!!recoverySession, written);
+    assert.equal(await progress(), written ? undefined : 1n);
     assert.deepEqual(journal(), old);
     const reopened = await reopen();
     await reopened.bridge.syncTrust();
     assert.equal((await step(reopened)).state, 'checkpoint');
     const { recoverySession: current } = await saved(reopened);
     assert.deepEqual(current!.runCuts, wide ? [15, 2] : [16, 1]);
-    if (planned) assert.deepEqual(current, recoverySession);
+    if (written) assert.deepEqual(current, recoverySession);
     assert.equal(await progress(reopened), 1n);
     assert.equal(await finish(reopened), 2);
     assert.equal(paid(), 1);
   }
+});
+
+test('an ordinary attempt that replaces the proofs ends the plan of the recovery session', async (t) => {
+  const { chain, cfg, epochs, holder, policy, saved, step, paid, finish, progress } = await longRoute(t, true, { bounds: { ordinary: true } });
+  assert.equal((await step()).state, 'checkpoint');
+  await epochs(3);
+  assert.equal((await step()).state, 'checkpoint');
+  const before = await saved();
+  const { id, ...session } = before.recoverySession!;
+  assert.deepEqual(sessionPlan(before), { ...before.recovery, ...session });
+  assert.equal(await progress(), 1n);
+  await epochs(3);
+  const terms = { ...policy, renewal: { returnId: before.returnId, maxReplacementsPerNonce: 2 } };
+  const route = chain.coldCall!;
+  chain.coldCall = async (vault, to, data) => eq(to, cfg.vault) ? [] : route(vault, to, data);
+  // both sessions so far are paid for, and all Runs are still needed
+  await assert.rejects(redeemOrdinary(holder, before, policy), FeeBudgetError);
+  t.mock.method(holder.signer, 'signTransaction').mock.mockImplementationOnce(async () => { throw new WalletError('SigningDeclined', 'not now'); });
+  await assert.rejects(redeemOrdinary(holder, before, terms), /not now/);
+  chain.coldCall = route;
+  const after = await saved();
+  assert.notEqual(after.burned, before.burned);
+  assert.deepEqual(after.recoverySession, before.recoverySession);
+  assert.deepEqual(sessionPlan(after), after.recovery, 'its Runs belong to other bytes');
+  assert.equal(await progress(), undefined);
+  assert.equal((await step(holder, terms)).state, 'checkpoint');
+  assert.notEqual((await saved()).recoverySession!.id, id);
+  assert.equal(await progress(), 1n);
+  assert.equal(await finish(holder, terms), 2);
+  assert.equal(paid(), 1);
 });
 
 test('after Complete, old epochs cost no Run: the settlement carries its receipt and the seals by path', async (t) => {

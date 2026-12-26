@@ -2001,6 +2001,16 @@ fn a_new_session_on_larger_proofs_plans_its_runs_again() {
         holder.open().recovery_session_cuts(&id).unwrap(),
         [15usize, 2]
     );
+    // The plan belongs to these bytes only, whoever replaces them.
+    let keys = holder.store.list("").unwrap();
+    let key = keys.iter().find(|key| key.contains("/return/")).unwrap();
+    let saved = holder.store.get(key).unwrap().unwrap();
+    let mut other: Value = serde_json::from_str(&saved).unwrap();
+    other["burned"] = json!(old.record.burned);
+    let other = other.to_string();
+    assert!(holder.store.put_if(key, Some(&saved), &other).unwrap());
+    assert_eq!(holder.open().recovery_session_cuts(&id).unwrap(), old.cuts);
+    assert!(holder.store.put_if(key, Some(&other), &saved).unwrap());
     // The finished Run of the old session does not count: the new one starts with its first Run at the next nonce.
     let mut route = Route::new(&holder, id, settled);
     route.signed = Mutex::new(old.signed_before(2));
