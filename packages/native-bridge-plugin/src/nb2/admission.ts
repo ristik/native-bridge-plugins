@@ -260,7 +260,7 @@ export function requireB1Envelope(envelope: AdmissionEnvelope | undefined): Admi
   }
   const erc20 = bounds.assetClass === 'erc20-exact';
   if ((!erc20 && bounds.assetClass !== 'native-eoa') || !digest(bounds.evidenceSha256) ||
-    !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 0 : 64) || !boundedInt(bounds.maxRunCalls, 1, MAX_QUALIFIED_OPERATIONS) ||
+    !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 1 : 64) || !boundedInt(bounds.maxRunCalls, 1, MAX_QUALIFIED_OPERATIONS) ||
     !boundedInt(bounds.advanceBatch, erc20 ? 3 : 1, erc20 ? 3 : 1024) || !boundedInt(bounds.reserveSegments, 1, 1024) ||
     !boundedInt(bounds.settlementRetries, 0, 64) ||
     !boundedInt(bounds.maxCalls, 1) || !boundedInt(bounds.maxReplacementsPerNonce, 0, 64)) {

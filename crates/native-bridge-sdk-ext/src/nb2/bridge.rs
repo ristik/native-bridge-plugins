@@ -329,7 +329,7 @@ impl HolderReleaseAdmission {
             deployment: binding.clone(),
             bounds: AdmissionBounds {
                 erc20,
-                ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 0 } else { 64 })?,
+                ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 1 } else { 64 })?,
                 max_run_calls: bounded("maxRunCalls", 1..=MAX_QUALIFIED_OPERATIONS as u64)?
                     as usize,
                 advance_batch: bounded("advanceBatch", if erc20 { 3..=3 } else { 1..=1024 })?

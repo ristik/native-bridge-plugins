@@ -129,7 +129,7 @@ Wait for both transfers to finalize before depositing. The exact-credit deposit 
 "${wallet[@]}" --wallet ./holder redeem coin --recover --return-policy "$PAYER_POLICY"
 ```
 
-Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. The issuer profile admits recovery settlement with zero ordinary attempts.
+Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. An issuer profile with one ordinary attempt prices the current sealed history against its measured range. The wallet also reserves the full recovery schedule. If the packet grows beyond its quote before signing, the wallet continues with the same burn through recovery. Profiles with zero ordinary attempts use recovery directly.
 
 The payer signs one Run transaction per history operation, plus any Advances and settlement. A return near the 604-operation limit takes about 600 signatures. Keep about 0.0015 test UCT available for the return after one transfer on the test network. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
 

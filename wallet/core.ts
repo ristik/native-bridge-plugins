@@ -20,10 +20,10 @@
  * Every key derives from the one secret: the EVM key is the secret itself, the bridge key k_w and the Unicity owner keys are tagged hashes
  * of it. That is a test derivation; a production wallet derives them from its own seed scheme.
  */
+import { OrdinaryCapacityError } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -301,62 +301,32 @@ function saveIntentsBackup(dir: string, record: IntentsRecord): void {
   if (!previous || BigInt(previous.next) < BigInt(record.next)) writeDurable(file, JSON.stringify(record));
 }
 
-/**
- * The exclusive lock of a wallet directory: the file `lock` holds the owner's process ID and host. A lock left by a process that no longer
- * runs on this host is taken over; one held elsewhere (another live process, or another host or container, whose liveness this process
- * cannot see) refuses, naming the file to delete once nothing else uses the wallet. Release it when the work ends, with process exit as a fallback.
- */
+/** Keep the inode stable. The helper locks the inherited open file description, which the wallet
+ * keeps open until release or process death, even across PID namespaces. */
 export function lockWallet(dir: string): () => void {
-  const file = join(dir, 'lock');
-  const me = { pid: process.pid, host: hostname() };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(file, 'wx', 0o600);
-      const owner = JSON.stringify({ ...me, at: new Date().toISOString() });
-      let released = false;
-      const release = () => {
-        if (released) return;
-        try {
-          if (readFileSync(file, 'utf8') === owner) unlinkSync(file);
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-        }
-        released = true;
-        process.removeListener('exit', release);
-      };
-      try {
-        try {
-          writeSync(fd, owner);
-          io.fsync(fd);
-        } finally { closeSync(fd); }
-      } catch (e) {
-        unlinkSync(file);
-        throw e;
-      }
-      process.once('exit', release);
-      return release;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  const fd = openSync(join(dir, 'lock'), 'a+', 0o600);
+  try {
+    const stdio: ['ignore', 'ignore', 'pipe', number] = ['ignore', 'ignore', 'pipe', fd];
+    if (process.platform === 'linux') {
+      execFileSync('flock', ['-n', '-E', '75', '3'], { stdio });
+    } else {
+      execFileSync('python3', ['-c', [
+        'import fcntl, sys',
+        'try: fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)',
+        'except BlockingIOError: sys.exit(75)',
+      ].join('\n')], { stdio });
     }
-    let held: { pid?: number; host?: string; at?: string } = {};
-    try {
-      held = JSON.parse(readFileSync(file, 'utf8'));
-    } catch { /* a torn lock file is treated as held */ }
-    if (held.pid === me.pid && held.host === me.host) {
-      throw new Error(`the wallet ${dir} is already open in this process`);
-    }
-    let alive = true;
-    if (held.host === me.host && typeof held.pid === 'number') {
-      try {
-        process.kill(held.pid, 0);
-      } catch (e) {
-        alive = (e as NodeJS.ErrnoException).code === 'EPERM';
-      }
-    }
-    if (alive) throw new Error(`the wallet ${dir} is in use by process ${held.pid ?? '?'} on ${held.host ?? '?'} (since ${held.at ?? '?'}): one process per wallet. If nothing else uses it, delete ${file}`);
-    unlinkSync(file); // its owner no longer runs
+  } catch (error) {
+    closeSync(fd);
+    if ((error as { status?: number }).status === 75) throw new Error(`the wallet ${dir} is already open`);
+    throw error;
   }
-  throw new Error(`could not lock the wallet ${dir}`);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    closeSync(fd);
+  };
 }
 
 /**
@@ -1279,7 +1249,13 @@ export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPo
   const ordinaryExhausted = rec.recovery?.admission && used >= Number(rec.recovery.ordinary?.attemptsBeforeFallback ?? '0');
   const preferRecovery = cold || hasPeerComplete(w, rec) || ordinaryExhausted || (rec.recovery && !rec.recovery.ordinary);
   try {
-    return await (preferRecovery && !ordinary ? recoverStep(w, rec, policy) : redeemOrdinary(w, rec, policy));
+    if (preferRecovery && !ordinary) return await recoverStep(w, rec, policy);
+    try {
+      return await redeemOrdinary(w, rec, policy);
+    } catch (error) {
+      if (ordinary || !(error instanceof OrdinaryCapacityError)) throw error;
+      return await recoverStep(w, rec, policy);
+    }
   } catch (error) {
     const alreadyPaid = error instanceof WalletError && error.reason === 'AlreadyPaid' ||
       error instanceof Nb2Error && error.rule === 'AlreadyPaid';

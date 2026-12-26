@@ -3,6 +3,7 @@ import { publishTable, issuerTable } from './table-fixture.js';
  * The reference wallet's core against the plug-in's offline simulator (packages/native-bridge-plugin/test/nb2/world.ts): the transfer
  * journal, the durable store under a power loss, the wallet lock and the installation check at init (the review of nbp#79).
  */
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -27,7 +28,7 @@ import { framedProof, successor, withSeal, withoutQuorum } from '../packages/nat
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode } from './issuer.js';
-import { readRecoveryRelease } from './recovery.js';
+import { readOrdinaryRanges, readRecoveryRelease } from './recovery.js';
 import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, retry, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
@@ -296,19 +297,23 @@ test('durability: a power loss right after the burn is certified rolls back to a
 
 test('the wallet lock excludes another handle in the same process and keeps the first signed packet', async () => {
   const d = tmp();
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.ppid, host: hostname(), at: 'then' }));
-  assert.throws(() => lockWallet(d), /in use by process/);
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), at: 'then' }));
+  // A previous container can have exactly the same host and PID.
+  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.pid, host: hostname(), at: 'then' }));
   const release = lockWallet(d);
-  assert.equal(JSON.parse(readFileSync(join(d, 'lock'), 'utf8')).pid, process.pid);
-  assert.throws(() => lockWallet(d), /already open in this process/);
+  assert.throws(() => lockWallet(d), /already open/);
+  const child = () => spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { lockWallet } from './wallet/core.ts';
+    lockWallet(process.argv[1]);
+    process.kill(process.pid, 'SIGKILL');
+  `, d], { timeout: 30_000 });
+  const blocked = child();
+  assert.match(blocked.stderr.toString(), /already open/);
   release();
+  assert.equal(child().signal, 'SIGKILL');
   const releaseAgain = lockWallet(d);
   release();
-  assert.throws(() => lockWallet(d), /already open in this process/);
+  assert.throws(() => lockWallet(d), /already open/);
   releaseAgain();
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 1, host: 'another-host', at: 'then' }));
-  assert.throws(() => lockWallet(d), /delete .*lock/);
 
   const x = await world();
   using first = await x.openAt(undefined, { lock: true });
@@ -321,7 +326,7 @@ test('the wallet lock excludes another handle in the same process and keeps the 
   const staged = { route: 'recovery' as const, raw: hex(packet.raw), continuation: { pending: hex(packet.hash) } };
   await j.stageB1Payout(id, staged);
   await j.indexDurableSend(packet.raw);
-  await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
+  await assert.rejects(x.openAt(undefined, { lock: true }), /already open/);
   first.close();
   const failingRpc = { call: async () => { throw new Error('RPC failed during wallet open'); } };
   const fresh = tmp();
@@ -633,6 +638,10 @@ test('ERC20 manifest build and issuer profile are checked before wallet creation
 test('a reopened issuer wallet derives recovery even if its locator file adds forged release fields', async () => {
   const {root, chain, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
   const {policy} = admissionFixture();
+  const measured = policy.measurements.FixedSupplyToken!;
+  measured.bounds = { ...measured.bounds, ordinaryAttempts: 1 };
+  measured.ordinaryRanges = [{ maxEvidenceBytes: 56_000, maxOperations: 2, maxGaps: 0n,
+    execution: 4_000_000n, maxSignedBytes: 56_400, maxGas: 7_000_000n }];
   const dir = tmp();
   await issuerTable(chain, dir, network.factory);
   const profile = join(dir, 'issuer-network.json');
@@ -657,6 +666,7 @@ test('a reopened issuer wallet derives recovery even if its locator file adds fo
     return release;
   }
   const wallet = await open();
+  assert.deepEqual(readOrdinaryRanges(wallet.release), measured.ordinaryRanges);
   const calibration = readRecoveryRelease(wallet.release, wallet.pins.vaultRuntimeCodeHash, wallet.bridge.domain).calibration;
   writeLocator({...locator, recovery: {ranges: []}, admissionEnvelope: {binding: {}}, pins: {}, issuerBinding: 'changed'});
   const resumed = await open();

@@ -100,6 +100,11 @@ export interface B1PayoutTerms {
 
 /** Blocks over which a new certified head is also linked to the saved one by its parent hashes. */
 const CERTIFIED_HEAD_WALK = 32n;
+/** A qualified ordinary packet grew beyond its quote before signing. */
+export class OrdinaryCapacityError extends Nb2Error {
+  constructor() { super('CapacityExceeded', 'ordinary packet is outside the release gas envelope') }
+}
+
 /** The longest history one ordinary settlement can carry. */
 const ORDINARY_GAPS = 1_024n;
 
@@ -1818,13 +1823,16 @@ export class NativeBridgeV2 {
     let ordinaryFee = 0n;
     if (bounds.ordinaryAttempts > 0) {
       const attempts = min(BigInt(bounds.ordinaryAttempts), input.ordinaryAttempts);
-      const proofs = c - a + BigInt(bounds.reserveSegments);
+      // The ERC20 recovery schedule covers future seals. Price the ordinary packet at the certified head.
+      const proofs = erc20 ? pNow : pNow + BigInt(bounds.reserveSegments);
       if (attempts > 0n && proofs <= 1024n) {
         const returnData = encodeReturnData({ d: this.domain, asset: this.cfg.asset, recipient, amount: undec(record.amount), minIndex: a });
         const evidenceBytes = evidenceOf(source).length + burnPairBound(returnData.length);
-        const calldataBytes = redeemCalldataLength(evidenceBytes, 32 + Number(proofs) * gapProofLen(this.cfg.K));
+        const history = proofs === 0n ? 0 : 32 + Number(proofs) * gapProofLen(this.cfg.K);
+        const calldataBytes = redeemCalldataLength(evidenceBytes, history);
         const shape = { evidenceBytes, lineage: lineageOf(token), pendingTransactions: 1, proofs, K: this.cfg.K };
-        const gas = quoteOrdinaryExecution(shape, input.ordinaryRanges ?? [], pins.gasReserve, limits);
+        const ordinaryLimits = erc20 ? { ...limits, gas: min(limits.gas, 16_777_216n) } : limits;
+        const gas = quoteOrdinaryExecution(shape, input.ordinaryRanges ?? [], pins.gasReserve, ordinaryLimits);
         const priced = gas === null ? null : quoteErc20Call(calldataBytes, gas, limits);
         if (gas !== null && priced) {
           ordinaryFee = priced.fee;
@@ -2651,6 +2659,8 @@ export class NativeBridgeV2 {
     const evidence = evidenceOf(unhex(rec.burned!));
     for (let attempt = 0; ; attempt++) {
       const { segment, sealed } = certified ?? await this.vaultHistory(rec);
+      const ordinary = this.cfg.erc20 && rec.recovery?.admission ? rec.recovery.ordinary : undefined;
+      if (!sealed && ordinary) throw new OrdinaryCapacityError();
       if (!sealed) return fail('CapacityPreflight', 'the sealed history is too long for an ordinary settlement. Use the recovery route');
       const { history, paid } = buildHistory([...sealed], eta, a, segment, unhex(rec.startHead));
       if (paid !== null) refuse('AlreadyPaid', `the redemption ID is in sealed segment ${paid}: reconcile`);
@@ -2661,6 +2671,7 @@ export class NativeBridgeV2 {
       const shape = { evidenceBytes: evidence.length, lineage: lineageOf(decodeToken(unhex(rec.burned!))),
         pendingTransactions: 0, proofs: P, K: this.cfg.K };
       const releaseBound = envelope?.gasFor?.(shape);
+      if (ordinary && (calldata.length > ordinary.calldataBytes || releaseBound === null)) throw new OrdinaryCapacityError();
       if (releaseBound === null) fail('CapacityExceeded', 'ordinary packet is outside the release gas envelope');
       let gasLimit = envelope?.gasFor ? releaseBound ?? null : (await this.gasApplies()) ? this.gas.redeemGasLimit(shape) : null;
       const est = await this.evm.estimateGas({ from: unhex(rec.recipient), to: this.cfg.vault, data: calldata }).catch((e: unknown) => {
@@ -2680,6 +2691,7 @@ export class NativeBridgeV2 {
         // no rule: an RPC without simulation; the model's bound stands
       }
       if (gasLimit === null) fail('CapacityExceeded', 'the gas cannot be bounded');
+      if (ordinary && gasLimit! > undec(ordinary.gas)) throw new OrdinaryCapacityError();
       const encoded = envelope && envelope.encodedBytes < pins.maxEncodedTxBytes ? envelope.encodedBytes : pins.maxEncodedTxBytes;
       const gasCap = envelope && envelope.gas < pins.userGasLimit ? envelope.gas : pins.userGasLimit;
       capacityExceeded(encoded, BigInt(evidence.length), lO, this.cfg.K, P, gasLimit!, gasCap);

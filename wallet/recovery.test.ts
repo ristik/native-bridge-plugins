@@ -1,6 +1,6 @@
 import { issuerTable, publishTable } from './table-fixture.js';
 import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, type AdmissionBounds } from '../packages/native-bridge-plugin/src/nb2/admission.js';
-import { addressWord, redeemCalldata } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import { addressWord, redeemCalldata, redeemEvidence } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -244,7 +244,9 @@ async function qualified(t: TestContext, { wuct = false, ordinary = false, spaci
     max.entry === 'run' || max.gaps < bounds.advanceBatch || max.entry === 'advanceGaps' && max.gaps === bounds.advanceBatch).map((range: any) => ({
     ...range, max: { ...range.max, receiptBytes: 26_489 }, maxSignedBytes: 524_288, maxGas: '24000000',
   }));
-  if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0], { maxOperations: 20, maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
+  if (ordinary) Object.assign(doc.recovery.ordinaryRanges[0], wuct
+    ? { maxEvidenceBytes: 56_000, maxOperations: 2, maxGaps: '0', execution: '4000000', maxSignedBytes: 56_400, maxGas: '7000000' }
+    : { maxOperations: 20, maxGaps: '65', maxSignedBytes: 524_288, maxGas: '24000000' });
   delete doc.recovery.backlog;
   delete doc.recovery.signingWindows;
   doc.pins.sealSpacingBlocks = spacing;
@@ -293,6 +295,13 @@ function scriptRoute(t: TestContext, { chain, cfg, deployment }: Pick<Awaited<Re
   chain.coldCall = async (vault, to, data) => {
     const settlement = eq(to, cfg.vault);
     if (!settlement && !eq(to, deployment.recovery)) return;
+    if (settlement && rec.recovery?.ordinary && eq(data.subarray(0, 4), SELECTOR.redeem)) {
+      const evidence = redeemEvidence(data);
+      const verified = await verifyReturn(chain.gamma, evidence, chain.verifierTrust ?? chain.root.trust, PRODUCTION_PARAMS);
+      assert.deepEqual(data, redeemCalldata(evidence, verified.eta, start, new Uint8Array()));
+      vault.redeem(verified.eta, start, new Uint8Array(), { ret: verdictAbi({ ...verified, asset: ASSET_UCT, minSegment: start }) });
+      return [];
+    }
     const packet = packets.get(hx(data));
     if (!packet) return;
     if (packet.oldest !== undefined && packet.oldest + 1n < (chain.certificateAuthority?.epoch ?? 1n)) throw new Nb2Error('StaleSeal');
@@ -545,6 +554,67 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     assert.equal(route.settlements, late ? 2 : 1);
     assert.equal(paidEvents(), 1);
   });
+
+for (const late of [false, true]) test(`WUCT uses ${late ? 'recovery after a new seal' : 'one ordinary transaction'} for the same burn`, async t => {
+  const { holder, chain, rec, policy, paidEvents, open, deployment } = await burned(t,
+    { wuct: true, ordinary: true, reserveSegments: 256, maxCalls: 1024 }, { ordinaryAttemptsBeforeFallback: undefined });
+  assert.equal(rec.recovery?.ordinary?.attemptsBeforeFallback, '1');
+  assert.equal(rec.recovery?.calls, '91');
+  const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+  if (late) {
+    await sealOthers(chain, await open('sealer'), 1);
+    await chain.mine([]);
+    await reachSettlement(holder, rec, policy);
+    assert.deepEqual(decodeSignedTx(sent.mock.calls[0].arguments[0]).request.to, deployment.recovery);
+  }
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');
+  assert.equal(sent.mock.callCount(), late ? 3 : 1);
+  assert.equal(paidEvents(), 1);
+  const payment = decodeSignedTx(sent.mock.calls.at(-1)!.arguments[0]).request;
+  assert.deepEqual(payment.to, holder.bridge.cfg.vault);
+  if (!late) {
+    assert.deepEqual(payment.data.subarray(0, 4), SELECTOR.redeem);
+    assert.ok(payment.gas <= 16_777_216n);
+  }
+});
+
+test('an earlier WUCT bid that finalizes during the replacement checks closes the same return', async (t) => {
+  const { holder, chain, rec, policy, paidEvents } = await burned(t, { wuct: true });
+  await reachSettlement(holder, rec, policy);
+  const { evm } = holder.bridge;
+  const offer = t.mock.method(evm, 'sendRaw', throttled('offline'));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  const [raw] = offer.mock.calls[0].arguments;
+  assert.ok(raw);
+  const original = decodeSignedTx(raw);
+  const market = evm.fees.bind(evm);
+  let priority = 2n;
+  t.mock.method(evm, 'fees', async () => ({ ...await market(), priority }));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  assert.equal(offer.mock.callCount(), 2);
+  priority = 3n;
+  const sign = t.mock.method(holder.signer, 'signTransaction');
+  const check = holder.bridge.checkErc20Payer.bind(holder.bridge);
+  let landed = false;
+  t.mock.method(holder.bridge, 'checkErc20Payer', async (...args: Parameters<typeof check>) => {
+    if (!landed && args[2] !== true) {
+      landed = true;
+      await chain.mine([raw]);
+      await chain.mine([]);
+      await chain.mine([]);
+    }
+    const other = await check(...args);
+    return { ...other, finalizedNonce: await evm.nonce(holder.signer.address, 'finalized') };
+  });
+  const result = await recoverStep(holder, rec, policy);
+  assert.ok(landed);
+  assert.equal(result.state, 'paid');
+  assert.deepEqual(result.txHash, original.hash);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(offer.mock.callCount(), 2);
+  assert.equal(paidEvents(), 1);
+});
 
 for (const ordinary of [false, true]) test(`an acknowledged ${ordinary ? 'ordinary' : 'WUCT recovery'} payout waits for certification without a second wire send`, async (t) => {
   const recovery = ordinary ? undefined : await burned(t, { wuct: true });

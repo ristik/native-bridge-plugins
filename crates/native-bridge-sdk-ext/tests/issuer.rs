@@ -168,11 +168,22 @@ fn issuer_admission_matches_the_shared_binding_and_refuses_missing_rows() {
         fixed_supply: Some(IssuerMeasurement {
             bounds: a["measured"]["bounds"].clone(),
             ranges: a["measured"]["ranges"].as_array().unwrap().clone(),
+            ordinary_ranges: Vec::new(),
             payout_logs: a["measured"]["payoutLogs"].clone(),
         }),
     };
     let admitted = derive_issuer_admission(&identity, &policy).unwrap();
     assert_eq!(hex(&admitted.binding), a["expectedBinding"]);
+    let mut ordinary = policy.clone();
+    let measured = ordinary.fixed_supply.as_mut().unwrap();
+    measured.bounds["ordinaryAttempts"] = 1.into();
+    assert!(derive_issuer_admission(&identity, &ordinary).is_err());
+    ordinary.fixed_supply.as_mut().unwrap().ordinary_ranges = vec![serde_json::json!({
+        "maxOperations": 2, "maxGaps": "0", "maxEvidenceBytes": 56000,
+        "maxGas": "7000000", "execution": "4000000", "maxSignedBytes": 56400
+    })];
+    let enabled = derive_issuer_admission(&identity, &ordinary).unwrap();
+    assert_ne!(enabled.binding, admitted.binding);
     let boundary = &v["calldataBoundary"];
     let network = boundary["network"].as_u64().unwrap() as usize;
     let gas = boundary["gas"].as_u64().unwrap();
