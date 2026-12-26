@@ -28,7 +28,7 @@ test('the authenticated genesis is isolated from the caller pin and returned IDs
   const p = await import('../../packages/native-bridge-plugin/lib/nb2/index.js');
   const vectors = new URL('../../protocol/vectors/nb2-continuation-v1.1/', import.meta.url);
   const cfg = p.decodeConfig(await readFile(new URL('gamma.bin', vectors)), p.PRODUCTION_PARAMS);
-  const bundle = await readFile(new URL('transcripts/root/utb.cbor', vectors));
+  const bundle = await readFile(new URL('../nb2-fresh-history-v1/transcripts/root/utb.cbor', vectors));
   const callerPin = Buffer.from(cfg.rootGenesis);
   const otherGenesis = Uint8Array.from(cfg.rootGenesis);
   otherGenesis[0] ^= 0xff;
@@ -40,7 +40,7 @@ test('the authenticated genesis is isolated from the caller pin and returned IDs
   const trust = history;
   trust.id.set(otherGenesis);
   assert.deepEqual(trust.id, Uint8Array.from(cfg.rootGenesis));
-  const { mint } = p.decodeToken(await readFile(new URL('transcripts/root/evidence.bin', vectors)));
+  const { mint } = p.decodeToken(await readFile(new URL('../nb2-fresh-history-v1/transcripts/root/evidence.bin', vectors)));
   const { proof } = p.decodeReceiptBacking(mint.justification);
   await p.verifyEvmUc(trust, proof.uc, cfg);
   await assert.rejects(p.verifyEvmUc(trust, proof.uc, { ...cfg, rootGenesis: otherGenesis }), { reason: 'TrustInput' });
@@ -67,8 +67,8 @@ test('JavaScript cold admission requires all payer limits and accepts exact fund
   const vectors = new URL('../../protocol/vectors/nb2-continuation-v1.1/', import.meta.url);
   const read = (file) => readFile(new URL(file, vectors));
   const [gamma, salt, pins, held, bundle, context] = await Promise.all([
-    read('gamma.bin'), read('generation-salt.bin'), read('pins.bin'), read('transcripts/held-sibling-0/evidence.bin'),
-    read('transcripts/held-sibling-0/utb.cbor'), read('transcripts/held-sibling-0/context.json'),
+    read('gamma.bin'), read('generation-salt.bin'), read('pins.bin'), read('../nb2-fresh-history-v1/transcripts/held-sibling-0/evidence.bin'),
+    read('../nb2-fresh-history-v1/transcripts/held-sibling-0/utb.cbor'), read('../nb2-fresh-history-v1/transcripts/held-sibling-0/context.json'),
   ]);
   const cfg = p.decodeConfig(gamma, p.PRODUCTION_PARAMS);
   const c = JSON.parse(context);
