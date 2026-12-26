@@ -18,19 +18,21 @@ import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest,
   type AdmissionBinding, type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
-import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
+import { addressWord, approveCalldata, classifyRedeemError, decodeBytesReturn, depositErc20Calldata, decodeDeposited, decodePaid, decodeRevert, depositCalldata, redeemCalldata, redeemCalldataLength, redeemEvidence, SELECTOR, type DecodedError, type RedeemAction } from './abi.js';
 import { ascii, beInt, cArr, cBytes, u256 } from './cbor.js';
 import { buildParams, configIdentities, decodeConfig, domainOf, log2, type Build, type Config } from './config.js';
+import { HistoryRecordNeeded } from './block-history.js';
 import { HE, HU, parseKey, verifyUnlock } from './crypto.js';
 import {
-  TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
+  TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeDepositProof, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
 import { Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
+import { allSeals, certificateCount, depositOf, planReturnSeals, replaceOldSeals, renewLineage, sealEpochs } from './fresh.js';
 import { discoverIssuer } from './issuer-rpc.js';
 import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
-import { bindHeader, type Header } from './header.js';
+import { decodeHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
   Journal, continuationReserve, dec, executionPayerOf, hex, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
@@ -44,11 +46,11 @@ import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRe
 import { AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, ProofUnavailable, RpcError, payoutReceiptLocation, revertDataOf, type JsonRpc, type ReceiptJson } from './rpc.js';
 import type { RawLog } from './abi.js';
 import { buildHistory, checkSegmentLog, gapProofLen, genesisHead, type Segment } from './segment.js';
-import { MAX_MINT_PROOF, encodeToken, decodeToken, burnPredicate, signaturePredicate, tokenIdOf, valueData, lineageOf, parseTransfer, parseCertification, stateId, encodePredicate, encodeProof, encodeCertification } from './token.js';
+import { MAX_MINT_PROOF, encodeProof, encodeToken, decodeToken, burnPredicate, signaturePredicate, tokenIdOf, valueData, lineageOf, parseTransfer, parseCertification, stateId, encodePredicate, encodeCertification, signedLineage, type Token } from './token.js';
 import {
   appendTransfer, certifyChecked, headOf, childMint, freshMask, mintRequest, splitPlan, tokenOfChild, tokenOfMint, transferProofLimit, transferRequest, type Aggregator, type OwnerSigner,
 } from './tokenops.js';
-import { bindTrust, decodeUc, isCertificationTrustPending, verifyEvmUc, type TrustInput } from './trust.js';
+import { bindTrust, isCertificationTrustPending, type TrustInput } from './trust.js';
 import { burnTransitionId, decodeEvidence, encodeReturnData, evidenceOf, redemptionId, verifyHeld, verifyPart, verifySplit, type Verdict } from './verify.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -139,8 +141,9 @@ async function checkErc20Activation(
     topics: [TOPIC.ERC20Activated, token, addressWord(vault), addressWord(recovery)],
     data: concat(domainOf(gamma), vaultRuntime, HE(recoveryCode)),
   };
-  const proof = await evm.receiptProof(pins.activationTx, pins.factory, TOPIC.ERC20Activated, false, expected, [], undefined, true);
   await verifyWithTrust(async (trust) => {
+    const proof = await evm.readCurrentReceipt(cfg, trust,
+      (witnessOf) => evm.receiptProof(pins.activationTx, pins.factory, TOPIC.ERC20Activated, false, expected, [], undefined, true, undefined, witnessOf));
     const log = await verifyReceiptLog(cfg, trust, proof.proof, pins.factory);
     if (log.header.number !== deploymentBlock || log.topics.length !== expected.topics.length
       || log.topics.some((t, i) => !eq(t, expected.topics[i])) || !eq(log.data, expected.data)) {
@@ -260,9 +263,9 @@ export interface BridgeOptions {
 }
 
 /** SHA-256 of the revision-2 NB2 semantic descriptor shipped by bft-core#1299. */
-export const IMPORTED_TIP_PROFILE_HASH = '63158aeb61ee273e6c319c19f1663ec3910d6b5403b7affc90dec31813514e7e';
+export const IMPORTED_TIP_PROFILE_HASH = 'f6429a83c08cf153557cd90d89e425ead2c5565ce933eb644ddeee5eaf63ca6d';
 
-export const ERC20_PROFILE_HASH = 'f05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6';
+export const ERC20_PROFILE_HASH = '87c4e0e4d82985e8d4612c52e4521796938fa62ee7461cc673c985c2f9def477';
 
 export const TESTNET_TRUST_FRESHNESS_MS = 15 * 60_000;
 export const PRODUCTION_TRUST_FRESHNESS_MS = 7 * 24 * 60 * 60_000;
@@ -271,6 +274,9 @@ export const DEFAULT_KEY_SCHEME = 'nb2-hmac-sha256-v1';
 
 /** k_w = HMAC-SHA256(key = seed, "unicity-nb2/wallet-bridge-key/v1"): the {@link DEFAULT_KEY_SCHEME} derivation. */
 export const deriveBridgeKey = (seed: Uint8Array): Uint8Array => hmac(sha256, seed, ascii('unicity-nb2/wallet-bridge-key/v1'));
+
+/** A verified token: the bytes to keep, with newer seals than the given ones when those no longer counted. */
+export interface VerifiedToken { token: Uint8Array; tokenId: Uint8Array; amount: bigint; owner: Uint8Array | null; state: Uint8Array }
 
 export interface DepositPlan { intent: bigint; amount: bigint; rho: Uint8Array; firstOwner: Uint8Array; calldata: Uint8Array; record: DepositRecord }
 
@@ -812,14 +818,18 @@ export class NativeBridgeV2 {
     const topic = depositTopic(token);
     const topics = token ? [topic, u256(n), addressWord(token)] : [topic, u256(n)];
     try {
-      const rp = await this.evm.mintReceiptProof(tx, this.cfg.vault,
-        token !== undefined || toHex(this.cfg.semanticProfileHash) === IMPORTED_TIP_PROFILE_HASH, topic, topics);
-      const reason = encodeReceiptBacking({ d: this.domain, n, r: this.secretOf(i), proof: rp.proof });
-      // A constructed proof must fit the offline mint verifier before it enters the journal.
-      const j = decodeReceiptBacking(reason);
-      const ev = await this.retryingTrust((trust) => verifyDepositEvidence(this.cfg, this.domain, trust, j));
-      if (ev.v !== amount || !eq(ev.firstOwner, firstOwner)) refuse('ProviderFault', 'the certified deposit is not the planned one');
-      return { receiptProof: rp.encoded, reason };
+      return await this.retryingTrust(async (trust) => {
+        const rp = await this.evm.readCurrentReceipt(this.cfg, trust, (witnessOf) => this.evm.mintReceiptProof(tx, this.cfg.vault,
+          token !== undefined || toHex(this.cfg.semanticProfileHash) === IMPORTED_TIP_PROFILE_HASH, topic, topics, witnessOf));
+        // The reason keeps the block's certificate even when that is too old to count: another device then rebuilds the same mint.
+        const reason = encodeReceiptBacking({ d: this.domain, n, r: this.secretOf(i), proof: rp.proof });
+        // A constructed proof must fit the offline mint verifier before it enters the journal.
+        const j = decodeReceiptBacking(reason);
+        j.proof.witness = rp.proof.witness;
+        const ev = await verifyDepositEvidence(this.cfg, this.domain, trust, j);
+        if (ev.v !== amount || !eq(ev.firstOwner, firstOwner)) refuse('ProviderFault', 'the certified deposit is not the planned one');
+        return { receiptProof: rp.encoded, reason };
+      });
     } catch (e) {
       return this.depositProofError(e);
     }
@@ -850,7 +860,7 @@ export class NativeBridgeV2 {
     };
     const { tx, cd } = mintRequest(m);
     return this.retainedCertification(cd, MAX_MINT_PROOF, saved, save, async (proof, trust) => {
-      const token = tokenOfMint(tx, proof);
+      const token = await this.withCurrentSeals(tokenOfMint(tx, proof), trust);
       const held = await verifyHeld(this.cfg, this.domain, trust, decodeToken(token));
       if (held.amount !== amount) refuse('ProviderFault', 'the minted amount differs');
       return token;
@@ -1059,15 +1069,36 @@ export class NativeBridgeV2 {
   }
 
   private async verifiedTokenBytes(token: Uint8Array): Promise<Uint8Array> {
-    await this.verifyToken(token);
-    return token;
+    return (await this.verifyToken(token)).token;
   }
 
-  /** Verify a held token fully offline (receipt origin, lineage, every certificate): its ID, amount, owner and spendable state. */
-  public async verifyToken(token: Uint8Array): Promise<{ tokenId: Uint8Array; amount: bigint; owner: Uint8Array | null; state: Uint8Array }> {
-    const part = decodeToken(token);
-    const h = await this.retryingTrust((trust) => verifyHeld(this.cfg, this.domain, trust, part));
-    return { tokenId: h.tokenId, amount: h.amount, owner: h.owner.type === 1n ? h.owner.params : null, state: h.state };
+  /**
+   * The lineage with every seal older than `oldest` replaced, by default those that no longer count. The same bytes when there are none.
+   * The caller verifies the result.
+   */
+  public async withCurrentSeals(token: Uint8Array, trust: TrustInput, oldest = trust.history.tip!.epoch - 1n): Promise<Uint8Array> {
+    let part: Token;
+    try {
+      part = decodeToken(token);
+      sealEpochs(part);
+    } catch (e) {
+      if (e instanceof Nb2Error) return token; // malformed: its verification names the defect
+      throw e;
+    }
+    return await replaceOldSeals(this.opts.aggregator, trust, part, oldest, async (deposit) =>
+      this.evm.historyWitness(this.cfg, trust, decodeHeader(deposit.header).number, HE(deposit.header))) ?? token;
+  }
+
+  /**
+   * Verify a held token (receipt origin, lineage, every certificate): its ID, amount, owner and spendable state. Needs no network while
+   * its seals count. Older ones are replaced first, and `token` is then the renewed lineage to keep and hand over.
+   */
+  public async verifyToken(token: Uint8Array): Promise<VerifiedToken> {
+    return this.retryingTrust(async (trust) => {
+      const current = await this.withCurrentSeals(token, trust);
+      const h = await verifyHeld(this.cfg, this.domain, trust, decodeToken(current));
+      return { token: current, tokenId: h.tokenId, amount: h.amount, owner: h.owner.type === 1n ? h.owner.params : null, state: h.state };
+    });
   }
 
   /** Verify incoming lineage and bind its receipt to the paired RPC's canonical child. */
@@ -1076,12 +1107,13 @@ export class NativeBridgeV2 {
     if (!options?.allowUnreturnable) this.checkCirculation(token);
     if (!this.cfg.erc20 && toHex(this.cfg.semanticProfileHash) !== IMPORTED_TIP_PROFILE_HASH) return this.verifyToken(token);
     token = Uint8Array.from(token);
-    const part = decodeToken(token);
-    const mint = lineageOf(part)[0].mint;
     return this.retryingTrust(async (trust) => {
+      const current = await this.withCurrentSeals(token, trust);
+      const part = decodeToken(current);
       const held = await verifyHeld(this.cfg, this.domain, trust, part);
-      await this.evm.checkMintReceipt(decodeReceiptBacking(mint.justification!).proof);
-      return { tokenId: held.tokenId, amount: held.amount, owner: held.owner.type === 1n ? held.owner.params : null, state: held.state };
+      const deposit = depositOf(part);
+      if (!deposit.witness) await this.evm.checkMintReceipt(deposit);
+      return { token: current, tokenId: held.tokenId, amount: held.amount, owner: held.owner.type === 1n ? held.owner.params : null, state: held.state };
     });
   }
 
@@ -1107,7 +1139,7 @@ export class NativeBridgeV2 {
         rec.proof = proof;
         await this.journal.putTransfer(rec);
       }, async (proof, trust) => {
-        const out = appendTransfer(token, tx, proof);
+        const out = await this.withCurrentSeals(appendTransfer(token, tx, proof), trust);
         const held = await verifyHeld(this.cfg, this.domain, trust, decodeToken(out));
         if (!eq(held.owner.params, toKey)) refuse('ProviderFault', 'the certified transfer has another recipient');
         return out;
@@ -1158,7 +1190,8 @@ export class NativeBridgeV2 {
       rec.status = 'burn-requested';
       await this.journal.putSplit(rec);
     }
-    const verifyBurn = async (burned: Uint8Array, trust: TrustInput) => {
+    const verifyBurn = async (certified: Uint8Array, trust: TrustInput) => {
+      const burned = await this.withCurrentSeals(certified, trust);
       const split = await verifySplit(this.cfg, this.domain, trust, decodeToken(burned));
       if (!eq(split.manifest, plan.tree.root)) refuse('ProviderFault', 'certified split manifest differs from the plan');
       return { burned, split };
@@ -1200,7 +1233,7 @@ export class NativeBridgeV2 {
         output.mintProof = proof;
         await this.journal.putSplit(rec);
       }, async (proof, trust) => {
-        const token = tokenOfChild(burned, allocation, tx, proof);
+        const token = await this.withCurrentSeals(tokenOfChild(burned, allocation, tx, proof), trust);
         const held = await verifyHeld(this.cfg, this.domain, trust, decodeToken(token));
         if (held.amount !== undec(output.amount)) refuse('ProviderFault', 'a split child has another amount');
         return token;
@@ -1213,8 +1246,14 @@ export class NativeBridgeV2 {
     await this.journal.putSplit(rec);
     const children = rec.outputs.map((o) => unhex(o.token!));
     if (cached || held !== this.opts.trust || this.refreshingTrust || this.trustStale()) {
-      await this.retryingTrust(async (trust) => {
-        for (const token of children) await verifyHeld(this.cfg, this.domain, trust, decodeToken(token));
+      return this.retryingTrust(async (trust) => {
+        const current: Uint8Array[] = [];
+        for (const child of children) {
+          const token = await this.withCurrentSeals(child, trust);
+          await verifyHeld(this.cfg, this.domain, trust, decodeToken(token));
+          current.push(token);
+        }
+        return current;
       });
     }
     return children;
@@ -1226,9 +1265,11 @@ export class NativeBridgeV2 {
   public async newestSealReceipt(): Promise<{ receipt: SealReceipt; encoded: Uint8Array } | null> {
     const log = await this.evm.newestSeal(this.cfg.vault, this.opts.pins.deploymentBlock);
     if (log === null) return null;
-    const rp = await this.evm.receiptProof(log.transactionHash, this.cfg.vault, TOPIC.SegmentSealed, false, log);
-    const receipt = await this.retryingTrust((trust) => verifySealReceipt(this.cfg, this.domain, trust, rp.encoded));
-    return { receipt, encoded: rp.encoded };
+    return this.retryingTrust(async (trust) => {
+      const { encoded } = await this.evm.readCurrentReceipt(this.cfg, trust, (witnessOf) =>
+        this.evm.receiptProof(log.transactionHash, this.cfg.vault, TOPIC.SegmentSealed, false, log, [], undefined, false, undefined, witnessOf));
+      return { receipt: await verifySealReceipt(this.cfg, this.domain, trust, encoded), encoded };
+    });
   }
 
   private async b1SealReceipt() {
@@ -1343,6 +1384,7 @@ export class NativeBridgeV2 {
       if (!await this.journal.store.putIf(key, previous, record)) refuse('JournalConflict', 'the UTB sync record changed');
       this.lastTrustSync = start;
     }
+    candidate.adoptBlockHistory(held);
     this.opts.trust = candidate;
     this.trustSuspended = false;
   }
@@ -1357,10 +1399,17 @@ export class NativeBridgeV2 {
     if (this.refreshingTrust) await this.refreshingTrust;
     if (this.trustStale()) await this.syncTrust();
     let refreshed = false;
+    let missing: HistoryRecordNeeded | undefined;
+    const proven = new Map<bigint, TrustInput>();
     for (;;) {
       if (this.trustStale()) refuse('TrustSyncRequired', 'the UTB freshness window elapsed before verification');
       const held = this.opts.trust;
       try {
+        if (missing) {
+          proven.set(missing.epoch, held);
+          await this.evm.proveHistoryRecord(this.cfg, held, missing.epoch);
+          missing = undefined;
+        }
         const result = await f(held);
         if (this.refreshingTrust) await this.refreshingTrust;
         if (held !== this.opts.trust) continue;
@@ -1368,6 +1417,11 @@ export class NativeBridgeV2 {
         return result;
       } catch (error) {
         if (held !== this.opts.trust) continue;
+        const needed = HistoryRecordNeeded.in(error);
+        if (needed && proven.get(needed.epoch) !== held) {
+          missing = needed;
+          continue;
+        }
         if (refreshed || !refreshOnMissing || !this.trustBehind(error) || !this.opts.refreshTrust) throw error;
         refreshed = true;
         await this.syncTrust();
@@ -1496,8 +1550,8 @@ export class NativeBridgeV2 {
         this.b1Bounds();
         if (opts.useStateRead) fail('CapacityPreflight', 'B1 requires a verified seal receipt');
       }
-      const part = strict ? decodeB1Held(token) : decodeToken(token);
-      const held = await this.retryingTrust((trust) => verifyHeld(this.cfg, this.domain, trust, part));
+      if (strict) decodeB1Held(token);
+      const held = await this.verifyToken(token);
       this.checkReturnRecipient(recipient);
       const warnings: string[] = [];
       if (this.cfg.erc20) {
@@ -1924,7 +1978,10 @@ export class NativeBridgeV2 {
   private checkOrdinaryHistory(record: ReturnRecord, segment: bigint, sealed: readonly Segment[] | undefined, calldata: Uint8Array): void {
     const a = undec(record.a);
     const eta = unhex(record.eta!);
-    const exact = sealed && [segment, segment - 1n].some((endpoint) => endpoint >= a && eq(calldata, redeemCalldata(evidenceOf(unhex(record.burned!)), eta, a,
+    // A packet signed earlier may carry other seals of the same burn.
+    const evidence = redeemEvidence(calldata);
+    if (!eq(signedLineage(decodeEvidence(evidence)), signedLineage(decodeToken(unhex(record.burned!))))) fail('ClaimMismatch', 'this settlement carries another burn');
+    const exact = sealed && [segment, segment - 1n].some((endpoint) => endpoint >= a && eq(calldata, redeemCalldata(evidence, eta, a,
       buildHistory([...sealed], eta, a, endpoint, unhex(record.startHead)).history)));
     if (!exact) fail('StaleEndpoint', 'this settlement does not carry the certified vault history. Retry to rebuild it for the same return');
   }
@@ -2149,7 +2206,10 @@ export class NativeBridgeV2 {
   }
 
   private async verifyReturnAnchor(rec: ReturnRecord): Promise<void> {
-    const seal = rec.sealReceipt ? await this.retryingTrust((trust) => verifySealReceipt(this.cfg, this.domain, trust, unhex(rec.sealReceipt!))) : null;
+    const seal = rec.sealReceipt ? await this.retryingTrust(async (trust) => {
+      const current = await this.evm.currentReceipt(this.cfg, trust, decodeDepositProof(unhex(rec.sealReceipt!)));
+      return verifySealReceipt(this.cfg, this.domain, trust, encodeDepositProof(current));
+    }) : null;
     const anchor = burnIndex(this.cfg, this.domain, seal);
     if (anchor.a !== undec(rec.a) || !eq(anchor.startHead, unhex(rec.startHead)) ||
       undec(rec.fromBlock) !== (seal?.blockNumber ?? this.opts.pins.deploymentBlock)) {
@@ -2200,13 +2260,14 @@ export class NativeBridgeV2 {
     if (burned) {
       const part = decodeEvidence(evidenceOf(burned));
       const final = part.proofs.at(-1);
-      if (!final || !eq(encodeCertification(final.cd), unhex(rec.burnRequest!)) ||
-        !eq(appendTransfer(unhex(source), unhex(rec.burnTx!), encodeProof(final)), burned)) {
+      const extended = final && decodeToken(appendTransfer(unhex(source), unhex(rec.burnTx!), encodeProof(final)));
+      // Either side may already carry newer seals than the other.
+      if (!final || !eq(encodeCertification(final.cd), unhex(rec.burnRequest!)) || !eq(signedLineage(extended!), signedLineage(part))) {
         refuse('BadInput', 'certified backup terminal does not extend the exact signed request');
       }
-      const verdict = await this.retryingTrust((trust) => verifyPart(this.cfg, this.domain, trust, part));
+      const { burned: current, verdict } = await this.verifyBurn(burned);
       verified.status = 'burned';
-      verified.burned = hex(burned);
+      verified.burned = hex(current);
       if (hex(verdict.eta) !== eta) refuse('BadInput', 'terminal disagrees with the signed redemption ID');
       verified.eta = eta;
     }
@@ -2259,6 +2320,22 @@ export class NativeBridgeV2 {
       if (selected !== existing) await commit(selected);
       return selected;
     });
+  }
+
+  /** Verify a certified burn, with the seals that no longer count replaced. */
+  private verifyBurn(burned: Uint8Array): Promise<{ burned: Uint8Array; verdict: Verdict }> {
+    return this.retryingTrust(async (trust) => {
+      const current = await this.withCurrentSeals(burned, trust);
+      return { burned: current, verdict: await verifyPart(this.cfg, this.domain, trust, decodeEvidence(evidenceOf(current))) };
+    });
+  }
+
+  /** Journal the same burn under other seals. */
+  private async keepBurn(rec: ReturnRecord, burned: Uint8Array, verdict: Verdict): Promise<void> {
+    if (rec.eta !== undefined && rec.eta !== hex(verdict.eta)) refuse('JournalConflict', 'certified burn does not match the journaled redemption ID');
+    if (rec.burned === hex(burned)) return;
+    rec.burned = hex(burned);
+    await this.journal.putReturn(rec);
   }
 
   private requireReturnArchive(tx: Uint8Array, missing?: string): never {
@@ -2396,9 +2473,8 @@ export class NativeBridgeV2 {
         ? (record) => admission.beforeCertification!(record) : undefined, recoverProof);
       await this.journal.putReturn(rec);
     }
-    const burned = unhex(rec.burned!);
-    const part = decodeEvidence(evidenceOf(burned));
-    const verdict = await this.retryingTrust((trust) => verifyPart(this.cfg, this.domain, trust, part));
+    const { burned, verdict } = await this.verifyBurn(unhex(rec.burned!));
+    await this.keepBurn(rec, burned, verdict);
     return { burned, eta: verdict.eta, verdict };
   }
 
@@ -2408,7 +2484,7 @@ export class NativeBridgeV2 {
       rec.burnProof = proof;
       await this.journal.putReturn(rec);
     }, async (proof, trust) => {
-      const burned = appendTransfer(unhex(rec.source), tx, proof);
+      const burned = await this.withCurrentSeals(appendTransfer(unhex(rec.source), tx, proof), trust);
       const v = await verifyPart(this.cfg, this.domain, trust, decodeEvidence(evidenceOf(burned)));
       if (v.minSegment !== undec(rec.a) || v.amount !== undec(rec.amount) || !eq(v.recipient, unhex(rec.recipient))) refuse('ProviderFault', 'the certified burn is not the planned one');
       if (rec.eta !== undefined && rec.eta !== hex(v.eta)) refuse('JournalConflict', 'certified burn does not match the journaled redemption ID');
@@ -2432,6 +2508,48 @@ export class NativeBridgeV2 {
       this.requireRedeemable(rec);
       return this.buildRedeemInner(rec, envelope);
     });
+  }
+
+  /** Bring the seals of a certified burn up to date for a payout by recovery. The returned record holds the renewed burn. */
+  public settleReturnSeals(returnId: Uint8Array): Promise<ReturnRecord> {
+    returnId = Uint8Array.from(returnId);
+    return this.locked(`return/${toHex(returnId)}`, async () => {
+      const rec = await this.returnRecord(returnId);
+      this.requireRedeemable(rec);
+      await this.settleSeals(rec, false);
+      return rec;
+    });
+  }
+
+  /**
+   * Bring the seals of a burn to the epoch the vault's chain has imported, right before its payout is built. Aggregator proofs asked for
+   * together share one certificate, which the vault checks and charges once, so a burn with several certificates is asked for again too.
+   * That last step only saves gas: the held proofs stay when it fails.
+   */
+  private async settleSeals(rec: ReturnRecord, join = true): Promise<void> {
+    let { burned, verdict } = await this.verifyBurn(unhex(rec.burned!));
+    const { tip } = await this.evm.finalizedImportedTip(this.cfg);
+    const plan = () => planReturnSeals(tip, allSeals(sealEpochs(decodeToken(burned))));
+    let next = plan();
+    // A replaced proof can bring a newer epoch, and the others follow it.
+    for (let round = 0; round < 3 && next.replace.length > 0; round++) {
+      const { target } = next;
+      ({ burned, verdict } = await this.retryingTrust(async (trust) => {
+        const current = await this.withCurrentSeals(burned, trust, target);
+        return { burned: current, verdict: await verifyPart(this.cfg, this.domain, trust, decodeEvidence(evidenceOf(current))) };
+      }));
+      next = plan();
+    }
+    if (join && certificateCount(decodeToken(burned)) > 1) {
+      try {
+        const joined = await this.verifyBurn(await renewLineage(this.opts.aggregator, this.opts.trust, decodeToken(burned)));
+        const part = decodeToken(joined.burned);
+        const seals = planReturnSeals(tip, allSeals(sealEpochs(part)));
+        if (!seals.wait && seals.replace.length === 0 && certificateCount(part) < certificateCount(decodeToken(burned))) ({ burned, verdict } = joined);
+      } catch { /* the held proofs pay as well */ }
+    }
+    await this.keepBurn(rec, burned, verdict);
+    if (next.wait) refuse('ImportLag', `waiting for finalized B1 import of epoch ${next.target}`);
   }
 
   private requireRedeemable(rec: ReturnRecord): void {
@@ -2552,6 +2670,8 @@ export class NativeBridgeV2 {
         .map((send) => decodeSignedTx(unhex(send.raw)));
       const known = signed.map(({ hash }) => ({ hash, to: this.cfg.vault }));
       const terms = { renewal, caps: renewedLimits, known, archives };
+      // An unqualified replacement must repeat the signed call exactly.
+      if (!expired || qualified) await this.settleSeals(fresh);
       const state = await this.checkB1Payout(fresh, signer.address, { nonce: nonce ?? 0n, to: this.cfg.vault }, terms);
       let rtx: RedeemTx;
       try {
@@ -3108,7 +3228,9 @@ export class NativeBridgeV2 {
       let stale = false;
       try { await this.checkOrdinaryImport(rec, raw); }
       catch (error) {
-        if (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint') throw error;
+        // An expired history or an expired seal: the vault refuses these exact bytes from now on.
+        const expiredSeal = (error instanceof WalletError && error.reason === 'SealsExpired') || (error instanceof Nb2Error && error.innermost === 'StaleSeal');
+        if (!expiredSeal && (!(error instanceof Nb2Error) || error.rule !== 'StaleEndpoint')) throw error;
         stale = true;
         if (await this.evm.nonce(from, 'latest') !== request.nonce) return { state: 'pending', txHash };
         if (!resubmit && onExpired) {
@@ -3198,21 +3320,15 @@ export class NativeBridgeV2 {
   }
 
   private async checkOrdinaryImport(rec: ReturnRecord, raw?: Uint8Array): Promise<void> {
-    const part = decodeToken(unhex(rec.burned!));
     const tx = raw && decodeSignedTx(raw);
+    // A signed packet is judged by the seals it carries.
+    const part = decodeToken(tx ? redeemEvidence(tx.request.data) : unhex(rec.burned!));
+    const seals = allSeals(sealEpochs(part));
+    const bounds = seals.reduce((b, e) => ({ epoch: e > b.epoch ? e : b.epoch, oldest: e < b.oldest ? e : b.oldest }), { epoch: seals[0], oldest: seals[0] });
     await this.retryingTrust(async (trust) => {
       await verifyPart(this.cfg, this.domain, trust, part);
-      const lineage = lineageOf(part);
-      const receipt = decodeReceiptBacking(lineage[0].mint.justification!).proof.uc;
-      let epoch = decodeUc(receipt).unicitySeal.epoch;
-      for (const level of lineage) {
-        for (const proof of [level.mintProof, ...level.proofs]) {
-          const signer = decodeUc(proof.uc).unicitySeal.epoch;
-          if (signer > epoch) epoch = signer;
-        }
-      }
       try {
-        await this.evm.checkReturnImport(this.cfg, epoch, tx && { ...tx.request, from: tx.from });
+        await this.evm.checkReturnImport(this.cfg, bounds, tx && { ...tx.request, from: tx.from });
       } catch (error) {
         // the finalized-head simulation of the signed transaction refused it: recorded as the pre-signing check does, so neither a
         // fresh attempt nor a resume repeats it unchanged
@@ -3322,10 +3438,7 @@ export class NativeBridgeV2 {
       const recipientWord = concat(new Uint8Array(12), unhex(rec.recipient));
       const rp = await reader.receiptProof(tx, this.cfg.vault, TOPIC.Paid, false, {
         topics: [TOPIC.Paid, eta, recipientWord], data: u256(undec(rec.amount)),
-      }, archives, (raw, encoded) => this.retryingTrust(async (trust) => {
-        const uc = await verifyEvmUc(trust, encoded, this.cfg);
-        bindHeader(raw, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
-      }), false, onReceipt);
+      }, archives, (raw, encoded) => this.retryingTrust((trust) => reader.authenticateHeader(this.cfg, trust, raw, encoded)), false, onReceipt);
       receipt = rp.encoded;
     } catch (e) {
       if (e instanceof WalletError && (e.reason === 'TrustInput' || e.reason === 'JournalConflict' || e.reason === 'JournalNotPersisted')) throw e;
@@ -3337,7 +3450,7 @@ export class NativeBridgeV2 {
       return null; // unavailable from this reader, with no authenticated effect
     }
     try {
-      return await this.recordPaid(rec, tx, receipt, persist);
+      return await this.recordPaid(rec, tx, receipt, persist, reader);
     } catch (e) {
       // A lost compare-and-swap of the journal is never read as an unverified claim
       if (e instanceof WalletError && (e.reason === 'JournalConflict' || e.reason === 'JournalNotPersisted' || e.reason === 'TrustInput')) throw e;
@@ -3346,16 +3459,18 @@ export class NativeBridgeV2 {
     }
   }
 
-  private async recordPaid(rec: ReturnRecord, tx: Uint8Array, receipt: Uint8Array, persist: boolean): Promise<ReconcileResult | null> {
+  private async recordPaid(rec: ReturnRecord, tx: Uint8Array, receipt: Uint8Array, persist: boolean, reader = this.evm): Promise<ReconcileResult | null> {
     if (tx.length !== 32) refuse('BadInput', 'payment transaction hint is not a hash');
-    const proof = decodeDepositProof(receipt);
-    const log = await this.retryingTrust((trust) => verifyReceiptLog(this.cfg, trust, proof));
+    const { proof, log } = await this.retryingTrust(async (trust) => {
+      const proof = await reader.currentReceipt(this.cfg, trust, decodeDepositProof(receipt));
+      return { proof, log: await verifyReceiptLog(this.cfg, trust, proof) };
+    });
     const recipient = concat(new Uint8Array(12), unhex(rec.recipient));
     if (log.topics.length !== 3 || !eq(log.topics[0], TOPIC.Paid) || !eq(log.topics[1], unhex(rec.eta!)) ||
       !eq(log.topics[2], recipient) || log.data.length !== 32 || beInt(log.data) !== undec(rec.amount) ||
       log.header.number < undec(rec.fromBlock)) return null;
     rec.paid = { txHash: hex(tx), blockNumber: dec(log.header.number), blockHash: hex(HE(proof.header)),
-      receipt: hex(receipt), txIndex: dec(proof.txIndex), logIndex: dec(proof.logIndex) };
+      receipt: hex(encodeDepositProof(proof)), txIndex: dec(proof.txIndex), logIndex: dec(proof.logIndex) };
     rec.status = 'paid';
     delete rec.paidProof;
     if (persist) await this.journal.putReturn(rec);

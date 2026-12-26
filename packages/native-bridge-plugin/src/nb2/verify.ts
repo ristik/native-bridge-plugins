@@ -90,9 +90,8 @@ async function walk(c: Config, d: Uint8Array, t: TrustInput, part: Token, mode: 
     const tok = chain[i];
     const last = i === chain.length - 1;
     if (parent === null) {
-      if (tok.allocation.length !== 0) fail('SplitProofShape');
-      const { j } = await verifyRootMint(c, d, t, tok.mint);
-      checks.claim(decodeUc(j.proof.uc), j.proof.uc);
+      const { j } = await verifyRootMint(c, d, t, tok.mint, tok.allocation);
+      if (!j.proof.witness) checks.claim(decodeUc(j.proof.uc), j.proof.uc);
     } else {
       checkSplitEdge(c, parent, tok);
     }

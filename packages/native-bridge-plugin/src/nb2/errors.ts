@@ -23,7 +23,9 @@ export const RULES = {
 export const ERC20_RULES = ['BadCredit', 'ExcessDebit', 'InsufficientBacking', 'TokenCallFailed'] as const;
 /** The seal spacing check, added to the vault after section 14.5. */
 export const PACING_RULES = ['SealTooSoon'] as const;
-export type Rule = (typeof RULES)[keyof typeof RULES][number] | typeof ERC20_RULES[number] | typeof PACING_RULES[number];
+/** Bridge protocol 11: a seal older than the previous epoch, a root allocation that is no witness, a block outside the history. */
+export const FRESH_RULES = ['StaleSeal', 'RootAllocation', 'BlockHistory'] as const;
+export type Rule = (typeof RULES)[keyof typeof RULES][number] | typeof ERC20_RULES[number] | typeof PACING_RULES[number] | typeof FRESH_RULES[number];
 
 /** Every rule, in section 14 order. */
 export const ALL_RULES: readonly Rule[] = Object.values(RULES).flat() as Rule[];
@@ -88,6 +90,8 @@ export type WalletReason =
   | 'CompanionProvider' // a companion whose witnesses are not [certificate, technical record]: use another provider
   | 'TrustSyncRequired' // retry after a fresh successful UTB sync
   | 'ImportLag' // the finalized destination is still missing the required signer epoch
+  | 'SealsExpired' // the destination has moved past a seal of the packet: replace the proofs and build it again
+  | 'HistoryPending' // the node is still computing its block history: ask again, or ask another node
   | 'TrustInput' // the trust-base history is not the one Γ names
   | 'JournalNotPersisted' // submitDeposit on a plan whose journal entry was not durably written first
   | 'JournalConflict' // a compare-and-swap of a journal record lost to another writer
@@ -112,7 +116,7 @@ export class WalletError extends Error {
   }
 
   public get retryable(): boolean {
-    return this.reason === 'ImportLag' || this.reason === 'TrustSyncRequired' || this.reason === 'SealTooSoon';
+    return this.reason === 'ImportLag' || this.reason === 'HistoryPending' || this.reason === 'TrustSyncRequired' || this.reason === 'SealTooSoon';
   }
 }
 

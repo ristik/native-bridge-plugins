@@ -4,6 +4,7 @@
  * N in the companion of N+1), and answers the section 12.7 methods with the gateway's limits. The token verifier inside the vault is
  * the plug-in's own `verifyReturn` (the Solidity verifier is NB2-05's; the live run against it is NB2-09's).
  */
+import { readFileSync } from 'node:fs';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { InputRecord } from '@unicitylabs/state-transition-sdk/lib/api/bft/InputRecord.js';
 import { ShardId } from '@unicitylabs/state-transition-sdk/lib/api/bft/ShardId.js';
@@ -26,9 +27,10 @@ import { SparseMerkleTree } from '@unicitylabs/state-transition-sdk/lib/smt/radi
 
 import { concat, eq, fromHex, toHex } from '../../src/bytes.js';
 import { addressWord, SELECTOR, revertData } from '../../src/nb2/abi.js';
-import { ascii, beInt, cArr, cBytes, cNullOr, cTag, cUint, u256 } from '../../src/nb2/cbor.js';
+import { array, ascii, beInt, cArr, cBytes, cNullOr, cTag, cUint, raw, scanNative, tagContent, u256 } from '../../src/nb2/cbor.js';
 import { ASSET_UCT, TEST_PARAMS, deriveCoin, deriveType, domainOf, encodeConfig, type Config } from '../../src/nb2/config.js';
 import { HE, HU } from '../../src/nb2/crypto.js';
+import { HISTORY_DEPTH, SEAL_REGISTRY, historyRecordSlots } from '../../src/nb2/block-history.js';
 import { TOPIC, depositedData } from '../../src/nb2/deposit.js';
 import { Nb2Error } from '../../src/nb2/errors.js';
 import { decodeSignedTx } from '../../src/nb2/evm.js';
@@ -38,7 +40,7 @@ import { MAX_BRIDGE_RECEIPT_BYTES, RECEIPT_LIMIT_RPC_CODE, payoutReceiptBound, t
 import { rlpBytes, rlpIndexKey, rlpList, rlpUintEnc } from '../../src/nb2/rlp.js';
 import { segmentSealedData } from '../../src/nb2/segment.js';
 import { decodeUc, TrustInput } from '../../src/nb2/trust.js';
-import { RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
+import { HISTORY_NOT_READY_CODE, RpcError, type JsonRpc } from '../../src/nb2/rpc.js';
 import { VaultModel, type RecipientBehaviour, type VaultEvent } from '../../src/nb2/vaultmodel.js';
 import { verdictAbi, verifyReturn } from '../../src/nb2/verify.js';
 import type { Aggregator } from '../../src/nb2/tokenops.js';
@@ -125,7 +127,26 @@ export class FakeAggregator implements Aggregator {
   public readonly certified = new Map<string, Uint8Array>();
   public time = 1_700_000_000n;
   public calls = 0;
-  public constructor(private readonly root: Root, private readonly movingProofs = false, private readonly epoch = 1n) {}
+  public renewals = 0;
+  private readonly leaves = new Map<string, { sid: Uint8Array; value: Uint8Array }>();
+  public constructor(public root: Root, private readonly movingProofs = false, public epoch = 1n) {}
+
+  /** Every asked proof again, from one tree and under one certificate of the current epoch. */
+  public async renew(proofs: readonly Uint8Array[]): Promise<Uint8Array[]> {
+    this.renewals++;
+    const asked = await Promise.all(proofs.map(async (proof) => {
+      const [version, cd, t] = array(tagContent(scanNative(proof), 39033), 5).map((item) => raw(proof, item));
+      const request = CertificationData.fromCBOR(cd);
+      const sid = (await StateId.fromCertificationData(request)).data;
+      this.leaves.set(toHex(sid), { sid, value: HU(cArr(cBytes(request.transactionHash.data), t)) });
+      return { sid, head: [version, cd, t] };
+    }));
+    const smt = new SparseMerkleTree(new DataHasherFactory(HashAlgorithm.SHA256, NodeDataHasher));
+    for (const { sid, value } of this.leaves.values()) await smt.addLeaf(sid, value);
+    const r = await smt.calculateRoot();
+    const uc = await makeUc(this.root, AGG_PARTITION, r.hash.data, sha(concat(ascii('aggregator block'), r.hash.data)), ++this.time + 1n, this.epoch);
+    return asked.map(({ sid, head }) => cTag(39033, cArr(...head, cBytes(InclusionCertificate.create(r, sid).encode()), uc)));
+  }
 
   public async certify(request: Uint8Array): Promise<Uint8Array> {
     this.calls++;
@@ -146,6 +167,22 @@ export class FakeAggregator implements Aggregator {
     this.certified.set(toHex(sid), proof);
     return proof;
   }
+}
+
+// ---- the seal registry's block history --------------------------------------------------------------------
+
+const EMPTY_NODES = Array.from({ length: HISTORY_DEPTH }).reduce<Uint8Array[]>((z) => [...z, HE(z.at(-1)!, z.at(-1)!)], [new Uint8Array(32)]);
+
+/** The root over these block hashes, and the path of one of them. */
+function historyTree(leaves: Uint8Array[], index = 0): { root: Uint8Array; siblings: Uint8Array[] } {
+  const siblings: Uint8Array[] = [];
+  let level = leaves;
+  for (let height = 0, at = index; height < HISTORY_DEPTH; height++, at >>= 1) {
+    const node = (i: number): Uint8Array => level[i] ?? EMPTY_NODES[height];
+    siblings.push(node(at ^ 1));
+    level = Array.from({ length: Math.max(1, Math.ceil(level.length / 2)) }, (_, i) => HE(node(2 * i), node(2 * i + 1)));
+  }
+  return { root: level[0], siblings };
 }
 
 // ---- the EVM gateway --------------------------------------------------------------------------------------
@@ -174,7 +211,15 @@ export interface Faults {
 }
 
 export class FakeChain implements JsonRpc {
-  public importedTipEpoch = 100n;
+  /** What the finalized state answers. By default the epoch that seals the blocks. */
+  public importedTipEpoch?: bigint;
+  /** The registry's records by epoch, and what the vault's verifier trusts after an import. */
+  public readonly records = new Map<bigint, { root: Uint8Array; count: number }>();
+  public verifierTrust?: TrustInput;
+  /** The node still computes its history: answer "not ready" this many times. */
+  public historyNotReady = 0;
+  /** The node started from a checkpoint and has no older block. */
+  public missingBlocks = false;
   public lastSealHeight = 0n;
   public baseFeePerGas = 7n;
   public readonly blocks: Block[] = [];
@@ -224,6 +269,8 @@ export class FakeChain implements JsonRpc {
     for (const [address, slots] of this.accountSlots) copy.accountSlots.set(address, new Map(slots));
     for (const [address, code] of this.code) copy.code.set(address, code);
     copy.certificateAuthority = this.certificateAuthority;
+    copy.verifierTrust = this.verifierTrust;
+    for (const [epoch, record] of this.records) copy.records.set(epoch, record);
     copy.lastSealHeight = this.lastSealHeight;
     copy.baseFeePerGas = this.baseFeePerGas;
     return copy;
@@ -295,7 +342,7 @@ export class FakeChain implements JsonRpc {
   /** The verifier inside the vault: the plug-in's own relation (the Solidity verifier is NB2-05's). */
   private async verifierAnswer(evidence: Uint8Array): Promise<{ ret: Uint8Array } | { revert: Uint8Array }> {
     try {
-      return { ret: verdictAbi(await verifyReturn(this.gamma, evidence, this.root.trust, TEST_PARAMS)) };
+      return { ret: verdictAbi(await verifyReturn(this.gamma, evidence, this.verifierTrust ?? this.root.trust, TEST_PARAMS)) };
     } catch (e) {
       if (e instanceof Nb2Error) return { revert: revertData(e.rule) };
       throw e;
@@ -501,7 +548,21 @@ export class FakeChain implements JsonRpc {
         }
         return method === 'eth_estimateGas' ? q(120_000n) : '0x';
       }
-      case 'eth_getStorageAt': return h(u256(this.importedTipEpoch));
+      case 'eth_getStorageAt': return h(u256(this.importedTipEpoch ?? this.certificateAuthority?.epoch ?? 1n));
+      case 'unicity_getBlockHistoryProofV1': {
+        if (this.historyNotReady > 0) {
+          this.historyNotReady--;
+          throw new RpcError(200, HISTORY_NOT_READY_CODE, 'the block history is not ready yet, retry later');
+        }
+        if (this.missingBlocks) throw new RpcError(200, -32603, 'the node does not have every block of the history');
+        const number = Number(BigInt(p[0]));
+        const found = [...this.records].find(([epoch, { count }]) => count > number && (p[1] === undefined || epoch === BigInt(p[1])));
+        if (!found) throw new RpcError(200, -32603, 'the block is not covered yet');
+        const [epoch, { count }] = found;
+        const leaves = this.blocks.slice(0, count).map((b) => b.hash);
+        const { root, siblings } = historyTree(leaves, number);
+        return { epoch: Number(epoch), count, root: h(root), blockHash: h(leaves[number]), siblings: siblings.map(h) };
+      }
       case 'eth_getCode': return h(this.code.get(p[0].slice(2)) ?? new Uint8Array());
       case 'eth_getBalance': return q(this.balanceOf(fromHex(p[0].slice(2))!));
       case 'eth_getTransactionCount': {
@@ -525,6 +586,24 @@ export class FakeChain implements JsonRpc {
     }
   }
 
+  /** Import the next root epoch: its committee seals the coming blocks, and the registry records the history up to here. */
+  public async importEpoch(next: Root): Promise<void> {
+    const epoch = next.trust.history.tip!.epoch;
+    const { root } = historyTree(this.blocks.map((b) => b.hash));
+    this.records.set(epoch, { root, count: this.blocks.length });
+    const registry = toHex(SEAL_REGISTRY);
+    if (!this.code.has(registry)) this.code.set(registry, REGISTRY_CODE);
+    const slots = this.accountSlots.get(registry) ?? new Map<bigint, bigint>();
+    const [rootSlot, countSlot] = historyRecordSlots(epoch);
+    slots.set(rootSlot, beInt(root)).set(countSlot, BigInt(this.blocks.length));
+    this.accountSlots.set(registry, slots);
+    this.certificateAuthority = { root: next, epoch };
+    this.verifierTrust = await next.trust.snapshot();
+    for (const [e, r] of this.records) this.verifierTrust.blockHistory.set(e, { root: r.root, count: BigInt(r.count), sealEpoch: epoch });
+    await this.mine([]);
+    await this.mine([]);
+  }
+
   /** Mine the pool, then one empty block so the transactions' block is certified. */
   public async flush(): Promise<void> {
     const raws = this.pool;
@@ -544,6 +623,9 @@ export class FakeChain implements JsonRpc {
     this.pool = [];
   }
 }
+
+/** bft-core's registry runtime. The simulator only needs its hash: it answers the registry's state itself. */
+export const REGISTRY_CODE = fromHex(readFileSync(new URL('../../../../tests/fixtures/seal-registry.runtime.hex', import.meta.url), 'utf8').trim())!;
 
 // ---- a whole simulated deployment --------------------------------------------------------------------
 

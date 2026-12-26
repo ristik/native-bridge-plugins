@@ -10,6 +10,7 @@ import { preflightRecovery } from '../../src/nb2/recovery-cost.js';
 import { decodeToken } from '../../src/nb2/token.js';
 import { TrustInput } from '../../src/nb2/trust.js';
 import { verdictAbi, verifyHeld, verifyReturn } from '../../src/nb2/verify.js';
+import { currentVersion } from './certification-fixtures.js';
 
 const bytes = (h: string) => Uint8Array.from(Buffer.from(h.slice(2), 'hex'));
 const files = new URL('../../../../protocol/vectors/', import.meta.url);
@@ -34,16 +35,19 @@ test('Go ERC20 vectors isolate tokens, genesis and generation before accepting a
     assert.deepEqual(erc20Create2(bytes(fixture.Factory), salt, bytes(fixture.VaultTemplate)), bytes(asset.Vault));
     assert.deepEqual(erc20Create2(bytes(fixture.Factory), HE(salt), bytes(fixture.RecoveryTemplate)), bytes(asset.Recovery));
     const trust = await TrustInput.fromBundle(readFileSync(new URL('nb2-continuation-v1.1/transcripts/root/utb.cbor', files)), cfg.rootGenesis);
-    const held = decodeToken(bytes(asset.Held));
+    const held = decodeToken(currentVersion(bytes(asset.Held)));
     assert.equal((await verifyHeld(cfg, domain, trust, held)).amount, 40n);
     const another = { ...cfg, erc20: { ...cfg.erc20!, generation: HE(cfg.erc20!.generation) } };
     await assert.rejects(verifyHeld(another, domainOf(encodeConfig(another)), trust, held), { rule: 'MintDomain' });
     for (const foreign of fixture.Assets.filter((other) => other !== asset)) {
-      await assert.rejects(verifyHeld(cfg, domain, trust, decodeToken(bytes(foreign.Held))));
+      await assert.rejects(verifyHeld(cfg, domain, trust, decodeToken(currentVersion(bytes(foreign.Held)))));
     }
-    const verdict = await verifyReturn(gamma, bytes(asset.Evidence), trust, PRODUCTION_PARAMS);
+    const verdict = await verifyReturn(gamma, currentVersion(bytes(asset.Evidence)), trust, PRODUCTION_PARAMS);
     assert.deepEqual(verdictAbi(verdict), bytes(asset.Verdict));
-    assert.deepEqual(await recoveredSettlementEta(cfg, domain, trust, bytes(asset.Recovery), bytes(asset.ReturnProof)), verdict.eta);
+    const settlement = bytes(asset.ReturnProof);
+    assert.deepEqual([...settlement.subarray(68, 70)], [1, 1]);
+    settlement[69] = 2; // the packet's version is not signed either
+    assert.deepEqual(await recoveredSettlementEta(cfg, domain, trust, bytes(asset.Recovery), settlement), verdict.eta);
   }
 });
 
@@ -56,15 +60,15 @@ test('ERC20 recovery refuses either generation or graph pins that contradict Γ'
   const authority = new RecoveryAuthority(trust, async () => {});
   const deployment = { salt: generation, pins, recovery: bytes(asset.Recovery), runtimeHash: new Uint8Array(32).fill(1),
     vaultRuntimeHash: new Uint8Array(32).fill(2) };
-  const good = await RecoverySession.create(gamma, bytes(asset.Evidence), authority, PRODUCTION_PARAMS, deployment);
+  const good = await RecoverySession.create(gamma, currentVersion(bytes(asset.Evidence)), authority, PRODUCTION_PARAMS, deployment);
   assert.equal(good.id.length, 32);
   const limits = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n, chainId: cfg.chainId,
     maxNonce: 255n, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, balance: 10n ** 20n, feeBudget: 10n ** 20n };
   const backlog = { signedStart: 0n, observed: 0n, duringProgress: 3n, peakSeals: 1n, elapsedMs: 1000n,
     receiptP99Ms: 1000n, advancePeakSeals: 1n, finalInclusionMs: 25n, finalPeakSeals: 1n, qualifiedForMs: 200_000n };
   for (const mismatch of [{ ...deployment, salt: HE(generation) }, { ...deployment, pins: HE(pins) }]) {
-    await assert.rejects(RecoverySession.create(gamma, bytes(asset.Evidence), authority, PRODUCTION_PARAMS, mismatch), { rule: 'ConfigShape' });
-    await assert.rejects(preflightRecovery(gamma, bytes(asset.Held), trust, PRODUCTION_PARAMS, mismatch, {
+    await assert.rejects(RecoverySession.create(gamma, currentVersion(bytes(asset.Evidence)), authority, PRODUCTION_PARAMS, mismatch), { rule: 'ConfigShape' });
+    await assert.rejects(preflightRecovery(gamma, currentVersion(bytes(asset.Held)), trust, PRODUCTION_PARAMS, mismatch, {
       pins: mismatch.pins, runtimeHash: mismatch.runtimeHash, vaultRuntimeHash: mismatch.vaultRuntimeHash, ranges: [],
     }, limits, backlog), /unqualified recovery deployment/);
   }

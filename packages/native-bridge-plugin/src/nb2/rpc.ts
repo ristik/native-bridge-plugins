@@ -10,9 +10,10 @@
 import { concat, eq, fromHex, toHex } from '../bytes.js';
 import { receiptLimitOf } from './receipt-limit.js';
 import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawLog, type VaultState } from './abi.js';
-import { TOPIC, encodeDepositProof, type DepositProof } from './deposit.js';
+import { encodeHistoryWitness, historyRecordSlots, HISTORY_DEPTH, IMPORTED_TIP_SLOT, SEAL_REGISTRY, SEAL_REGISTRY_CODE_HASH, type HistoryRecord } from './block-history.js';
+import { TOPIC, encodeDepositProof, verifyBlockInHistory, type DepositProof } from './deposit.js';
 import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
-import { bindHeader, decodeHeader, encodeHeader, type Header } from './header.js';
+import { bindHeader, decodeHeader, encodeHeader, historicalHeader, type Header } from './header.js';
 import { HE, HU } from './crypto.js';
 import { buildTrie, mptLookup, mptVerify } from './mpt.js';
 import { rlpBytes, rlpDecode, rlpIndexKey, rlpList, rlpUint, rlpUintEnc } from './rlp.js';
@@ -23,7 +24,7 @@ import { checkCompanion } from './rules.js';
 import { array, beInt, isBytes, isUint, scanNative, u256 } from './cbor.js';
 
 import type { CertifiedVaultHead, RecoveryEvent, RecoveryReceiptSource } from './recovery.js';
-import { decodeUc, requireWalletEvm, verifyEvmUc, type TrustInput } from './trust.js';
+import { decodeUc, requireWalletEvm, sealExpired, verifyEvmUc, type TrustInput } from './trust.js';
 
 export const LOG_BLOCK_RANGE = 10_000n;
 
@@ -43,8 +44,11 @@ const READ_METHODS = new Set([
   'eth_getBlockByHash', 'eth_getBlockByNumber', 'eth_getBlockReceipts', 'eth_getCode', 'eth_getLogs', 'eth_getProof',
   'eth_getRawTransactionByBlockHashAndIndex', 'eth_getStorageAt', 'eth_getTransactionByHash',
   'eth_getTransactionCount', 'eth_getTransactionReceipt', 'eth_maxPriorityFeePerGas', 'eth_syncing',
-  'net_version', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
+  'net_version', 'unicity_getBlockHistoryProofV1', 'unicity_getSealCompanionV1', 'unicity_sealCompanionHorizonV1', 'web3_clientVersion',
 ]);
+
+/** The node's answer to a block history query while it still computes what it needs after a start: ask again. */
+export const HISTORY_NOT_READY_CODE = -32002;
 
 /** Methods the wallet can safely repeat on a transport error. */
 export function isReadRpcMethod(method: string): boolean {
@@ -330,6 +334,15 @@ function checkMintWitness(child: Header, rootInput: unknown, witness: Uint8Array
   }
 }
 
+/** A certified execution block and the epoch of the seal that certifies it. */
+export interface CertifiedExecution { header: Header; hash: Uint8Array; sealEpoch: bigint }
+
+/** Gives the block history witness of a block. */
+export type WitnessOf = (number: bigint, hash: Uint8Array) => Promise<Uint8Array>;
+
+/** A node's untrusted path of a block in the registry's block history, under the record of `epoch`. */
+export interface BlockHistoryPath { epoch: bigint; siblings: Uint8Array[] }
+
 /** A built receipt proof and the facts it was built from. */
 export interface ReceiptProof { proof: DepositProof; encoded: Uint8Array; blockNumber: bigint; blockHash: Uint8Array; log: RawLog; receiptLogIndex: number }
 
@@ -479,6 +492,89 @@ export class EvmReader {
     });
   }
 
+  /**
+   * The path of a canonical block in the registry's block history, by default under the earliest record that covers it. The node needs
+   * every block back to the genesis: one that started from a checkpoint can never answer (`EvidencePruned`), one that has just started
+   * can't yet (`HistoryPending`). The caller checks the path against a proven record.
+   */
+  public async blockHistoryPath(number: bigint, epoch?: bigint): Promise<BlockHistoryPath> {
+    let answer: { epoch?: unknown; siblings?: unknown } | null;
+    try {
+      answer = await this.rpc.call('unicity_getBlockHistoryProofV1', epoch === undefined ? [qty(number)] : [qty(number), qty(epoch)]);
+    } catch (e) {
+      if (!(e instanceof RpcError) || e.status !== 200) throw e;
+      if (e.code === HISTORY_NOT_READY_CODE) return refuse('HistoryPending', 'the node is still computing its block history. Ask again shortly', e);
+      return fail('EvidencePruned', `this node can't prove the place of block ${number} in the block history (${e.message}). Use a node or archive with every block since the genesis`);
+    }
+    const siblings = answer?.siblings;
+    if (!Number.isSafeInteger(answer?.epoch) || (answer!.epoch as number) < 1 || !Array.isArray(siblings) || siblings.length !== HISTORY_DEPTH) {
+      return refuse('ProviderFault', 'invalid block history answer');
+    }
+    return { epoch: BigInt(answer!.epoch as number), siblings: siblings.map((s) => fixedOf(s, 32, 'block history sibling')) };
+  }
+
+  /** Prove the registry's record of an epoch under a certificate that counts, and keep it on `trust`. */
+  public async proveHistoryRecord(cfg: Config, trust: TrustInput, epoch: bigint): Promise<void> {
+    const held = trust.blockHistory.get(epoch);
+    if (held && trust.isFresh(held.sealEpoch)) return;
+    trust.blockHistory.set(epoch, await this.historyRecordAt(await this.certifiedExecutionHead(cfg, trust), epoch));
+  }
+
+  /** The registry's record of an epoch in the state of a certified block. */
+  public async historyRecordAt(head: CertifiedExecution, epoch: bigint, registryCode = SEAL_REGISTRY_CODE_HASH): Promise<HistoryRecord> {
+    const { codeHash, words: [root, count] } = await this.proofAt(head, SEAL_REGISTRY, historyRecordSlots(epoch));
+    if (!codeHash || !eq(codeHash, registryCode)) refuse('BadDeployment', 'the seal registry has other code than the pinned one');
+    if (count >= 1n << BigInt(HISTORY_DEPTH)) refuse('ProviderFault', 'the block history record is invalid');
+    if (count === 0n) refuse('ImportLag', `the chain has no block history record of epoch ${epoch} yet`);
+    return { root: u256(root), count, sealEpoch: head.sealEpoch };
+  }
+
+  /** The witness of a block's place in the history, checked against a proven record. */
+  public async historyWitness(cfg: Config, trust: TrustInput, number: bigint, hash: Uint8Array): Promise<Uint8Array> {
+    const path = await this.blockHistoryPath(number);
+    await this.proveHistoryRecord(cfg, trust, path.epoch);
+    const witness = encodeHistoryWitness(path);
+    try {
+      verifyBlockInHistory(trust, witness, number, hash);
+    } catch (e) {
+      return refuse('ProviderFault', `the served path does not place block ${number} in the block history`, e);
+    }
+    return witness;
+  }
+
+  /** The same receipt with an authority that counts: its certificate, or the block history once that is too old. */
+  public async currentReceipt(cfg: Config, trust: TrustInput, proof: DepositProof): Promise<DepositProof> {
+    if (proof.witness || !sealExpired(trust, proof.uc)) return proof;
+    return { ...proof, witness: await this.historyWitness(cfg, trust, decodeHeader(proof.header).number, HE(proof.header)) };
+  }
+
+  /** Read a receipt by its certificate, or by path where the certificate is no longer served, and give it an authority that counts. */
+  public async readCurrentReceipt(cfg: Config, trust: TrustInput, read: (witnessOf?: WitnessOf) => Promise<ReceiptProof>): Promise<ReceiptProof> {
+    let found: ReceiptProof;
+    try {
+      found = await read();
+    } catch (e) {
+      if (!(e instanceof ProofUnavailable ? e.pruned : e instanceof Nb2Error && e.rule === 'EvidencePruned')) throw e;
+      try {
+        found = await read((number, hash) => this.historyWitness(cfg, trust, number, hash));
+      } catch (byPath) {
+        throw byPath instanceof Nb2Error && byPath.rule === 'EvidencePruned' ? e : byPath;
+      }
+    }
+    const proof = await this.currentReceipt(cfg, trust, found.proof);
+    return proof === found.proof ? found : { ...found, proof, encoded: encodeDepositProof(proof) };
+  }
+
+  /** Authenticate a header by its certificate, or by the block history once that is too old. */
+  public async authenticateHeader(cfg: Config, trust: TrustInput, raw: Uint8Array, encoded: Uint8Array): Promise<void> {
+    if (sealExpired(trust, encoded)) {
+      await this.historyWitness(cfg, trust, historicalHeader(raw).number, HE(raw));
+      return;
+    }
+    const uc = await verifyEvmUc(trust, encoded, cfg);
+    bindHeader(raw, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
+  }
+
   /** The root-to-leaf receipt-trie path of RLP(txIndex), from the block's receipts, whose trie must hash to the header's root. */
   public async receiptPath(header: Header, hash: Uint8Array, txIndex: bigint): Promise<Uint8Array[]> {
     let receipts: ReceiptJson[] | null;
@@ -505,10 +601,7 @@ export class EvmReader {
     const sources = [...new Set([this, ...archives])];
     const { header, raw } = await proofFrom(sources, 'the failed transaction block header', (r) => r.headerByHash(hash));
     if (header.number !== qtyOf(receipt.blockNumber, 'blockNumber')) refuse('ProviderFault', 'failed receipt has the wrong block number');
-    await this.certificateOf(header, hash, true, sources, async (encoded) => {
-      const uc = await verifyEvmUc(trust, encoded, cfg);
-      bindHeader(raw, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
-    });
+    await this.certificateOf(header, hash, true, sources, (encoded) => this.authenticateHeader(cfg, trust, raw, encoded));
     const idx = qtyOf(receipt.transactionIndex, 'transactionIndex');
     const path = await proofFrom(sources, 'the failed transaction block receipts', (r) => r.receiptPath(header, hash, idx));
     if (!eq(mptVerify(header.receiptsRoot, rlpIndexKey(idx), path), encodeReceiptJson(receipt))) {
@@ -554,15 +647,18 @@ export class EvmReader {
 
   /** The paired profile selects the parent's UC from the canonical child's committed origin. */
   public mintReceiptProof(txHash: Uint8Array, vault: Uint8Array, bound: boolean, topic = TOPIC.Deposited,
-    topics?: readonly Uint8Array[]): Promise<ReceiptProof> {
-    return this.receiptProof(txHash, vault, topic, false, topics && { topics }, [], undefined, bound);
+    topics?: readonly Uint8Array[], witnessOf?: WitnessOf): Promise<ReceiptProof> {
+    return this.receiptProof(txHash, vault, topic, false, topics && { topics }, [], undefined, bound, undefined, witnessOf);
   }
 
-  /** The DepositProof container for a receipt log matching the emitter, topic and any supplied fields. */
+  /**
+   * The DepositProof container for a receipt log matching the emitter, topic and any supplied fields. With `witnessOf` it is proven by
+   * path and no certificate is read.
+   */
   public async receiptProof(txHash: Uint8Array, emitter: Uint8Array, topic0: Uint8Array, bindTechnicalRecord = false,
     expected?: { topics: readonly Uint8Array[]; data?: Uint8Array }, archives: readonly EvmReader[] = [],
     authenticate?: (raw: Uint8Array, uc: Uint8Array) => Promise<void>, bindMintWitness = false,
-    onReceipt?: (location: PayoutReceiptLocation) => Promise<void>): Promise<ReceiptProof> {
+    onReceipt?: (location: PayoutReceiptLocation) => Promise<void>, witnessOf?: WitnessOf): Promise<ReceiptProof> {
     const r = await this.receipt(txHash);
     if (r === null) refuse('EvidenceMissing', `transaction 0x${toHex(txHash)} has no receipt on this node (pending, unknown or pruned)`);
     if (qtyOf(r!.status, 'status') !== 1n) {
@@ -588,13 +684,14 @@ export class EvmReader {
     const { header, raw } = sources
       ? await proofFrom(sources, 'the payment block header', (reader) => reader.headerByHash(blockHash))
       : await this.headerByHash(blockHash);
-    const uc = await this.certificateOf(header, blockHash, bindTechnicalRecord, sources,
-      authenticate && ((encoded) => authenticate(raw, encoded)), bindMintWitness);
+    const authority = witnessOf ? { uc: new Uint8Array(), witness: await witnessOf(header.number, blockHash) }
+      : { uc: await this.certificateOf(header, blockHash, bindTechnicalRecord, sources,
+        authenticate && ((encoded) => authenticate(raw, encoded)), bindMintWitness) };
     const txIndex = qtyOf(r!.transactionIndex, 'transactionIndex');
     const nodes = sources
       ? await proofFrom(sources, 'the payment block receipts', (reader) => reader.receiptPath(header, blockHash, txIndex))
       : await this.receiptPath(header, blockHash, txIndex);
-    const proof: DepositProof = { uc, header: raw, txIndex, logIndex: BigInt(idx), nodes };
+    const proof: DepositProof = { ...authority, header: raw, txIndex, logIndex: BigInt(idx), nodes };
     const l = r!.logs[idx];
     const log: RawLog = {
       address: emitter, topics: l.topics.map((x) => fixedOf(x, 32, 'topic')), data: bytesOf(l.data, 'data'), blockNumber: header.number, blockHash,
@@ -682,10 +779,8 @@ export class EvmReader {
     return [at === 'latest' ? qty(head) : at, null, { number: qty(head + 1n) }];
   }
 
-  /** Check imported authority and simulate the exact fee-bearing return against the same finalized state. */
-  public async checkReturnImport(cfg: Config, epoch: bigint, tx?: {
-    from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint;
-  }, nextBlock = false): Promise<void> {
+  /** The newest root epoch the finalized execution state has imported, on the pinned chain. */
+  public async finalizedImportedTip(cfg: Config): Promise<{ tip: bigint; at: { blockHash: string; requireCanonical: true } }> {
     const [chain, genesis, finalized] = await Promise.all([
       this.chainId(),
       this.rpc.call<{ hash: string } | null>('eth_getBlockByNumber', ['0x0', false]),
@@ -698,11 +793,22 @@ export class EvmReader {
       refuse('ImportLag', 'waiting for a finalized execution block');
     }
     const at = { blockHash: finalized!.hash, requireCanonical: true } as const;
-    const registry = '0xff00000000000000000000000000000000000002';
-    const slot = '0xefa6b7f0bacdcf81ddd8a710fb8420140ae07d47982dc167bb647c00d3f5f4fc';
-    const tip = bytesOf(await this.rpc.call('eth_getStorageAt', [registry, slot, at]), 'B1 imported tip epoch');
-    if (tip.length !== 32 || BigInt(hexOf(tip)) < epoch) {
-      refuse('ImportLag', `waiting for finalized B1 import of epoch ${epoch}`);
+    const tip = bytesOf(await this.rpc.call('eth_getStorageAt', [hexOf(SEAL_REGISTRY), hexOf(u256(IMPORTED_TIP_SLOT)), at]), 'B1 imported tip epoch');
+    if (tip.length !== 32) refuse('ImportLag', 'no finalized B1 import yet');
+    return { tip: beInt(tip), at };
+  }
+
+  /**
+   * Check imported authority and simulate the exact fee-bearing return against the same finalized state. `epoch` is the newest seal the
+   * packet is judged by and `oldest` the oldest one, when it has certificates at all.
+   */
+  public async checkReturnImport(cfg: Config, { epoch, oldest }: { epoch: bigint; oldest?: bigint }, tx?: {
+    from: Uint8Array; to: Uint8Array; data: Uint8Array; gas: bigint; value: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint;
+  }, nextBlock = false): Promise<void> {
+    const { tip, at } = await this.finalizedImportedTip(cfg);
+    if (tip < epoch) refuse('ImportLag', `waiting for finalized B1 import of epoch ${epoch}`);
+    if (oldest !== undefined && oldest + 1n < tip) {
+      refuse('SealsExpired', `a seal of epoch ${oldest} no longer counts at the imported epoch ${tip}. Replace the proofs and build the packet again`);
     }
     if (!tx) return;
     try {
@@ -735,19 +841,21 @@ export class EvmReader {
   }
 
   /** Authenticate this reader's newest execution block with a child carrying its certificate. */
-  public async certifiedExecutionHead(cfg: Config, trust: TrustInput): Promise<{ header: Header; hash: Uint8Array }> {
+  public async certifiedExecutionHead(cfg: Config, trust: TrustInput): Promise<CertifiedExecution> {
     return this.certifiedExecutionAt(cfg, trust, await this.blockNumber() - 1n);
   }
 
   /** Reopen the original certified observation by height. */
-  public async certifiedExecutionAt(cfg: Config, trust: TrustInput, number: bigint): Promise<{ header: Header; hash: Uint8Array }> {
+  public async certifiedExecutionAt(cfg: Config, trust: TrustInput, number: bigint): Promise<CertifiedExecution> {
     const block = number < 0n ? null : await this.headerByNumber(number);
     if (block === null || block.header.number !== number) return refuse('EvidenceMissing', 'no header for the certified vault state');
+    let sealEpoch = 0n;
     await this.certificateOf(block.header, block.hash, true, undefined, async (raw) => {
       const uc = await verifyEvmUc(trust, raw, cfg);
       bindHeader(encodeHeader(block.header), uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
+      sealEpoch = uc.unicitySeal.epoch;
     });
-    return block;
+    return { ...block, sealEpoch };
   }
 
   /** Open an account and its storage slots at a certified block. */
@@ -969,9 +1077,12 @@ export function revertDataOf(e: RpcError): Uint8Array | null {
 
 export { WalletError, u256 };
 
-export const recoveryRpcSource = (reader: EvmReader, txHash: Uint8Array): RecoveryReceiptSource => {
+export const recoveryRpcSource = (reader: EvmReader, txHash: Uint8Array, judge?: { cfg: Config; trust: TrustInput }): RecoveryReceiptSource => {
   const tx = Uint8Array.from(txHash);
-  return async (emitter, event) => (await reader.receiptProof(tx, emitter, event.topics[0], true, event)).encoded;
+  return async (emitter, event) => {
+    const read = (witnessOf?: WitnessOf) => reader.receiptProof(tx, emitter, event.topics[0], true, event, [], undefined, false, undefined, witnessOf);
+    return (judge ? await reader.readCurrentReceipt(judge.cfg, judge.trust, read) : await read()).encoded;
+  };
 };
 
 /** The receipt-rule-v2 genesis table is immutable. Only the account path is available on the public gateway. */

@@ -6,7 +6,9 @@ import {
 import { HU } from './crypto.js';
 import { Nb2Error, fail, refuse, type Rule } from './errors.js';
 
-export const NATIVE_BRIDGE_PROTO_VERSION = 10;
+export const NATIVE_BRIDGE_PROTO_VERSION = 11;
+/** The version of flat evidence and of continuation packets. */
+export const WIRE_VERSION = 0x0102;
 
 export const TAG = {
   predicate: 39032n, mint: 39041n, transfer: 39045n, certification: 39031n, inclusion: 39033n, value: 39050n,

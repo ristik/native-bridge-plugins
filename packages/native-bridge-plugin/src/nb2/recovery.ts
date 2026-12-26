@@ -1,20 +1,23 @@
-/** NB2 continuation v1.1 packet construction and authenticated checkpoint boundaries. */
+/**
+ * Continuation packets of version 0x0102 and their authenticated checkpoint boundaries: NB2 continuation v1.1 as amended by bft-core
+ * `docs/design/nb2-fresh-seals-block-history.md`.
+ */
 import { concat, concatBytes, eq, toHex } from '../bytes.js';
 import { abiEncode } from './abi.js';
 import { ascii, be, beInt, cArr, cTag, head, raw, scanNative, u16, u64, u256 } from './cbor.js';
-import { decodeConfig, domainOf, MAX_SEGMENT, type Config, type Params } from './config.js';
+import { decodeConfig, domainOf, MAX_SEGMENT, WIRE_VERSION, type Config, type Params } from './config.js';
 import { HE, HU } from './crypto.js';
-import { decodeDepositProof, decodeReceiptBacking, encodeDepositProof, verifyReceiptLog } from './deposit.js';
+import { decodeDepositProof, encodeDepositProof, rootReceipt, verifyReceiptLog, type DepositProof } from './deposit.js';
 import { fail, Nb2Error, refuse, WalletError } from './errors.js';
 import { MAX_RUN_OPERATIONS, quoteRecovery, quoteRunCut, scheduleRecoveryRuns, validRecoveryDeployment, type RecoveryCalibration, type RecoveryLimits, type RecoveryQuote, type RecoveryShape } from './recovery-cost.js';
 import { verifySealReceipt } from './rules.js';
 import { checkSegmentLog, foldHistory, gapProofLen, GapTree } from './segment.js';
 import { decodeSplitManifest, parentLink } from './split.js';
-import { decodeToken, lineageOf, mintSourceHash, resultState, stateId, tokenIdOf } from './token.js';
+import { decodeToken, lineageOf, mintSourceHash, resultState, signedLineage, stateId, tokenIdOf } from './token.js';
 import { bindTrust, decodeUc, type TrustInput } from './trust.js';
 import { parseMintData, verdictAbi, verifyPart, type Verdict } from './verify.js';
 
-const version = u16(0x0101);
+const version = u16(WIRE_VERSION);
 const zero = new Uint8Array(32);
 const pageSize = 4096;
 const calldataCap = 393_216;
@@ -175,9 +178,11 @@ function operations(evidence: Uint8Array, token: ReturnType<typeof decodeToken>,
     const cd = level.mintProof.cd;
     const sid = stateId(cd.source, cd.sourceHash);
     const sidOpening = seen.open(sid, hash('SID', sid));
-    const mintClaims = i === 0 ? [claimOpening(decodeReceiptBacking(mint.justification!).proof.uc)] : [];
+    // a deposit by path makes no claim, and the operation has a code of its own (section 4.4)
+    const byPath = i === 0 && level.allocation.length !== 0;
+    const mintClaims = i === 0 && !byPath ? [claimOpening(rootReceipt(mint.justification!, level.allocation).proof.uc)] : [];
     mintClaims.push(claimOpening(level.mintProof.uc));
-    result.push({ start, end: s.pos, code: i === 0 ? 1 : 2, sid: sidOpening, claims: mintClaims, after: stateBody(s, seen, claims) });
+    result.push({ start, end: s.pos, code: byPath ? 4 : i === 0 ? 1 : 2, sid: sidOpening, claims: mintClaims, after: stateBody(s, seen, claims) });
     for (const [j, transfer] of level.transfers.entries()) {
       const start = s.pos;
       skipBlob();
@@ -213,9 +218,19 @@ export interface RecoveryReceipt {
 }
 export type RecoveryReceiptSource = (emitter: Uint8Array, event: RecoveryEvent) => Promise<Uint8Array>;
 
+export interface PriorReceipt { seq: bigint; receipt: Uint8Array; current?: Uint8Array }
 export interface GapPrior { seq: bigint; cursor?: { next: bigint; head: Uint8Array } }
-export interface GapPacket { requiredSignerEpoch: bigint; shape: RecoveryShape; calldata: Uint8Array; event: RecoveryEvent | null; next: bigint; head: Uint8Array | undefined }
-export interface RunPacket { requiredSignerEpoch: bigint; shape: RecoveryShape; calldata: Uint8Array; end: number; state: Uint8Array | null; event: RecoveryEvent }
+/** The certificates a packet is judged by: the imported tip has to reach the newest and may be one past the oldest. A packet can have none. */
+export interface SignerEpochs { requiredSignerEpoch: bigint; oldestSignerEpoch?: bigint }
+/** Undefined for a receipt by path. */
+const receiptEpoch = (p: DepositProof): bigint | undefined => p.witness ? undefined : decodeUc(p.uc).unicitySeal.epoch;
+const signerEpochs = (epochs: readonly (bigint | undefined)[]): SignerEpochs => {
+  const known = epochs.filter((e) => e !== undefined);
+  return { requiredSignerEpoch: known.reduce((a, e) => e > a ? e : a, 0n), oldestSignerEpoch: known.length ? known.reduce((a, e) => e < a ? e : a) : undefined };
+};
+
+export interface GapPacket extends SignerEpochs { shape: RecoveryShape; calldata: Uint8Array; event: RecoveryEvent | null; next: bigint; head: Uint8Array | undefined }
+export interface RunPacket extends SignerEpochs { shape: RecoveryShape; calldata: Uint8Array; end: number; state: Uint8Array | null; event: RecoveryEvent }
 
 /** One authority for all sessions on a deployment. Restore the persisted checkpoint before reopening. */
 export class RecoveryAuthority {
@@ -242,7 +257,10 @@ export class RecoveryAuthority {
         || candidate.history.tip!.epoch < tip.epoch) {
         refuse('TrustInput', 'recovery authority rolls back the held history');
       }
-      if (candidate.history.tip!.epoch === tip.epoch) return;
+      if (candidate.history.tip!.epoch === tip.epoch) {
+        held.adoptBlockHistory(candidate);
+        return;
+      }
       try {
         await this.persist(await candidate.snapshot());
       } catch (e) {
@@ -262,7 +280,12 @@ export class RecoverySession {
     private readonly session: Uint8Array, private readonly header: Uint8Array, private readonly verdict: Verdict,
     private readonly ops: Operation[], private readonly authority: RecoveryAuthority,
   ) {}
-  static async create(gamma: Uint8Array, evidence: Uint8Array, authority: RecoveryAuthority, params: Params, input: RecoveryDeployment): Promise<RecoverySession> {
+  /**
+   * `current` is the same lineage with newer seals. It is verified in place of evidence whose own seals no longer count, for a session that
+   * already has a Run on chain. The session stays bound to `evidence`.
+   */
+  static async create(gamma: Uint8Array, evidence: Uint8Array, authority: RecoveryAuthority, params: Params, input: RecoveryDeployment,
+    current?: Uint8Array): Promise<RecoverySession> {
     const deployment = { salt: Uint8Array.from(input.salt), recovery: Uint8Array.from(input.recovery), runtimeHash: Uint8Array.from(input.runtimeHash), pins: Uint8Array.from(input.pins),
       vaultRuntimeHash: input.vaultRuntimeHash && Uint8Array.from(input.vaultRuntimeHash) };
     const { salt, recovery, runtimeHash, pins } = deployment;
@@ -272,11 +295,13 @@ export class RecoverySession {
     const domain = domainOf(config);
     const snapshot = Uint8Array.from(evidence);
     const token = decodeToken(snapshot);
+    const verified = current ? decodeToken(Uint8Array.from(current)) : token;
+    if (current && !eq(signedLineage(verified), signedLineage(token))) refuse('BadInput', 'the newer seals belong to another lineage');
     let revision: number;
     let verdict: Verdict;
     do {
       revision = authority.revision;
-      verdict = await verifyPart(cfg, domain, await authority.checkpoint, token);
+      verdict = await verifyPart(cfg, domain, await authority.checkpoint, verified);
     } while (revision !== authority.revision);
     const pages = new Pages(snapshot);
     const header = concat(version, u64(snapshot.length), pages.root);
@@ -288,23 +313,28 @@ export class RecoverySession {
   get pageRoot(): Uint8Array { return this.pages.root.slice(); }
   get redemptionId(): Uint8Array { return this.verdict.eta.slice(); }
   get operationCount(): number { return this.ops.length; }
+  /** The oldest certificate the operations from `from` on still have to open. Undefined when they have none. */
+  oldestSeal(from: number): bigint | undefined { return signerEpochs(this.ops.slice(from).flatMap((op) => op.claims.map((c) => c.epoch))).oldestSignerEpoch; }
   private event(kind: Kind, data: Uint8Array): RecoveryEvent { return { kind, topics: [topics[kind].slice(), this.id], data }; }
 
-  /** Produce one exact cut. Resume requires an authenticated receipt for the state derived from that prefix. */
-  async run(from: number, count: number, trust: TrustInput, prior?: { seq: bigint; receipt: Uint8Array }): Promise<RunPacket> {
+  /**
+   * Produce one exact cut. Resume requires an authenticated receipt for the state derived from that prefix. `current` is that receipt with
+   * an authority that still counts, to rebuild the bytes of a packet signed earlier.
+   */
+  async run(from: number, count: number, trust: TrustInput, prior?: PriorReceipt): Promise<RunPacket> {
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(count) || from < 0 || count < 1 || count > 16 || from + count > this.ops.length || (from === 0) !== (prior === undefined)) fail('Shape', 'run cut');
     let prefix: Uint8Array = Uint8Array.of(0);
     const seq = prior === undefined ? 1n : prior.seq + 1n;
     if (seq >= 1n << 64n || (prior && prior.seq <= 0n)) fail('Shape', 'sequence');
     let receiptBytes = 0;
-    let requiredSignerEpoch = 0n;
+    const epochs: (bigint | undefined)[] = [];
     if (prior !== undefined) {
       if (prior.receipt.length > receiptCap) fail('InputTooLarge', 'cold receipt');
       const receipt = Uint8Array.from(prior.receipt);
       receiptBytes = receipt.length;
-      requiredSignerEpoch = decodeUc(decodeDepositProof(receipt).uc).unicitySeal.epoch;
+      epochs.push(receiptEpoch(decodeDepositProof(receipt)));
       const state = withSeq(this.ops[from - 1].after!, prior.seq);
-      await this.verifyEvent(trust, receipt, this.event('progress', concat(u256(prior.seq), hash('STATE', this.session, state))));
+      await this.verifyEvent(trust, prior.current ?? receipt, this.event('progress', concat(u256(prior.seq), hash('STATE', this.session, state))));
       prefix = concat(Uint8Array.of(1), state, blob(receipt));
     } else {
       await this.authority.accept(trust, this.cfg);
@@ -317,7 +347,7 @@ export class RecoverySession {
     const table = Array.from({ length: pages }, (_, i) => this.pages.opening(firstPage + i));
     const used = new Set<string>();
     const steps = this.ops.slice(from, end).map((op) => concat(Uint8Array.of(op.code), op.sid, ...op.claims.map((claim) => {
-      if (claim.epoch > requiredSignerEpoch) requiredSignerEpoch = claim.epoch;
+      epochs.push(claim.epoch);
       const cached = used.has(claim.key);
       used.add(claim.key);
       return cached ? Uint8Array.of(1) : claim.full;
@@ -330,7 +360,7 @@ export class RecoverySession {
     const calldata = coldCall('run', [this.header, prefix, Uint8Array.of(pages), ...table, Uint8Array.of(count), ...steps]);
     const shape: RecoveryShape = { entry: 'run', calldataBytes: calldata.length, operations: count, pages, gaps: 0,
       receiptBytes, openingBytes: steps.reduce((sum, step) => sum + step.length - 1, 0) };
-    return { requiredSignerEpoch, shape, calldata, end, state, event };
+    return { ...signerEpochs(epochs), shape, calldata, end, state, event };
   }
 
   private checkCalibration(calibration: RecoveryCalibration, limits: RecoveryLimits): void {
@@ -400,6 +430,7 @@ export class RecoverySession {
     const event = this.snapshotEvent(expected);
     let best = await this.verifyEvent(trust, receipt, event);
     const proof = decodeDepositProof(best.encoded);
+    if (proof.witness) return best;
     const uc = scanNative(proof.uc).kids[0].kids;
     const seal = uc[6].kids[0].kids;
     const entries = seal[7].kids;
@@ -430,6 +461,7 @@ export class RecoverySession {
     for (const source of sources) {
       try {
         const proof = await source(this.deployment.recovery.slice(), this.event(event.kind, event.data.slice()));
+        await this.authority.accept(trust, this.cfg); // the source may have proven a block history record
         try {
           const receipt = await this.verifyEvent(await this.authority.checkpoint, proof, event);
           return { receipt, trust: await this.authority.checkpoint };
@@ -515,7 +547,7 @@ export class RecoverySession {
 
   /** Authenticate Complete or Gap and fold exactly this consecutive suffix. */
   async gaps(entry: 'advanceGaps' | 'redeemRecovered', trust: TrustInput, input: Uint8Array,
-    prior: GapPrior, inputGaps: readonly Uint8Array[], inputHead?: Uint8Array,
+    prior: GapPrior, inputGaps: readonly Uint8Array[], inputHead?: Uint8Array, current: Uint8Array = input,
   ): Promise<GapPacket> {
     if (input.length > receiptCap || inputGaps.length > 1024) fail('InputTooLarge', 'cold gap transport');
     const receipt = Uint8Array.from(input);
@@ -533,14 +565,14 @@ export class RecoverySession {
       || gaps.some((gap) => gap.length !== gapProofLen(this.cfg.K))) fail('Shape', 'cold gap framing');
     const v = verdictAbi(this.verdict);
     const expected = cursor ? this.event('gap', concat(u256(seq), v, u256(start), head!)) : this.event('complete', concat(u256(seq), v));
-    await this.verifyEvent(trust, receipt, expected);
+    await this.verifyEvent(trust, current, expected);
     const after = gaps.length === 0 ? head : foldHistory(this.verdict.domain, this.cfg.K, this.verdict.eta, start, head!, gaps);
     const event = advance ? this.event('gap', concat(u256(seq + 1n), v, u256(next), after!)) : null;
     const calldata = coldCall(entry, [this.header, Uint8Array.of(cursor ? 2 : 1), blob(receipt), u16(gaps.length),
       ...(!cursor && head ? [head] : []), ...gaps]);
     const shape: RecoveryShape = { entry, calldataBytes: calldata.length, operations: 0, pages: 0,
       gaps: gaps.length, receiptBytes: receipt.length, openingBytes: 0 };
-    return { requiredSignerEpoch: decodeUc(decodeDepositProof(receipt).uc).unicitySeal.epoch, shape, calldata, event, next, head: after };
+    return { ...signerEpochs([receiptEpoch(decodeDepositProof(receipt))]), shape, calldata, event, next, head: after };
   }
 
   /** Cut a gap suffix to the largest fitting advance. The caller retains the unconsumed suffix. */

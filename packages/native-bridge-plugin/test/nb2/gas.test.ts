@@ -11,7 +11,7 @@ import {
 import { type LineageLevel } from '../../src/nb2/token.js';
 import { decodeEvidence } from '../../src/nb2/verify.js';
 
-const evidence = readFileSync(new URL('../../../../protocol/vectors/nb2-continuation-v1.1/transcripts/one-split/evidence.bin', import.meta.url));
+const evidence = readFileSync(new URL('../../../../protocol/vectors/nb2-fresh-history-v1/transcripts/one-split/evidence.bin', import.meta.url));
 const part = decodeEvidence(evidence);
 const shape: RedeemShape = { evidenceBytes: evidence.length, lineage: lineageOf(part), pendingTransactions: 0, proofs: 0n, K: 64n };
 

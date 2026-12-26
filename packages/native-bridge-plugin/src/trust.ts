@@ -22,6 +22,7 @@ import { Secp256k1SignatureVerifier } from '@unicitylabs/state-transition-sdk/li
 import type { VerificationResult } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationResult.js';
 import { VerificationStatus } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationStatus.js';
 
+import type { HistoryRecord } from './nb2/block-history.js';
 import { preflightUc } from './resources.js';
 import { fail, type NativeReason } from './errors.js';
 
@@ -30,6 +31,20 @@ export class TrustInput {
     /** The held history; the wallet appends newer entries to it (each verified from its predecessor), never replaces held ones. */
     public readonly history: TrustBaseHistory,
   ) {}
+
+  /** The seal registry's block history records by epoch, each proven under a certificate this history verified. */
+  public readonly blockHistory = new Map<bigint, HistoryRecord>();
+
+  /** Whether a seal of this epoch counts by its signatures: the newest known epoch or the one before (bft-core#1702). */
+  public isFresh(epoch: bigint): boolean {
+    const tip = this.history.tip?.epoch ?? 0n;
+    return epoch <= tip && epoch + 1n >= tip;
+  }
+
+  /** Keep what was proven under a history this one extends. */
+  public adoptBlockHistory(from: TrustInput): void {
+    for (const [epoch, record] of from.blockHistory) if (this.isFresh(record.sealEpoch)) this.blockHistory.set(epoch, record);
+  }
 
   /** The genesis EntryID: the value a lock proof's `trustBaseId` and the manifest pin must equal. */
   public get id(): Uint8Array {
@@ -68,7 +83,9 @@ export class TrustInput {
     // Capture independent entries before the source can append while we validate.
     const entries = this.history.entries.map((entry) => RootTrustBaseV2.decode(entry.encode()));
     for (const entry of entries) await history.append(entry);
-    return new TrustInput(history);
+    const copy = new TrustInput(history);
+    copy.adoptBlockHistory(this);
+    return copy;
   }
 
   public get network(): NetworkId {

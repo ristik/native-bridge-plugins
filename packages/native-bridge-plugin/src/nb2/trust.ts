@@ -90,6 +90,19 @@ export function decodeUc(raw: Uint8Array): UnicityCertificate {
   return uc;
 }
 
+/** Epoch of a certificate's seal, not verified. Zero for an absent certificate. */
+export const sealEpoch = (uc: Uint8Array): bigint => uc.length === 0 ? 0n : decodeUc(uc).unicitySeal.epoch;
+
+/** Whether a certificate is absent or too old to count under this history. A malformed one is left for its verification to refuse. */
+export function sealExpired(t: TrustInput, uc: Uint8Array): boolean {
+  try {
+    return sealEpoch(uc) + 1n < t.history.tip!.epoch;
+  } catch (e) {
+    if (e instanceof Nb2Error) return false;
+    throw e;
+  }
+}
+
 export function isCertificationTrustPending(error: unknown): boolean {
   for (let cause = error; cause instanceof Nb2Error; cause = cause.inner) {
     if (cause.rule === 'NoEntryForEpoch') return true;
@@ -115,10 +128,15 @@ function asRule(e: unknown): never {
  * One UC for the expected partition and shard, in the order of bft-core `nb2ref` (after the NB2-05 UC order): the seal's network
  * (`SealNetwork`), the structure (`CertStructure`: partition, shard, input record, a 32-byte ShardConfHash), the shard and unicity tree
  * folds over the UC's own ShardConfHash to the seal hash (`SealRoot`), then the entry of the seal's epoch (`NoEntryForEpoch`,
- * `SealEpoch`) and the quorum under it (`QuorumNotMet`). No expected configuration hash is supplied.
+ * `SealEpoch`) and the quorum under it (`QuorumNotMet`). No expected configuration hash is supplied. Only seals of the newest known
+ * epoch and the one before are looked at (`StaleSeal`).
  */
 export async function ucCheck(t: TrustInput, uc: UnicityCertificate, partition: number, shard: Uint8Array): Promise<void> {
   if (!uc.unicitySeal.networkId.equals(t.network)) fail('SealNetwork');
+  // Whoever later holds the keys of a retired committee can sign anything in its name, so its seals count for nothing. An epoch above
+  // the tip is the history's to refuse, as one it doesn't know yet.
+  const { epoch } = uc.unicitySeal;
+  if (epoch <= t.history.tip!.epoch && !t.isFresh(epoch)) fail('StaleSeal', `a seal of epoch ${epoch} at tip ${t.history.tip!.epoch}`);
   if (uc.shardConfigurationHash.length !== 32) fail('CertStructure', 'ShardConfHash is not 32 bytes');
   if (!eq(uc.shardTreeCertificate.shard.encode(), shard)) fail('CertStructure', 'shard');
   if (BigInt(uc.unicityTreeCertificate.partitionIdentifier) !== BigInt(partition)) fail('CertStructure', 'partition');
