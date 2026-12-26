@@ -33,6 +33,7 @@ import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/Aggr
 import { CertificationData } from '@unicitylabs/state-transition-sdk/lib/api/CertificationData.js';
 import { RootTrustBaseV2 } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/RootTrustBaseV2.js';
 import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
+import { ShardRouting } from '@unicitylabs/state-transition-sdk/lib/consolidation/ShardRouting.js';
 
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
@@ -41,6 +42,7 @@ import {
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { renewProofs } from '../packages/native-bridge-plugin/src/nb2/aggregator.js';
 import { HU, parseKey } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { cBytes } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import { signaturePredicate, stateId, tokenIdOf } from '../packages/native-bridge-plugin/src/nb2/token.js';
@@ -512,6 +514,10 @@ export class GatewayAggregator {
     }
     await this.submit(request);
     return this.proof(request);
+  }
+
+  public renew(proofs: readonly Uint8Array[], trust: TrustInput): Promise<Uint8Array[]> {
+    return renewProofs(ShardRouting.single(this.client), proofs, trust);
   }
 
   public async lookupCertifiedSpend(sid: Uint8Array): Promise<Uint8Array | undefined> {
@@ -1045,9 +1051,8 @@ export async function mint(w: Wallet, label: string, note?: (reason: string) => 
   if (e.intent === undefined) throw new Error(`${label} is not a deposit`);
   const intent = BigInt(e.intent);
   const p = await retry(() => w.bridge.collectDepositProof(intent), note, 120, 2_000, NOT_YET);
-  const token = await w.bridge.mint(intent, { recoverProof });
-  const v = await w.bridge.verifyToken(token);
-  w.keep(label, token, 0, { intent: e.intent, amount: v.amount.toString(), note: undefined });
+  const v = await w.bridge.verifyToken(await w.bridge.mint(intent, { recoverProof }));
+  w.keep(label, v.token, 0, { intent: e.intent, amount: v.amount.toString(), note: undefined });
   return { intent, depositNumber: p.depositNumber, reasonBytes: p.reason.length, tokenId: v.tokenId, amount: v.amount };
 }
 
@@ -1084,9 +1089,12 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
   const tx = unhex(p.tx);
   const verify = async (proof: Uint8Array, heldOnly = false) => {
     const token = appendTransfer(w.token(p.from), tx, proof);
-    if (heldOnly) await w.bridge.verifyWithTrust((trust) => verifyHeld(w.bridge.cfg, w.bridge.domain, trust, decodeToken(token)), false);
-    else await w.bridge.verifyToken(token);
-    return token;
+    if (!heldOnly) return (await w.bridge.verifyToken(token)).token;
+    return w.bridge.verifyWithTrust(async (trust) => {
+      const current = await w.bridge.withCurrentSeals(token, trust);
+      await verifyHeld(w.bridge.cfg, w.bridge.domain, trust, decodeToken(current));
+      return current;
+    }, false);
   };
   let t: Uint8Array | undefined;
   let rejected = false;
@@ -1303,8 +1311,8 @@ export async function receive(w: Wallet, label: string, token: Uint8Array, owner
     } catch { return false; } // A missing or unverified proof is not evidence of spendability.
   })();
   if (confirmedSpent) throw new Error('certified evidence shows this payment state was already spent');
-  const headroom = await returnHeadroom(w, snapshot);
-  w.keepReceived(label, snapshot, owner, held);
+  const headroom = await returnHeadroom(w, held.token);
+  w.keepReceived(label, held.token, owner, held);
   return `${headroom}\nOwnership verified. Whether this state was already spent in another wallet is unknown.`;
 }
 
