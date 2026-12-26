@@ -44,7 +44,9 @@ use super::deposit::{
     encode_deposit_proof, encode_receipt_backing, first_owner_of, rho_of, topic,
     verify_deposit_evidence, verify_receipt_log, ReceiptBacking,
 };
-use super::errors::{fail_d, refuse, Error, Nb2Error, Result, Rule, WalletReason};
+use super::errors::{
+    fail_d, fee_budget_exceeded, refuse, Error, Nb2Error, Result, Rule, WalletReason,
+};
 use super::evm::{decode_signed_tx, sign_tx, DecodedTx, EvmSigner, SignedTx, TxRequest};
 use super::fresh::{
     certificate_count, deposit_of, plan_return_seals, renew_lineage, replace_old_seals, seal_epochs,
@@ -63,7 +65,7 @@ use super::recovery::{
     RecoveryAuthority, RecoveryDeployment, RecoverySession,
 };
 use super::recovery_cost::{
-    admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
+    admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration, plan_session_runs,
     preflight_recovery_with_signing_bounds, quote_b1_call, quote_erc20_call,
     quote_qualified_recovery, AdmissionContext, Erc20OrdinaryBound, Erc20SigningBounds,
     RecoveryBacklog, RecoveryCalibration, RecoveryLimits, RecoverySuffix, RunBatchPolicy,
@@ -79,8 +81,8 @@ use super::rules::{
 };
 use super::segment::{build_history, check_segment_log, genesis_head, Segment};
 use super::token::{
-    burn_predicate, decode_token, lineage_id, signature_predicate, signed_lineage, value_data,
-    LineageLevel, MintTx, Token, TransferTx, PRED_SIGNATURE,
+    burn_predicate, decode_token, encode_token, lineage_id, signature_predicate, signed_lineage,
+    value_data, LineageLevel, MintTx, Token, TransferTx, PRED_SIGNATURE,
 };
 use super::tokenops::{
     append_transfer, certify_checked, child_mint, fresh_mask, mint_request, split_plan,
@@ -600,6 +602,14 @@ fn holder_terms_binding(specification: Option<&BTreeMap<String, String>>) -> Res
 pub struct Erc20RecoveryCheckpoint<'a> {
     pub receipt: &'a [u8],
     pub gaps: &'a [Vec<u8>],
+}
+
+/// The lineage the Runs in use were planned on: the held token, or the burned one of a later session.
+fn session_lineage(record: &ReturnRecord) -> &str {
+    match &record.burned {
+        Some(burned) if record.extra.contains_key("recoverySession") => burned,
+        _ => &record.source,
+    }
 }
 
 fn recovery_run_cuts(plan: &serde_json::Value) -> Result<Vec<usize>> {
@@ -4402,6 +4412,7 @@ impl NativeBridgeV2 {
         }
         let burned = hex(burned);
         if rec.burned.as_ref() == Some(&burned)
+            || rec.extra.contains_key("recoverySession")
             || self.journal.has_recovery_progress(self.cfg.chain_id, rec)?
         {
             return Ok(());
@@ -4411,26 +4422,121 @@ impl NativeBridgeV2 {
     }
 
     /// Bring the seals of a certified burn up to date before a recovery session is opened on it. The returned record holds the bytes
-    /// to open the session with. A session opened on earlier bytes ends here, and its published progress no longer counts.
+    /// to open the session with. Replaced proofs need a new session, so a session opened on earlier bytes ends here and its published
+    /// progress no longer counts. Its Runs are planned again and kept with the return in the same write ([Self::recovery_session_cuts]).
     pub fn settle_return_seals(&self, return_id: &[u8; 32]) -> Result<ReturnRecord> {
         self.locked(&format!("return/{}", hex(return_id)), || {
             let mut rec = self.return_record(return_id)?;
             self.require_redeemable(&rec)?;
             let held = unhex(rec.burned.as_deref().unwrap_or(""))?;
             let burned = self.settle_seals(&rec, &held, false)?;
+            let mut changed = false;
             if rec.burned.as_deref() != Some(&hex(&burned)) {
-                if self
-                    .journal
-                    .has_recovery_progress(self.cfg.chain_id, &rec)?
-                {
-                    let session = hex(&hu(&[&burned]))[2..].to_string();
-                    rec.extra.insert("recoverySession".into(), json!(session));
-                }
                 rec.burned = Some(hex(&burned));
+                changed = true;
+            }
+            if let Some(session) = self.plan_session(&rec, &burned)? {
+                rec.extra.insert("recoverySession".into(), session);
+                changed = true;
+            }
+            if changed {
                 self.journal.put_return(&rec)?;
             }
             Ok(rec)
         })
+    }
+
+    /// The Runs of the recovery session in use, by their number of operations. A session on replaced proofs has its own.
+    pub fn recovery_session_cuts(&self, return_id: &[u8; 32]) -> Result<Vec<usize>> {
+        recovery_run_cuts(&session_plan(&self.return_record(return_id)?))
+    }
+
+    /// The plan of a session on `burned`, unless the Runs in use were already planned for these proofs.
+    fn plan_session(
+        &self,
+        record: &ReturnRecord,
+        burned: &[u8],
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(plan) = record.extra.get("recovery") else {
+            return Ok(None);
+        };
+        let id = hex(&hu(&[burned]))[2..].to_string();
+        let planned = match record.extra.get("recoverySession") {
+            Some(session) => session["id"].as_str() == Some(&id),
+            None => {
+                let mut held = decode_token(burned)?;
+                held.part.transfers.pop();
+                held.part.transfers_raw.pop();
+                held.part.proofs.pop();
+                encode_token(&held) == unhex(&record.source)?
+            }
+        };
+        if planned {
+            return Ok(None);
+        }
+        let Some(policy) = &self.erc20_return_recovery else {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "a new recovery session needs the authenticated release calibration",
+            );
+        };
+        let envelope = &plan["envelope"];
+        let number = |field: &str| undec64(envelope[field].as_str().unwrap_or(""));
+        let max_fee_per_gas = undec(envelope["maxFeePerGas"].as_str().unwrap_or(""))?;
+        let limits = RecoveryLimits {
+            gas: number("gas")?,
+            calldata_bytes: envelope["calldataBytes"].as_u64().unwrap_or(0) as usize,
+            signed_bytes: envelope["signedBytes"].as_u64().unwrap_or(0) as usize,
+            chain_id: self.cfg.chain_id,
+            max_nonce: number("maxNonce")?,
+            max_priority_fee_per_gas: undec(
+                envelope["maxPriorityFeePerGas"].as_str().unwrap_or(""),
+            )?,
+            max_fee_per_gas,
+            max_transaction_fee: policy.limits.max_transaction_fee.clone(),
+            balance: BigUint::default(),
+            fee_budget: BigUint::default(),
+        };
+        let b1 = !plan["admission"].is_null();
+        let cuts = plan_session_runs(
+            burned,
+            b1,
+            &*policy.calibration,
+            &limits,
+            self.run_batch_policy(),
+        )?;
+        let ordinary = &plan["ordinary"];
+        let attempts = undec64(ordinary["attemptsBeforeFallback"].as_str().unwrap_or("0"))?;
+        let ordinary_gas = undec64(ordinary["gas"].as_str().unwrap_or("0"))?;
+        let advances = recovery_advance_calls(plan, recovery_run_cuts(plan)?.len(), attempts)?;
+        let suffix = admitted_recovery_gas(
+            burned,
+            RecoverySuffix {
+                cuts: &cuts,
+                completed_runs: 0,
+                batch: plan["advanceGaps"].as_u64().unwrap_or(0) as usize,
+                advances,
+                b1,
+                erc20: self.cfg.erc20.is_some(),
+                signed: true,
+            },
+            self.cfg.k,
+            &*policy.calibration,
+            &limits,
+        )?;
+        let mut gas = suffix.run.into_iter().fold(
+            BigUint::from(advances) * suffix.advance + suffix.settle,
+            |sum, gas| sum + gas,
+        );
+        if attempts > 0 {
+            gas = gas.max(ordinary_gas.into()) + BigUint::from(attempts) * ordinary_gas;
+        }
+        Ok(Some(json!({
+            "id": id,
+            "runCuts": cuts,
+            "calls": dec(cuts.len() as u64 + advances + 1 + attempts),
+            "totalFee": dec(gas * limits.max_fee_per_gas),
+        })))
     }
 
     /// Bring the seals of the return's burn, given as `held`, to the epoch the vault's chain has imported, right before its payout is built. Aggregator proofs asked
@@ -5582,7 +5688,7 @@ impl NativeBridgeV2 {
         calldata: &[u8],
     ) -> Result<CheckedPacket> {
         let policy = self.holder_policy()?;
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let progress = self.journal.finalized_recovery_progress(
             self.cfg.chain_id,
             record,
@@ -5706,13 +5812,13 @@ impl NativeBridgeV2 {
         state: &PayoutState,
         lower: bool,
     ) -> Result<()> {
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let envelope = &plan["envelope"];
         let PayoutCaps { fee: cap, tip, .. } = Self::payout_caps(plan, renewal)?;
         let (budget, max_nonce) = match renewal {
             Some(terms) => (terms.fee_budget.clone(), terms.max_nonce),
             None => (
-                undec(plan["totalFee"].as_str().unwrap_or(""))?,
+                undec(record.extra["recovery"]["totalFee"].as_str().unwrap_or(""))?,
                 undec64(envelope["maxNonce"].as_str().unwrap_or(""))?,
             ),
         };
@@ -5780,7 +5886,7 @@ impl NativeBridgeV2 {
                 fee_budget: BigUint::default(),
             };
             let quote = admitted_recovery_gas(
-                &unhex(&record.source)?,
+                &unhex(session_lineage(record))?,
                 RecoverySuffix {
                     cuts: &cuts,
                     completed_runs: runs,
@@ -5788,6 +5894,7 @@ impl NativeBridgeV2 {
                     advances: advances.max(1),
                     b1: true,
                     erc20: self.cfg.erc20.is_some(),
+                    signed: record.extra.contains_key("recoverySession"),
                 },
                 self.cfg.k,
                 &*policy.calibration,
@@ -5829,8 +5936,11 @@ impl NativeBridgeV2 {
             }
         }
         let reserved = |from: u64| exposure.range(from..).map(|(_, fee)| fee).sum::<BigUint>();
-        if &fee + reserved(0) > budget
-            || &fee + reserved(state.nonce) > state.balance
+        let needed = &fee + reserved(0);
+        if needed > budget {
+            return Err(fee_budget_exceeded(&needed, &budget, renewal.is_some()));
+        }
+        if &fee + reserved(state.nonce) > state.balance
             || u128::from(packet.nonce) + u128::from(calls) > u128::from(max_nonce) + 1
         {
             return fail_d(
@@ -5868,12 +5978,13 @@ impl NativeBridgeV2 {
                 "continuation needs a certified return",
             );
         };
-        let Some(plan) = record.extra.get("recovery") else {
+        if !record.extra.contains_key("recovery") {
             return fail_d(
                 Rule::CapacityPreflight,
                 "return lacks its original recovery schedule",
             );
-        };
+        }
+        let plan = &session_plan(&record);
         let generation = hex(&super::recovery::recovery_generation(
             &policy.deployment.salt,
             &self.domain,
@@ -6032,7 +6143,7 @@ impl NativeBridgeV2 {
                 };
                 let advances = recovery_advance_calls(plan, cuts.len(), ordinary)?;
                 let gas = admitted_recovery_gas(
-                    &unhex(&record.source)?,
+                    &unhex(session_lineage(&record))?,
                     RecoverySuffix {
                         cuts: &cuts,
                         completed_runs: 0,
@@ -6040,6 +6151,7 @@ impl NativeBridgeV2 {
                         advances: advances.max(u64::from(segment.is_some())),
                         b1: self.holder_commitment,
                         erc20: self.cfg.erc20.is_some(),
+                        signed: record.extra.contains_key("recoverySession"),
                     },
                     self.cfg.k,
                     &*policy.calibration,
@@ -6182,7 +6294,7 @@ impl NativeBridgeV2 {
             }
         }
         let spent_calls = used.len() as u64;
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let progress = self.journal.finalized_recovery_progress(
             self.cfg.chain_id,
             record,
@@ -6231,7 +6343,7 @@ impl NativeBridgeV2 {
         if self.cfg.erc20.is_none() {
             return Ok(());
         }
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let Some(ordinary) = plan.get("ordinary") else {
             return fail_d(
                 Rule::CapacityPreflight,
@@ -6313,7 +6425,7 @@ impl NativeBridgeV2 {
             let advances = recovery_advance_calls(plan, cuts.len(), attempts)?
                 .saturating_sub(completed.saturating_sub(cuts.len() as u64));
             let suffix = admitted_recovery_gas(
-                &unhex(&record.source)?,
+                &unhex(session_lineage(record))?,
                 RecoverySuffix {
                     cuts: &cuts,
                     completed_runs: usize::try_from(completed)
@@ -6326,6 +6438,7 @@ impl NativeBridgeV2 {
                     advances,
                     b1: self.holder_commitment,
                     erc20: self.cfg.erc20.is_some(),
+                    signed: record.extra.contains_key("recoverySession"),
                 },
                 self.cfg.k,
                 &*policy.calibration,

@@ -7,6 +7,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use num_bigint::BigUint;
+
 macro_rules! rules {
     (erc20 = [$($erc20:ident),*]; pacing = [$($pacing:ident),*]; fresh = [$($fresh:ident),*]; $($sec:literal => [$($name:ident),* $(,)?]),* $(,)?) => {
         /// A section 14 rule.
@@ -287,6 +289,17 @@ impl Error {
         }
     }
 
+    /// The fee budget the return needs and the one the payer allowed, in wei, when only that stopped the call.
+    pub fn fee_budget(&self) -> Option<(BigUint, BigUint)> {
+        let error = self.rule()?;
+        match (&error.rule, &error.args[..]) {
+            (Rule::CapacityPreflight, [needed, allowed]) => {
+                Some((needed.parse().ok()?, allowed.parse().ok()?))
+            }
+            _ => None,
+        }
+    }
+
     pub fn reason(&self) -> Option<WalletReason> {
         match self {
             Error::Wallet(w) => Some(w.reason),
@@ -368,6 +381,22 @@ pub fn seal_too_soon(until: impl fmt::Display) -> Error {
             "this payout closes a segment and the vault admits its next seal from block {until}. Wait for that block to be certified, then retry the same return"
         )),
         ..Nb2Error::with_args(Rule::SealTooSoon, alloc::vec![until.to_string()])
+    })
+}
+
+/// The rest of the route needs a larger fee budget than the payer allowed. Nothing was signed: `args` holds the budget needed for all
+/// attempts of this return together and the budget allowed, both in wei. The same call goes on once the payer allows the first.
+#[cfg(feature = "host")]
+pub(crate) fn fee_budget_exceeded(needed: &BigUint, allowed: &BigUint, renewed: bool) -> Error {
+    let authorization = if renewed { "renewed" } else { "original" };
+    Error::Rule(Nb2Error {
+        detail: Some(alloc::format!(
+            "the remaining route needs a fee budget of {needed} wei with everything already spent, and the {authorization} payer authorization allows {allowed} wei. Approve a renewed authorization with a larger fee budget to continue"
+        )),
+        ..Nb2Error::with_args(
+            Rule::CapacityPreflight,
+            alloc::vec![needed.to_string(), allowed.to_string()],
+        )
     })
 }
 

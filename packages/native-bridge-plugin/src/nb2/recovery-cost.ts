@@ -1,6 +1,7 @@
 /** Cold admission is based on the complete signed EIP-1559 envelope and a pinned execution bound. */
 import { eq } from '../bytes.js';
 import { redeemCalldataLength } from './abi.js';
+import { HISTORY_WITNESS_BYTES } from './block-history.js';
 import { decodeConfig, domainOf, MAX_SEGMENT, type Config, type Params } from './config.js';
 import { fail } from './errors.js';
 import type { RedeemShape } from './gas.js';
@@ -328,30 +329,65 @@ export function recoveryCatchUpCalls(batch: number, backlog: RecoveryBacklog, re
   return calls;
 }
 
+/** The records of a lineage with the largest possible burn after them, or of a burn that is already `signed`. */
 function prospectiveRunQuotes(evidence: Uint8Array, calibration: RecoveryCalibration, limits: RecoveryLimits,
-  legacyIssuer: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES, additional: readonly number[] = [], native = !legacyIssuer) {
+  legacyIssuer: boolean, token = decodeToken(evidence), receiptBytes = RECEIPT_BYTES, additional: readonly number[] = [], native = !legacyIssuer, signed = false) {
   const view = new DataView(evidence.buffer, evidence.byteOffset, evidence.byteLength);
   const spans: RecoveryRunSpan[] = [];
+  /** How large each record can become when its proof is replaced and the deposit gets its block history witness. */
+  const widest: number[] = [];
   let pos = 14;
-  const skip = (): void => { pos += 4 + view.getUint32(pos); };
+  const skip = (): number => {
+    const length = view.getUint32(pos);
+    pos += 4 + length;
+    return length;
+  };
   for (const [index, level] of lineageOf(token).entries()) {
     const start = pos;
-    skip(); skip(); skip();
+    const allocation = skip();
+    const mint = skip();
+    skip();
     pos += 8;
     spans.push({ start, end: pos, claims: index === 0 ? 2 : 1 });
+    widest.push(20 + (index === 0 ? HISTORY_WITNESS_BYTES : allocation) + mint + MAX_MINT_PROOF);
     for (const _ of level.transfers) {
       const start = pos;
       skip();
       spans.push({ start, end: pos, claims: 1 });
+      widest.push(ISSUER_TRANSFER_SPAN);
     }
   }
-  for (const width of additional) {
+  for (const width of [...additional, ...(signed ? [] : [ISSUER_TRANSFER_SPAN])]) {
     spans.push({ start: pos, end: pos + width, claims: 1 });
+    widest.push(width);
     pos += width;
   }
-  const n = pos + MAX_TRANSFER_PAIR + 4;
-  spans.push({ start: pos, end: n, claims: 1 });
-  return { spans, operations: spans.length, n, quoted: (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, legacyIssuer, receiptBytes, native) };
+  const n = pos;
+  const quoted = (from: number, end: number) => quoteRunCut(spans, from, end, n, calibration, limits, legacyIssuer, receiptBytes, native);
+  /** Before the burn: every record has to fit into a Run of its own at its largest size and worst page offset. */
+  const checkWidest = (): void => {
+    const total = Math.ceil((4095 + widest.reduce((sum, width) => sum + width, 14)) / 4096) * 4096;
+    for (const [i, width] of widest.entries()) {
+      const start = i === 0 ? 14 : 4095;
+      const grown = spans.slice(0, i + 1);
+      grown[i] = { ...spans[i], start, end: start + width };
+      if (!quoteRunCut(grown, i, i + 1, total, calibration, limits, legacyIssuer, receiptBytes, native)) {
+        fail('CapacityPreflight', 'a record of this lineage could outgrow a Run of its own once its proof is replaced');
+      }
+    }
+  };
+  return { spans, operations: spans.length, n, quoted, checkWidest };
+}
+
+/**
+ * Plan the Runs of a session again for the signed burn it carries, with the scheduler, calibration and transaction limits of the return's
+ * plan. The release's bound on the number of Runs is for new burns. This one has to finish, whatever number it takes.
+ */
+export function planSessionRuns(burned: Uint8Array, plan: { qualified: boolean; receiptBytes?: number }, calibration: RecoveryCalibration,
+  limits: RecoveryLimits, erc20: boolean, issuerBatches = false): RecoveryQuote[] {
+  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(burned), calibration, limits, erc20 && !(plan.qualified && issuerBatches),
+    undefined, plan.receiptBytes, [], !erc20, true);
+  return plan.qualified ? quoteB1RunSchedule(operations, quoted, erc20, operations, issuerBatches) : scheduleRecoveryRuns(operations, quoted);
 }
 
 /** Price the current lineage or its largest possible next records at network limits. */
@@ -411,8 +447,8 @@ export function quoteRunCut(spans: readonly RecoveryRunSpan[], from: number, end
 
 /** Price each remaining scheduled run at the same bounds used at admission. */
 export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer): RecoveryQuote[] {
-  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, legacyIssuer, undefined, receiptBytes, [], native);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer, signed = false): RecoveryQuote[] {
+  const { operations, quoted } = prospectiveRunQuotes(Uint8Array.from(held), calibration, limits, legacyIssuer, undefined, receiptBytes, [], native, signed);
   const quotes: RecoveryQuote[] = [];
   let from = 0;
   for (const [index, count] of cuts.entries()) {
@@ -432,19 +468,19 @@ export function quoteScheduledRecoveryRuns(held: Uint8Array, cuts: readonly numb
 }
 
 export function checkRemainingRecoveryRuns(held: Uint8Array, cuts: readonly number[], confirmedCuts: number,
-  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer): bigint {
-  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, legacyIssuer, receiptBytes, native).reduce((fee, quote) => fee + quote.fee, 0n);
+  calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = false, receiptBytes = RECEIPT_BYTES, native = !legacyIssuer, signed = false): bigint {
+  return quoteScheduledRecoveryRuns(held, cuts, confirmedCuts, calibration, limits, legacyIssuer, receiptBytes, native, signed).reduce((fee, quote) => fee + quote.fee, 0n);
 }
 
 /** Reprice the saved fallback, including every possible settlement suffix, at the live signing limits. */
 export function quoteScheduledRecoveryFee(held: Uint8Array, K: bigint,
-  schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint; receiptBytes?: number },
+  schedule: { cuts: readonly number[]; completedRuns: number; batch: number; advances: bigint; receiptBytes?: number; signed?: boolean },
   calibration: RecoveryCalibration, limits: RecoveryLimits, legacyIssuer = true, native = !legacyIssuer): bigint {
-  const { cuts, completedRuns, batch, advances, receiptBytes = RECEIPT_BYTES } = schedule;
+  const { cuts, completedRuns, batch, advances, receiptBytes = RECEIPT_BYTES, signed } = schedule;
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 1024 || advances < 0n || !validRecoveryLimits(limits)) {
     fail('CapacityPreflight', 'invalid admitted recovery schedule');
   }
-  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, legacyIssuer, receiptBytes, native);
+  const runs = checkRemainingRecoveryRuns(held, cuts, completedRuns, calibration, limits, legacyIssuer, receiptBytes, native, signed);
   const width = gapProofLen(K);
   const settle = quoteSettlementSuffixes(batch, width, calibration, limits, receiptBytes);
   if (!settle) fail('CapacityPreflight', 'admitted settlement suffix is outside the release limits');
@@ -473,8 +509,9 @@ export function scheduleRecoveryRuns(operations: number, quote: (from: number, e
 export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof decodeToken>, K: bigint, batch: number,
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number, issuerBatches = false) {
   if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
-  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, [], !erc20);
+  const { operations, quoted, checkWidest } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, [], !erc20);
   const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls, issuerBatches);
+  checkWidest();
   const gaps = quoteRecoveryGapBatch(K, batch, calibration, limits, B1_RECEIPT_BYTES);
   if (!gaps) fail('CapacityPreflight', 'unqualified full or short Advance or settlement suffix');
   return { run, ...gaps };
@@ -512,7 +549,7 @@ export function quoteB1RunSchedule(operations: number, quoted: (from: number, en
 /** Price the hypothetical terminal pair at its decoder cap, including its prefix, page alignment and worst later witnesses. */
 export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, trust: TrustInput, params: Params,
   deployment: RecoveryDeployment, calibration: RecoveryCalibration, limits: RecoveryLimits, backlog: RecoveryBacklog, startingSeal?: Uint8Array,
-  bounds?: Erc20SigningBounds,
+  bounds?: Erc20SigningBounds, beforeBurn = false,
 ): Promise<{ run: RecoveryQuote[]; advance: { quote: RecoveryQuote; calls: bigint }; settle: RecoveryQuote; settlementMaxGaps: number; totalFee: bigint; priorAttempts: bigint }> {
   limits = { ...limits };
   if (!validRecoveryLimits(limits)) fail('CapacityPreflight', 'invalid recovery payer limits');
@@ -527,8 +564,9 @@ export async function preflightRecovery(gamma: Uint8Array, held: Uint8Array, tru
   await verifyHeld(cfg, domain, trust, token);
   const seal = startingSeal === undefined ? null : await verifySealReceipt(cfg, domain, trust, startingSeal);
   if (burnIndex(cfg, domain, seal).a !== backlog.signedStart) fail('CapacityPreflight', 'unauthenticated signed start');
-  const { operations, quoted } = prospectiveRunQuotes(evidence, calibration, limits, cfg.erc20 !== undefined, token);
+  const { operations, quoted, checkWidest } = prospectiveRunQuotes(evidence, calibration, limits, cfg.erc20 !== undefined, token);
   const run = scheduleRecoveryRuns(operations, quoted);
+  if (beforeBurn) checkWidest();
   const need = recoveryGapNeed(backlog);
   const width = gapProofLen(cfg.K);
   const gap = (count: number) => quoteRange(gapShape('advanceGaps', count, width), 1, calibration, limits);

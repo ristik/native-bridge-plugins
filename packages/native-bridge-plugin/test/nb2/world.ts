@@ -128,8 +128,21 @@ export class FakeAggregator implements Aggregator {
   public time = 1_700_000_000n;
   public calls = 0;
   public renewals = 0;
+  /** How many siblings the path of a new proof has. Its renewed proofs keep them. */
+  public siblings = 0;
   private readonly leaves = new Map<string, { sid: Uint8Array; value: Uint8Array }>();
+  private readonly paths = new Map<string, number>();
   public constructor(public root: Root, private readonly movingProofs = false, public epoch = 1n) {}
+
+  /** One leaf, and one neighbour for each sibling its path has to have. */
+  private async addLeaf(smt: SparseMerkleTree, sid: Uint8Array, value: Uint8Array): Promise<void> {
+    await smt.addLeaf(sid, value);
+    for (let bit = 0; bit < (this.paths.get(toHex(sid)) ?? 0); bit++) {
+      const neighbour = Uint8Array.from(sid);
+      neighbour[bit >> 3] ^= 1 << (bit & 7);
+      await smt.addLeaf(neighbour, value);
+    }
+  }
 
   /** Every asked proof again, from one tree and under one certificate of the current epoch. */
   public async renew(proofs: readonly Uint8Array[]): Promise<Uint8Array[]> {
@@ -142,7 +155,7 @@ export class FakeAggregator implements Aggregator {
       return { sid, head: [version, cd, t] };
     }));
     const smt = new SparseMerkleTree(new DataHasherFactory(HashAlgorithm.SHA256, NodeDataHasher));
-    for (const { sid, value } of this.leaves.values()) await smt.addLeaf(sid, value);
+    for (const { sid, value } of this.leaves.values()) await this.addLeaf(smt, sid, value);
     const r = await smt.calculateRoot();
     const uc = await makeUc(this.root, AGG_PARTITION, r.hash.data, sha(concat(ascii('aggregator block'), r.hash.data)), ++this.time + 1n, this.epoch);
     return asked.map(({ sid, head }) => cTag(39033, cArr(...head, cBytes(InclusionCertificate.create(r, sid).encode()), uc)));
@@ -160,7 +173,8 @@ export class FakeAggregator implements Aggregator {
     }
     const t = ++this.time;
     const smt = new SparseMerkleTree(new DataHasherFactory(HashAlgorithm.SHA256, NodeDataHasher));
-    await smt.addLeaf(sid, HU(cArr(cBytes(cd.transactionHash.data), cUint(t))));
+    if (this.siblings) this.paths.set(toHex(sid), this.siblings);
+    await this.addLeaf(smt, sid, HU(cArr(cBytes(cd.transactionHash.data), cUint(t))));
     const r = await smt.calculateRoot();
     const uc = await makeUc(this.root, AGG_PARTITION, r.hash.data, sha(concat(ascii('aggregator block'), r.hash.data)), t + 1n, this.epoch);
     const proof = cTag(39033, cArr(cUint(1), request, cUint(t), cBytes(InclusionCertificate.create(r, sid).encode()), uc));

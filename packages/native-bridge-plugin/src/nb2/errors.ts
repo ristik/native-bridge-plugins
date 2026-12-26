@@ -130,6 +130,15 @@ export class SealTooSoonError extends WalletError {
   }
 }
 
+/** Nothing was signed. The same call goes on once the payer allows `needed` wei for all attempts of this return together. */
+export class FeeBudgetError extends Nb2Error {
+  public constructor(public readonly needed: bigint, public readonly allowed: bigint, renewed: boolean) {
+    super('CapacityPreflight', `the remaining route needs a fee budget of ${needed} wei with everything already spent, and the ` +
+      `${renewed ? 'renewed' : 'original'} payer authorization allows ${allowed} wei. Approve a renewed authorization with a larger fee budget to continue`);
+    this.name = 'FeeBudgetError';
+  }
+}
+
 /** The payer's latest nonce is ahead of its certified nonce. */
 export class PayerCertificationPendingError extends WalletError {
   public constructor() {

@@ -142,7 +142,7 @@ test('both SDKs share renewal digests, and a renewed budget counts every attempt
   const check = (saved: ReturnRecord) => bridge['checkOrdinaryBudget'](saved, from, request, raw.length, 1_000_000n, renewal, caps);
   await check(record);
   for (const renewals of [undefined, [tag], ['0x' + '00'.repeat(32)]]) {
-    await assert.rejects(check({ ...record, sends: [{ ...send, renewals }] }), /exceeds the remaining renewed B1 fee budget/);
+    await assert.rejects(check({ ...record, sends: [{ ...send, renewals }] }), /needs a fee budget of \d+ wei.* the renewed payer authorization allows/);
   }
 });
 

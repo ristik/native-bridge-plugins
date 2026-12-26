@@ -20,7 +20,7 @@ import { HE } from '../../src/nb2/crypto.js';
 import { recoveryGeneration } from '../../src/nb2/recovery.js';
 import { quoteB1Recovery, quoteRecovery, type RecoveryCalibrationRange, type RecoveryLimits } from '../../src/nb2/recovery-cost.js';
 import { GapTree, gapProofLen, nextHead, segmentSealedData } from '../../src/nb2/segment.js';
-import { decodeToken } from '../../src/nb2/token.js';
+import { decodeToken, encodeToken, MAX_MINT_PROOF } from '../../src/nb2/token.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { encodeReturnData } from '../../src/nb2/verify.js';
 import { FakeAggregator, FakeChain, evmAccount, key, makeConfig, makeRoot } from './world.js';
@@ -187,6 +187,19 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
   const atGasCap = { ...row('redeemRecovered', 0, 2), execution: 14_322_953n };
   assert.equal(quoteRecovery(maxShape, { ...calibration, ranges: [atGasCap] }, bounds)?.gas, 24_000_000n);
   assert.equal(quoteRecovery(maxShape, { ...calibration, ranges: [{ ...atGasCap, execution: atGasCap.execution + 1n }] }, bounds), null);
+});
+
+// The first record fits into 12 pages with the longest proof, and into 13 with the block history witness too. A later record needs 12.
+test('a return is only priced when each record fits into a Run of its own at its largest size', async () => {
+  const minting = decodeToken((await minted()).token);
+  // only the length of the record counts here
+  const held = { ...minting, allocation: new Uint8Array(), mintRaw: new Uint8Array(12 * 4096 - 34 - MAX_MINT_PROOF - 500) };
+  const run = (receipt: boolean, pages: number): RecoveryCalibrationRange => ({ ...row('run', 1, 0), minReceiptBytes: receipt ? 1 : 0,
+    max: { ...row('run', 1, 0).max, receiptBytes: receipt ? B1_RECEIPT_BYTES : 0, pages } });
+  const quote = (first: number, later: number) => quoteB1Recovery(encodeToken(held), held, 64n, 3, { pins: new Uint8Array(32), runtimeHash: new Uint8Array(32),
+    ranges: [run(false, first), run(true, later), ...rows.filter(({ max }) => max.entry !== 'run')] }, bounds, false, 32);
+  assert.equal(quote(13, 12).run.length, 2);
+  for (const [first, later] of [[12, 12], [13, 11]]) assert.throws(() => quote(first, later), { ...refusal, message: /outgrow a Run of its own/ });
 });
 
 for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault with seal spacing ${spacing}`, async () => {

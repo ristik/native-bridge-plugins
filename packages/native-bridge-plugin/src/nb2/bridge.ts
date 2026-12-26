@@ -27,7 +27,7 @@ import {
   TOPIC, depositTopic, decodeDepositProof, decodeReceiptBacking, depositIntentSecret, depositSalt, encodeDepositProof, encodeReceiptBacking, firstOwnerOf, rhoOf, verifyDepositEvidence, verifyReceiptLog,
 } from './deposit.js';
 import { ERC20_RETURN_RISKS, erc20Create2, type Erc20ActivationPins } from './erc20.js';
-import { Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
+import { FeeBudgetError, Nb2Error, PayerCertificationPendingError, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { allSeals, certificateCount, depositOf, planReturnSeals, replaceOldSeals, renewLineage, sealEpochs } from './fresh.js';
 import { discoverIssuer } from './issuer-rpc.js';
@@ -35,11 +35,11 @@ import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type Issu
 import { decodeHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
-  Journal, continuationReserve, dec, executionPayerOf, hex, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
-  type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type PayoutReceiptLocation, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
+  Journal, continuationReserve, dec, executionPayerOf, hex, sessionPlan, undec, unhex, payerNonceLimit, remainingOrdinaryAttempts, remainingRecoveryCalls, remainingRecoveryFee,
+  type PayerCommitments, type DepositRecord, type IntentsRecord, type JournalStore, type PayoutReceiptLocation, type RecoverySessionPlan, type ReturnRecord, type SendRecord, type SplitRecord, type StagedB1Payout,
 } from './journal.js';
 import { recoveredSettlementEta, recoveryGeneration, type CertifiedVaultHead, type RecoveryDeployment } from './recovery.js';
-import { checkCirculationRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
+import { checkCirculationRunWidths, checkRecoveryCalibration, ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, planSessionRuns, preflightRecovery, quoteB1Recovery, quoteErc20Call, quoteOrdinaryExecution, quoteScheduledRecoveryFee,
   validRecoveryLimits, type Erc20SigningBounds, type OrdinaryCalibrationRange,
   type RecoveryBacklog, type RecoveryCalibration, type RecoveryLimits } from './recovery-cost.js';
 import { burnIndex, capacityExceeded, capacityPreflight, maxProofs, checkStateRead, verifySealReceipt, type SealReceipt } from './rules.js';
@@ -54,6 +54,15 @@ import { bindTrust, isCertificationTrustPending, sealEpoch, type TrustInput } fr
 import { burnTransitionId, decodeEvidence, encodeReturnData, evidenceOf, redemptionId, verifyHeld, verifyPart, verifySplit, type Verdict } from './verify.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+
+/** Whether `burned` is `source` with the burn after it and every proof unchanged. */
+function isBurnOf(burned: Uint8Array, source: Uint8Array): boolean {
+  const token = decodeToken(burned);
+  token.transfersRaw.pop();
+  token.transfers.pop();
+  token.proofs.pop();
+  return eq(encodeToken(token), source);
+}
 
 type CertifiedBlock = { header: Header; hash: Uint8Array };
 
@@ -2055,8 +2064,8 @@ export class NativeBridgeV2 {
   /** The calls and fees still needed at the payer's current cap, including this payout's own route. */
   public async b1PayoutSchedule(record: ReturnRecord, payer: Uint8Array, nonce: bigint, terms: B1PayoutTerms = {},
     continuation?: B1PayoutSchedule): Promise<B1PayoutSchedule | undefined> {
-    const plan = record.recovery;
-    if (!plan?.admission) return;
+    if (!record.recovery?.admission) return;
+    const plan = sessionPlan(record);
     const used = new Set(record.sends.map(({ raw }) => decodeSignedTx(unhex(raw)))
       .filter(({ from, request }) => eq(from, payer) && request.chainId === this.cfg.chainId && request.nonce < nonce)
       .map(({ request }) => request.nonce));
@@ -2188,7 +2197,7 @@ export class NativeBridgeV2 {
     const plan = await this.retryingTrust(async (trust) => {
       const { source, seal } = await this.planSeals(record, trust);
       return preflightRecovery(this.opts.pins.gamma, source, trust, buildParams(this.opts.pins.build), deployment, calibration,
-        { ...limits, balance: funds.balance }, backlog, seal, bounds);
+        { ...limits, balance: funds.balance }, backlog, seal, bounds, record.status === 'planned');
     });
     const priced = { generation: hex(recoveryGeneration(deployment.salt, this.domain)),
       calls: dec(BigInt(plan.run.length) + plan.advance.calls + 1n + plan.priorAttempts), totalFee: dec(plan.totalFee),
@@ -2528,15 +2537,58 @@ export class NativeBridgeV2 {
     });
   }
 
-  /** Bring the seals of a certified burn up to date for a payout by recovery. The returned record holds the renewed burn. */
-  public settleReturnSeals(returnId: Uint8Array): Promise<ReturnRecord> {
+  /** The transaction limits of the plan the payer admitted. */
+  public admittedRecoveryLimits({ envelope, ordinary }: NonNullable<ReturnRecord['recovery']>): RecoveryLimits {
+    const { pins } = this.opts;
+    return {
+      gas: envelope ? undec(envelope.gas) : pins.userGasLimit,
+      signedBytes: envelope?.signedBytes ?? Number(pins.maxEncodedTxBytes), calldataBytes: envelope?.calldataBytes ?? 393_216,
+      chainId: this.cfg.chainId, maxNonce: envelope ? undec(envelope.maxNonce) : 0n,
+      maxFeePerGas: undec(envelope?.maxFeePerGas ?? ordinary?.maxFeePerGas ?? '1'),
+      maxPriorityFeePerGas: envelope ? undec(envelope.maxPriorityFeePerGas) : 0n,
+      balance: 0n, feeBudget: 0n, worstCaseEnvelope: !envelope,
+    };
+  }
+
+  /**
+   * Bring the seals of a certified burn up to date for a payout by recovery. The returned record holds the renewed burn. Replaced proofs
+   * need a new session, so its Runs are planned again and kept with the return in `recoverySession`, before anything is signed for it.
+   * `sessionPlan` gives the plan in use.
+   */
+  public settleReturnSeals(returnId: Uint8Array, terms: { calibration: RecoveryCalibration; maxTransactionFee?: bigint }): Promise<ReturnRecord> {
     returnId = Uint8Array.from(returnId);
     return this.locked(`return/${toHex(returnId)}`, async () => {
       const rec = await this.returnRecord(returnId);
       this.requireRedeemable(rec);
       await this.settleSeals(rec, false);
+      const session = this.planSession(rec, terms);
+      if (session) {
+        rec.recoverySession = session;
+        await this.journal.putReturn(rec);
+      }
       return rec;
     });
+  }
+
+  /** The plan of a session on `record.burned`, unless the Runs in use were already planned for these proofs. */
+  private planSession(record: ReturnRecord, { calibration, maxTransactionFee }: { calibration: RecoveryCalibration; maxTransactionFee?: bigint }): RecoverySessionPlan | undefined {
+    const plan = record.recovery;
+    if (!plan) return;
+    const burned = unhex(record.burned!);
+    const id = toHex(HU(burned));
+    if (record.recoverySession ? record.recoverySession.id === id : isBurnOf(burned, unhex(record.source))) return;
+    const { admission } = plan;
+    const erc20 = !!this.cfg.erc20;
+    const limits = { ...this.admittedRecoveryLimits(plan), maxTransactionFee };
+    const run = planSessionRuns(burned, { qualified: !!admission, receiptBytes: admission?.receiptBytes }, calibration,
+      { ...limits, worstCaseEnvelope: !!admission || limits.worstCaseEnvelope }, erc20, this.issuerBatches());
+    const runCuts = run.map(({ shape }) => shape.operations);
+    const calls = undec(plan.calls) - BigInt(plan.runCuts.length) + BigInt(runCuts.length);
+    const attempts = remainingOrdinaryAttempts(plan);
+    const fee = quoteScheduledRecoveryFee(burned, this.cfg.K, { cuts: runCuts, completedRuns: 0, batch: plan.advanceGaps,
+      advances: calls - BigInt(runCuts.length) - attempts - 1n, receiptBytes: admission?.receiptBytes, signed: true },
+    calibration, limits, erc20 && !this.issuerBatches(), !erc20);
+    return { id, runCuts, calls: dec(calls), totalFee: dec(continuationReserve(fee, undec(plan.ordinary?.gas ?? '0') * limits.maxFeePerGas, attempts)) };
   }
 
   /**
@@ -2824,7 +2876,7 @@ export class NativeBridgeV2 {
   }
 
   private async reserveOrdinaryPayer(record: ReturnRecord, payer: Uint8Array, request: TxRequest, options: RedeemOptions): Promise<void> {
-    const plan = record.recovery!;
+    const plan = sessionPlan(record);
     const used = new Set<bigint>();
     if (record.sends.length) {
       const finalized = await this.evm.nonce(payer, 'finalized');
@@ -2864,12 +2916,13 @@ export class NativeBridgeV2 {
           if (request.maxPriorityFeePerGas > limits.maxPriorityFeePerGas || !quoteErc20Call(request.data.length, request.gas, {
             ...limits, maxNonce: request.nonce, maxFeePerGas: request.maxFeePerGas, maxPriorityFeePerGas: request.maxPriorityFeePerGas,
           })) fail('CapacityPreflight', 'ordinary call is outside the current payer limits');
-          const runs = BigInt(plan.runCuts.length);
+          const { runCuts } = plan;
+          const runs = BigInt(runCuts.length);
           const scheduledAdvances = undec(plan.calls) - remainingOrdinaryAttempts(plan) - 1n - runs;
           if (scheduledAdvances < 0n) fail('CapacityPreflight', 'admitted call count does not cover the recovery schedule');
           const advances = scheduledAdvances - (completed > runs ? completed - runs : 0n);
-          const fallback = quoteScheduledRecoveryFee(unhex(record.source), this.cfg.K, {
-            cuts: plan.runCuts, completedRuns: Number(completed < runs ? completed : runs),
+          const fallback = quoteScheduledRecoveryFee(unhex(record.recoverySession ? record.burned! : record.source), this.cfg.K, {
+            cuts: runCuts, signed: !!record.recoverySession, completedRuns: Number(completed < runs ? completed : runs),
             batch: plan.advanceGaps, advances: advances > 0n ? advances : 0n, receiptBytes: plan.admission?.receiptBytes,
           }, release.calibration, limits, !this.issuerBatches(), false);
           const attempts = remainingOrdinaryAttempts(plan, spentCalls);
@@ -3330,10 +3383,11 @@ export class NativeBridgeV2 {
       const atNonce = prior.get(request.nonce)!;
       prior.set(request.nonce, schedule.fee + (atNonce > allowance ? atNonce - allowance : 0n));
     }
-    if ((schedule && request.nonce + schedule.calls - 1n > maxNonce) ||
-        [...prior.values()].reduce((sum, fee) => sum + fee, 0n) > feeBudget) {
-      fail('CapacityPreflight', `ordinary payout exceeds the remaining ${renewal ? 'renewed' : 'original'} B1 fee budget`);
+    if (schedule && request.nonce + schedule.calls - 1n > maxNonce) {
+      fail('CapacityPreflight', `ordinary payout exceeds the nonces of the ${renewal ? 'renewed' : 'original'} B1 authorization`);
     }
+    const needed = [...prior.values()].reduce((sum, fee) => sum + fee, 0n);
+    if (needed > feeBudget) throw new FeeBudgetError(needed, feeBudget, !!renewal);
     if (schedule) {
       const outstanding = Array.from(prior).reduce((sum, [nonce, fee]) => nonce >= request.nonce ? sum + fee : sum, 0n);
       if (outstanding > balance) fail('CapacityPreflight', 'ordinary payout cannot fund the remaining B1 route');

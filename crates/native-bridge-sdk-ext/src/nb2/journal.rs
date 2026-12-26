@@ -501,6 +501,18 @@ pub struct PayerCommitments {
     pub fence: Option<PayerFence>,
 }
 
+/// The plan in use. The burn commits to `recovery`, so a later session keeps its own Runs, call count and fee reserve in
+/// `recoverySession`. The budget the payer allowed stays the one in `recovery`.
+pub(crate) fn session_plan(record: &ReturnRecord) -> Value {
+    let mut plan = record.extra.get("recovery").cloned().unwrap_or(Value::Null);
+    if let Some(session) = record.extra.get("recoverySession") {
+        for field in ["runCuts", "calls", "totalFee"] {
+            plan[field] = session[field].clone();
+        }
+    }
+    plan
+}
+
 pub(crate) fn remaining_recovery_calls(
     plan: &Value,
     completed: u64,
@@ -1632,7 +1644,7 @@ impl Journal {
     }
 
     fn recovery_progress_path(&self, chain_id: u64, record: &ReturnRecord) -> Result<String> {
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let generation = plan["generation"].as_str().unwrap_or("");
         unhex_n::<32>(generation)?;
         let cuts = plan["runCuts"]
@@ -1643,14 +1655,14 @@ impl Journal {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        // a session opened again on newer seals starts from its first Run
+        // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
         let session = record
             .extra
             .get("recoverySession")
-            .and_then(Value::as_str)
-            .map_or_else(String::new, |session| format!("{session}/"));
+            .and_then(|session| session["id"].as_str())
+            .unwrap_or("0");
         Ok(format!(
-            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/{session}",
+            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/{session}/",
             &record.base.domain[2..],
             &record.return_id[2..],
             &generation[2..],
@@ -1750,7 +1762,7 @@ impl Journal {
                 }
             }
             if active {
-                let recovery = &rec.extra["recovery"];
+                let recovery = &session_plan(&rec);
                 let progress =
                     self.finalized_recovery_progress(chain_id, &rec, check.finalized_block)?;
                 let used = ordinary.len() as u64;
@@ -1931,7 +1943,7 @@ impl Journal {
                 if check.signing_nonce.is_some() {
                     current.require_execution_payer(payer)?;
                 }
-                let recovery = &current.extra["recovery"];
+                let recovery = &session_plan(&current);
                 let cap = recovery["envelope"]["maxNonce"]
                     .as_str()
                     .map(undec64)

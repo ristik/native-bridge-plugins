@@ -199,6 +199,8 @@ export interface ReturnRecord extends Base {
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
   };
+  /** The Runs of a recovery session that started on replaced proofs. Absent while the Runs of `recovery` are in use. */
+  recoverySession?: RecoverySessionPlan;
   /** The certified burned part: the redeem evidence's token. */
   burned?: Hex;
   eta?: Hex;
@@ -267,6 +269,20 @@ export interface PayerCommitments {
   contestedDrain?: boolean;
   cancel?: () => Promise<void>;
   retain?: () => Promise<void>;
+}
+
+/** The burn commits to `recovery`, so a later session keeps its own Runs, call count and fee reserve beside it. */
+export interface RecoverySessionPlan {
+  /** The SHA-256 (hex, no 0x) of the burned token the session is bound to. */
+  id: string;
+  runCuts: number[]; calls: Dec; totalFee: Dec;
+}
+
+/** The plan in use. The budget the payer allowed stays the one in `recovery`. */
+export function sessionPlan(record: ReturnRecord): NonNullable<ReturnRecord['recovery']> {
+  if (!record.recoverySession) return record.recovery!;
+  const { runCuts, calls, totalFee } = record.recoverySession;
+  return { ...record.recovery!, runCuts, calls, totalFee };
 }
 
 /** Calls still reserved after a verified prefix of the admitted continuation. */
@@ -993,9 +1009,10 @@ export class Journal {
   }
 
   private recoveryProgressPath(chainId: bigint, record: ReturnRecord): string {
-    const plan = record.recovery!;
+    const plan = sessionPlan(record);
+    // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
     return `nb2/payer-progress/v2/${chainId}/${record.domain.slice(2)}/${record.returnId.slice(2)}/` +
-      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/`;
+      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/${record.recoverySession?.id ?? '0'}/`;
   }
 
   public async finalizedRecoveryProgress(chainId: bigint, record: ReturnRecord, finalizedBlock?: PayerCheck['finalizedBlock']): Promise<RecoveryProgress | undefined> {
@@ -1041,9 +1058,9 @@ export class Journal {
       if (!active(rec)) continue;
       const progress = await this.finalizedRecoveryProgress(chainId, rec, options.finalizedBlock);
       const used = BigInt(ordinary.size);
-      commitment.fees += remainingRecoveryFee(rec.recovery!, progress, used);
+      commitment.fees += remainingRecoveryFee(sessionPlan(rec), progress, used);
       // The signed-nonce check below must pass before any of these ordinary nonces can count as used.
-      const calls = remainingRecoveryCalls(rec.recovery!, progress?.completed ?? 0n, used);
+      const calls = remainingRecoveryCalls(sessionPlan(rec), progress?.completed ?? 0n, used);
       commitment.calls += calls;
       const cap = rec.recovery!.envelope?.maxNonce;
       (commitment.nonceWindows ??= []).push({ calls, maxNonce: cap === undefined ? undefined : undec(cap) });
@@ -1121,7 +1138,7 @@ export class Journal {
         const cap = admitted === undefined || options.renewedB1 ? (1n << 64n) - 1n : undec(admitted);
         const maxNonce = payerNonceLimit(options.maxNonce !== undefined && options.maxNonce < cap ? options.maxNonce : cap, commitment);
         const calls = commitment.contestedDrain
-          ? options.remainingCalls ?? remainingRecoveryCalls(current.recovery!,
+          ? options.remainingCalls ?? remainingRecoveryCalls(sessionPlan(current),
             (await this.finalizedRecoveryProgress(chainId, current, options.finalizedBlock))?.completed ?? 0n)
           : 1n;
         if (nonce === undefined || calls < 1n || nonce < (commitment.finalizedNonce ?? 0n) || nonce + calls - 1n > maxNonce) {

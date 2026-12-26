@@ -22,9 +22,10 @@ A certificate counts only in the newest root epoch or the one before (bft-core#1
 A recovery session is bound to the certificates its lineage had when it was opened. The reference wallet replaces an expired session itself. An integrator that builds the packets with `RecoverySession` does this:
 
 1. Before each packet, compare its oldest seal with the epoch the vault's chain has imported: `checkReturnImport(cfg, { epoch: requiredSignerEpoch, oldest })`, in Rust `check_return_import`. For a Run, `oldest` is the older one of the packet's `oldestSignerEpoch` and `session.oldestSeal(from)`, because the later Runs have to open their certificates too. Rust's `holder_recovery_bid` makes this check and reports `SealsExpired`.
-2. When a certificate of a Run has expired, call `settleReturnSeals(returnId)` (`settle_return_seals`). Open a new session on the `burned` bytes it returns and start again with the first Run. The redemption ID stays. The Runs are paid for again, so check the remaining budget.
+2. When a certificate of a Run has expired, call `settleReturnSeals(returnId, { calibration })` (`settle_return_seals(&return_id)`). Open a new session on the `burned` bytes it returns and start again with the first Run. The redemption ID stays. The new proofs can be longer, so the call also plans the Runs again and stores them: take the cuts from `sessionPlan(record).runCuts` (`recovery_session_cuts`), not from `recovery`. They don't change until the next new session.
 3. When it returns the same bytes, or all Runs are done, only the predecessor receipt is too old. Give it its path with `currentReceipt` (`current_receipt`) and build the packet again.
 4. A packet that is already signed still has to use its nonce. Replace its fee, or let it fail.
+5. The Runs are paid for again. When the new session and everything already spent need more than the payer allowed, nothing is signed and the wallet throws `FeeBudgetError` with `needed` and `allowed` in wei (`Error::fee_budget()`). Ask the payer, then repeat the same call with a renewed authorization whose `feeBudget` is at least `needed`. The budget never grows by itself.
 
 This guide is for a wallet developer. It shows how to move native UCT between the EVM chain and Unicity with the TypeScript plug-in
 (`packages/native-bridge-plugin`, entry point `./nb2`). You don't handle segments, gap proofs or receipt tries yourself: the plug-in builds and
@@ -774,6 +775,7 @@ The table says what each error means and what your wallet does when it reaches y
 | `NoEntryForEpoch` (also inside `SealReceipt`) | verification | a certificate's epoch is newer than the held trust history | extend the history (`refreshTrust`) and retry; the evidence is not invalid |
 | `SealReceipt` (other inner rules) | planReturn | the newest seal receipt does not verify | use another provider; nothing is burned |
 | `CapacityPreflight` | planReturn, burn | the return would not fit the transaction-size limit or `userGasLimit`, with the history already owed plus the reserve, or its gas can't be estimated (a UC it cannot read, or a deployment the default estimate is not calibrated for) | **don't burn**. The token stays spendable on Unicity. See [Limits](#limits). |
+| `CapacityPreflight` as `FeeBudgetError` | recovery Runs, payout | the rest of the route needs a larger fee budget than the payer allowed. `needed` and `allowed` are in wei | nothing was signed. Repeat the call with a renewed authorization and a `feeBudget` of at least `needed` |
 | `InsufficientFunds` | planReturn, burn | the paying EVM address can't fund the worst-case gas limit | fund it; nothing is burned |
 | `RecipientRefused` | planReturn | the zero address or the vault | choose another recipient |
 | `StateReadNotAdmitted` / `ImplausibleIndex` | planReturn with `useStateRead` | a plain `state()` read is evidence only on a deployment whose manifest says `stateReadOnly`, and only within `maxJump` | use the seal receipt (the default) |

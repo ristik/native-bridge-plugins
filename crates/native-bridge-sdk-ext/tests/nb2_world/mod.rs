@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use native_bridge_sdk_ext::nb2::abi::{revert_data, selector, ErrArg};
@@ -309,6 +309,7 @@ pub struct AggState {
     pub certified: BTreeMap<[u8; 32], Vec<u8>>,
     pub renewals: u64,
     leaves: BTreeMap<[u8; 32], [u8; 32]>,
+    paths: BTreeMap<[u8; 32], usize>,
     pub time: u64,
     pub calls: u64,
 }
@@ -317,6 +318,8 @@ pub struct FakeAggregator {
     pub root: Mutex<Arc<Root>>,
     /// The client can't ask for newer proofs.
     pub no_renewal: AtomicBool,
+    /// How many siblings the path of a new proof has. Its renewed proofs keep them.
+    pub siblings: AtomicUsize,
     pub st: Mutex<AggState>,
     /// The aggregator is unreachable.
     pub down: AtomicBool,
@@ -329,6 +332,7 @@ impl FakeAggregator {
         FakeAggregator {
             root: Mutex::new(root),
             no_renewal: AtomicBool::new(false),
+            siblings: AtomicUsize::new(0),
             st: Mutex::new(AggState {
                 time: 1_700_000_000,
                 ..Default::default()
@@ -373,6 +377,19 @@ fn radix_tree(
     hu(&[&[0x01, depth as u8], &region, &sides[0], &sides[1]])
 }
 
+/// These leaves in key order, each with one neighbour for every sibling its path has to have.
+fn with_neighbours(st: &AggState, leaves: &[([u8; 32], [u8; 32])]) -> Vec<([u8; 32], [u8; 32])> {
+    let mut all: BTreeMap<_, _> = leaves.iter().copied().collect();
+    for (key, value) in leaves {
+        for at in 0..st.paths.get(key).copied().unwrap_or(0) {
+            let mut neighbour = *key;
+            neighbour[at / 8] ^= 0x80 >> (at % 8);
+            all.insert(neighbour, *value);
+        }
+    }
+    all.into_iter().collect()
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -402,6 +419,7 @@ impl Aggregator for FakeAggregator {
         }
         st.time += 1;
         let leaves: Vec<_> = st.leaves.iter().map(|(k, v)| (*k, *v)).collect();
+        let leaves = with_neighbours(&st, &leaves);
         let root = radix_tree(&leaves, None, &mut (vec![], vec![]));
         let uc = make_uc(
             &self.root.lock().unwrap().clone(),
@@ -452,7 +470,11 @@ impl Aggregator for FakeAggregator {
         }
         st.time += 1;
         let t = st.time;
-        let root = hu(&[&[0x00], &sid, &leaf_value(cd.transaction_hash().data(), t)]);
+        st.paths.insert(sid, self.siblings.load(Ordering::SeqCst));
+        let leaves = with_neighbours(&st, &[(sid, leaf_value(cd.transaction_hash().data(), t))]);
+        let mut path = (vec![0u8; 32], Vec::<Vec<u8>>::new());
+        let root = radix_tree(&leaves, Some(&sid), &mut path);
+        let path = [path.0, path.1.concat()].concat();
         let uc = make_uc(
             &self.root.lock().unwrap().clone(),
             AGG_PARTITION,
@@ -462,7 +484,7 @@ impl Aggregator for FakeAggregator {
         );
         let proof = c_tag(
             39033,
-            &c_arr(&[&c_uint(1), request, &c_uint(t), &c_bytes(&[0u8; 32]), &uc]),
+            &c_arr(&[&c_uint(1), request, &c_uint(t), &c_bytes(&path), &uc]),
         );
         st.certified.insert(sid, proof.clone());
         Ok(proof)
