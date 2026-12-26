@@ -244,6 +244,64 @@ const ORDINARY_GAPS: u64 = 1_024;
 pub const RETURN_MARKET_FEES: &str =
     "Your return competes with other EVM transactions at market fees. Higher fees can delay payout.";
 
+/// Round up to six significant digits, keeping small positive amounts visible.
+fn format_uct_fee(wei: &BigUint) -> String {
+    let places = wei.to_string().len().saturating_sub(6);
+    let scale = BigUint::from(10u8).pow(places as u32);
+    let rounded = (wei + &scale - 1u8) / &scale * scale;
+    format_uct_decimal(&rounded, 18)
+}
+
+fn format_uct_decimal(value: &BigUint, places: usize) -> String {
+    let digits = format!("{value:0width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{whole} UCT")
+    } else {
+        format!("{whole}.{fraction} UCT")
+    }
+}
+
+fn fee_rate(wei_per_gas: &BigUint) -> String {
+    format_uct_decimal(wei_per_gas, 12)
+}
+
+fn return_fee_text(
+    calls: u64,
+    gas: &BigUint,
+    fee: &BigUint,
+    reserve: &BigUint,
+    max_calls: u64,
+    cap: &BigUint,
+) -> String {
+    let transactions = |n| {
+        if n == 1 {
+            "1 transaction".to_owned()
+        } else {
+            format!("{n} transactions")
+        }
+    };
+    let digits = gas.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    format!(
+        "Expect {} using up to {grouped} gas. At current fees, that costs about {}.\n\
+         Keep {} available for up to {}. Your fee cap is {} per million gas.\n\
+         The wallet may need more transactions if someone else makes the 64th payment in the vault’s current group before you. \
+         Higher market fees can also use more of the reserve. Other returns can delay yours.\n\
+         If fees exceed your cap or the reserve runs out, the wallet pauses. Wait for fees to fall or raise the cap or budget. \
+         Fees can use up the reserve before you are paid. Your funds stay in the vault for this return until it is paid. There is no deadline.",
+        transactions(calls), format_uct_fee(fee), format_uct_fee(reserve),
+        transactions(max_calls), fee_rate(cap)
+    )
+}
+
 /// Execution bounds of a qualified release. Fee amounts are the payer's choice and are not part of it.
 #[derive(Debug, Clone, Copy)]
 struct AdmissionBounds {
@@ -500,8 +558,13 @@ impl PayoutCaps {
             return fail_d(
                 Rule::CapacityPreflight,
                 format!(
-                    "the payer's fee caps cannot cover current fees (base {}, tip {} wei per gas). Wait for fees to fall or raise the caps",
-                    market.base_fee, market.priority
+                    "Your fee caps cannot cover current fees. Per million gas, the base fee is {} \
+                     and the tip is {}. Your caps are {} total and {} for the tip. \
+                     Wait for fees to fall or raise the caps.",
+                    fee_rate(&market.base_fee),
+                    fee_rate(&market.priority),
+                    fee_rate(&self.fee),
+                    fee_rate(&self.tip)
                 ),
             );
         }
@@ -551,13 +614,14 @@ struct PayoutCall<'a> {
 pub struct HolderAdmissionPrice {
     /// The reserve: every priced call at its gas limit and the payer's fee cap.
     pub total_fee: BigUint,
-    /// The same calls at the certified base fee and the current tip.
+    /// The selected route at its gas limits, the certified base fee and the current tip.
     pub estimated_fee: BigUint,
     pub base_fee_per_gas: BigUint,
     /// Show these market terms alongside the priced limits before owner signing.
     pub market_fee_disclosure: String,
     pub max_fee_per_gas: BigUint,
     pub max_priority_fee_per_gas: BigUint,
+    /// Maximum transactions covered by the reserve.
     pub calls: u64,
     /// Seals after the quote that the reserve still covers.
     pub reserve_segments: u64,
@@ -3164,7 +3228,8 @@ impl NativeBridgeV2 {
             return fail_d(
                 Rule::CapacityPreflight,
                 format!(
-                    "this return reserves {total_fee} wei. Fund the payer or approve a larger fee budget"
+                    "this return reserves {}. Fund the payer or approve a larger fee budget",
+                    format_uct_fee(&total_fee)
                 ),
             );
         }
@@ -3194,17 +3259,33 @@ impl NativeBridgeV2 {
             });
         }
         record.extra.insert("recovery".into(), plan);
-        let gas = &total_fee / &limits.max_fee_per_gas;
+        // The reserve covers future seals and retries. The estimate uses the selected route at this head.
+        let (calls, gas) = if let Some((gas, _, _)) = &ordinary {
+            (1, BigUint::from(*gas))
+        } else {
+            let advances = b1_advances(segment - a, bounds.advance_batch);
+            let runs = route
+                .run
+                .iter()
+                .map(|call| BigUint::from(call.gas))
+                .sum::<BigUint>();
+            (
+                route.run.len() as u64 + advances + 1,
+                runs + BigUint::from(route.advance.gas) * advances + route.settle.gas,
+            )
+        };
+        let estimated_fee = &gas * (&market.base_fee + tip);
         let price = HolderAdmissionPrice {
-            estimated_fee: gas * (&market.base_fee + tip),
-            base_fee_per_gas: market.base_fee,
-            market_fee_disclosure: format!(
-                "{RETURN_MARKET_FEES} This quote reserves {total_fee} wei for {} transactions at no more than {} wei/gas. \
-                 Above that cap, or once the reserve is used, the wallet pauses. Wait for fees to fall, or raise the cap or the budget. \
-                 Fees can use up this budget while the principal is still in the vault. It stays there for this return until the return is paid. \
-                 The payout has no deadline, and other returns can delay it.",
-                reserve.calls, limits.max_fee_per_gas
+            market_fee_disclosure: return_fee_text(
+                calls,
+                &gas,
+                &estimated_fee,
+                &total_fee,
+                reserve.calls,
+                &limits.max_fee_per_gas,
             ),
+            estimated_fee,
+            base_fee_per_gas: market.base_fee,
             max_fee_per_gas: limits.max_fee_per_gas,
             max_priority_fee_per_gas: limits.max_priority_fee_per_gas,
             calls: reserve.calls,
