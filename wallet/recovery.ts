@@ -234,11 +234,12 @@ function recoveryEmitter(w: Wallet): Uint8Array | undefined {
 export function ordinaryPayout(w: Wallet, rec: ReturnRecord, policy?: PayerPolicy): RedeemOptions {
   const recovery = recoveryEmitter(w);
   if (!policy) return { recovery, retryReceiptLimit: w.retryReceiptLimit };
+  const release = w.bridge.cfg.erc20 && w.release.recovery !== undefined ? recoveryRelease(w) : undefined;
   return {
     envelope: ordinaryEnvelope(w, policy),
     erc20Policy: policy,
     b1Renewal: policy.renewal,
-    erc20Recovery: w.bridge.cfg.erc20 && w.release.recovery !== undefined ? recoveryRelease(w) : undefined,
+    erc20Recovery: release && { deployment: release.deployment, calibration: release.calibration },
     archives: readers(w, policy),
     recovery,
     retryReceiptLimit: w.retryReceiptLimit,

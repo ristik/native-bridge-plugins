@@ -20,6 +20,7 @@
  * Every key derives from the one secret: the EVM key is the secret itself, the bridge key k_w and the Unicity owner keys are tagged hashes
  * of it. That is a test derivation; a production wallet derives them from its own seed scheme.
  */
+import { OrdinaryCapacityError } from '../packages/native-bridge-plugin/src/nb2/bridge.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
@@ -1248,7 +1249,13 @@ export async function resumePayout(w: Wallet, rec: ReturnRecord, policy: PayerPo
   const ordinaryExhausted = rec.recovery?.admission && used >= Number(rec.recovery.ordinary?.attemptsBeforeFallback ?? '0');
   const preferRecovery = cold || hasPeerComplete(w, rec) || ordinaryExhausted || (rec.recovery && !rec.recovery.ordinary);
   try {
-    return await (preferRecovery && !ordinary ? recoverStep(w, rec, policy) : redeemOrdinary(w, rec, policy));
+    if (preferRecovery && !ordinary) return await recoverStep(w, rec, policy);
+    try {
+      return await redeemOrdinary(w, rec, policy);
+    } catch (error) {
+      if (ordinary || !(error instanceof OrdinaryCapacityError)) throw error;
+      return await recoverStep(w, rec, policy);
+    }
   } catch (error) {
     const alreadyPaid = error instanceof WalletError && error.reason === 'AlreadyPaid' ||
       error instanceof Nb2Error && error.rule === 'AlreadyPaid';

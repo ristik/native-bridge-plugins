@@ -305,6 +305,8 @@ pub struct IssuerMeasurement {
     pub bounds: serde_json::Value,
     /// Recovery rows with decimal execution and gas and integral byte counts.
     pub ranges: Vec<serde_json::Value>,
+    /// Ordinary payout rows from the same profile, empty for a recovery-only release.
+    pub ordinary_ranges: Vec<serde_json::Value>,
     pub payout_logs: serde_json::Value,
 }
 
@@ -354,6 +356,7 @@ impl IssuerAdmission {
             deployment: self.deployment.clone(),
             calibration: Box::new(self.calibration.clone()),
             limits,
+            // The Rust issuer policy selects recovery. The wallet also prices the ordinary rows.
             ordinary_attempts: 0,
             admission: ReturnAdmission::Qualified(Box::new(self.release.clone())),
         }
@@ -601,6 +604,7 @@ pub fn derive_issuer_admission(
         || policy.emitter_digest == [0; 32]
         || policy.seal_spacing_blocks >= 1 << 53
         || measured.bounds["assetClass"] != "erc20-exact"
+        || (measured.bounds["ordinaryAttempts"] == 1) == measured.ordinary_ranges.is_empty()
         || measured.payout_logs != json!([{"topics": 3, "dataLength": 32}])
         || !(21_001..=24_000_000).contains(&gas)
         || !(68..=393_216).contains(&calldata_bytes)
@@ -644,7 +648,7 @@ pub fn derive_issuer_admission(
         "verifierRuntime": hex(&cfg.verifier_code_hash), "recoveryRuntime": hex(&identity.recovery_runtime),
         "recoveryPins": hex(&erc20.pins), "profileSha256": hex(&cfg.semantic_profile_hash),
         "specification": HOLDER_TERMS_SPECIFICATION.into_iter().collect::<BTreeMap<_, _>>(),
-        "calibrationSha256": hex(&release_json_digest(&json!({"ranges": measured.ranges, "ordinaryRanges": []}))?),
+        "calibrationSha256": hex(&release_json_digest(&json!({"ranges": measured.ranges, "ordinaryRanges": measured.ordinary_ranges}))?),
         "admissionBoundsSha256": hex(&release_json_digest(&measured.bounds)?),
         "blockPolicySha256": hex(&Sha256::digest(&policy.generation_profile)), "receiptRule": RECEIPT_RULE_V2,
         "emitterDigest": hex(&policy.emitter_digest), "token": hex(&erc20.token), "tokenRuntime": hex(&identity.token_runtime),

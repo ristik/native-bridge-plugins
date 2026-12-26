@@ -28,7 +28,7 @@ import { framedProof, successor, withSeal, withoutQuorum } from '../packages/nat
 import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugin/test/nb2/world.js';
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode } from './issuer.js';
-import { readRecoveryRelease } from './recovery.js';
+import { readOrdinaryRanges, readRecoveryRelease } from './recovery.js';
 import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, retry, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
@@ -638,6 +638,10 @@ test('ERC20 manifest build and issuer profile are checked before wallet creation
 test('a reopened issuer wallet derives recovery even if its locator file adds forged release fields', async () => {
   const {root, chain, network, token, creation, activation, rpc} = await certifiedIssuerFixture();
   const {policy} = admissionFixture();
+  const measured = policy.measurements.FixedSupplyToken!;
+  measured.bounds = { ...measured.bounds, ordinaryAttempts: 1 };
+  measured.ordinaryRanges = [{ maxEvidenceBytes: 56_000, maxOperations: 2, maxGaps: 0n,
+    execution: 4_000_000n, maxSignedBytes: 56_400, maxGas: 7_000_000n }];
   const dir = tmp();
   await issuerTable(chain, dir, network.factory);
   const profile = join(dir, 'issuer-network.json');
@@ -662,6 +666,7 @@ test('a reopened issuer wallet derives recovery even if its locator file adds fo
     return release;
   }
   const wallet = await open();
+  assert.deepEqual(readOrdinaryRanges(wallet.release), measured.ordinaryRanges);
   const calibration = readRecoveryRelease(wallet.release, wallet.pins.vaultRuntimeCodeHash, wallet.bridge.domain).calibration;
   writeLocator({...locator, recovery: {ranges: []}, admissionEnvelope: {binding: {}}, pins: {}, issuerBinding: 'changed'});
   const resumed = await open();

@@ -40,6 +40,7 @@ export function readIssuerPolicy({path, sha256}: IssuerProfilePin): IssuerAdmiss
     if (template !== 'FixedSupplyToken' && template !== 'CappedMintToken') throw new Error('unknown measured issuer template');
     const m = rawMeasurement as IssuerMeasurement;
     measurements[template as IssuerTemplate] = { bounds: m.bounds, payoutLogs: m.payoutLogs,
+      ordinaryRanges: m.ordinaryRanges?.map(r => ({ ...r, maxGaps: decimal(r.maxGaps), execution: decimal(r.execution), maxGas: decimal(r.maxGas) })),
       ranges: m.ranges.map(r => ({ ...r, execution: decimal(r.execution), maxGas: decimal(r.maxGas) })) };
   }
   const generationProfile = Buffer.from(readFileSync(resolve(dirname(path), 'b1-profile.json')));
@@ -140,7 +141,7 @@ export async function issuerActivationCode(pin: IssuerProfilePin, network: Issue
 export function localIssuerRelease(identity: IssuerIdentity, policy: IssuerAdmissionPolicy, profile: IssuerProfilePin) {
   const admitted = deriveIssuerAdmission(identity, policy);
   const n = policy.network;
-  const { envelope, deployment, calibration, payoutLogs } = admitted;
+  const { envelope, deployment, calibration, ordinaryRanges, payoutLogs } = admitted;
   return { status: 'testnet-provisional', realValueAuthorized: false, issuerProfileSha256: profile.sha256,
     profile: {specification: envelope.binding.specification}, admissionEnvelope: envelope,
     pins: {build: 'production', gamma: hex(identity.gamma), vaultRuntimeCodeHash: hex(identity.vaultRuntime),
@@ -149,7 +150,8 @@ export function localIssuerRelease(identity: IssuerIdentity, policy: IssuerAdmis
       erc20: {factory: hex(n.factory), factoryRuntimeHash: hex(n.factoryRuntimeHash), vaultInitcodeHash: hex(n.vaultInitcodeHash),
         recoveryInitcodeHash: hex(n.recoveryInitcodeHash), activationTx: hex(identity.activationTx), creationTx: hex(identity.creationTx), payoutLogs}},
     recovery: {salt: hex(deployment.salt), address: hex(deployment.recovery), runtimeHash: hex(deployment.runtimeHash), pins: hex(deployment.pins),
-      ranges: calibration.ranges.map(r => ({ ...r, execution: r.execution.toString(), maxGas: r.maxGas?.toString() })), ordinaryRanges: []},
+      ranges: calibration.ranges.map(r => ({ ...r, execution: r.execution.toString(), maxGas: r.maxGas?.toString() })),
+      ordinaryRanges: ordinaryRanges.map(r => ({ ...r, maxGaps: r.maxGaps.toString(), execution: r.execution.toString(), maxGas: r.maxGas?.toString() }))},
     issuerBinding: b1CalibrationDigest(envelope.binding) };
 }
 
