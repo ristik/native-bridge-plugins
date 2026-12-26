@@ -1026,7 +1026,9 @@ async function startSession(w: Wallet, rec: ReturnRecord, release: ReleaseRecove
   const { burned, recoverySession } = await w.bridge.settleReturnSeals(bytes(rec.returnId, 32), { calibration: release.calibration, maxTransactionFee });
   const active = { ...rec, burned, recoverySession };
   const session = await openSession(w, release, active);
-  if (local && local.evidence === burned && !local.cuts.length) return { rec: active, session, journal: local };
+  if (local && local.evidence === burned && !local.cuts.length) {
+    return { rec: active, session, journal: recoverySession ? { ...local, recoverySession } : local };
+  }
   const { fees, attempts, signerEpochs, oldestEpochs, endpoints, ordinaryHandoff, renewals, replacedSettlements, superseded } = local ?? {};
   return { rec: active, session, journal: { ...initialJournal(session, active, release),
     fees, attempts, signerEpochs, oldestEpochs, endpoints, ordinaryHandoff, renewals, replacedSettlements, superseded } };

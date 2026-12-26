@@ -5123,7 +5123,6 @@ const followingTrust = ({ chain, root, cfg }: Pick<Awaited<ReturnType<typeof set
   },
 });
 
-/** A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. */
 /**
  * 15 transfers after the deposit, whose long proofs make these 16 records fill the 32 pages of one Run to within a few hundred bytes. The
  * deposit is still held by its certificate, so its 1,032-byte witness no longer fits.
@@ -5146,8 +5145,14 @@ async function widen(holder: Wallet, aggregator: FakeAggregator): Promise<Uint8A
   return token;
 }
 
-async function longRoute(t: TestContext, isQualified: boolean, wide = false, change: Partial<AdmissionBounds> = {}) {
-  const world = isQualified ? await qualified(t, change) : await setup(t);
+interface LongRoute { wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'certification' }
+
+/**
+ * A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. Three epochs pass right before the step
+ * `epochsBefore`, so that all proofs have to be replaced.
+ */
+async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, epochsBefore }: LongRoute = {}) {
+  const world = isQualified ? await qualified(t, bounds) : await setup(t);
   const { open, rpc, chain, root, aggregator, dir } = world;
   const policy = isQualified ? (world as Awaited<ReturnType<typeof qualified>>).policy : caps;
   const reopen = () => open('holder', rpc, { trustSource: followingTrust(world) });
@@ -5158,15 +5163,20 @@ async function longRoute(t: TestContext, isQualified: boolean, wide = false, cha
     await transfer(holder, label, `coin-${i}`, 0);
     label = `coin-${i}`;
   }
-  const { eta } = await burn(holder, label, undefined, undefined, policy, join(dir, 'long.json'), () => undefined);
-  const rec = await holder.returnRecord(label);
-  assert.deepEqual(rec.recovery!.runCuts, [16, 1]);
-  const main = await verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), holder.trust, isQualified ? PRODUCTION_PARAMS : TEST_PARAMS);
-  scriptRoute(t, world, rec, main);
   const epochs = async (n: number) => {
     for (let i = 0; i < n; i++) await nextRootEpoch({ root, chain, agg: aggregator });
     await holder.bridge.syncTrust();
   };
+  if (epochsBefore === 'certification') t.mock.method(aggregator, 'certify').mock.mockImplementationOnce(async (request: Uint8Array) => {
+    await epochs(3);
+    return aggregator.certify(request);
+  });
+  const { eta } = await burn(holder, label, undefined, undefined, policy, join(dir, 'long.json'), () => undefined);
+  const rec = await holder.returnRecord(label);
+  assert.deepEqual(rec.recovery!.runCuts, [16, 1]);
+  const main = await holder.bridge.verifyWithTrust((trust) =>
+    verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), trust, isQualified ? PRODUCTION_PARAMS : TEST_PARAMS));
+  scriptRoute(t, world, rec, main);
   const journal = () => JSON.parse(readFileSync(join(holder.dir, `recovery-${rec.returnId.slice(2)}.json`), 'utf8'));
   const saved = async (w = holder) => (await w.bridge.journal.ret(rec.returnId))!;
   const step = async (w = holder, terms = policy) => recoverStep(w, await saved(w), terms);
@@ -5203,7 +5213,7 @@ test('a session survives one epoch switch between its Runs and starts again afte
 
 test('a new session on larger proofs plans its Runs again and finishes with one more Run', async (t) => {
   for (const isQualified of [true, false]) {
-    const { epochs, journal, saved, step, paid, finish, rec, progress } = await longRoute(t, isQualified, true);
+    const { epochs, journal, saved, step, paid, finish, rec, progress } = await longRoute(t, isQualified, { wide: true });
     assert.equal((await step()).state, 'checkpoint');
     assert.equal(journal().cuts[0].cut.count, 16);
     await epochs(3);
@@ -5220,8 +5230,23 @@ test('a new session on larger proofs plans its Runs again and finishes with one 
   }
 });
 
+test('a burn that was certified with replaced proofs keeps the Runs planned for them through to the payout', async (t) => {
+  for (const [isQualified, wide] of [[true, true], [true, false], [false, true]]) {
+    const { journal, saved, step, paid, finish, progress } = await longRoute(t, isQualified, { wide, epochsBefore: 'certification' });
+    assert.equal(journal().evidence, (await saved()).burned);
+    assert.equal(journal().recoverySession, undefined);
+    assert.equal((await step()).state, 'checkpoint');
+    const { recoverySession } = await saved();
+    assert.deepEqual(recoverySession!.runCuts, wide ? [15, 2] : [16, 1]);
+    assert.deepEqual(journal().recoverySession, recoverySession);
+    if (isQualified) assert.equal(await progress(), 1n);
+    assert.equal(await finish(), 2);
+    assert.equal(paid(), 1);
+  }
+});
+
 test('a new session that needs a larger budget names it, signs nothing and goes on once it is allowed', async (t) => {
-  const { chain, epochs, holder, rec, journal, saved, step, paid, finish, policy } = await longRoute(t, true, true, { settlementRetries: 0 });
+  const { chain, epochs, holder, rec, journal, saved, step, paid, finish, policy } = await longRoute(t, true, { wide: true, bounds: { settlementRetries: 0 } });
   chain.baseFeePerGas = 13n; // every bid is close to the payer's cap
   await chain.mine([]);
   await chain.mine([]);
@@ -5252,7 +5277,7 @@ test('a new session that needs a larger budget names it, signs nothing and goes 
 
 test('after a crash while a new session is journaled the progress of the old one does not count for it', async (t) => {
   for (const [wide, planned] of [[true, true], [true, false], [false, true]]) {
-    const { epochs, holder, reopen, journal, saved, step, paid, finish, progress } = await longRoute(t, true, wide);
+    const { epochs, holder, reopen, journal, saved, step, paid, finish, progress } = await longRoute(t, true, { wide });
     assert.equal((await step()).state, 'checkpoint');
     assert.equal(await progress(), 1n);
     const old = journal();
