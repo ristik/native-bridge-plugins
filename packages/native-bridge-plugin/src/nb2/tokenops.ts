@@ -15,6 +15,7 @@ import {
   tokenIdOf, valueData, type Certification, type MintTx, type Predicate, type LineageLevel, type TransferTx,
 } from './token.js';
 import type { Deadline } from './cbor.js';
+import type { TrustInput } from './trust.js';
 
 /** A Unicity owner key: its compressed public key and the 65-byte r||s||id unlock signature over a 32-byte message. */
 export interface OwnerSigner {
@@ -44,6 +45,11 @@ export function sdkOwner(s: SigningService): OwnerSigner {
 /** The aggregator: certify a request (exact CD bytes) and return its inclusion proof (exact bytes). Resubmitting must be harmless. */
 export interface Aggregator {
   certify(request: Uint8Array): Promise<Uint8Array>;
+  /**
+   * Prove certified transactions again, given their proofs (exact bytes), in the same order: the same leaves under the newest seal. The
+   * proofs of one shard share one certificate. The caller verifies them.
+   */
+  renew?(proofs: readonly Uint8Array[], trust: TrustInput): Promise<Uint8Array[]>;
   /** One lookup of a state ID. An absent proof carries no statement about spendability. */
   lookupCertifiedSpend?(state: Uint8Array): Promise<Uint8Array | undefined>;
 }
@@ -70,9 +76,9 @@ export function mintRequest(m: MintTx): { tx: Uint8Array; cd: Uint8Array } {
   return { tx, cd: encodeCertification(cd) };
 }
 
-/** Export a certified root. */
-export const tokenOfMint = (tx: Uint8Array, proof: Uint8Array): Uint8Array =>
-  frameLineage([frameLevel(new Uint8Array(), tx, proof, [])]);
+/** Export a certified root, with the block history witness of its deposit when it has one. */
+export const tokenOfMint = (tx: Uint8Array, proof: Uint8Array, witness = new Uint8Array()): Uint8Array =>
+  frameLineage([frameLevel(witness, tx, proof, [])]);
 
 /** Add the child level to the exact signed records of the parent. */
 export function tokenOfChild(parent: Uint8Array, allocation: Uint8Array, tx: Uint8Array, proof: Uint8Array): Uint8Array {

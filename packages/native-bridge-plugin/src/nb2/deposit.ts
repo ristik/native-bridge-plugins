@@ -3,15 +3,16 @@ import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 import { concat, eq } from '../bytes.js';
-import { MAJ_ARRAY, array, ascii, bstr, bytesN, cArr, cBytes, cTag, cUint, scanBoundedArray, tagContent, u256, uintIn, version, type Item } from './cbor.js';
+import { MAJ_ARRAY, array, ascii, bstr, bytesN, cArr, cBytes, cTag, cUint, isUint, scanBoundedArray, tagContent, u256, uintIn, version, type Item } from './cbor.js';
 import { DOMAIN, MAX_DEPOSIT, MAX_INDEX, TAG, V2_VERSION, type Config } from './config.js';
 import { HE, HU } from './crypto.js';
 import { fail } from './errors.js';
-import { bindHeader, decodeHeader, type Header } from './header.js';
+import { bindHeader, decodeHeader, historicalHeader, type Header } from './header.js';
 import { MptError, mptVerify } from './mpt.js';
+import { decodeHistoryWitness, HISTORY_WITNESS_BYTES, historyContains, HistoryRecordNeeded } from './block-history.js';
 import { rlpDecode, rlpIndexKey, rlpUint, type RlpItem } from './rlp.js';
 import { encodePredicate, valueData, type MintTx } from './token.js';
-import { verifyEvmUc, type TrustInput } from './trust.js';
+import { bindTrust, verifyEvmUc, type TrustInput } from './trust.js';
 
 /** Profile bounds of the deposit evidence (`profile.json` `limits`), checked before any cryptography. */
 export const LIMITS = {
@@ -51,17 +52,27 @@ export const depositSalt = (d: Uint8Array, n: bigint, r: Uint8Array): Uint8Array
 export const FIRST_OWNER_PREFIX = Uint8Array.of(0xd9, 0x98, 0x78, 0x83, 0x01, 0x41, 0x01, 0x58, 0x21);
 export const firstOwnerOf = (key33: Uint8Array): Uint8Array => concat(FIRST_OWNER_PREFIX, key33);
 
-/** DepositProof = [1, b(evmUC), b(headerRLP), txIndex, logIndex, [b(receiptNodeRLP), ...]], also the seal receipt container. */
-export interface DepositProof { uc: Uint8Array; header: Uint8Array; txIndex: bigint; logIndex: bigint; nodes: Uint8Array[] }
+/**
+ * DepositProof = [1, b(evmUC), b(headerRLP), txIndex, logIndex, [b(receiptNodeRLP), ...]], also the seal receipt container. With a
+ * witness the block history vouches for the header instead of the certificate: [2, b(witness), ...] when the proof travels by itself.
+ * The proof inside a signed mint reason is always version 1, and its witness is the root level's allocation.
+ */
+export interface DepositProof { uc: Uint8Array; witness?: Uint8Array; header: Uint8Array; txIndex: bigint; logIndex: bigint; nodes: Uint8Array[] }
+
+/** The container of a receipt by path. */
+export const PATH_VERSION = 2n;
 
 export const encodeDepositProof = (p: DepositProof): Uint8Array =>
-  cArr(cUint(V2_VERSION), cBytes(p.uc), cBytes(p.header), cUint(p.txIndex), cUint(p.logIndex), cArr(...p.nodes.map(cBytes)));
+  p.witness ? encodeProof(PATH_VERSION, p.witness, p) : encodeProof(V2_VERSION, p.uc, p);
+
+const encodeProof = (v: bigint, authority: Uint8Array, p: DepositProof): Uint8Array =>
+  cArr(cUint(v), cBytes(authority), cBytes(p.header), cUint(p.txIndex), cUint(p.logIndex), cArr(...p.nodes.map(cBytes)));
 
 /** J = tag(39051, [1, b(D), n, b(r), DepositProof]). */
 export interface ReceiptBacking { d: Uint8Array; n: bigint; r: Uint8Array; proof: DepositProof }
 
 export const encodeReceiptBacking = (j: ReceiptBacking): Uint8Array =>
-  cTag(TAG.receiptBacking, cArr(cUint(V2_VERSION), cBytes(j.d), cUint(j.n), cBytes(j.r), encodeDepositProof(j.proof)));
+  cTag(TAG.receiptBacking, cArr(cUint(V2_VERSION), cBytes(j.d), cUint(j.n), cBytes(j.r), encodeProof(V2_VERSION, j.proof.uc, j.proof)));
 
 export function decodeReceiptBacking(b: Uint8Array): ReceiptBacking {
   if (b.length > LIMITS.justificationBytes) fail('InputTooLarge');
@@ -70,31 +81,41 @@ export function decodeReceiptBacking(b: Uint8Array): ReceiptBacking {
   const d = bytesN(k[1], 32);
   const n = uintIn(k[2], 1n, MAX_DEPOSIT);
   const r = bytesN(k[3], 32);
-  return { d, n, r, proof: decodeDepositProofItem(k[4]) };
+  return { d, n, r, proof: decodeDepositProofItem(k[4], false) };
+}
+
+/** J of a root level, with the block history witness its allocation holds, if any. */
+export function rootReceipt(justification: Uint8Array, allocation: Uint8Array): ReceiptBacking {
+  if (allocation.length !== 0 && allocation.length !== HISTORY_WITNESS_BYTES) fail('RootAllocation');
+  const j = decodeReceiptBacking(justification);
+  if (allocation.length !== 0) j.proof.witness = allocation;
+  return j;
 }
 
 /** A standalone DepositProof container (a seal receipt). */
 export function decodeDepositProof(b: Uint8Array): DepositProof {
   if (b.length > LIMITS.justificationBytes) fail('InputTooLarge');
   if (b.length !== 0 && b[0] >> 5 !== MAJ_ARRAY) fail('Shape');
-  return decodeDepositProofItem(scanBoundedArray(b, [5], LIMITS.receiptNodes, 'InputTooLarge'));
+  return decodeDepositProofItem(scanBoundedArray(b, [5], LIMITS.receiptNodes, 'InputTooLarge'), true);
 }
 
-function decodeDepositProofItem(it: Item): DepositProof {
+function decodeDepositProofItem(it: Item, standalone: boolean): DepositProof {
   const k = array(it, 6);
-  version(k[0], V2_VERSION);
+  const byPath = standalone && isUint(k[0]) && k[0].arg === PATH_VERSION;
+  if (!byPath) version(k[0], V2_VERSION);
   const blob = (x: Item, max: number): Uint8Array => {
     const v = bstr(x);
     if (v.length > max) fail('InputTooLarge');
     return v;
   };
-  const uc = blob(k[1], LIMITS.ucBytes);
+  const authority = blob(k[1], LIMITS.ucBytes);
+  if (byPath && authority.length !== HISTORY_WITNESS_BYTES) fail('Length', 'block history witness');
   const header = blob(k[2], LIMITS.headerBytes);
   const txIndex = uintIn(k[3], 0n, MAX_INDEX);
   const logIndex = uintIn(k[4], 0n, MAX_INDEX);
   if (k[5].major !== 4) fail('Shape');
   const nodes = k[5].kids.map((x, i) => blob(x, i === k[5].kids.length - 1 ? LIMITS.receiptLeafNodeBytes : LIMITS.receiptBranchNodeBytes));
-  return { uc, header, txIndex, logIndex, nodes };
+  return { ...(byPath ? { uc: new Uint8Array(), witness: authority } : { uc: authority }), header, txIndex, logIndex, nodes };
 }
 
 export interface ReceiptLog { address: Uint8Array; topics: Uint8Array[]; data: Uint8Array; header: Header }
@@ -123,11 +144,19 @@ function decodeReceipt(v: Uint8Array): RlpItem {
 /**
  * Section 6.2 steps 2 to 5 up to the emitter: the EVM UC (`DepositUC`), the header bound to its input record (`DepositHeader`), the
  * receipt path keyed by RLP(txIndex) (`ReceiptPath`), type and status, `logs[logIndex]` (`LogIndex`) and its address (`LogEmitter`).
- * The caller checks its event's topics and data.
+ * With a witness the block history record of its epoch replaces the EVM UC (`BlockHistory`). The caller checks its event's topics and
+ * data.
  */
 export async function verifyReceiptLog(c: Config, t: TrustInput, p: DepositProof, emitter: Uint8Array = c.vault): Promise<ReceiptLog> {
-  const uc = await verifyEvmUc(t, p.uc, c);
-  const header = bindHeader(p.header, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
+  let header: Header;
+  if (p.witness) {
+    bindTrust(t, c);
+    header = historicalHeader(p.header);
+    verifyBlockInHistory(t, c, p.witness, header.number, HE(p.header));
+  } else {
+    const uc = await verifyEvmUc(t, p.uc, c);
+    header = bindHeader(p.header, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
+  }
   const l = depositReceiptLog(p, header);
   // the emitter before the topics (section 6.2 step 5)
   if (!eq(l.kids[0].str, emitter)) fail('LogEmitter');
@@ -137,6 +166,17 @@ export async function verifyReceiptLog(c: Config, t: TrustInput, p: DepositProof
     topics.push(tp.str);
   }
   return { address: l.kids[0].str, topics, data: l.kids[2].str, header };
+}
+
+/**
+ * The registry's `blockInHistory` over the wallet's own proven record of that chain. A path counts at any age. A trust input drops the
+ * records of an old certificate when its history moves on, so their age is checked here only as defence in depth.
+ */
+export function verifyBlockInHistory(t: TrustInput, c: Config, witness: Uint8Array, number: bigint, blockHash: Uint8Array): void {
+  const { epoch, siblings } = decodeHistoryWitness(witness);
+  const record = t.blockHistoryRecord(c, epoch);
+  if (!record || !t.isFresh(record.sealEpoch)) throw new HistoryRecordNeeded(epoch);
+  if (!historyContains(record, number, blockHash, siblings)) fail('BlockHistory', `block ${number} is not in the record of epoch ${epoch}`);
 }
 
 function depositReceiptLog(p: DepositProof, header: Header): RlpItem {
@@ -191,10 +231,10 @@ export async function verifyDepositEvidence(c: Config, domain: Uint8Array, t: Tr
   return { v, firstOwner: owner, blockNumber: log.header.number };
 }
 
-/** Section 6.2 for a root mint whose reason is J, in order: J and the deposited amount v. */
-export async function verifyRootMint(c: Config, domain: Uint8Array, t: TrustInput, m: MintTx): Promise<{ j: ReceiptBacking; v: bigint }> {
+/** Section 6.2 for a root mint whose reason is J, in order: J and the deposited amount v. The allocation is empty or J's witness. */
+export async function verifyRootMint(c: Config, domain: Uint8Array, t: TrustInput, m: MintTx, allocation: Uint8Array): Promise<{ j: ReceiptBacking; v: bigint }> {
   if (m.justification === null) fail('MintReason');
-  const j = decodeReceiptBacking(m.justification!);
+  const j = rootReceipt(m.justification!, allocation);
   const { v, firstOwner } = await verifyDepositEvidence(c, domain, t, j);
   if (!eq(m.salt, depositSalt(domain, j.n, j.r))) fail('MintSalt');
   if (!eq(m.type, c.ty)) fail('MintType');

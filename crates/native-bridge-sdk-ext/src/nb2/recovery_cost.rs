@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use num_bigint::BigUint;
 
+use super::block_history::HISTORY_WITNESS_BYTES;
 #[cfg(feature = "host")]
 use super::cbor::{array, scan_native, tag_content};
 use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT};
@@ -14,9 +15,9 @@ use super::recovery::RecoveryDeployment;
 use super::rlp::{rlp_bytes, rlp_list, rlp_u64_enc, rlp_uint_enc};
 use super::rules::{burn_index, verify_seal_receipt};
 use super::segment::gap_proof_len;
-use super::token::{decode_token, Token, MAX_TRANSFER_PAIR};
+use super::token::{decode_token, Token, MAX_MINT_PROOF, MAX_TRANSFER_PAIR};
 #[cfg(feature = "host")]
-use super::token::{MAX_ALLOCATION, MAX_CHILD_MINT, MAX_MINT_PROOF};
+use super::token::{MAX_ALLOCATION, MAX_CHILD_MINT};
 use super::trust::TrustInput;
 use super::verify::verify_held;
 
@@ -31,7 +32,6 @@ pub(crate) const MAX_QUALIFIED_TRANSFERS: usize = 600;
 pub(crate) const MAX_QUALIFIED_SPLITS: usize = 20;
 #[cfg(feature = "host")]
 pub(crate) const MAX_QUALIFIED_OPERATIONS: usize = 604;
-#[cfg(feature = "host")]
 pub(crate) const ISSUER_TRANSFER_SPAN: usize = MAX_TRANSFER_PAIR + 4;
 #[cfg(feature = "host")]
 pub(crate) const ISSUER_CHILD_SPAN: usize = MAX_ALLOCATION + MAX_CHILD_MINT + MAX_MINT_PROOF + 20;
@@ -304,25 +304,40 @@ struct Span {
     pub start: usize,
     pub end: usize,
     claims: usize,
+    /// How large the record can become when its proof is replaced and the deposit gets its block history witness.
+    widest: usize,
 }
 
-fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (Vec<Span>, usize) {
+/// The records of a lineage with the largest possible burn after them, or of a burn that is already `signed`.
+fn prospective_run_spans(
+    held: &[u8],
+    token: &Token,
+    additional: &[usize],
+    signed: bool,
+) -> (Vec<Span>, usize) {
     let mut spans = Vec::new();
     let mut pos = 14;
     let skip = |pos: &mut usize| {
         let len = u32::from_be_bytes(held[*pos..*pos + 4].try_into().unwrap()) as usize;
         *pos += 4 + len;
+        len
     };
     for (index, level) in token.levels().enumerate() {
         let start = pos;
-        for _ in 0..3 {
-            skip(&mut pos);
-        }
+        let allocation = skip(&mut pos);
+        let mint = skip(&mut pos);
+        skip(&mut pos);
         pos += 8;
+        let (claims, allocation) = if index == 0 {
+            (2, HISTORY_WITNESS_BYTES)
+        } else {
+            (1, allocation)
+        };
         spans.push(Span {
             start,
             end: pos,
-            claims: if index == 0 { 2 } else { 1 },
+            claims,
+            widest: 20 + allocation + mint + MAX_MINT_PROOF,
         });
         for _ in &level.transfers {
             let start = pos;
@@ -331,24 +346,58 @@ fn prospective_run_spans(held: &[u8], token: &Token, additional: &[usize]) -> (V
                 start,
                 end: pos,
                 claims: 1,
+                widest: ISSUER_TRANSFER_SPAN,
             });
         }
     }
-    for &width in additional {
+    let burn = (!signed).then_some(ISSUER_TRANSFER_SPAN);
+    for width in additional.iter().copied().chain(burn) {
         spans.push(Span {
             start: pos,
             end: pos + width,
             claims: 1,
+            widest: width,
         });
         pos += width;
     }
-    let end = pos + MAX_TRANSFER_PAIR + 4;
-    spans.push(Span {
-        start: pos,
-        end,
-        claims: 1,
-    });
-    (spans, end)
+    (spans, pos)
+}
+
+/// Before the burn: every record has to fit into a Run of its own at its largest size and worst page offset.
+fn check_widest_records(
+    spans: &[Span],
+    calibration: &dyn RecoveryCalibration,
+    limits: QuoteLimits<'_>,
+    receipt_bytes: usize,
+    batches: RunBatchPolicy,
+) -> Result<()> {
+    let total = spans.iter().map(|span| span.widest).sum::<usize>() + 14 + 4095;
+    let mut grown = spans.to_vec();
+    for (index, span) in spans.iter().enumerate() {
+        let start = if index == 0 { 14 } else { 4095 };
+        grown[index] = Span {
+            start,
+            end: start + span.widest,
+            ..*span
+        };
+        if quote_run_cut(
+            &grown,
+            total.div_ceil(4096) * 4096,
+            index..index + 1,
+            calibration,
+            limits,
+            receipt_bytes,
+            batches,
+        )
+        .is_none()
+        {
+            return fail_d(
+                Rule::CapacityPreflight,
+                "a record of this lineage could outgrow a Run of its own once its proof is replaced",
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,6 +497,8 @@ pub(crate) struct RecoverySuffix<'a> {
     pub advances: u64,
     pub b1: bool,
     pub erc20: bool,
+    /// The lineage already ends with its burn: the cuts belong to a later session on it.
+    pub signed: bool,
 }
 
 /// Reconstruct the exact admission quote for a saved schedule without choosing different cut sizes.
@@ -468,10 +519,11 @@ pub(crate) fn admitted_recovery_gas(
         advances,
         b1,
         erc20,
+        signed,
     } = suffix;
     let receipt_bytes = if b1 { B1_RECEIPT_BYTES } else { RECEIPT_BYTES };
     let token = decode_token(held)?;
-    let (spans, n) = prospective_run_spans(held, &token, &[]);
+    let (spans, n) = prospective_run_spans(held, &token, &[], signed);
     let mut from = 0;
     let mut run = Vec::new();
     for (index, &count) in cuts.iter().enumerate() {
@@ -541,6 +593,49 @@ pub(crate) fn admitted_recovery_gas(
         advance,
         settle: settle.gas,
     })
+}
+
+/// Plan the Runs of a session again for the signed burn it carries, with the scheduler, calibration and transaction limits of the
+/// return's plan. The release's bound on the number of Runs is for new burns. This one has to finish, whatever number it takes.
+#[cfg(feature = "host")]
+pub(crate) fn plan_session_runs(
+    burned: &[u8],
+    b1: bool,
+    calibration: &dyn RecoveryCalibration,
+    limits: &RecoveryLimits,
+    batches: RunBatchPolicy,
+) -> Result<Vec<usize>> {
+    let (limits, receipt_bytes, batches) = match (b1, batches) {
+        (true, batches) => (QuoteLimits::portable(limits), B1_RECEIPT_BYTES, batches),
+        (false, RunBatchPolicy::Native) => (
+            QuoteLimits::declared(limits),
+            RECEIPT_BYTES,
+            RunBatchPolicy::Native,
+        ),
+        (false, _) => (
+            QuoteLimits::declared(limits),
+            RECEIPT_BYTES,
+            RunBatchPolicy::IssuerSingle,
+        ),
+    };
+    let (spans, n) = prospective_run_spans(burned, &decode_token(burned)?, &[], true);
+    let quoted = |from, end| {
+        quote_run_cut(
+            &spans,
+            n,
+            from..end,
+            calibration,
+            limits,
+            receipt_bytes,
+            batches,
+        )
+    };
+    let run = if b1 {
+        quote_b1_run_schedule(spans.len(), quoted, batches)?
+    } else {
+        schedule_recovery_runs(spans.len(), quoted)?
+    };
+    Ok(run.iter().map(|quote| quote.shape.operations).collect())
 }
 
 /// The whole recovered route of a qualified return, with every call at its admitted gas limit.
@@ -659,7 +754,7 @@ pub(crate) fn check_circulation_run_widths(
     additional: &[usize],
 ) -> Result<usize> {
     let limits = QuoteLimits::portable(limits);
-    let (spans, n) = prospective_run_spans(held, token, additional);
+    let (spans, n) = prospective_run_spans(held, token, additional, false);
     let maximum = if batches == RunBatchPolicy::IssuerSingle {
         MAX_QUALIFIED_OPERATIONS.min(max_runs)
     } else {
@@ -692,6 +787,7 @@ pub(crate) fn check_circulation_run_widths(
             start: 4095,
             end: 4095 + width.max(ISSUER_TRANSFER_SPAN),
             claims: 1,
+            widest: width,
         };
         if quote(&future, n.div_ceil(4096) * 4096, last, last + 1, batches).is_none() {
             return fail_d(
@@ -728,7 +824,7 @@ pub(crate) fn quote_qualified_recovery(
     batches: RunBatchPolicy,
 ) -> Result<QualifiedRoute> {
     let limits = QuoteLimits::portable(limits);
-    let (spans, n) = prospective_run_spans(held, token, &[]);
+    let (spans, n) = prospective_run_spans(held, token, &[], false);
     let quoted = |from, end| {
         quote_run_cut(
             &spans,
@@ -741,6 +837,7 @@ pub(crate) fn quote_qualified_recovery(
         )
     };
     let run = quote_b1_run_schedule(spans.len(), quoted, batches)?;
+    check_widest_records(&spans, calibration, limits, B1_RECEIPT_BYTES, batches)?;
     let width = gap_proof_len(k);
     let mut advance: Option<RecoveryQuote> = None;
     for gaps in 1..=batch {
@@ -774,6 +871,26 @@ pub(crate) fn quote_qualified_recovery(
         advance,
         settle,
     })
+}
+
+fn schedule_recovery_runs(
+    count: usize,
+    quoted: impl Fn(usize, usize) -> Option<RecoveryQuote>,
+) -> Result<Vec<RecoveryQuote>> {
+    if (0..count).any(|i| quoted(i, i + 1).is_none()) {
+        return fail_d(Rule::CapacityPreflight, "indivisible run operation");
+    }
+    let mut run = Vec::new();
+    let mut from = 0;
+    while from < count {
+        let (end, quote) = ((from + 1)..=(from + MAX_RUN_OPERATIONS).min(count))
+            .rev()
+            .find_map(|end| quoted(from, end).map(|quote| (end, quote)))
+            .expect("every operation fits alone");
+        run.push(quote);
+        from = end;
+    }
+    Ok(run)
 }
 
 #[cfg(feature = "host")]
@@ -1138,35 +1255,25 @@ pub fn preflight_recovery_with_signing_bounds(
     if burn_index(&cfg, &domain, seal.as_ref()).0 != backlog.signed_start {
         return fail_d(Rule::CapacityPreflight, "unauthenticated signed start");
     }
-    let (spans, n) = prospective_run_spans(held, &token, &[]);
-    let quoted = |from, end| {
+    let (spans, n) = prospective_run_spans(held, &token, &[], false);
+    let limits = QuoteLimits::declared(ctx.limits);
+    let batches = if erc20 {
+        RunBatchPolicy::IssuerSingle
+    } else {
+        RunBatchPolicy::Native
+    };
+    let run = schedule_recovery_runs(spans.len(), |from, end| {
         quote_run_cut(
             &spans,
             n,
             from..end,
             ctx.calibration,
-            QuoteLimits::declared(ctx.limits),
+            limits,
             RECEIPT_BYTES,
-            if erc20 {
-                RunBatchPolicy::IssuerSingle
-            } else {
-                RunBatchPolicy::Native
-            },
+            batches,
         )
-    };
-    if (0..spans.len()).any(|i| quoted(i, i + 1).is_none()) {
-        return fail_d(Rule::CapacityPreflight, "indivisible run operation");
-    }
-    let mut run = Vec::new();
-    let mut from = 0;
-    while from < spans.len() {
-        let (end, quote) = ((from + 1)..=(from + 16).min(spans.len()))
-            .rev()
-            .find_map(|end| quoted(from, end).map(|quote| (end, quote)))
-            .unwrap();
-        run.push(quote);
-        from = end;
-    }
+    })?;
+    check_widest_records(&spans, ctx.calibration, limits, RECEIPT_BYTES, batches)?;
     let Some(last) = backlog
         .observed
         .max(backlog.signed_start)
@@ -1252,6 +1359,77 @@ pub fn preflight_recovery_with_signing_bounds(
 mod tests {
     use super::*;
 
+    struct Rows(Vec<RecoveryCalibrationRange>);
+    impl RecoveryCalibration for Rows {
+        fn pins(&self) -> [u8; 32] {
+            [0; 32]
+        }
+        fn runtime_hash(&self) -> [u8; 32] {
+            [0; 32]
+        }
+        fn ranges(&self) -> &[RecoveryCalibrationRange] {
+            &self.0
+        }
+    }
+
+    /// The first record fits into 12 pages with the longest proof, and into 13 with the block history witness too. A later record needs 12.
+    #[test]
+    fn a_return_is_only_priced_when_each_record_fits_alone_at_its_largest_size() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../protocol/vectors/nb2-fresh-history-v1/transcripts/shared-claim/evidence.bin",
+        );
+        let mut token = decode_token(&std::fs::read(path).unwrap()).unwrap();
+        token.part.transfers.truncate(1);
+        token.part.transfers_raw.truncate(1);
+        token.part.proofs.truncate(1);
+        assert!(token.ancestors.is_empty());
+        token.part.allocation.clear();
+        // only the length of the record counts here
+        token.part.mint_raw = vec![0; 12 * 4096 - 34 - MAX_MINT_PROOF - 500];
+        let held = super::super::token::encode_token(&token);
+        let limits = RecoveryLimits {
+            gas: GAS_LIMIT,
+            calldata_bytes: CALLDATA_BYTES,
+            signed_bytes: TX_BYTES,
+            chain_id: 3,
+            max_nonce: 255,
+            max_fee_per_gas: 10u8.into(),
+            max_priority_fee_per_gas: 1u8.into(),
+            max_transaction_fee: None,
+            balance: 0u8.into(),
+            fee_budget: 0u8.into(),
+        };
+        let quote = |first: usize, later: usize| {
+            let row =
+                |entry, operations, gaps, pages, receipt_bytes: usize| RecoveryCalibrationRange {
+                    min_receipt_bytes: receipt_bytes.min(1),
+                    max: RecoveryShape {
+                        entry,
+                        operations,
+                        gaps,
+                        pages,
+                        receipt_bytes,
+                        calldata_bytes: CALLDATA_BYTES,
+                        opening_bytes: CALLDATA_BYTES,
+                    },
+                    execution: 1_000_000,
+                };
+            let rows = Rows(vec![
+                row(RecoveryEntry::Run, 1, 0, first, 0),
+                row(RecoveryEntry::Run, 1, 0, later, B1_RECEIPT_BYTES),
+                row(RecoveryEntry::AdvanceGaps, 0, 1, 0, B1_RECEIPT_BYTES),
+                row(RecoveryEntry::RedeemRecovered, 0, 0, 0, B1_RECEIPT_BYTES),
+            ]);
+            quote_qualified_recovery(&held, &token, 64, 1, &rows, &limits, RunBatchPolicy::Native)
+                .map(|route| route.run.len())
+        };
+        assert_eq!(quote(13, 12).unwrap(), 3);
+        for (first, later) in [(12, 12), (13, 11)] {
+            let error = quote(first, later).err().unwrap().to_string();
+            assert!(error.contains("outgrow a Run of its own"), "{error}");
+        }
+    }
+
     #[test]
     fn native_quotes_fit_shared_lineage_opening_widths() {
         use super::super::token::encode_token;
@@ -1288,7 +1466,7 @@ mod tests {
         let limits = QuoteLimits::portable(&limit);
         for case in vectors["runs"].as_array().unwrap() {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../protocol/vectors/nb2-continuation-v1.1/transcripts")
+                .join("../../protocol/vectors/nb2-fresh-history-v1/transcripts")
                 .join(case["transcript"].as_str().unwrap())
                 .join("evidence.bin");
             let mut token = decode_token(&std::fs::read(path).unwrap()).unwrap();
@@ -1296,7 +1474,7 @@ mod tests {
             token.part.transfers_raw.pop().unwrap();
             token.part.proofs.pop().unwrap();
             let held = encode_token(&token);
-            let (spans, width) = prospective_run_spans(&held, &token, &[]);
+            let (spans, width) = prospective_run_spans(&held, &token, &[], false);
             for cut in case["cuts"].as_array().unwrap() {
                 let number = |name| cut[name].as_u64().unwrap() as usize;
                 let from = number("fromOp");

@@ -42,7 +42,7 @@ ERC20 returns also use `nb2/payer/v1/<chainId>/<payer>`, with a decimal chain ID
 
 Bridge journals from pre-release wallet versions are unsupported. The wallet directs the user to start a fresh wallet with the current version. Opening in ERC20 mode checks returns and EVM signing fences across the entire store, including foreign domains and chains. Signed sends identify their chain and payer even if the domain has no registration. A foreign record without ERC20 metadata is excluded only when its root mint receipt identifies a native UCT deposit for that domain. The reference wallet checks its separate recovery packets in every ERC20 domain at startup and checks the selected return's packets at the ordinary and recovery signing gates. Signing and rebroadcast enforce the same checks. Before refusing on a status-dependent mismatch, validation rereads the return. It retries changed records up to three times and reports a journal conflict if the record keeps changing. A Paid handoff may move the payer slot and advance the previous return’s watermark to a finalized intended nonce with no signed fee at that nonce. A stable unpaid holder burn must still own its slot before its first EVM signature, and a stable unpaid return with a recorded execution payer must have a fee at its watermark. A signed packet must already have its scoped fee index, signed nonce watermark, and sufficient fee recorded for that nonce. Missing payer history is never reconstructed from raw packets or old watermarks. Native UCT uses its existing journal format and recovery workflow.
 
-`nb2/payer-progress/v2/<chainId>/<D>/<id>/<generation>/<calls>/<ordinaryCalls>/<advanceGaps>/<runCuts>/<blockNumber>/<blockHash>` records the completed continuation calls and, when the original bid is available, the calibrated gas for the remaining continuation. The value contains the decimal string `completed` and optional decimal strings `sequence`, `continuationGas` and `covered`. `completed` credits calls from the admitted schedule for fee and nonce accounting. `sequence` records the authenticated recovery event sequence. A portable Complete can use a different number of Runs from the admitted schedule. A continuation verifies the predecessor against `sequence` when present. For older entries the default is `completed`, and replaying the checkpoint fills in its authenticated sequence. `covered` is the exclusive segment endpoint reached by a verified Advance checkpoint. Run cuts are comma-separated decimal counts. Generation and block hash omit `0x`. The reference wallet verifies and indexes each checkpoint as it arrives and when it replays a recovery session. Rust relayers can use `index_erc20_recovery_progress` with the certified receipts and Advance witnesses. A competing drain credits progress after the exact checkpoint block is canonical and finalized, and it retains the independent signed-packet nonce barrier. An unpaid return reserves at least one settlement call. Ordinary retries retain their gas and nonce allowance until their nonces are consumed.
+`nb2/payer-progress/v2/<chainId>/<D>/<id>/<generation>/<calls>/<ordinaryCalls>/<advanceGaps>/<runCuts>/<session>/<blockNumber>/<blockHash>` (`session` is `0` until the record has a [`recoverySession`](#return), then the SHA-256 of the burned token in use) records the completed continuation calls and, when the original bid is available, the calibrated gas for the remaining continuation. The value contains the decimal string `completed` and optional decimal strings `sequence`, `continuationGas` and `covered`. `completed` credits calls from the admitted schedule for fee and nonce accounting. `sequence` records the authenticated recovery event sequence. A portable Complete can use a different number of Runs from the admitted schedule. A continuation verifies the predecessor against `sequence` when present. For older entries the default is `completed`, and replaying the checkpoint fills in its authenticated sequence. `covered` is the exclusive segment endpoint reached by a verified Advance checkpoint. Run cuts are comma-separated decimal counts. Generation and block hash omit `0x`. The reference wallet verifies and indexes each checkpoint as it arrives and when it replays a recovery session. Rust relayers can use `index_erc20_recovery_progress` with the certified receipts and Advance witnesses. A competing drain credits progress after the exact checkpoint block is canonical and finalized, and it retains the independent signed-packet nonce barrier. An unpaid return reserves at least one settlement call. Ordinary retries retain their gas and nonce allowance until their nonces are consumed.
 
 Contested ordinary signing reprices the remaining Run cuts, Advances, and every settlement suffix using the current payer limits and the authenticated recovery calibration. Replay matches the calibration pins and both runtime hashes before it publishes gas. The TypeScript caller supplies a positive bigint fee ceiling and the signing limits in `RedeemOptions.erc20Policy`, plus the deployment and calibration in `erc20Recovery`. The admission callback inspects detached copies of the EVM request and prior sends. The SDK's private request supplies the nonce fence and the exact request passed to signing.
 
@@ -68,6 +68,9 @@ An EVM signing attempt records its intended nonce in the slot before invoking th
 - `format` is `"unicity-nb2-journal"` and `version` is the number `1`. A reader refuses any other format, version or `kind`.
 - Unknown fields: a version 1 reader keeps them on rewrite and does not interpret them. A field this document marks optional may be
   absent.
+- The lineage ID of a token is `H_U` of its signed lineage: the token encoded with empty paths and certificates in its aggregator
+  proofs and without a block history witness (`lineageId`, Rust `lineage_id`). Those parts can be replaced, so an operation is found
+  again with the renewed bytes of its token.
 
 Every record carries `format`, `version`, `kind` and `domain`. The tables below list the remaining fields.
 
@@ -133,7 +136,7 @@ whose `rho` does not derive from this wallet's `k_w`.
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `"split"` | |
-| `splitId` | hex | 32 bytes; by default `H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(source)))` |
+| `splitId` | hex | 32 bytes; by default `H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(lineageId)))` with the source's lineage ID |
 | `source` | hex | the held token being split |
 | `outputs` | array of `{ownerKey, amount, salt, token}` | each child's owner key (33 bytes), amount (dec), mint salt (32 bytes) and certified token (hex or `null`) |
 | `mask` | hex | the state mask of the manifest burn |
@@ -148,7 +151,7 @@ Each output may retain `mintProof` until its verified `token` is installed.
 
 ## `transfer`
 
-The TypeScript plug-in journals `transferId`, the recipient key (`recipient`), the signed `tx`, and its exact `request` before
+The TypeScript plug-in journals `transferId` (the lineage ID of the source), the recipient key (`recipient`), the signed `tx`, and its exact `request` before
 certification. It saves the returned `proof` before offline verification. Repeating the same source and recipient resumes this
 record. A different recipient for the same source is refused. Readers of the shared deposit, split and return records can
 leave this separate key alone.
@@ -169,7 +172,7 @@ hook and full burn verification before it can be used to redeem.
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `"return"` | |
-| `returnId` | hex | `H_U(source)` |
+| `returnId` | hex | the lineage ID of `source` |
 | `source` | hex | the held part before its burn |
 | `amount` | dec | its whole amount |
 | `recipient` | hex | the EVM recipient (20 bytes) |
@@ -218,6 +221,21 @@ The burn mask commits to SHA-256 of the compact JSON object containing
 Hash the ASCII label `NB2 private B1 admission commitment v1`, the 32-byte
 private `b1Opening` and that digest in order. A restore opens the certified burn
 before reusing its original schedule.
+
+`recoverySession` is optional. Both SDKs write it when the proofs of the burned token were replaced after the admission, together with the
+new bytes and before the first Run of the new session is signed:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | hex, no 0x | SHA-256 of the burned token this session is bound to |
+| `runCuts` | JSON integers | the operations of each Run, planned with the admitted calibration and transaction limits |
+| `calls` | dec | the calls of the whole route with these Runs |
+| `totalFee` | dec | the fee reserve of the whole route with these Runs |
+
+The values stay the same while the session goes on. They count only while `id` is the SHA-256 of `burned`: an ordinary payout attempt in
+TypeScript can replace the proofs again. Then the plan of `recovery` is in use until the next session is planned. `recovery` is never
+rewritten, because the burn commits to it: its `totalFee` remains the budget the payer allowed. Progress is stored under the session's
+`id`, so the Runs of an earlier session never count for a later one.
 
 ## Send records
 

@@ -3,7 +3,8 @@ import {
   MAX_U64, array, ascii, bstr, bytesN, cArr, cBytes, cDeadline, cNull, cNullOr, cTag, cUint, deadline, isBytes, isTag, isUint, nullableBytes,
   raw, scanNative, scanOne, tagContent, uintIn, version, type Deadline, type Item,
 } from './cbor.js';
-import { TAG } from './config.js';
+import { HISTORY_WITNESS_BYTES } from './block-history.js';
+import { TAG, WIRE_VERSION } from './config.js';
 import { HU, imprint, parseKey } from './crypto.js';
 import { fail } from './errors.js';
 
@@ -83,7 +84,7 @@ export const MAX_MINT_PROOF = MAX_TRANSFER_PAIR - 8;
 export const MAX_ROOT_MINT = 66_048;
 export const MAX_CHILD_MINT = 512;
 export const MAX_ALLOCATION = 20_480;
-const FLAT_HEADER = Uint8Array.of(0x4e, 0x42, 0x32, 0x4c, 1, 1);
+const FLAT_HEADER = Uint8Array.of(0x4e, 0x42, 0x32, 0x4c, WIRE_VERSION >> 8, WIRE_VERSION & 0xff);
 
 function width(value: number, size: number): Uint8Array {
   const out = new Uint8Array(size);
@@ -109,6 +110,35 @@ export function frameLineage(levels: Uint8Array[]): Uint8Array {
 }
 
 export const encodeToken = (token: Token): Uint8Array => frameLineage(lineageOf(token).map(encodeLevel));
+
+/** Every certified transaction of a lineage in evidence order: each level's mint, then its transfers. */
+export const proofsOf = (token: Token): InclusionProof[] => lineageOf(token).flatMap((level) => [level.mintProof, ...level.proofs]);
+
+/**
+ * The same lineage with other certificates: `replace` returns a proof whose path and certificate are taken over, or undefined to keep
+ * the old one. Signed bytes, certified data and reference times stay. A witness becomes the root allocation.
+ */
+export function replaceProofs(token: Token, replace: (index: number, old: InclusionProof) => InclusionProof | undefined, witness?: Uint8Array): Uint8Array {
+  let index = 0;
+  const swap = (old: InclusionProof): InclusionProof => {
+    const next = replace(index++, old);
+    return next ? { ...old, bitmap: next.bitmap, siblings: next.siblings, uc: next.uc } : old;
+  };
+  return frameLineage(lineageOf(token).map((level, i) => encodeLevel({
+    ...level, allocation: i === 0 && witness ? witness : level.allocation, mintProof: swap(level.mintProof), proofs: level.proofs.map(swap),
+  })));
+}
+
+/** What the holders signed and the aggregator certified: a lineage without paths, certificates and block history witness. */
+export function signedLineage(token: Token): Uint8Array {
+  const bare = (p: InclusionProof): InclusionProof => ({ ...p, bitmap: new Uint8Array(), siblings: [], uc: new Uint8Array() });
+  return frameLineage(lineageOf(token).map((level, i) => encodeLevel({
+    ...level, allocation: i === 0 ? new Uint8Array() : level.allocation, mintProof: bare(level.mintProof), proofs: level.proofs.map(bare),
+  })));
+}
+
+/** What an operation on a token is filed under: it stays when the proofs are replaced. */
+export const lineageId = (token: Token): Uint8Array => HU(signedLineage(token));
 
 /** Import exact signed bytes. Counts drive reads only after checking remaining bytes. */
 export function decodeToken(input: Uint8Array): Token {
@@ -136,8 +166,15 @@ export function decodeToken(input: Uint8Array): Token {
   if (n === 0n || n > BigInt(Math.floor((b.length - offset) / 20))) fail('EvidenceShape');
   const levels: LineageLevel[] = [];
   for (let i = 0; i < Number(n); i++) {
-    const allocation = framed(i === 0 ? 0 : MAX_ALLOCATION);
-    if (i !== 0 && allocation.length === 0) fail('SplitProofShape');
+    let allocation: Uint8Array;
+    if (i === 0) {
+      const len = Number(number(4));
+      if (len !== 0 && len !== HISTORY_WITNESS_BYTES) fail('RootAllocation');
+      allocation = take(len);
+    } else {
+      allocation = framed(MAX_ALLOCATION);
+      if (allocation.length === 0) fail('SplitProofShape');
+    }
     const mintRaw = framed(i === 0 ? MAX_ROOT_MINT : MAX_CHILD_MINT);
     const mint = decodeMint(scanOne(mintRaw));
     const proofRaw = framed(MAX_MINT_PROOF);

@@ -33,15 +33,17 @@ import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/Aggr
 import { CertificationData } from '@unicitylabs/state-transition-sdk/lib/api/CertificationData.js';
 import { RootTrustBaseV2 } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/RootTrustBaseV2.js';
 import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
+import { ShardRouting } from '@unicitylabs/state-transition-sdk/lib/consolidation/ShardRouting.js';
 
 import { concat, eq, toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  discoverIssuer, domainOf, EvmReader, HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf,
+  discoverIssuer, domainOf, EvmReader, HttpJsonRpc, LocalKeySigner, NativeBridgeV2, PRODUCTION_TRUST_FRESHNESS_MS, TESTNET_TRUST_FRESHNESS_MS, Nb2Error, RpcError, WalletError, appendTransfer, certifyChecked, decodeToken, deriveBridgeKey, evidenceOf, lineageId,
   B1_ADMISSION_SCHEMA, bindsSpecification, DEADLINE_TERMS_SPECIFICATION, DEFAULT_KEY_SCHEME, freshMask, HOLDER_TERMS_SPECIFICATION, isReadRpcMethod, JOURNAL_FORMAT, JOURNAL_VERSION, localOwner, transferRequest, verifyHeld,
   type Aggregator, type DepositPlan, type DeploymentPins, type GasModel, type JournalStore, type JsonRpc, type ReconcileResult, type ReturnAdmission, type ReturnPlan,
   type IntentsRecord, type ReturnRecord,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
-import { HU, parseKey } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
+import { renewProofs } from '../packages/native-bridge-plugin/src/nb2/aggregator.js';
+import { parseKey } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { cBytes } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import { signaturePredicate, stateId, tokenIdOf } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { headOf, transferProofLimit } from '../packages/native-bridge-plugin/src/nb2/tokenops.js';
@@ -514,6 +516,10 @@ export class GatewayAggregator {
     return this.proof(request);
   }
 
+  public renew(proofs: readonly Uint8Array[], trust: TrustInput): Promise<Uint8Array[]> {
+    return renewProofs(ShardRouting.single(this.client), proofs, trust);
+  }
+
   public async lookupCertifiedSpend(sid: Uint8Array): Promise<Uint8Array | undefined> {
     const request = StateId.fromCBOR(cBytes(sid));
     const { inclusionProof } = await this.client.getInclusionProof(request, { waitMs: 0, signal: AbortSignal.timeout(2_000) });
@@ -954,10 +960,10 @@ export class Wallet {
 /** The rule or reason of a plug-in refusal ('' for anything else). */
 export const reasonOf = (e: unknown): string => (e instanceof WalletError ? e.reason : e instanceof Nb2Error ? e.rule : '');
 
+/** The refusals a step that reads chain evidence waits out (a certificate or a proof not served yet, a trust history to extend). */
+const NOT_YET = ['CompanionUnknown', 'Unconfirmed', 'NoEntryForEpoch', 'HistoryPending', 'AggregatorUnavailable'];
 /** The refusals that mean "not yet": call again after a block or a moment. */
-export const RETRYABLE = ['CompanionUnknown', 'Unconfirmed', 'NotPending', 'NoEntryForEpoch'];
-/** The ones a step that reads chain evidence waits out (a certificate not served yet, a trust history to extend). */
-const NOT_YET = ['CompanionUnknown', 'Unconfirmed', 'NoEntryForEpoch'];
+export const RETRYABLE = [...NOT_YET, 'NotPending'];
 
 export interface TransportRetryOptions { budgetMs?: number; baseMs?: number; capMs?: number; sleep?: (ms: number) => Promise<void>; random?: () => number }
 
@@ -1045,9 +1051,8 @@ export async function mint(w: Wallet, label: string, note?: (reason: string) => 
   if (e.intent === undefined) throw new Error(`${label} is not a deposit`);
   const intent = BigInt(e.intent);
   const p = await retry(() => w.bridge.collectDepositProof(intent), note, 120, 2_000, NOT_YET);
-  const token = await w.bridge.mint(intent, { recoverProof });
-  const v = await w.bridge.verifyToken(token);
-  w.keep(label, token, 0, { intent: e.intent, amount: v.amount.toString(), note: undefined });
+  const v = await w.bridge.verifyToken(await w.bridge.mint(intent, { recoverProof }));
+  w.keep(label, v.token, 0, { intent: e.intent, amount: v.amount.toString(), note: undefined });
   return { intent, depositNumber: p.depositNumber, reasonBytes: p.reason.length, tokenId: v.tokenId, amount: v.amount };
 }
 
@@ -1084,9 +1089,12 @@ export async function transfer(w: Wallet, from: string, to: string, owner: numbe
   const tx = unhex(p.tx);
   const verify = async (proof: Uint8Array, heldOnly = false) => {
     const token = appendTransfer(w.token(p.from), tx, proof);
-    if (heldOnly) await w.bridge.verifyWithTrust((trust) => verifyHeld(w.bridge.cfg, w.bridge.domain, trust, decodeToken(token)), false);
-    else await w.bridge.verifyToken(token);
-    return token;
+    if (!heldOnly) return (await w.bridge.verifyToken(token)).token;
+    return w.bridge.verifyWithTrust(async (trust) => {
+      const current = await w.bridge.withCurrentSeals(token, trust);
+      await verifyHeld(w.bridge.cfg, w.bridge.domain, trust, decodeToken(current));
+      return current;
+    }, false);
   };
   let t: Uint8Array | undefined;
   let rejected = false;
@@ -1161,10 +1169,11 @@ export async function burn(w: Wallet, label: string, recipient?: Uint8Array, not
   if (e.spent && !burnMark(e.spent)) throw new Error(`${label} is spent (${e.spent})`);
   let plan: ReturnPlan | null = null;
   const source = w.token(label);
-  const sourceId = hx(HU(source));
+  const idOf = (token: Uint8Array) => hx(lineageId(decodeToken(token)));
+  const sourceId = idOf(source);
   const lookupId = e.returnId ?? sourceId;
   const rec = await w.bridge.journal.ret(lookupId);
-  if (rec && (rec.returnId !== sourceId || rec.returnId !== lookupId || rec.source !== hx(source))) {
+  if (rec && (rec.returnId !== sourceId || rec.returnId !== lookupId || rec.returnId !== idOf(unhex(rec.source)))) {
     throw new WalletError('BadInput', 'journaled return does not match the labeled source');
   }
   let expectedRecipient: Uint8Array | undefined;
@@ -1227,7 +1236,7 @@ export class RegistryLagExpired extends Error {
  * Return, step 3: redeem LABEL's burn on the EVM: the witness (one SegmentSealed log per segment since the burn's index, the gap proofs) is
  * built from the chain, sent, and reconciled until the payment's block is certified. A paid return answers paid without a send.
  * Wrapped QuorumNotMet may be seal import lag. Start retries only within REGISTRY_LAG_MS, then report RegistryLagExpired if still refused.
- * An in-flight attempt may finish later. LAG, when given, is told how long the wait took.
+ * A node or an aggregator that can't give a proof yet is waited out as long. An in-flight attempt may finish later. LAG, when given, is told how long the wait took.
  */
 export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_000, note: (reason: string) => void = () => undefined, lag?: (ms: number) => void, policy?: PayerPolicy): Promise<ReconcileResult> {
   const rec = await w.returnRecord(label);
@@ -1239,15 +1248,16 @@ export async function redeem(w: Wallet, label: string, polls = 60, pollMs = 3_00
     if (lastRefusal !== undefined) {
       const remaining = deadline - performance.now();
       if (remaining > 0) await sleep(Math.min(pollMs, remaining));
-      if (performance.now() >= deadline) throw new RegistryLagExpired(label, lastRefusal);
+      if (performance.now() >= deadline) throw isRegistryLag(lastRefusal) ? new RegistryLagExpired(label, lastRefusal) : lastRefusal;
     }
     try {
       r = await transportRetry(() => redeemOrdinary(w, rec, policy), note);
       break;
     } catch (e) {
-      if (!isRegistryLag(e)) throw e;
+      const later = e instanceof WalletError && (e.reason === 'HistoryPending' || e.reason === 'AggregatorUnavailable');
+      if (!later && !isRegistryLag(e)) throw e;
       if (lastRefusal === undefined && performance.now() < deadline) {
-        note(e instanceof WalletError ? 'waiting for B1 registry import' : 'waiting for possible seal registry lag');
+        note(later ? e.reason : e instanceof WalletError ? 'waiting for B1 registry import' : 'waiting for possible seal registry lag');
       }
       lastRefusal = e;
     }
@@ -1303,8 +1313,8 @@ export async function receive(w: Wallet, label: string, token: Uint8Array, owner
     } catch { return false; } // A missing or unverified proof is not evidence of spendability.
   })();
   if (confirmedSpent) throw new Error('certified evidence shows this payment state was already spent');
-  const headroom = await returnHeadroom(w, snapshot);
-  w.keepReceived(label, snapshot, owner, held);
+  const headroom = await returnHeadroom(w, held.token);
+  w.keepReceived(label, held.token, owner, held);
   return `${headroom}\nOwnership verified. Whether this state was already spent in another wallet is unknown.`;
 }
 

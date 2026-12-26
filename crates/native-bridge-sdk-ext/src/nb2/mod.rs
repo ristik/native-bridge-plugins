@@ -8,12 +8,14 @@
 //! has no network capability of its own: the wallet supplies the HTTP transport, the aggregator client and the signers.
 
 pub mod abi;
+pub mod block_history;
 pub mod cbor;
 pub mod config;
 pub mod crypto;
 pub mod deposit;
 pub mod errors;
 pub mod evm;
+pub mod fresh;
 pub mod gas;
 pub mod header;
 pub mod issuer_template;

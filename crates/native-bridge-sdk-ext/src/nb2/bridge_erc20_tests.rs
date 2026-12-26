@@ -177,9 +177,18 @@ impl RecoveryCalibration for Calibration {
 }
 
 fn vector() -> (Value, Vec<u8>, TrustInput) {
-    let doc: Value =
+    let mut doc: Value =
         serde_json::from_slice(&std::fs::read(format!("{VECTORS}erc20-nb2/vectors.json")).unwrap())
             .unwrap();
+    // The vectors carry wire version 0x0101. No signature covers the version.
+    for asset in doc["Assets"].as_array_mut().unwrap() {
+        for (field, at) in [("Held", 5), ("Evidence", 5), ("ReturnProof", 69)] {
+            let mut raw = bytes(&asset[field]);
+            assert_eq!(raw[at - 1..=at], [1, 1]);
+            raw[at] = 2;
+            asset[field] = hex(&raw).into();
+        }
+    }
     let gamma = bytes(&doc["Assets"][0]["Gamma"]);
     let cfg = decode_config(&gamma, &build_params(Build::Production)).unwrap();
     let bundle = std::fs::read(format!(
@@ -188,6 +197,85 @@ fn vector() -> (Value, Vec<u8>, TrustInput) {
     .unwrap();
     let trust = TrustInput::from_bundle(&bundle, &cfg.root_genesis).unwrap();
     (doc, gamma, trust)
+}
+
+/// The receipt of the vector's Complete, for the session its evidence has under today's version: the same block with the new event, sealed
+/// again by the Go fixture's committee.
+fn complete_receipt(gamma: &[u8], asset: &Value, trust: &TrustInput) -> Vec<u8> {
+    use super::super::deposit::{
+        decode_deposit_proof, encode_deposit_proof, verify_receipt_log_at,
+    };
+    use super::super::header::{decode_header, encode_header};
+    use super::super::trust::decode_uc;
+    use unicity_token::crypto::signer::{Secp256k1Signer, Signer};
+
+    let cfg = decode_config(gamma, &build_params(Build::Production)).unwrap();
+    let erc20 = cfg.erc20.as_ref().unwrap();
+    let recovery = arr(&bytes(&asset["Recovery"]));
+    let session = RecoverySession::create(
+        gamma,
+        &bytes(&asset["Evidence"]),
+        RecoveryAuthority::new(trust.clone(), |_| Ok(())),
+        &build_params(Build::Production),
+        RecoveryDeployment {
+            salt: erc20.generation,
+            recovery,
+            runtime_hash: he(&[b"erc20-recovery-runtime"]),
+            pins: erc20.pins,
+            vault_runtime_hash: None,
+        },
+    )
+    .unwrap();
+    let event = session.run(0, 4, trust, None).unwrap().event;
+
+    // The recovered Redeem carries the exact Complete receipt.
+    let payout = bytes(&asset["ReturnProof"]);
+    let start = 68 + 42 + 1 + 4;
+    let width = u32::from_be_bytes(arr(&payout[start - 4..start])) as usize;
+    let mut proof = decode_deposit_proof(&payout[start..start + width]).unwrap();
+    let recorded = verify_receipt_log_at(&cfg, trust, &proof, &recovery).unwrap();
+    let mut changes = vec![
+        (recorded.topics[1].to_vec(), event.topics[1].to_vec()),
+        (recorded.data, event.data),
+    ];
+    // from the leaf up, every node names the one below
+    for node in proof.nodes.iter_mut().rev() {
+        let before = he(&[node]);
+        for (old, new) in changes {
+            assert_eq!(old.len(), new.len());
+            let at = node.windows(old.len()).position(|w| w == old).unwrap();
+            node[at..at + old.len()].copy_from_slice(&new);
+        }
+        changes = vec![(before.to_vec(), he(&[node]).to_vec())];
+    }
+    let mut header = decode_header(&proof.header).unwrap();
+    assert_eq!(header.receipts_root, changes[0].0);
+    header.receipts_root = changes[0].1.clone();
+    proof.header = encode_header(&header);
+
+    let mut uc = decode_uc(&proof.uc).unwrap();
+    uc.input_record.block_hash = Some(he(&[&proof.header]).to_vec());
+    uc.unicity_seal.hash = uc.computed_seal_hash().unwrap().data().to_vec();
+    let digest = uc.unicity_seal.calculate_hash();
+    let epoch = uc.unicity_seal.epoch;
+    let members = &trust.history().get(epoch).unwrap().members;
+    uc.unicity_seal.signatures = (0..members.len())
+        .map(|i| {
+            let seed = format!("authority:root-{epoch}/{i}");
+            let signer = Secp256k1Signer::from_bytes(&hu(&[seed.as_bytes(), &[0]])).unwrap();
+            let member = members
+                .iter()
+                .find(|member| member.signing_key == signer.public_key())
+                .unwrap();
+            (
+                member.node_id.clone(),
+                signer.sign(&digest).encode().to_vec(),
+            )
+        })
+        .collect();
+    uc.unicity_seal.signatures.sort();
+    proof.uc = uc.to_cbor();
+    encode_deposit_proof(&proof)
 }
 
 fn bytes(v: &Value) -> Vec<u8> {
@@ -459,7 +547,7 @@ fn continuation_only_refuses_an_unaffordable_or_unqualified_plan() {
     );
     assert!(bridge
         .journal
-        .ret_for_update(&hex(&hu(&[&held])))
+        .ret_for_update(&hex(&lineage_id(&decode_token(&held).unwrap())))
         .unwrap()
         .is_none());
 
@@ -1300,9 +1388,12 @@ fn erc20_open_refuses_an_unregistered_foreign_pending_send_on_any_chain() {
     .unwrap();
     for (key, value) in native["journal"].as_object().unwrap() {
         if key.contains("/return/") {
+            // a native plan names the payer's limits too, and the deposit says what it is
+            let mut native: Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+            native["recovery"] = json!({ "envelope": record.extra["recovery"]["envelope"] });
             journal
                 .store
-                .put_if(key, None, value.as_str().unwrap())
+                .put_if(key, None, &native.to_string())
                 .unwrap();
         }
     }
@@ -1855,7 +1946,7 @@ fn the_sdk_publishes_only_authenticated_recovery_checkpoints() {
         1_000_000_000_000,
         Arc::new(NeverSign),
     );
-    let (doc, _, _) = vector();
+    let (doc, gamma, trust) = vector();
     let asset = &doc["Assets"][0];
     let mut plan = bridge
         .plan_return(&held, &[0xab; 20], &[0xcd; 20], Some(0))
@@ -1872,11 +1963,7 @@ fn the_sdk_publishes_only_authenticated_recovery_checkpoints() {
         .unwrap()
         .deployment
         .runtime_hash = he(&[b"erc20-recovery-runtime"]);
-    // The vector's recovered Redeem carries the exact Complete receipt.
-    let calldata = bytes(&asset["ReturnProof"]);
-    let receipt_start = 68 + 42 + 1 + 4;
-    let width = u32::from_be_bytes(arr(&calldata[receipt_start - 4..receipt_start])) as usize;
-    let receipt = &calldata[receipt_start..receipt_start + width];
+    let receipt = &complete_receipt(&gamma, asset, &trust)[..];
     let publish = |bridge: &NativeBridgeV2, proof| {
         bridge.index_erc20_recovery_progress(
             &plan.return_id,
@@ -1963,10 +2050,7 @@ fn advance_after_portable_complete_uses_the_receipt_sequence() {
     )
     .unwrap();
     assert_eq!(session.operation_count(), 4);
-    let payout = bytes(&asset["ReturnProof"]);
-    let receipt_start = 68 + 42 + 1 + 4;
-    let width = u32::from_be_bytes(arr(&payout[receipt_start - 4..receipt_start])) as usize;
-    let receipt = &payout[receipt_start..receipt_start + width];
+    let receipt = &complete_receipt(&gamma, asset, &trust)[..];
     let verdict =
         verify_return(&gamma, &evidence, &trust, &build_params(Build::Production)).unwrap();
     let ids: Vec<[u8; 32]> = (0..cfg.k).map(|i| [i as u8; 32]).collect();
@@ -2044,7 +2128,8 @@ fn advance_after_portable_complete_uses_the_receipt_sequence() {
     assert_eq!(
         session
             .check_checkpoint(&trust, &advance.calldata, &plan, &archive)
-            .unwrap(),
+            .unwrap()
+            .endpoint,
         None
     );
 }
@@ -2173,6 +2258,7 @@ fn contested_ordinary_signing_checks_fallback_signed_bytes_and_per_packet_fee() 
                 advances,
                 b1: false,
                 erc20: true,
+                signed: false,
             },
             bridge.cfg.k,
             &*saved.calibration,
@@ -2337,6 +2423,7 @@ fn ordinary_takeover_counts_indexed_run_fees_and_preserves_the_higher_replacemen
             advances,
             b1: false,
             erc20: true,
+            signed: false,
         },
         bridge.cfg.k,
         &*saved.calibration,
@@ -2903,6 +2990,7 @@ fn rust_opens_the_typescript_certified_b1_burn_and_prices_remaining_work() {
             advances,
             b1: true,
             erc20: false,
+            signed: false,
         },
         cfg.k,
         &calibration,

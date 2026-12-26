@@ -501,6 +501,29 @@ pub struct PayerCommitments {
     pub fence: Option<PayerFence>,
 }
 
+fn session_id(record: &ReturnRecord) -> Option<String> {
+    let burned = unhex(record.burned.as_deref()?).ok()?;
+    Some(to_hex(&hu(&[&burned])))
+}
+
+/// The later session on the bytes in `burned`. A payout can have replaced its proofs, and then the next session needs another plan.
+pub(crate) fn current_session(record: &ReturnRecord) -> Option<&Value> {
+    let session = record.extra.get("recoverySession")?;
+    (session["id"].as_str() == session_id(record).as_deref()).then_some(session)
+}
+
+/// The plan in use. The burn commits to `recovery`, so a later session keeps its own Runs, call count and fee reserve in
+/// `recoverySession`. The budget the payer allowed stays the one in `recovery`.
+pub(crate) fn session_plan(record: &ReturnRecord) -> Value {
+    let mut plan = record.extra.get("recovery").cloned().unwrap_or(Value::Null);
+    if let Some(session) = current_session(record) {
+        for field in ["runCuts", "calls", "totalFee"] {
+            plan[field] = session[field].clone();
+        }
+    }
+    plan
+}
+
 pub(crate) fn remaining_recovery_calls(
     plan: &Value,
     completed: u64,
@@ -957,11 +980,6 @@ impl Journal {
             if !own
                 && registered.is_none()
                 && !record.extra.contains_key("erc20PayerState")
-                && record
-                    .extra
-                    .get("recovery")
-                    .and_then(|r| r.get("envelope"))
-                    .is_none()
                 && is_native_return(&record).unwrap_or(false)
             {
                 continue;
@@ -1632,7 +1650,7 @@ impl Journal {
     }
 
     fn recovery_progress_path(&self, chain_id: u64, record: &ReturnRecord) -> Result<String> {
-        let plan = &record.extra["recovery"];
+        let plan = &session_plan(record);
         let generation = plan["generation"].as_str().unwrap_or("");
         unhex_n::<32>(generation)?;
         let cuts = plan["runCuts"]
@@ -1643,8 +1661,13 @@ impl Journal {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
+        let session = match record.extra.get("recoverySession") {
+            Some(_) => session_id(record).unwrap_or_default(),
+            None => "0".into(),
+        };
         Ok(format!(
-            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/",
+            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/{session}/",
             &record.base.domain[2..],
             &record.return_id[2..],
             &generation[2..],
@@ -1654,6 +1677,19 @@ impl Journal {
                 .unwrap_or("0"),
             plan["advanceGaps"]
         ))
+    }
+
+    /// Whether a recovery session of this return has published progress.
+    pub(crate) fn has_recovery_progress(
+        &self,
+        chain_id: u64,
+        record: &ReturnRecord,
+    ) -> Result<bool> {
+        if !record.extra.contains_key("recovery") {
+            return Ok(false);
+        }
+        let path = self.recovery_progress_path(chain_id, record)?;
+        Ok(!self.store.list(&path)?.is_empty())
     }
 
     pub(crate) fn finalized_recovery_progress(
@@ -1731,7 +1767,7 @@ impl Journal {
                 }
             }
             if active {
-                let recovery = &rec.extra["recovery"];
+                let recovery = &session_plan(&rec);
                 let progress =
                     self.finalized_recovery_progress(chain_id, &rec, check.finalized_block)?;
                 let used = ordinary.len() as u64;
@@ -1912,7 +1948,7 @@ impl Journal {
                 if check.signing_nonce.is_some() {
                     current.require_execution_payer(payer)?;
                 }
-                let recovery = &current.extra["recovery"];
+                let recovery = &session_plan(&current);
                 let cap = recovery["envelope"]["maxNonce"]
                     .as_str()
                     .map(undec64)

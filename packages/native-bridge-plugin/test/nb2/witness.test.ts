@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fromHex, toHex } from '../../src/bytes.js';
 import { classifyRedeemError, decodeRevert, revertData } from '../../src/nb2/abi.js';
 import { NativeBridgeV2 } from '../../src/nb2/bridge.js';
+import { decodeToken, signedLineage } from '../../src/nb2/token.js';
 import { HE } from '../../src/nb2/crypto.js';
 import { Nb2Error, WalletError } from '../../src/nb2/errors.js';
 import { MemoryJournalStore } from '../../src/nb2/journal.js';
@@ -131,7 +132,8 @@ test('a never-broadcast return rebuilds after two rollovers during finalized imp
   const beforeResume = sends();
   assert.equal((await w.submitRedeem(id, payer)).state, 'paid');
   const paid = await w.journal.ret('0x' + toHex(id));
-  assert.equal(paid?.burned, pending?.burned);
+  const lineage = (burned: string) => signedLineage(decodeToken(fromHex(burned.slice(2))!));
+  assert.deepEqual(lineage(paid!.burned!), lineage(pending!.burned!));
   assert.equal(paid?.sends.length, 1);
   assert.equal(sends(), beforeResume + 1);
 });

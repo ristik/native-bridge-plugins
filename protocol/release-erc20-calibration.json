@@ -1,6 +1,6 @@
 {
   "artifactVersion": 1,
-  "semanticProfileSha256": "f05dd5c3563165d73c1cf91a5af79ec7afcaa77edc90061c6e7666bf53a8b0b6",
+  "semanticProfileSha256": "87c4e0e4d82985e8d4612c52e4521796938fa62ee7461cc673c985c2f9def477",
   "fundingQualified": false,
   "admissionCaps": {
     "submittedGas": 24000000,

@@ -1,5 +1,5 @@
 {
-  "nativeBridgeProtocolVersion": 10,
+  "nativeBridgeProtocolVersion": 11,
   "specification": "ristik/bft-core docs/design/nb2-continuation-v1.1.md sections 1, 2 and 6",
   "vault": {
     "constructor": { "inputs": [{ "name": "gamma", "type": "bytes" }] },

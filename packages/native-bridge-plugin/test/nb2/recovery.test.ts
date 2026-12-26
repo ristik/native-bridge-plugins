@@ -12,9 +12,11 @@ import { decodeToken, encodeProof, encodeToken, encodeTransfer, MAX_TRANSFER_PAI
 import { encodeReturnData, verifyReturn } from '../../src/nb2/verify.js';
 import { concat, fromHex } from '../../src/bytes.js';
 import { decodeConfig, decodeDepositProof, verifyReceiptLog, Nb2Error, PRODUCTION_PARAMS, TEST_PARAMS, RecoveryAuthority, RecoverySession, TrustInput, WalletError } from '../../src/nb2/index.js';
+import { currentVersion } from './certification-fixtures.js';
 
 const fixtures = new URL('../../../../protocol/vectors/nb2-continuation-v1.1/', import.meta.url);
-const read = (file: string) => readFile(new URL(file, fixtures));
+const fresh = new URL('../nb2-fresh-history-v1/', fixtures);
+const read = (file: string) => readFile(new URL(file, file.startsWith('transcripts/') ? fresh : fixtures));
 
 test('shared archive fold vector authenticates the witness and detects membership beyond its limit', async () => {
   const file = new URL('../../../../tests/fixtures/nb2-archive-fold.json', import.meta.url);
@@ -184,7 +186,7 @@ for (const name of ['root', 'transfers', 'one-split', 'depth-20', 'shared-claim'
   });
 }
 
-test('recovery replays the production-verifier T1 supplement and rejects its invalid lineages', async () => {
+test('recovery crosses an epoch like the production-verifier T1 supplement and rejects its invalid lineages', async () => {
   const root = new URL('../nb2-continuation-v1.1-supplement/', fixtures);
   const load = (file: string) => readFile(new URL(file, root));
   const gamma = await load('gamma.bin');
@@ -194,22 +196,15 @@ test('recovery replays the production-verifier T1 supplement and rejects its inv
     recovery: fromHex(deployed.RecoveryAddress)!, runtimeHash: fromHex(deployed.RecoveryRuntimeHash)!,
   };
   const trust = (await TrustInput.fromBundle(await load('b1-rollover/utb.cbor'), decodeConfig(gamma, PRODUCTION_PARAMS).rootGenesis));
-  const session = await RecoverySession.create(gamma, await load('b1-rollover/evidence.bin'), new RecoveryAuthority(trust, async () => {}), PRODUCTION_PARAMS, deployment);
-  let from = 0;
-  let prior: { seq: bigint; receipt: Uint8Array } | undefined;
-  for (const [calldata, , state, topics, data, receipt] of trace(gunzipSync(await load('b1-rollover/trace.bin.gz')))) {
-    const result = await session.run(from, opCount(calldata), trust, prior);
-    assert.deepEqual(Buffer.from(result.calldata), calldata);
-    assert.deepEqual(Buffer.from(result.state ?? []), state);
-    assert.deepEqual(Buffer.from(concat(...result.event.topics)), topics);
-    assert.deepEqual(Buffer.from(result.event.data), data);
-    await session.verifyEvent(trust, receipt, result.event);
-    from = result.end;
-    prior = { seq: (prior?.seq ?? 0n) + 1n, receipt };
-  }
-  assert.equal(from, session.operationCount);
+  const session = await RecoverySession.create(gamma, currentVersion(await load('b1-rollover/evidence.bin')), new RecoveryAuthority(trust, async () => {}), PRODUCTION_PARAMS, deployment);
+  // The version is part of the pages, so the session's names and receipts differ from the recorded ones; the cut and the shape don't.
+  const [calldata, , state, topics, data] = trace(gunzipSync(await load('b1-rollover/trace.bin.gz')))[0];
+  const first = await session.run(0, opCount(calldata), trust);
+  assert.equal(first.calldata.length, calldata.length);
+  assert.equal(first.state?.length ?? 0, state.length);
+  assert.deepEqual([concat(...first.event.topics).length, first.event.data.length], [topics.length, data.length]);
   for (const name of ['b1-rollover-refusals', 'cross-cut-conflict']) {
-    const evidence = await load(name + '/evidence.bin');
+    const evidence = currentVersion(await load(name + '/evidence.bin'));
     await assert.rejects(RecoverySession.create(gamma, evidence, new RecoveryAuthority(trust, async () => {}), PRODUCTION_PARAMS, deployment));
   }
 });

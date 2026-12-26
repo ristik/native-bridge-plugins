@@ -15,6 +15,7 @@ use super::split::{
     encode_sum_proof, split_output_commitment, SumLeaf, SumTree,
 };
 use super::token::*;
+use super::trust::TrustInput;
 
 /// A Unicity owner key: its compressed public key and the 65-byte r||s||id unlock signature over a 32-byte message.
 pub trait OwnerSigner {
@@ -60,6 +61,15 @@ impl OwnerSigner for LocalOwner {
 /// The aggregator: certify a request (exact CD bytes) and return its inclusion proof (exact bytes). Resubmitting must be harmless.
 pub trait Aggregator {
     fn certify(&self, request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Prove certified transactions again, given their proofs (exact bytes), in the same order: the same leaves under the newest
+    /// seal. The proofs of one shard share one certificate. The caller verifies them.
+    fn renew(&self, _proofs: &[Vec<u8>], _trust: &TrustInput) -> Result<Vec<Vec<u8>>> {
+        refuse(
+            WalletReason::EvidenceMissing,
+            "this aggregator client cannot ask for newer proofs of the token",
+        )
+    }
 
     /// Fetch one exact source state's proof if available.
     fn lookup_certified_spend(&self, _sid: &[u8; 32]) -> Option<Vec<u8>> {
@@ -120,9 +130,9 @@ pub fn mint_request(m: &MintTx) -> Result<Request> {
     })
 }
 
-/// Export a certified root.
-pub fn token_of_mint(tx: &[u8], proof: &[u8]) -> Vec<u8> {
-    frame_lineage(&[frame_level(&[], tx, proof, &[])])
+/// Export a certified root, with the block history witness of its deposit when it has one.
+pub fn token_of_mint(tx: &[u8], proof: &[u8], witness: Option<&[u8]>) -> Vec<u8> {
+    frame_lineage(&[frame_level(witness.unwrap_or_default(), tx, proof, &[])])
 }
 
 /// Add the child level to the exact signed records of the parent.

@@ -82,6 +82,14 @@ export const approveCalldata = (vault: Uint8Array, requested: bigint): Uint8Arra
 export const redeemCalldata = (evidence: Uint8Array, claimedEta: Uint8Array, claimedStart: bigint, history: Uint8Array): Uint8Array =>
   concat(SELECTOR.redeem, abiEncode([{ bytes: evidence }, { word: claimedEta }, { word: u256(claimedStart) }, { bytes: history }]));
 
+/** The evidence of a redeem this wallet built. */
+export function redeemEvidence(calldata: Uint8Array): Uint8Array {
+  const at = 4 + 4 * 32 + 32;
+  const length = calldata.length < at ? 0n : beInt(calldata.subarray(at - 32, at));
+  if (!eq(calldata.subarray(0, 4), SELECTOR.redeem) || length === 0n || length > BigInt(calldata.length - at)) throw new Error('nb2: not a redeem call');
+  return calldata.slice(at, at + Number(length));
+}
+
 /** The calldata length of a redeem with `evidence` bytes and `history` bytes (selector, four heads, two length words, padding). */
 export const redeemCalldataLength = (evidence: number, history: number): number =>
   4 + 4 * 32 + 32 + Math.ceil(evidence / 32) * 32 + 32 + Math.ceil(history / 32) * 32;

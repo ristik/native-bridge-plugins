@@ -85,6 +85,13 @@ export function bindHeader(raw: Uint8Array, irBlockHash: Uint8Array | null, irHa
   const h = decodeHeader(raw);
   if (h.number >= 1n << 64n) fail('DepositHeader');
   if (irBlockHash === null || irHash === null || !eq(HE(raw), irBlockHash) || !eq(h.stateRoot, irHash)) fail('DepositHeader', 'not the certified block');
+  return checkProfile(h);
+}
+
+/** A header whose hash the block history vouches for: the same constraints without a certificate to compare with. */
+export const historicalHeader = (raw: Uint8Array): Header => checkProfile(decodeHeader(raw));
+
+function checkProfile(h: Header): Header {
   if (h.number >= 1n << 63n || !eq(h.ommersHash, EMPTY_UNCLE_HASH) || h.difficulty !== 0n || h.baseFeePerGas <= 0n || h.baseFeePerGas >= 1n << 64n
     || !eq(h.withdrawalsRoot, EMPTY_TRIE_ROOT) || h.blobGasUsed !== 0n || h.excessBlobGas !== 0n || h.extraData.length > 32) {
     fail('DepositHeader', 'outside the pinned profile');

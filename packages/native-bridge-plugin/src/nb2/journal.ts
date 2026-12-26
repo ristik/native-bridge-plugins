@@ -12,6 +12,7 @@
  * (they exceed 2^53). A record is written whole; `put` resolves only once the record is durable. The plug-in writes each record
  * BEFORE the step it enables (secret before value, burn request before certification, every signed transaction before broadcast).
  */
+import { HU } from './crypto.js';
 import { eq as eqBytes, fromHex, toHex } from '../bytes.js';
 import { decodeReceiptBacking, isNativeUctDeposit } from './deposit.js';
 import { fail, refuse } from './errors.js';
@@ -199,6 +200,8 @@ export interface ReturnRecord extends Base {
     envelope?: { gas: Dec; signedBytes: number; calldataBytes: number; maxNonce: Dec; maxFeePerGas: Dec; maxPriorityFeePerGas: Dec };
     ordinary?: { gas: Dec; calldataBytes: number; maxFeePerGas: Dec; attemptsBeforeFallback: Dec };
   };
+  /** The Runs of a recovery session that started on replaced proofs. Absent while the Runs of `recovery` are in use. */
+  recoverySession?: RecoverySessionPlan;
   /** The certified burned part: the redeem evidence's token. */
   burned?: Hex;
   eta?: Hex;
@@ -267,6 +270,29 @@ export interface PayerCommitments {
   contestedDrain?: boolean;
   cancel?: () => Promise<void>;
   retain?: () => Promise<void>;
+}
+
+/** The burn commits to `recovery`, so a later session keeps its own Runs, call count and fee reserve beside it. */
+export interface RecoverySessionPlan {
+  /** The SHA-256 (hex, no 0x) of the burned token the session is bound to. */
+  id: string;
+  runCuts: number[]; calls: Dec; totalFee: Dec;
+}
+
+const sessionId = ({ burned }: ReturnRecord): string => toHex(HU(unhex(burned!)));
+
+/** The later session on the bytes in `burned`. A payout can have replaced its proofs, and then the next session needs another plan. */
+export function currentSession(record: ReturnRecord): RecoverySessionPlan | undefined {
+  const { recoverySession } = record;
+  return recoverySession?.id === (recoverySession && sessionId(record)) ? recoverySession : undefined;
+}
+
+/** The plan in use. The budget the payer allowed stays the one in `recovery`. */
+export function sessionPlan(record: ReturnRecord): NonNullable<ReturnRecord['recovery']> {
+  const session = currentSession(record);
+  if (!session) return record.recovery!;
+  const { runCuts, calls, totalFee } = session;
+  return { ...record.recovery!, runCuts, calls, totalFee };
 }
 
 /** Calls still reserved after a verified prefix of the admitted continuation. */
@@ -648,8 +674,8 @@ export class Journal {
     for (const { key, record } of await this.allReturns()) {
       const registered = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
       const own = record.domain === hex(this.domain);
-      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined ||
-          (registered === null && record.recovery?.envelope === undefined)) && isNativeReturn(record)) continue;
+      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined || registered === null) &&
+          isNativeReturn(record)) continue;
       const first = record.sends[0];
       const signedChain = first && decodeSignedTx(unhex(first.raw)).request.chainId;
       const chain = own ? chainId : registered === null ? signedChain : undec(registered);
@@ -993,9 +1019,10 @@ export class Journal {
   }
 
   private recoveryProgressPath(chainId: bigint, record: ReturnRecord): string {
-    const plan = record.recovery!;
+    const plan = sessionPlan(record);
+    // A new session starts from its first Run, whatever an earlier one with the same Runs has done.
     return `nb2/payer-progress/v2/${chainId}/${record.domain.slice(2)}/${record.returnId.slice(2)}/` +
-      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/`;
+      `${plan.generation.slice(2)}/${plan.calls}/${plan.ordinary?.attemptsBeforeFallback ?? '0'}/${plan.advanceGaps}/${plan.runCuts.join(',')}/${record.recoverySession ? sessionId(record) : '0'}/`;
   }
 
   public async finalizedRecoveryProgress(chainId: bigint, record: ReturnRecord, finalizedBlock?: PayerCheck['finalizedBlock']): Promise<RecoveryProgress | undefined> {
@@ -1041,9 +1068,9 @@ export class Journal {
       if (!active(rec)) continue;
       const progress = await this.finalizedRecoveryProgress(chainId, rec, options.finalizedBlock);
       const used = BigInt(ordinary.size);
-      commitment.fees += remainingRecoveryFee(rec.recovery!, progress, used);
+      commitment.fees += remainingRecoveryFee(sessionPlan(rec), progress, used);
       // The signed-nonce check below must pass before any of these ordinary nonces can count as used.
-      const calls = remainingRecoveryCalls(rec.recovery!, progress?.completed ?? 0n, used);
+      const calls = remainingRecoveryCalls(sessionPlan(rec), progress?.completed ?? 0n, used);
       commitment.calls += calls;
       const cap = rec.recovery!.envelope?.maxNonce;
       (commitment.nonceWindows ??= []).push({ calls, maxNonce: cap === undefined ? undefined : undec(cap) });
@@ -1121,7 +1148,7 @@ export class Journal {
         const cap = admitted === undefined || options.renewedB1 ? (1n << 64n) - 1n : undec(admitted);
         const maxNonce = payerNonceLimit(options.maxNonce !== undefined && options.maxNonce < cap ? options.maxNonce : cap, commitment);
         const calls = commitment.contestedDrain
-          ? options.remainingCalls ?? remainingRecoveryCalls(current.recovery!,
+          ? options.remainingCalls ?? remainingRecoveryCalls(sessionPlan(current),
             (await this.finalizedRecoveryProgress(chainId, current, options.finalizedBlock))?.completed ?? 0n)
           : 1n;
         if (nonce === undefined || calls < 1n || nonce < (commitment.finalizedNonce ?? 0n) || nonce + calls - 1n > maxNonce) {

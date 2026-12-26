@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { concat } from '../../src/bytes.js';
 import { decodeConfig, domainOf, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TrustInput } from '../../src/nb2/trust.js';
-import { decodeToken, encodeToken, encodeMint, encodeTransfer, encodeCertification, lineageOf, stateId, tokenIdOf, valueData } from '../../src/nb2/token.js';
+import { decodeToken, encodeToken, encodeMint, encodeTransfer, encodeCertification, lineageId, lineageOf, stateId, tokenIdOf, valueData } from '../../src/nb2/token.js';
 import { decodeSplitJustification, decodeSumProof, encodeSplitJustification, encodeSumProof, parentLink, splitOutputCommitment, SumTree } from '../../src/nb2/split.js';
 import { mintRequest } from '../../src/nb2/tokenops.js';
 import { ascii, u16, u64, u256 } from '../../src/nb2/cbor.js';
@@ -14,7 +14,9 @@ import { HE, HU } from '../../src/nb2/crypto.js';
 import { verdictAbi, verifyHeld, verifyReturn, verifySplit } from '../../src/nb2/verify.js';
 
 const vectors = new URL('../../../../protocol/vectors/nb2-continuation-v1.1/', import.meta.url);
-const read = (name: string): Uint8Array => Uint8Array.from(readFileSync(new URL(name, vectors)));
+// The transcripts were made again with the new evidence version. Everything else of the earlier corpus still holds.
+const fresh = new URL('../nb2-fresh-history-v1/', vectors);
+const read = (name: string): Uint8Array => Uint8Array.from(readFileSync(new URL(name, name.startsWith('transcripts/') ? fresh : vectors)));
 const gamma = read('gamma.bin');
 const cfg = decodeConfig(gamma, PRODUCTION_PARAMS);
 const domain = domainOf(gamma);
@@ -38,7 +40,7 @@ function pageRoot(evidence: Uint8Array): Uint8Array {
   return nodes[0];
 }
 
-test('independent protocol 10 derivations and signed child bytes', () => {
+test('independent derivations and signed child bytes', () => {
   assert.deepEqual(domain, read('domain.bin'));
   const link = parentLink(domain, ...([0x11, 0x22, 0x33, 0x44].map((n) => new Uint8Array(32).fill(n)) as [Uint8Array, Uint8Array, Uint8Array, Uint8Array]), 7n);
   assert.deepEqual(link, read('parent-link.bin'));
@@ -361,7 +363,7 @@ test('transfer, split and return planning use the caller bytes captured at entry
   recipient.fill(0);
   const returned = await planning;
   assert.deepEqual(returned.recipient, payer.address);
-  assert.deepEqual(returned.returnId, HU(child));
+  assert.deepEqual(returned.returnId, lineageId(decodeToken(child)));
   const { burned } = await bridge.burn(returned.returnId, alice);
   assert.equal(decodeToken(burned).ancestors.length, 1);
 });
@@ -460,8 +462,9 @@ test('wallet intervals agree with the shared B1 imported-tip cases', async () =>
         round: BigInt(round), timestamp: 1_700_000_000n, stateHash: new Uint8Array(32).fill(1), blockHash: new Uint8Array(32).fill(2), signers: 3 });
       const trust = roots[tip].trust;
       const outcome = partition === c.evmPartition ? verifyEvmUc(trust, uc.toCBOR(), c) : ucCheck(trust, uc, partition, c.evmShard);
-      if (accept) await outcome;
-      else await assert.rejects(outcome, { rule: epoch > tip ? 'NoEntryForEpoch' : partition === c.evmPartition ? 'DepositUC' : 'SealEpoch' }, id);
+      // a retired term only counts for the epoch before the tip (protocol 11)
+      if (accept && epoch + 1 >= tip) await outcome;
+      else await assert.rejects(outcome, { rule: epoch > tip ? 'NoEntryForEpoch' : partition === c.evmPartition ? 'DepositUC' : epoch + 1 < tip ? 'StaleSeal' : 'SealEpoch' }, id);
     }
   }
 });

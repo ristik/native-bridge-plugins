@@ -19,15 +19,19 @@ use serde_json::{json, Value};
 use super::abi::{
     decode_bytes_return, decode_state_return, selector, DecodedError, ErrArg, RawLog, VaultState,
 };
+use super::block_history::{
+    encode_history_witness, history_record_slots, imported_tip_slot, HistoryRecord, HistoryWitness,
+    HISTORY_DEPTH, SEAL_REGISTRY, SEAL_REGISTRY_CODE_HASH,
+};
 use super::config::Config;
 use super::crypto::he;
-use super::deposit::{encode_deposit_proof, topic, DepositProof};
+use super::deposit::{encode_deposit_proof, topic, verify_block_in_history, DepositProof};
 use super::errors::{fail_d, refuse, Error, Result, Rule, WalletError, WalletReason};
-use super::header::{bind_header, encode_header, Header};
+use super::header::{bind_header, decode_header, encode_header, historical_header, Header};
 use super::mpt::{build_trie, mpt_lookup};
 use super::rlp::{rlp_bytes, rlp_decode, rlp_index_key, rlp_list, rlp_u64, rlp_uint, rlp_uint_enc};
 use super::rules::check_companion;
-use super::trust::{verify_evm_uc, TrustInput};
+use super::trust::{seal_expired, verify_evm_uc, TrustInput};
 use super::util::{from_hex, hex0x, to_hex, to_u64};
 
 /// A header and hash authenticated by the execution certificate, from the wallet's trust pin.
@@ -35,6 +39,8 @@ use super::util::{from_hex, hex0x, to_hex, to_u64};
 pub struct CertifiedBlock {
     pub header: Header,
     pub hash: [u8; 32],
+    /// The epoch of the seal that certifies it.
+    pub seal_epoch: u64,
 }
 
 /// Vault storage proven at one certified block.
@@ -61,6 +67,12 @@ struct AccountProof {
 }
 
 pub const LOG_BLOCK_RANGE: u64 = 10_000;
+
+/// The node's answer to a block history query while it still computes what it needs after a start: ask again.
+pub const HISTORY_NOT_READY_CODE: i64 = -32002;
+
+/// Gives the block history witness of a block.
+type WitnessOf<'a> = dyn FnMut(u64, &[u8; 32]) -> Result<Vec<u8>> + 'a;
 
 /// A JSON-RPC error object (`code != 0`), a gateway refusal (an HTTP status and its error text, `code == 0`), or a transport
 /// failure (`status == 0`, `code == 0`).
@@ -623,7 +635,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         cfg: &Config,
         trust: &TrustInput,
         height: u64,
-    ) -> Result<(Header, [u8; 32])> {
+    ) -> Result<CertifiedBlock> {
         let (header, hash) = self
             .header_by_number(height)?
             .filter(|(h, _)| h.number_u64() == height)
@@ -640,7 +652,11 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             uc.input_record.block_hash.as_deref(),
             uc.input_record.hash.as_deref(),
         )?;
-        Ok((header, hash))
+        Ok(CertifiedBlock {
+            header,
+            hash,
+            seal_epoch: uc.unicity_seal.epoch,
+        })
     }
 
     /// The newest block whose certificate this reader serves.
@@ -655,8 +671,179 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
                 "no certified execution block",
             )
         })?;
-        let (header, hash) = self.certified_execution_at(cfg, trust, height)?;
-        Ok(CertifiedBlock { header, hash })
+        self.certified_execution_at(cfg, trust, height)
+    }
+
+    /// The path of a canonical block in the registry's block history, under the earliest record that covers it. The node needs every
+    /// block back to the genesis: one that started from a checkpoint can never answer (`EvidencePruned`), one that has just started
+    /// can't yet (`HistoryPending`). The caller checks the path against a proven record.
+    pub fn block_history_path(&self, number: u64) -> Result<HistoryWitness> {
+        let answer = match self
+            .rpc
+            .call("unicity_getBlockHistoryProofV1", json!([qty(number)]))
+        {
+            Ok(answer) => answer,
+            Err(e) if e.code == 0 => return Err(e.into()),
+            Err(e) if e.code == HISTORY_NOT_READY_CODE => {
+                return refuse(
+                    WalletReason::HistoryPending,
+                    "the node is still computing its block history. Ask again shortly",
+                )
+            }
+            Err(e) => return fail_d(
+                Rule::EvidencePruned,
+                format!("this node can't prove the place of block {number} in the block history ({}). Use a node or archive with every block since the genesis", e.message),
+            ),
+        };
+        let epoch = answer["epoch"].as_u64().filter(|&epoch| epoch != 0);
+        let siblings = answer["siblings"]
+            .as_array()
+            .filter(|siblings| siblings.len() == HISTORY_DEPTH);
+        let (Some(epoch), Some(siblings)) = (epoch, siblings) else {
+            return refuse(WalletReason::ProviderFault, "invalid block history answer");
+        };
+        Ok(HistoryWitness {
+            epoch,
+            siblings: siblings
+                .iter()
+                .map(|s| Ok(super::util::arr(&fixed_of(s, 32, "block history sibling")?)))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// Prove the registry's record of an epoch under a certificate that counts, and keep it on `trust`.
+    pub fn prove_history_record(
+        &self,
+        cfg: &Config,
+        trust: &mut TrustInput,
+        epoch: u64,
+    ) -> Result<()> {
+        if trust.block_history(cfg, epoch).is_some() {
+            return Ok(());
+        }
+        let head = self.certified_execution_head(cfg, trust)?;
+        let record = self.history_record_at(&head, epoch, &SEAL_REGISTRY_CODE_HASH)?;
+        trust.record_block_history(cfg, epoch, record);
+        Ok(())
+    }
+
+    /// The registry's record of an epoch in the state of a certified block.
+    pub fn history_record_at(
+        &self,
+        head: &CertifiedBlock,
+        epoch: u64,
+        registry_code: &[u8; 32],
+    ) -> Result<HistoryRecord> {
+        let proof = self.proof_at_keys(head, &SEAL_REGISTRY, &history_record_slots(epoch), None)?;
+        if proof.code_hash.as_ref().map(|hash| &hash[..]) != Some(&registry_code[..]) {
+            return refuse(
+                WalletReason::BadDeployment,
+                "the seal registry has other code than the pinned one",
+            );
+        }
+        let Some(count) = to_u64(&proof.words[1]).filter(|&count| count < 1 << HISTORY_DEPTH)
+        else {
+            return refuse(
+                WalletReason::ProviderFault,
+                "the block history record is invalid",
+            );
+        };
+        if count == 0 {
+            return refuse(
+                WalletReason::ImportLag,
+                format!("the chain has no block history record of epoch {epoch} yet"),
+            );
+        }
+        Ok(HistoryRecord {
+            root: super::util::u256(&proof.words[0]),
+            count,
+            seal_epoch: head.seal_epoch,
+        })
+    }
+
+    /// The witness of a block's place in the history, checked against a proven record.
+    pub fn history_witness(
+        &self,
+        cfg: &Config,
+        trust: &mut TrustInput,
+        number: u64,
+        hash: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        let path = self.block_history_path(number)?;
+        self.prove_history_record(cfg, trust, path.epoch)?;
+        let witness = encode_history_witness(&path);
+        if verify_block_in_history(trust, cfg, &witness, number, hash).is_err() {
+            return refuse(
+                WalletReason::ProviderFault,
+                format!("the served path does not place block {number} in the block history"),
+            );
+        }
+        Ok(witness)
+    }
+
+    /// The same receipt with an authority that counts: its certificate, or the block history once that is too old.
+    pub fn current_receipt(
+        &self,
+        cfg: &Config,
+        trust: &mut TrustInput,
+        mut proof: DepositProof,
+    ) -> Result<DepositProof> {
+        if proof.witness.is_none() && seal_expired(trust, &proof.uc) {
+            let number = decode_header(&proof.header)?.number_u64();
+            proof.witness =
+                Some(self.history_witness(cfg, trust, number, &he(&[&proof.header]))?);
+        }
+        Ok(proof)
+    }
+
+    /// Read a receipt that may have lost its certificate: by path where that is no longer served or too old. A deposit is read by
+    /// `receipt_proof`, because its mint reason needs the certificate.
+    pub(crate) fn current_receipt_proof(
+        &self,
+        cfg: &Config,
+        trust: &mut TrustInput,
+        query: &ReceiptQuery<'_>,
+    ) -> Result<ReceiptProof> {
+        let pruned = |e: &Error| e.rule().is_some_and(|r| r.rule == Rule::EvidencePruned);
+        let mut found = match self.receipt_proof_mode(query, None) {
+            Err(e) if pruned(&e) => {
+                let mut witness_of =
+                    |number: u64, hash: &[u8; 32]| self.history_witness(cfg, trust, number, hash);
+                self.receipt_proof_mode(query, Some(&mut witness_of))
+                    .map_err(|by_path| if pruned(&by_path) { e } else { by_path })?
+            }
+            found => found?,
+        };
+        found.proof = self.current_receipt(cfg, trust, found.proof)?;
+        found.encoded = encode_deposit_proof(&found.proof);
+        Ok(found)
+    }
+
+    /// Authenticate a header by its certificate, or by the block history once that is too old or no longer served.
+    fn authenticate_header(
+        &self,
+        cfg: &Config,
+        trust: &mut TrustInput,
+        header: &Header,
+        raw: &[u8],
+    ) -> Result<()> {
+        let hash = he(&[raw]);
+        let certificate = match self.certificate_of_mode(header, &hash, true, None) {
+            Err(e) if e.rule().is_some_and(|r| r.rule == Rule::EvidencePruned) => Vec::new(),
+            certificate => certificate?,
+        };
+        if seal_expired(trust, &certificate) {
+            let number = historical_header(raw)?.number_u64();
+            self.history_witness(cfg, trust, number, &hash)?;
+            return Ok(());
+        }
+        let uc = verify_evm_uc(trust, &certificate, cfg)?;
+        bind_header(
+            raw,
+            uc.input_record.block_hash.as_deref(),
+            uc.input_record.hash.as_deref(),
+        )?;
+        Ok(())
     }
 
     /// Open an account and its storage slots at a certified block.
@@ -1025,7 +1212,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
     pub(super) fn verify_failed_receipt(
         &self,
         cfg: &Config,
-        trust: &TrustInput,
+        trust: &mut TrustInput,
         tx_hash: &[u8; 32],
         receipt: &ReceiptJson,
     ) -> Result<()> {
@@ -1035,13 +1222,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         }
         let hash = fixed_of(&json!(receipt.block_hash), 32, "blockHash")?;
         let (header, raw) = self.header_by_hash(&hash)?;
-        let certificate = self.certificate_of_mode(&header, &hash, true, None)?;
-        let uc = verify_evm_uc(trust, &certificate, cfg)?;
-        bind_header(
-            &raw,
-            uc.input_record.block_hash.as_deref(),
-            uc.input_record.hash.as_deref(),
-        )?;
+        self.authenticate_header(cfg, trust, &header, &raw)?;
         let index = qty64(&json!(receipt.transaction_index), "transactionIndex")?;
         let key = rlp_index_key(index);
         let path = self.receipt_path(&header, &hash, index)?;
@@ -1112,15 +1293,6 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok(raw)
     }
 
-    pub(crate) fn issuer_creation_receipt(
-        &self,
-        tx: &[u8; 32],
-        token: &[u8; 20],
-        transfer: &[u8; 32],
-    ) -> Result<ReceiptProof> {
-        self.receipt_proof_mode(tx, token, transfer, None, ReceiptWitness::Mint)
-    }
-
     /// The DepositProof container for the first log of `tx_hash` emitted by `emitter` with `topic0`.
     pub fn receipt_proof(
         &self,
@@ -1128,7 +1300,8 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         emitter: &[u8],
         topic0: &[u8],
     ) -> Result<ReceiptProof> {
-        self.receipt_proof_mode(tx_hash, emitter, topic0, None, ReceiptWitness::Default)
+        let query = ReceiptQuery::first(tx_hash, emitter, topic0, ReceiptWitness::Default);
+        self.receipt_proof_mode(&query, None)
     }
 
     pub fn check_mint_receipt(&self, proof: &DepositProof) -> Result<()> {
@@ -1148,30 +1321,9 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         vault: &[u8],
         bound: bool,
     ) -> Result<ReceiptProof> {
-        self.receipt_proof_mode(
-            tx_hash,
-            vault,
-            &topic::deposited(),
-            None,
-            ReceiptWitness::mint(bound),
-        )
-    }
-
-    pub(crate) fn matching_mint_receipt_proof(
-        &self,
-        tx: &[u8],
-        emitter: &[u8],
-        topics: &[[u8; 32]],
-        data: Option<&[u8]>,
-        bound: bool,
-    ) -> Result<ReceiptProof> {
-        self.receipt_proof_mode(
-            tx,
-            emitter,
-            &topics[0],
-            Some(ReceiptLogMatch { topics, data }),
-            ReceiptWitness::mint(bound),
-        )
+        let deposited = topic::deposited();
+        let query = ReceiptQuery::first(tx_hash, vault, &deposited, ReceiptWitness::mint(bound));
+        self.receipt_proof_mode(&query, None)
     }
 
     /// Rebuild a recovery proof with the child companion's committed technical record.
@@ -1181,26 +1333,22 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         emitter: &[u8],
         event: &super::recovery::RecoveryEvent,
     ) -> Result<ReceiptProof> {
-        self.receipt_proof_mode(
-            tx_hash,
-            emitter,
-            &event.topics[0],
-            Some(ReceiptLogMatch {
-                topics: &event.topics,
-                data: Some(&event.data),
-            }),
-            ReceiptWitness::Recovery,
-        )
+        self.receipt_proof_mode(&ReceiptQuery::recovery(tx_hash, emitter, event), None)
     }
 
-    fn receipt_proof_mode(
+    /// Without `witness_of` the proof carries the certificate of the receipt's block, with it only the block history witness.
+    pub(crate) fn receipt_proof_mode(
         &self,
-        tx_hash: &[u8],
-        emitter: &[u8],
-        topic0: &[u8],
-        expected: Option<ReceiptLogMatch<'_>>,
-        witness: ReceiptWitness,
+        query: &ReceiptQuery<'_>,
+        witness_of: Option<&mut WitnessOf<'_>>,
     ) -> Result<ReceiptProof> {
+        let ReceiptQuery {
+            tx: tx_hash,
+            emitter,
+            topic0,
+            expected,
+            witness,
+        } = *query;
         let Some(r) = self.receipt(tx_hash)? else {
             return refuse(
                 WalletReason::EvidenceMissing,
@@ -1232,16 +1380,26 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         };
         let block_hash = fixed_of(&json!(r.block_hash), 32, "blockHash")?;
         let (header, raw) = self.header_by_hash(&block_hash)?;
-        let uc = self.certificate_of_mode(
-            &header,
-            &block_hash,
-            matches!(witness, ReceiptWitness::Recovery),
-            matches!(witness, ReceiptWitness::Mint).then_some(MintWitness::Fetch),
-        )?;
+        let (uc, by_path) = match witness_of {
+            Some(witness_of) => {
+                let hash = super::util::arr(&block_hash);
+                (Vec::new(), Some(witness_of(header.number_u64(), &hash)?))
+            }
+            None => {
+                let uc = self.certificate_of_mode(
+                    &header,
+                    &block_hash,
+                    matches!(witness, ReceiptWitness::Recovery),
+                    matches!(witness, ReceiptWitness::Mint).then_some(MintWitness::Fetch),
+                )?;
+                (uc, None)
+            }
+        };
         let tx_index = qty64(&json!(r.transaction_index), "transactionIndex")?;
         let nodes = self.receipt_path(&header, &block_hash, tx_index)?;
         let proof = DepositProof {
             uc,
+            witness: by_path,
             header: raw,
             tx_index,
             log_index: idx as u64,
@@ -1442,13 +1600,8 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
             })
     }
 
-    /// Simulate the exact return against the finalized state that supplied the registry tip.
-    pub fn check_return_import(
-        &self,
-        cfg: &super::config::Config,
-        epoch: u64,
-        tx: Option<&super::evm::DecodedTx>,
-    ) -> Result<()> {
+    /// The epoch the seal registry has imported at the finalized block, and that block's `eth_call` tag.
+    pub fn finalized_imported_tip(&self, cfg: &Config) -> Result<(u64, Value)> {
         let genesis = call(&*self.rpc, "eth_getBlockByNumber", json!(["0x0", false]))?;
         if self.chain_id()? != cfg.chain_id
             || bytes_of(&genesis["hash"], "genesis hash")? != cfg.execution_genesis
@@ -1473,17 +1626,38 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         let tip = call(
             &*self.rpc,
             "eth_getStorageAt",
-            json!([
-                "0xff00000000000000000000000000000000000002",
-                "0xefa6b7f0bacdcf81ddd8a710fb8420140ae07d47982dc167bb647c00d3f5f4fc",
-                at,
-            ]),
+            json!([hex0x(&SEAL_REGISTRY), hex0x(&imported_tip_slot()), at]),
         )?;
         let tip = bytes_of(&tip, "B1 imported tip epoch")?;
-        if tip.len() != 32 || BigUint::from_bytes_be(&tip) < BigUint::from(epoch) {
+        let Some(tip) = (tip.len() == 32)
+            .then(|| super::util::word_u64(&tip))
+            .flatten()
+        else {
+            return refuse(WalletReason::ImportLag, "no finalized B1 import yet");
+        };
+        Ok((tip, at))
+    }
+
+    /// Check imported authority and simulate the exact return against the same finalized state. `epoch` is the newest seal the packet
+    /// is judged by and `oldest` the oldest one, when it has certificates at all.
+    pub fn check_return_import(
+        &self,
+        cfg: &Config,
+        epoch: u64,
+        oldest: Option<u64>,
+        tx: Option<&super::evm::DecodedTx>,
+    ) -> Result<()> {
+        let (tip, at) = self.finalized_imported_tip(cfg)?;
+        if tip < epoch {
             return refuse(
                 WalletReason::ImportLag,
                 format!("waiting for finalized B1 import of epoch {epoch}"),
+            );
+        }
+        if let Some(oldest) = oldest.filter(|&oldest| oldest < tip.saturating_sub(1)) {
+            return refuse(
+                WalletReason::SealsExpired,
+                format!("a seal of epoch {oldest} no longer counts at the imported epoch {tip}. Replace the proofs and build the packet again"),
             );
         }
         let Some(tx) = tx else {
@@ -1722,14 +1896,24 @@ pub fn revert_data_of(e: &RpcError) -> Option<Vec<u8>> {
     None
 }
 
-enum ReceiptWitness {
+/// One receipt log to read, and which certificate witness its proof needs.
+pub(crate) struct ReceiptQuery<'a> {
+    pub tx: &'a [u8],
+    pub emitter: &'a [u8],
+    pub topic0: &'a [u8],
+    pub expected: Option<ReceiptLogMatch<'a>>,
+    pub witness: ReceiptWitness,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiptWitness {
     Default,
     Mint,
     Recovery,
 }
 
 impl ReceiptWitness {
-    fn mint(bound: bool) -> Self {
+    pub fn mint(bound: bool) -> Self {
         if bound {
             Self::Mint
         } else {
@@ -1738,9 +1922,60 @@ impl ReceiptWitness {
     }
 }
 
-struct ReceiptLogMatch<'a> {
-    topics: &'a [[u8; 32]],
-    data: Option<&'a [u8]>,
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptLogMatch<'a> {
+    pub topics: &'a [[u8; 32]],
+    pub data: Option<&'a [u8]>,
+}
+
+impl<'a> ReceiptQuery<'a> {
+    /// The log with exactly these topics, and with this data when given.
+    pub fn exact(
+        tx: &'a [u8],
+        emitter: &'a [u8],
+        topics: &'a [[u8; 32]],
+        data: Option<&'a [u8]>,
+        witness: ReceiptWitness,
+    ) -> Self {
+        Self {
+            tx,
+            emitter,
+            topic0: &topics[0],
+            expected: Some(ReceiptLogMatch { topics, data }),
+            witness,
+        }
+    }
+
+    /// The recovery event, proven with the child companion's committed technical record.
+    pub fn recovery(
+        tx: &'a [u8],
+        emitter: &'a [u8],
+        event: &'a super::recovery::RecoveryEvent,
+    ) -> Self {
+        Self::exact(
+            tx,
+            emitter,
+            &event.topics,
+            Some(&event.data),
+            ReceiptWitness::Recovery,
+        )
+    }
+
+    /// The first log of this event.
+    pub fn first(
+        tx: &'a [u8],
+        emitter: &'a [u8],
+        topic0: &'a [u8],
+        witness: ReceiptWitness,
+    ) -> Self {
+        Self {
+            tx,
+            emitter,
+            topic0,
+            expected: None,
+            witness,
+        }
+    }
 }
 
 fn receipt_log_index(
@@ -1852,7 +2087,7 @@ mod recovery_receipt_tests {
 
         let evidence = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../protocol/vectors/nb2-continuation-v1.1/transcripts/root/evidence.bin"
+            "/../../protocol/vectors/nb2-fresh-history-v1/transcripts/root/evidence.bin"
         ));
         let token = decode_token(evidence).unwrap();
         let proof = decode_receipt_backing(token.mint.justification.as_deref().unwrap())

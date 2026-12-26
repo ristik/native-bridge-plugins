@@ -5,9 +5,32 @@ import { array, cArr, cBytes, cTag, cUint, raw, scanNative, tagContent } from '.
 import { TAG } from '../../src/nb2/config.js';
 import { decodeUc } from '../../src/nb2/trust.js';
 import { nextEpoch } from '../rootfixture.js';
-import type { Root } from './world.js';
+import type { TrustInput } from '../../src/trust.js';
+import { roundNow, type FakeAggregator, type FakeChain, type Root } from './world.js';
+
+/** Evidence written under wire version 0x0101, with today's. No signature covers the version. */
+export function currentVersion(evidence: Uint8Array): Uint8Array {
+  assert.deepEqual([...evidence.slice(4, 6)], [1, 1]);
+  return Uint8Array.from(evidence, (byte, i) => i === 5 ? 2 : byte);
+}
 
 export const successor = (root: Root, start: bigint) => nextEpoch({ ...root, entries: [root.trust.history.tip!.encode()] }, start, 4, 55);
+
+/** The root chain moves one epoch on: a new committee, known to the aggregator and not yet imported by the EVM (`chain.importEpoch`). */
+export async function nextRoot(w: { root: Root; chain: FakeChain; agg: FakeAggregator }): Promise<Root> {
+  const held = w.chain.certificateAuthority?.root ?? w.root;
+  const entries = held.trust.history.entries.map((e) => e.encode());
+  const next = await nextEpoch({ ...held, entries }, roundNow() + 1n, 4, 60 + entries.length);
+  Object.assign(w.agg, { root: next, epoch: next.trust.history.tip!.epoch });
+  return next;
+}
+
+/** The root chain moves one epoch on and the EVM imports it. Offer the result to the wallet. */
+export async function nextRootEpoch(w: { root: Root; chain: FakeChain; agg: FakeAggregator }): Promise<TrustInput> {
+  const next = await nextRoot(w);
+  await w.chain.importEpoch(next);
+  return next.trust;
+}
 
 export async function withSeal(proof: Uint8Array, root: Root, round: bigint | undefined, signerCount: number, epoch?: bigint): Promise<Uint8Array> {
   const fields = array(tagContent(scanNative(proof), TAG.inclusion), 5);

@@ -58,7 +58,8 @@ export async function inspectIssuerCreation(evm: EvmReader, trust: TrustInput, n
   bindTrust(trust, cfg);
   const head = await evm.certifiedExecutionHead(cfg, trust);
   const creationTx = creationHint ?? await locate(evm, token, [hex(transfer), hex(zero)], 0n, head.header.number);
-  const created = await evm.receiptProof(creationTx, token, transfer, false, undefined, [], undefined, true);
+  const created = await evm.readCurrentReceipt(cfg, trust,
+    (witnessOf) => evm.receiptProof(creationTx, token, transfer, false, undefined, [], undefined, true, undefined, witnessOf));
   const minted = await verifyReceiptLog(cfg, trust, created.proof, token);
   const creationBlockHash = HE(created.proof.header);
   if (minted.header.number > head.header.number) {
@@ -94,7 +95,8 @@ export async function discoverIssuer(evm: EvmReader, trust: TrustInput, network:
   token = cfg.erc20!.token;
   const topics = [TOPIC.ERC20Activated, addressWord(token), addressWord(vault), addressWord(recovery)];
   const activationTx = hints.activationTx ?? await locate(evm, network.factory, topics.map(hex), network.factoryBlock, head.header.number);
-  const activation = await evm.receiptProof(activationTx, network.factory, topics[0], false, {topics}, [], undefined, true);
+  const activation = await evm.readCurrentReceipt(cfg, trust,
+    (witnessOf) => evm.receiptProof(activationTx, network.factory, topics[0], false, {topics}, [], undefined, true, undefined, witnessOf));
   const activated = await verifyReceiptLog(cfg, trust, activation.proof, network.factory);
   const activationBlockHash = HE(activation.proof.header);
   if (activated.header.number > head.header.number) {

@@ -26,7 +26,7 @@ import { genesisHead } from '../../src/nb2/segment.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { decodeUc } from '../../src/nb2/trust.js';
 import { nextEpoch } from '../rootfixture.js';
-import { successor } from './certification-fixtures.js';
+import { nextRootEpoch, successor } from './certification-fixtures.js';
 import { FakeAggregator, evmAccount, key, roundNow, setup } from './world.js';
 
 const hex = (b: Uint8Array) => `0x${toHex(b)}`;
@@ -258,6 +258,20 @@ function admissionFor(x: Awaited<ReturnType<typeof world>>): NonNullable<ReturnA
 }
 
 const recipient = bytes('0x' + 'ab'.repeat(20));
+
+test('an ERC20 return is priced, and priced again, after the committees of its seals retired', async () => {
+  const { x, held, store } = await heldPair();
+  let trust = x.tip.trust;
+  for (let i = 0; i < 3; i++) trust = await nextRootEpoch({ root: x.tip, chain: x.chain, agg: x.agg });
+  const bridge = await NativeBridgeV2.open({ ...x.options(), journal: store, refreshTrust: async () => trust });
+  const erc20Recovery = admissionFor(x);
+  const { record } = await bridge.planReturn(held, recipient, x.payer.address, { admission: { erc20Recovery } });
+  assert.notEqual(record.source, hex(held));
+  assert.equal(hex((await bridge.verifyToken(bytes(record.source))).token), record.source, 'the plan holds proofs that count');
+  for (const source of [record.source, hex(held)]) {
+    assert.deepEqual((await bridge.qualifyErc20Recovery({ ...record, source }, erc20Recovery)).runCuts, record.recovery!.runCuts);
+  }
+});
 
 test('the second deposit in one certified receipt mints and the bridge prices the ERC20 burn before calling the signer', async () => {
   const { x, bridge, owner, held } = await heldPair();
@@ -778,7 +792,9 @@ test('ERC20 open rejects an unregistered foreign pending send on any chain', asy
   const { record } = await bridge.planReturn(held, recipient, payer, { admission: { erc20Recovery: admissionFor(x) } });
   const native = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/rust-written.json', import.meta.url), 'utf8'));
   for (const [key, value] of Object.entries(native.journal)) {
-    if (key.includes('/return/')) await store.putIf(key, null, value as string);
+    if (!key.includes('/return/')) continue;
+    // a native plan names the payer's limits too, and the deposit says what it is
+    await store.putIf(key, null, JSON.stringify({ ...JSON.parse(value as string), recovery: { envelope: record.recovery!.envelope } }));
   }
   await NativeBridgeV2.open({ ...x.options(), journal: store });
   const { Assets } = JSON.parse(readFileSync(new URL('../../../../protocol/vectors/erc20-nb2/vectors.json', import.meta.url), 'utf8'));

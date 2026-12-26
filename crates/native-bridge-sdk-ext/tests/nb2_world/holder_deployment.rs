@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use native_bridge_sdk_ext::nb2::abi::{address_word, selector};
+use native_bridge_sdk_ext::nb2::abi::{address_word, redeem_calldata, selector};
 use native_bridge_sdk_ext::nb2::bridge::{
     B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
     Erc20ReturnRecovery, HolderAdmissionPrice, HolderReleaseAdmission, NativeBridgeV2,
@@ -12,8 +12,8 @@ use native_bridge_sdk_ext::nb2::config::{
 };
 use native_bridge_sdk_ext::nb2::crypto::he;
 use native_bridge_sdk_ext::nb2::deposit::{
-    deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
-    ReceiptBacking,
+    decode_deposit_proof, deposit_salt, deposited_data, encode_deposit_proof,
+    encode_receipt_backing, first_owner_of, rho_of, topic, ReceiptBacking,
 };
 use native_bridge_sdk_ext::nb2::errors::{Error, Result, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{
@@ -34,10 +34,12 @@ use native_bridge_sdk_ext::nb2::rpc::{EvmReader, RpcError};
 use native_bridge_sdk_ext::nb2::segment::{
     encode_history, next_head, segment_sealed_data, GapTree,
 };
-use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx};
+use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx, TransferTx};
 use native_bridge_sdk_ext::nb2::tokenops::{
-    certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
+    append_transfer, certify_checked, local_owner, mint_request, token_of_mint, transfer_request,
+    LocalOwner, OwnerSigner,
 };
+use native_bridge_sdk_ext::nb2::trust::TrustInput;
 use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::{ModelState, RecipientBehaviour, VerifierAnswer};
 use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
@@ -177,9 +179,10 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
         vault_runtime_hash: Some(pins.vault_runtime_code_hash),
     };
     chain.with(|state| {
-        for address in [factory, recovery, helper, registry] {
+        for address in [factory, recovery, helper] {
             state.code.insert(address, code.to_vec());
         }
+        state.code.insert(registry, registry_code());
         if wuct {
             state.code.insert(token, code.to_vec());
         }
@@ -225,10 +228,10 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
             }));
         } else if to == hex0x(&recovery) && (is("RECEIPTS()") || is("LINEAGE()")) {
             address_word(&helper).to_vec()
-        } else if to == hex0x(&recovery)
-            && (is("RECEIPTS_HASH()") || is("LINEAGE_HASH()") || is("REGISTRY_HASH()"))
-        {
+        } else if to == hex0x(&recovery) && (is("RECEIPTS_HASH()") || is("LINEAGE_HASH()")) {
             runtime.to_vec()
+        } else if to == hex0x(&recovery) && is("REGISTRY_HASH()") {
+            he(&[&registry_code()]).to_vec()
         } else if to == hex0x(&factory) && data.starts_with(&hex0x(&sel("config(address)"))) {
             gamma.clone()
         } else if to == hex0x(&factory) && is("VAULT_INITCODE_HASH()") {
@@ -285,12 +288,12 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
     )
 }
 
-fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
+fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner, n: u64) -> Vec<u8> {
     let amount = 100u64.into();
     let domain = bridge.domain;
-    let secret = [0x50; 32];
-    let tx = [0x51; 32];
-    let mut topics = vec![topic::deposited(), u256_64(1)];
+    let secret = [0x4f + n as u8; 32];
+    let tx = [0x5f + n as u8; 32];
+    let mut topics = vec![topic::deposited(), u256_64(n)];
     if let Some(erc20) = &world.cfg.erc20 {
         topics[0] = topic::erc20_deposited();
         topics.push(address_word(&erc20.token));
@@ -315,21 +318,22 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
         .unwrap();
     let reason = encode_receipt_backing(&ReceiptBacking {
         d: domain,
-        n: 1,
+        n,
         r: secret,
         proof: proof.proof,
     });
     let mint = mint_request(&MintTx {
         network: world.cfg.network,
         recipient: signature_predicate(&owner.public_key()),
-        salt: deposit_salt(&domain, 1, &secret).to_vec(),
+        salt: deposit_salt(&domain, n, &secret).to_vec(),
         ty: world.cfg.ty.to_vec(),
         justification: Some(reason),
         data: Some(value_data(&world.cfg.aid, &amount)),
         deadline: None,
     })
     .unwrap();
-    token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
+    let proof = certify_checked(&*world.agg, &mint.cd).unwrap();
+    token_of_mint(&mint.tx, &proof, None)
 }
 
 fn digest(value: &Value) -> [u8; 32] {
@@ -476,7 +480,7 @@ impl Holder {
             prices: Default::default(),
             gaps: Default::default(),
         };
-        holder.token = mint(&holder.world, &holder.open(), &holder.owner);
+        holder.token = mint(&holder.world, &holder.open(), &holder.owner, 1);
         holder
     }
 
@@ -566,11 +570,16 @@ impl Holder {
         (id, bridge.journal.ret(&hex(&id)).unwrap().unwrap())
     }
 
+    /// The newest history, with every record of the chain's block history.
+    fn trust(&self) -> TrustInput {
+        self.world.chain.with(|state| state.verifier_trust.clone())
+    }
+
     fn session(&self, record: &ReturnRecord) -> RecoverySession {
         RecoverySession::create(
             &self.world.chain.gamma,
             &evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap()),
-            RecoveryAuthority::new(self.world.root.trust.clone(), |_| Ok(())),
+            RecoveryAuthority::new(self.trust(), |_| Ok(())),
             &production_params(),
             self.deployment.clone(),
         )
@@ -657,13 +666,14 @@ impl Holder {
     /// Mine a signed recovered settlement through the vault model, which checks the history and pays at most once.
     fn pay(&self, signed: &SignedTx, record: &ReturnRecord) {
         let world = &self.world;
-        let mut verdict = verify_return(
-            &world.chain.gamma,
-            &evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap()),
-            &world.root.trust,
-            &production_params(),
-        )
-        .unwrap();
+        let evidence = evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap());
+        // the recovery contract checked the seals in its Runs, maybe before they expired
+        let mut verdict = [world.root.trust.clone(), self.trust()]
+            .iter()
+            .find_map(|trust| {
+                verify_return(&world.chain.gamma, &evidence, trust, &production_params()).ok()
+            })
+            .unwrap();
         assert_eq!(verdict.asset, world.cfg.asset);
         // The fixture uses the native vault model for payout accounting after verifying the asset.
         verdict.asset = asset_uct();
@@ -742,7 +752,8 @@ struct Route<'a> {
 
 impl<'a> Route<'a> {
     fn new(holder: &'a Holder, id: [u8; 32], record: ReturnRecord) -> Self {
-        let cuts = record.extra["recovery"]["runCuts"]
+        let plan = record.extra.get("recoverySession");
+        let cuts = plan.unwrap_or(&record.extra["recovery"])["runCuts"]
             .as_array()
             .unwrap()
             .iter()
@@ -770,7 +781,7 @@ impl<'a> Route<'a> {
     fn run(&self) -> (Vec<u8>, RecoveryEvent) {
         let done = self.receipts.len();
         let from = self.cuts[..done].iter().sum();
-        let trust = &self.holder.world.root.trust;
+        let trust = &self.holder.trust();
         let run = self
             .session
             .run(from, self.cuts[done], trust, self.prior())
@@ -793,7 +804,7 @@ impl<'a> Route<'a> {
             .session
             .gaps(
                 entry,
-                &self.holder.world.root.trust,
+                &self.holder.trust(),
                 &GapPredecessor {
                     seq,
                     receipt,
@@ -1258,7 +1269,7 @@ fn a_recovered_return_pauses_continues_and_pays_once() {
         assert!(
             paused
                 .to_string()
-                .contains("approve a renewed authorization"),
+                .contains("Approve a renewed authorization"),
             "{paused}"
         );
         assert!(nonce > 2);
@@ -1802,6 +1813,268 @@ fn a_payment_by_another_account_stops_the_signed_payout() {
     }
 }
 
+/// The next Run of a route, accepted and indexed.
+fn one_run(route: &mut Route<'_>, nonce: u64) {
+    let bridge = route.holder.open();
+    let event = route.run().1;
+    let signed = route
+        .sign(&bridge, route.run_request(nonce), &[], None)
+        .unwrap();
+    route.receipts.push(route.holder.accept(&signed, &event));
+    route.index(&bridge);
+}
+
+#[test]
+fn runs_continue_over_an_epoch_switch_and_a_complete_outlives_its_committee() {
+    let holder = Holder::new(true);
+    let (id, record) = holder.burned();
+    let mut route = Route::new(&holder, id, record);
+    assert_eq!(route.cuts.len(), 2);
+    one_run(&mut route, 1);
+    holder.world.next_epoch();
+    one_run(&mut route, 2);
+    for _ in 0..3 {
+        holder.world.next_epoch();
+    }
+    let bridge = holder.open();
+    // the receipts are read again as they were saved
+    route.index(&bridge);
+    let reader = EvmReader::new(holder.world.chain.clone());
+    let complete = route.receipts.last_mut().unwrap();
+    let saved = decode_deposit_proof(complete).unwrap();
+    let current = reader
+        .current_receipt(&holder.world.cfg, &mut holder.trust(), saved)
+        .unwrap();
+    assert!(current.witness.is_some());
+    *complete = encode_deposit_proof(&current);
+    let request = holder.request(3, holder.world.cfg.vault, route.gaps(GapEntry::Redeem, 0).0);
+    let signed = route.sign(&bridge, request, &[], None).unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
+}
+
+#[test]
+fn a_session_with_expired_seals_starts_again_on_newer_ones() {
+    let holder = Holder::new(true);
+    let (id, record) = holder.burned();
+    let admitted = record.extra["recovery"].clone();
+    let mut old = Route::new(&holder, id, record);
+    one_run(&mut old, 1);
+    let second = old.run_request(2);
+    for _ in 0..3 {
+        holder.world.next_epoch();
+    }
+    let bridge = holder.open();
+    waits(
+        bridge.holder_recovery_bid(&id, &second, &[], None),
+        WalletReason::SealsExpired,
+        "settle_return_seals",
+    );
+    let settled = bridge.settle_return_seals(&id).unwrap();
+    assert_eq!(settled.eta, old.record.eta);
+    assert_ne!(settled.burned, old.record.burned);
+    // the burn commits to the admitted plan, and the new session has its own
+    assert_eq!(settled.extra["recovery"], admitted);
+    let session = &settled.extra["recoverySession"];
+    assert_eq!(session["runCuts"], admitted["runCuts"]);
+    // nothing to do a second time, also after a restart
+    let again = holder.open().settle_return_seals(&id).unwrap();
+    assert_eq!(again.burned, settled.burned);
+    assert_eq!(&again.extra["recoverySession"], session);
+    refused(
+        bridge.holder_recovery_bid(&id, &second, &[], None),
+        Rule::CapacityPreflight,
+        "does not continue the authorized recovery session",
+    );
+    let mut route = Route::new(&holder, id, settled);
+    route.signed = Mutex::new(old.signed_before(2));
+    for nonce in [2, 3] {
+        one_run(&mut route, nonce);
+    }
+    let request = holder.request(4, holder.world.cfg.vault, route.gaps(GapEntry::Redeem, 0).0);
+    let bridge = holder.open();
+    let signed = route.sign(&bridge, request, &[], None).unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
+}
+
+/// A Run whose certificates have expired is not signed. One signed before that can still be priced again: its nonce has to be used.
+/// 15 transfers after the deposit, whose long proofs make these 16 records fill the 32 pages of one Run to within a few hundred bytes. The
+/// deposit is still held by its certificate, so its 1,032-byte witness no longer fits.
+fn widen(holder: &mut Holder) {
+    let end = 32 * 4096 - 200;
+    let owner = &holder.owner;
+    let mut overhead = 0;
+    for left in (1..=15).rev() {
+        let held = holder.token.len();
+        let siblings = if left == 15 {
+            230
+        } else {
+            ((end - held) / left - overhead) / 32
+        };
+        holder.world.agg.siblings.store(siblings, Ordering::SeqCst);
+        let request = transfer_request(
+            &holder.token,
+            owner,
+            &TransferTx {
+                recipient: signature_predicate(&owner.public_key()),
+                mask: vec![left as u8; 32],
+                data: None,
+                deadline: None,
+            },
+        )
+        .unwrap();
+        let proof = certify_checked(&*holder.world.agg, &request.cd).unwrap();
+        holder.token = append_transfer(&holder.token, &request.tx, &proof).unwrap();
+        if left == 15 {
+            overhead = holder.token.len() - held - 32 * 230;
+        }
+    }
+    holder.world.agg.siblings.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn a_return_of_a_token_with_expired_proofs_is_planned_on_the_replaced_ones() {
+    // the epochs pass before the plan, or between the plan and the burn
+    for before_plan in [true, false] {
+        let mut holder = Holder::new(false);
+        widen(&mut holder);
+        let epochs = || {
+            for _ in 0..3 {
+                holder.world.next_epoch();
+            }
+        };
+        if before_plan {
+            epochs();
+        }
+        let bridge = holder.open();
+        let id = holder.plan(&bridge).unwrap();
+        let planned = bridge.journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(planned.source == hex(&holder.token), !before_plan);
+        let cuts = |record: &ReturnRecord| record.extra["recovery"]["runCuts"].clone();
+        assert_eq!(
+            cuts(&planned),
+            if before_plan {
+                json!([15, 2])
+            } else {
+                json!([16, 1])
+            }
+        );
+        if !before_plan {
+            epochs();
+        }
+        let bridge = holder.open();
+        bridge.burn(&id, &holder.owner).unwrap();
+        let record = bridge.journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(cuts(&record), json!([15, 2]));
+        assert_eq!(record.source == planned.source, before_plan);
+        // the burn carries the proofs of the plan, so the first session needs no new one
+        let settled = holder.open().settle_return_seals(&id).unwrap();
+        assert_eq!(settled.burned, record.burned);
+        assert!(!settled.extra.contains_key("recoverySession"));
+    }
+}
+
+#[test]
+fn a_new_session_on_larger_proofs_plans_its_runs_again() {
+    let mut holder = Holder::new(false);
+    widen(&mut holder);
+    let (id, record) = holder.burned();
+    let admitted = record.extra["recovery"].clone();
+    let mut old = Route::new(&holder, id, record);
+    assert_eq!(old.cuts, [16, 1]);
+    let budget = recorded(&old.record, "totalFee");
+    one_run(&mut old, 1);
+    for _ in 0..3 {
+        holder.world.next_epoch();
+    }
+
+    // The new bytes, the session and its cuts are one write, so a stop right after it changes nothing.
+    let settled = holder.open().settle_return_seals(&id).unwrap();
+    let stored = holder.open().journal.ret(&hex(&id)).unwrap().unwrap();
+    assert_eq!(stored.burned, settled.burned);
+    assert_eq!(stored.extra, settled.extra);
+    assert_eq!(settled.extra["recovery"], admitted);
+    assert_eq!(
+        holder.open().recovery_session_cuts(&id).unwrap(),
+        [15usize, 2]
+    );
+    // The plan belongs to these bytes only, whoever replaces them.
+    let keys = holder.store.list("").unwrap();
+    let key = keys.iter().find(|key| key.contains("/return/")).unwrap();
+    let saved = holder.store.get(key).unwrap().unwrap();
+    let mut other: Value = serde_json::from_str(&saved).unwrap();
+    other["burned"] = json!(old.record.burned);
+    let other = other.to_string();
+    assert!(holder.store.put_if(key, Some(&saved), &other).unwrap());
+    assert_eq!(holder.open().recovery_session_cuts(&id).unwrap(), old.cuts);
+    assert!(holder.store.put_if(key, Some(&other), &saved).unwrap());
+    // The finished Run of the old session does not count: the new one starts with its first Run at the next nonce.
+    let mut route = Route::new(&holder, id, settled);
+    route.signed = Mutex::new(old.signed_before(2));
+    assert_eq!(route.cuts, [15, 2]);
+    let request = route.run_request(2);
+    let history = route.signed_before(2);
+    let history: Vec<_> = history.iter().map(Vec::as_slice).collect();
+    let bid = |terms: Option<&B1PayerRenewal>| {
+        holder
+            .open()
+            .holder_recovery_bid(&id, &request, &history, terms)
+    };
+    let mut terms = holder.terms(&id);
+    terms.fee_budget = 1u8.into();
+    let refusal = bid(Some(&terms)).unwrap_err();
+    let (needed, allowed) = refusal.fee_budget().unwrap();
+    assert_eq!(allowed, 1u8.into());
+    terms.fee_budget = &needed - 1u8;
+    assert_eq!(
+        bid(Some(&terms)).unwrap_err().fee_budget(),
+        Some((needed.clone(), terms.fee_budget.clone()))
+    );
+    // the budget of the burn is never raised silently
+    match bid(None) {
+        Ok(_) => assert!(needed <= budget),
+        Err(error) => assert_eq!(error.fee_budget(), Some((needed.clone(), budget))),
+    }
+    terms.fee_budget = needed;
+    let nonce = route.finish_runs(2, Some(&terms));
+    assert_eq!(nonce, 4, "three Runs instead of two");
+    let request = holder.request(
+        nonce,
+        holder.world.cfg.vault,
+        route.gaps(GapEntry::Redeem, 0).0,
+    );
+    let bridge = holder.open();
+    let signed = route.sign(&bridge, request, &[], Some(&terms)).unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
+}
+
+#[test]
+fn a_run_with_expired_seals_is_only_priced_when_it_was_signed_before() {
+    for sign in [false, true] {
+        let holder = Holder::new(true);
+        let (id, record) = holder.burned();
+        let route = Route::new(&holder, id, record);
+        let run = route.run_request(1);
+        let bridge = holder.open();
+        let signed = sign.then(|| route.sign(&bridge, run.clone(), &[], None).unwrap());
+        for _ in 0..3 {
+            holder.world.next_epoch();
+        }
+        let history: Vec<_> = signed.iter().map(|tx| &tx.raw[..]).collect();
+        let bid = holder.open().holder_recovery_bid(&id, &run, &history, None);
+        if sign {
+            bid.unwrap();
+        } else {
+            waits(bid, WalletReason::SealsExpired, "settle_return_seals");
+        }
+    }
+}
+
 /// The payout that would close a segment waits for the vault's next admitted seal without spending anything.
 #[test]
 fn an_early_closing_payout_waits_for_the_admitted_height() {
@@ -1953,6 +2226,60 @@ fn an_ordinary_payout_is_replayed_rebid_or_rebuilt_at_its_nonce() {
 }
 
 #[test]
+fn a_saved_settlement_of_another_burn_is_not_sent() {
+    let holder = Holder::new(false);
+    let to = holder.payer.address();
+    let token = mint(&holder.world, &holder.open(), &holder.owner, 2);
+    // returned with another journal, because this one's payer is reserved for the first return
+    let elsewhere = holder.open_at(World::store());
+    let other = elsewhere
+        .plan_return(&token, &to, &to, None)
+        .unwrap()
+        .return_id;
+    elsewhere.burn(&other, &holder.owner).unwrap();
+    let other_burn = elsewhere.journal.ret(&hex(&other)).unwrap().unwrap();
+    let (id, _) = holder.burned();
+    let set_base = |fee| {
+        let chain = &holder.world.chain;
+        chain.holder_base_fee.store(fee, Ordering::SeqCst);
+        chain.mine_empty();
+        chain.mine_empty();
+    };
+    // fees rise during the signature, so that the packet is saved and not sent
+    let slow = SlowPayer::new(&holder.payer, || set_base(FEE_CAP));
+    refused(
+        holder.open().submit_redeem(&id, &slow),
+        Rule::CapacityPreflight,
+        "cannot cover current fees",
+    );
+    set_base(7);
+    let saved = holder.open().journal.ret(&hex(&id)).unwrap().unwrap();
+    let saved = &saved.sends[0];
+    let mut other = decode_signed_tx(&unhex(&saved.raw).unwrap())
+        .unwrap()
+        .request;
+    other.data = redeem_calldata(
+        &evidence_of(&unhex(other_burn.burned.as_deref().unwrap()).unwrap()),
+        &unhex(other_burn.eta.as_deref().unwrap()).unwrap(),
+        other_burn.a.parse().unwrap(),
+        &[],
+    );
+    let other = sign_tx(&holder.payer, &other).unwrap();
+    let swap = |text: String| {
+        text.replace(&saved.raw[2..], &hex(&other.raw)[2..])
+            .replace(&saved.hash[2..], &hex(&other.hash)[2..])
+    };
+    let entries = holder.store.dump().into_iter();
+    *holder.store.map.lock().unwrap() = entries.map(|(k, v)| (swap(k), swap(v))).collect();
+    refused(
+        holder.open().submit_redeem(&id, &holder.payer),
+        Rule::ClaimMismatch,
+        "carries another burn",
+    );
+    assert_eq!(holder.sends(), 0);
+}
+
+#[test]
 fn a_transaction_outside_this_journal_stops_the_payout() {
     let holder = Holder::new(false);
     let (id, record) = holder.burned();
@@ -1990,9 +2317,7 @@ fn a_transaction_outside_this_journal_stops_the_payout() {
 
 /// The budget of the remaining route, as the refusal of a smaller one names it.
 fn route_fee(error: Error) -> BigUint {
-    let text = error.to_string();
-    let fee = text.split("needs up to ").nth(1).expect(&text);
-    fee.split(' ').next().unwrap().parse().unwrap()
+    error.fee_budget().expect("a refused budget").0
 }
 
 /// A portable backup carries no signed fees, so a second copy of the journal starts with an empty fee index.

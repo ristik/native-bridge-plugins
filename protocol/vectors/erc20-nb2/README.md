@@ -10,7 +10,8 @@ templates separately.
 `sdk-deployment.json.gz` records the Anvil deployment made by the contracts
 commit in `generator.json`. Run the contracts README's test and production
 build commands, then run `script/nb2-erc20/measure-activation.py --sdk-root`
-with the fixture trust pin from `generator.json`. The fixture holds the
+with the fixture trust pin from `generator.json`. The script's
+`ERC20_PROFILE` has to be the SHA-256 of `protocol/profile-erc20.json`. The fixture holds the
 deployed runtime code, both vault configs and the batched activation logs.
 The SDK tests build and certify receipts over those logs with fixture
 authorities, then verify them through the production-profile open path.

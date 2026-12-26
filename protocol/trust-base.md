@@ -94,11 +94,11 @@ verified from its predecessor, held entries never replaced) and retries.
 Receipt verification itself has no network capability: the plug-ins verify
 against the history they are given and fetch nothing.
 
-J stays byte-identical after certification. A deposit or seal receipt
-certificate sealed in any epoch the history holds verifies under that epoch's
-committee and interval, so historical backing survives later rotations. Refresh may replace aggregator
-paths and certificates under any held epoch while preserving M/T, CD and the
-original t.
+J stays byte-identical after certification. A certificate counts only in the
+history's newest epoch or the one before (interop.md, "Fresh seals"). An older
+deposit or seal receipt is proven by its block's place in the chain's block
+history, and aggregator paths and certificates are replaced by newer ones, while
+M/T, CD and the original t are preserved.
 
 ## Fixtures
 

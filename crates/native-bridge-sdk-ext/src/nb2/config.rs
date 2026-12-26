@@ -10,7 +10,9 @@ use super::crypto::hu;
 use super::errors::{Error, Nb2Error, Result, Rule};
 use super::util::{max_bits, to_hex};
 
-pub const NATIVE_BRIDGE_PROTO_VERSION: u64 = 10;
+pub const NATIVE_BRIDGE_PROTO_VERSION: u64 = 11;
+/// The version of flat evidence and of continuation packets.
+pub const WIRE_VERSION: [u8; 2] = [1, 2];
 
 /// The CBOR tags of the profile.
 pub mod tag {

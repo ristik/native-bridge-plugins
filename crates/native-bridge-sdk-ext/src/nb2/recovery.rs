@@ -1,4 +1,5 @@
-//! NB2 continuation packets built from authenticated flat evidence.
+//! Continuation packets of version 0x0102, built from authenticated flat evidence: NB2 continuation v1.1 as amended by bft-core
+//! `docs/design/nb2-fresh-seals-block-history.md`.
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -6,10 +7,10 @@ use alloc::{rc::Rc, vec};
 use core::cell::RefCell;
 
 use super::abi::{abi_encode, AbiArg};
-use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT};
+use super::config::{decode_config, domain_of, Config, Params, MAX_SEGMENT, WIRE_VERSION};
 use super::crypto::{he, hu};
 use super::deposit::{
-    decode_deposit_proof, decode_receipt_backing, encode_deposit_proof, verify_receipt_log_at,
+    decode_deposit_proof, encode_deposit_proof, root_receipt, verify_receipt_log_at,
 };
 use super::errors::{fail_d, refuse, Result, Rule, WalletReason};
 use super::recovery_cost::{
@@ -19,14 +20,16 @@ use super::recovery_cost::{
 use super::rules::verify_seal_receipt;
 use super::segment::{check_segment_log, fold_history, gap_proof_len, GapTree};
 use super::split::{decode_split_manifest, parent_link};
-use super::token::{decode_token, mint_source_hash, result_state, state_id, token_id_of, Token};
+use super::token::{
+    decode_token, mint_source_hash, result_state, signed_lineage, state_id, token_id_of, Token,
+};
 use super::trust::{bind_trust, decode_uc, shard_bytes, TrustInput};
 use super::util::{cat, u256, u256_64, word_u64};
 use super::verify::{parse_mint_data, verdict_abi, verify_part, Verdict};
 
 type Hash = [u8; 32];
 const ZERO: Hash = [0; 32];
-const VERSION: [u8; 2] = [1, 1];
+const VERSION: [u8; 2] = WIRE_VERSION;
 const PAGE_SIZE: usize = 4096;
 const CALLDATA_CAP: usize = 393_216;
 const RECEIPT_CAP: usize = 65_536;
@@ -340,8 +343,10 @@ fn operations(
         let sid = state_id(&cd.source, &cd.source_hash);
         let opening = seen.open(sid, Some(hash("SID", &[&sid])));
         let mut mint_claims = Vec::new();
-        if i == 0 {
-            let backing = decode_receipt_backing(mint.justification.as_deref().unwrap())?;
+        // a deposit by path makes no claim, and the operation has a code of its own (section 4.4)
+        let by_path = i == 0 && !level.allocation.is_empty();
+        if i == 0 && !by_path {
+            let backing = root_receipt(mint.justification.as_deref().unwrap(), &level.allocation)?;
             mint_claims.push(claim_opening(&backing.proof.uc, &mut claims, &mut values)?);
         }
         mint_claims.push(claim_opening(
@@ -352,7 +357,11 @@ fn operations(
         result.push(Operation {
             start,
             end: state.pos,
-            code: if i == 0 { 1 } else { 2 },
+            code: match i {
+                0 if by_path => 4,
+                0 => 1,
+                _ => 2,
+            },
             sid: opening,
             claims: mint_claims,
             after: Some(state.body(&seen, &claims)),
@@ -439,13 +448,24 @@ pub struct RecoveryEvent {
 }
 
 pub struct RunPacket {
-    /// Greatest signer epoch in this packet, including its predecessor receipt.
+    /// Greatest signer epoch in this packet, including its predecessor receipt. The imported tip has to reach it.
     pub required_signer_epoch: u64,
+    /// The smallest one, at most one before the imported tip. `None` for a packet without certificates.
+    pub oldest_signer_epoch: Option<u64>,
     pub shape: RecoveryShape,
     pub calldata: Vec<u8>,
     pub end: usize,
     pub state: Option<Vec<u8>>,
     pub event: RecoveryEvent,
+}
+
+/// `None` for a receipt by path.
+fn receipt_epoch(receipt: &[u8]) -> Result<Option<u64>> {
+    let proof = decode_deposit_proof(receipt)?;
+    if proof.witness.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(decode_uc(&proof.uc)?.unicity_seal.epoch))
 }
 
 /// One authority shared by sessions on the deployment. Restore the persisted input before reopening.
@@ -493,6 +513,7 @@ impl RecoveryAuthority {
         bind_trust(&held, cfg)?;
         bind_trust(offered, cfg)?;
         if *held == *offered {
+            held.adopt_block_history(offered);
             return Ok(());
         }
         let old = held.history().entries();
@@ -538,6 +559,19 @@ impl RecoverySession {
         params: &Params,
         deployment: RecoveryDeployment,
     ) -> Result<Self> {
+        Self::resume(gamma, evidence, evidence, authority, params, deployment)
+    }
+
+    /// Reopen the session bound to `evidence` once its own seals no longer count. `current` is the same lineage with newer seals and
+    /// is verified in its place.
+    pub fn resume(
+        gamma: &[u8],
+        evidence: &[u8],
+        current: &[u8],
+        authority: RecoveryAuthority,
+        params: &Params,
+        deployment: RecoveryDeployment,
+    ) -> Result<Self> {
         let cfg = decode_config(gamma, params)?;
         if !deployment.matches_config(&cfg) {
             return fail_d(
@@ -547,7 +581,14 @@ impl RecoverySession {
         }
         let domain = domain_of(gamma);
         let token = decode_token(evidence)?;
-        let verdict = verify_part(&cfg, &domain, &authority.checkpoint()?, &token)?;
+        let verified = decode_token(current)?;
+        if signed_lineage(&verified) != signed_lineage(&token) {
+            return refuse(
+                WalletReason::BadInput,
+                "the newer seals belong to another lineage",
+            );
+        }
+        let verdict = verify_part(&cfg, &domain, &authority.checkpoint()?, &verified)?;
         let pages = Pages::new(evidence);
         let header = cat(&[
             &VERSION,
@@ -591,6 +632,17 @@ impl RecoverySession {
         self.ops.len()
     }
 
+    /// The oldest certificate the operations from `from` on still have to open. `None` when they have none. Once it no longer counts,
+    /// the session can't finish and the return starts a new one with newer seals.
+    pub fn oldest_seal(&self, from: usize) -> Option<u64> {
+        self.ops
+            .get(from..)?
+            .iter()
+            .flat_map(|op| &op.claims)
+            .map(|claim| claim.epoch)
+            .min()
+    }
+
     pub fn redemption_id(&self) -> Hash {
         self.verdict.eta
     }
@@ -600,7 +652,6 @@ impl RecoverySession {
     /// construction authenticates, and require byte equality. An Advance must carry the admitted
     /// batch, a settlement less. Their witnesses must equal the exclusion proofs of the archived
     /// seals that fold to the vault head certified with the vault's current segment count.
-    /// Returns the segment a settlement proves through.
     #[cfg(feature = "host")]
     pub(crate) fn check_checkpoint(
         &self,
@@ -608,7 +659,7 @@ impl RecoverySession {
         calldata: &[u8],
         plan: &CheckpointPlan<'_>,
         archive: &dyn Fn(u64, &TrustInput) -> Result<ArchivedSeals>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<CheckedPacket> {
         let CheckpointPlan {
             run_cuts,
             advance_gaps,
@@ -629,7 +680,7 @@ impl RecoverySession {
         };
         let settle = calldata[..4] == he(&[b"redeemRecovered(bytes)"])[..4];
         let mut endpoint = None;
-        let rebuilt = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
+        let (rebuilt, newest_seal, oldest_seal) = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
             if covered.is_some() || completed >= run_cuts.len() {
                 return mismatch();
             }
@@ -649,7 +700,13 @@ impl RecoverySession {
                 };
                 Some((sequence, receipt))
             };
-            self.run(from, run_cuts[completed], trust, prior)?.calldata
+            let run = self.run(from, run_cuts[completed], trust, prior)?;
+            let oldest = self.oldest_seal(from).into_iter();
+            (
+                run.calldata,
+                run.required_signer_epoch,
+                oldest.chain(run.oldest_signer_epoch).min(),
+            )
         } else if settle || calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
             if completed < run_cuts.len()
                 || (completed == run_cuts.len()) != covered.is_none()
@@ -758,14 +815,23 @@ impl RecoverySession {
             } else {
                 GapEntry::Advance
             };
-            self.gaps(entry, trust, &prior, &gaps, start)?.calldata
+            let packet = self.gaps(entry, trust, &prior, &gaps, start)?;
+            (
+                packet.calldata,
+                packet.required_signer_epoch,
+                packet.oldest_signer_epoch,
+            )
         } else {
             return mismatch();
         };
         if rebuilt != calldata {
             return mismatch();
         }
-        Ok(endpoint)
+        Ok(CheckedPacket {
+            endpoint,
+            newest_seal,
+            oldest_seal,
+        })
     }
 
     fn event(&self, kind: EventKind, data: Vec<u8>) -> RecoveryEvent {
@@ -792,7 +858,7 @@ impl RecoverySession {
             return fail_d(Rule::Shape, "run cut");
         }
         let mut body = self.header.clone();
-        let mut required_signer_epoch = 0;
+        let mut epochs = Vec::new();
         let seq = if let Some((seq, receipt)) = prior {
             if seq == 0 || seq == u64::MAX {
                 return fail_d(Rule::Shape, "sequence");
@@ -803,9 +869,7 @@ impl RecoverySession {
                 cat(&[&u256_64(seq), &hash("STATE", &[&self.session, &state])]),
             );
             self.verify_event(trust, receipt, &event)?;
-            required_signer_epoch = decode_uc(&decode_deposit_proof(receipt)?.uc)?
-                .unicity_seal
-                .epoch;
+            epochs.extend(receipt_epoch(receipt)?);
             body.extend_from_slice(&cat(&[&[1], &state, &blob(receipt)]));
             seq + 1
         } else {
@@ -835,7 +899,7 @@ impl RecoverySession {
             body.push(op.code);
             body.extend_from_slice(&op.sid);
             for claim in &op.claims {
-                required_signer_epoch = required_signer_epoch.max(claim.epoch);
+                epochs.push(claim.epoch);
                 if used.insert(claim.key) {
                     body.extend_from_slice(&claim.full);
                 } else {
@@ -869,7 +933,8 @@ impl RecoverySession {
             opening_bytes,
         };
         Ok(RunPacket {
-            required_signer_epoch,
+            required_signer_epoch: epochs.iter().copied().max().unwrap_or(0),
+            oldest_signer_epoch: epochs.iter().copied().min(),
             shape,
             calldata,
             end,
@@ -1018,6 +1083,9 @@ impl RecoverySession {
     ) -> Result<RecoveryReceipt> {
         let mut best = self.verify_event(trust, receipt, expected)?;
         let mut proof = decode_deposit_proof(receipt)?;
+        if proof.witness.is_some() {
+            return Ok(best);
+        }
         let mut uc = decode_uc(&proof.uc)?;
         for i in (0..uc.unicity_seal.signatures.len()).rev() {
             let removed = uc.unicity_seal.signatures.remove(i);
@@ -1133,6 +1201,15 @@ pub(crate) struct CheckpointPlan<'a> {
     pub covered: Option<u64>,
     pub start_head: Hash,
 }
+/// A packet that continues its session.
+#[cfg(feature = "host")]
+pub(crate) struct CheckedPacket {
+    /// The segment a settlement proves through.
+    pub endpoint: Option<u64>,
+    pub newest_seal: u64,
+    /// The oldest seal of the packet and, for a Run, of those after it.
+    pub oldest_seal: Option<u64>,
+}
 pub struct GapPredecessor<'a> {
     pub seq: u64,
     pub receipt: &'a [u8],
@@ -1144,8 +1221,10 @@ pub enum GapEntry {
     Redeem,
 }
 pub struct GapPacket {
-    /// Signer epoch of this packet’s certified predecessor receipt.
+    /// Signer epoch of this packet’s certified predecessor receipt. Zero when that is proven by path.
     pub required_signer_epoch: u64,
+    /// The same, `None` when that is proven by path.
+    pub oldest_signer_epoch: Option<u64>,
     pub shape: RecoveryShape,
     pub calldata: Vec<u8>,
     pub event: Option<RecoveryEvent>,
@@ -1364,10 +1443,10 @@ impl RecoverySession {
             receipt_bytes: prior.receipt.len(),
             opening_bytes: 0,
         };
+        let epoch = receipt_epoch(prior.receipt)?;
         Ok(GapPacket {
-            required_signer_epoch: decode_uc(&decode_deposit_proof(prior.receipt)?.uc)?
-                .unicity_seal
-                .epoch,
+            required_signer_epoch: epoch.unwrap_or(0),
+            oldest_signer_epoch: epoch,
             shape,
             calldata,
             event,

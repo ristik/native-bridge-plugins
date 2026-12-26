@@ -19,12 +19,15 @@ use native_bridge_sdk_ext::nb2::deposit::{first_owner_of, topic};
 use native_bridge_sdk_ext::nb2::errors::{Error, Nb2Error, Result, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, LocalKeySigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
-use native_bridge_sdk_ext::nb2::journal::{hex, unhex, MemoryJournalStore, JOURNAL_FORMAT};
+use native_bridge_sdk_ext::nb2::journal::{
+    hex, unhex, MemoryJournalStore, ReturnRecord, JOURNAL_FORMAT,
+};
 use native_bridge_sdk_ext::nb2::rpc::{
     Estimate, EvmReader, HttpJsonRpc, HttpPost, JsonRpc, RpcError, SendError,
 };
 use native_bridge_sdk_ext::nb2::rules::topic_index;
 use native_bridge_sdk_ext::nb2::segment::{build_history, check_segment_log};
+use native_bridge_sdk_ext::nb2::token::{decode_token, signed_lineage};
 use native_bridge_sdk_ext::nb2::tokenops::{local_owner, LocalOwner, OwnerSigner};
 use native_bridge_sdk_ext::nb2::util::{arr, from_hex, hex0x, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::RecipientBehaviour;
@@ -1094,7 +1097,10 @@ fn never_broadcast_return_rebuilds_after_two_rollovers_during_import_lag() {
         ReconcileResult::Paid { .. }
     ));
     let paid = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
-    assert_eq!(paid.burned, pending.burned);
+    let lineage = |record: &ReturnRecord| {
+        signed_lineage(&decode_token(&unhex(record.burned.as_deref().unwrap()).unwrap()).unwrap())
+    };
+    assert_eq!(lineage(&paid), lineage(&pending));
     assert_eq!(paid.sends.len(), 1);
 }
 
@@ -1959,13 +1965,21 @@ fn the_memory_store_meets_the_journal_store_contract() {
 mod sdk_aggregator {
     use super::*;
     use native_bridge_sdk_ext::nb2::aggregator::SdkAggregator;
-    use native_bridge_sdk_ext::nb2::token::{signature_predicate, MintTx};
+    use native_bridge_sdk_ext::nb2::cbor::scan_native;
+    use native_bridge_sdk_ext::nb2::token::{
+        decode_proof, encode_proof, signature_predicate, MintTx,
+    };
     use native_bridge_sdk_ext::nb2::tokenops::{mint_request, Aggregator};
+    use native_bridge_sdk_ext::nb2::trust::decode_uc;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use unicity_token::api::bft::UnicityCertificate;
     use unicity_token::api::{CertificationData, InclusionProof, StateId};
     use unicity_token::cbor::Decoder;
-    use unicity_token::client::AggregatorClient;
+    use unicity_token::client::{
+        AggregatorClient, BatchAggregatorClient, BatchFailure, BatchProof, BatchRequest,
+        InclusionProofBatch, RequestOptions, StateRoot,
+    };
 
     #[derive(Debug, Clone, PartialEq)]
     enum E {
@@ -1973,6 +1987,7 @@ mod sdk_aggregator {
         Duplicate,
         NotYet,
         Unknown,
+        Unreachable,
     }
 
     struct Client {
@@ -2024,6 +2039,7 @@ mod sdk_aggregator {
                 proofs: Mutex::new(proofs.into()),
             },
             Box::new(|e| *e == E::NotYet),
+            Box::new(|e| *e == E::Unreachable),
         );
         a.sleep = Box::new(|_| {});
         a.timeout = std::time::Duration::from_millis(200);
@@ -2103,6 +2119,197 @@ mod sdk_aggregator {
                 .and_then(|e| e.reason()),
             Some(WalletReason::Unconfirmed)
         );
+    }
+
+    /// Proofs of `n` certified transactions, as a token holds them.
+    fn held(w: &World, n: usize) -> Vec<Vec<u8>> {
+        let one = w.agg.certify(&request(1)).unwrap();
+        let one = decode_proof(&scan_native(&one).unwrap(), &one).unwrap();
+        (0..n)
+            .map(|i| {
+                let mut proof = one.clone();
+                proof.cd.source_hash = key(&format!("state {i}")).to_vec();
+                encode_proof(&proof)
+            })
+            .collect()
+    }
+
+    fn state_of(proof: &InclusionProof) -> [u8; 32] {
+        let cd = &proof.certification_data;
+        *StateId::derive(cd.lock_script(), cd.source_state_hash()).bytes()
+    }
+
+    /// Proves every state again under `uc`, one by one or together, unless a fault is set.
+    struct Renewing {
+        held: Vec<InclusionProof>,
+        uc: UnicityCertificate,
+        single: Mutex<Vec<core::result::Result<(), E>>>,
+        batch: Mutex<Vec<BatchFailure>>,
+        asked: Arc<Mutex<Vec<(usize, StateRoot)>>>,
+    }
+
+    impl Renewing {
+        fn prove(&self, id: &StateId) -> InclusionProof {
+            let mut proof = self
+                .held
+                .iter()
+                .find(|proof| state_of(proof) == *id.bytes())
+                .unwrap()
+                .clone();
+            proof.unicity_certificate = self.uc.clone();
+            proof
+        }
+    }
+
+    impl AggregatorClient for Renewing {
+        type Error = E;
+        fn submit_certification_request(
+            &self,
+            _: &CertificationData,
+        ) -> core::result::Result<(), E> {
+            unreachable!()
+        }
+        fn get_inclusion_proof(&self, id: &StateId) -> core::result::Result<InclusionProof, E> {
+            let fault = self.single.lock().unwrap().pop();
+            fault.unwrap_or(Ok(())).map(|()| self.prove(id))
+        }
+    }
+
+    impl BatchAggregatorClient for Renewing {
+        fn get_inclusion_proofs(
+            &self,
+            request: &BatchRequest<'_>,
+            _: &RequestOptions,
+        ) -> core::result::Result<InclusionProofBatch, BatchFailure> {
+            let asked = (request.state_ids.len(), request.state_root);
+            self.asked.lock().unwrap().push(asked);
+            if let Some(fault) = self.batch.lock().unwrap().pop() {
+                return Err(fault);
+            }
+            Ok(InclusionProofBatch {
+                proofs: request
+                    .state_ids
+                    .iter()
+                    .map(|id| BatchProof {
+                        block_number: 7,
+                        proof: self.prove(id),
+                    })
+                    .collect(),
+                partition_view: None,
+            })
+        }
+    }
+
+    /// The aggregator, and the requests for several proofs it gets.
+    #[allow(clippy::type_complexity)]
+    fn renewing(
+        w: &World,
+        held: &[Vec<u8>],
+        single: Vec<core::result::Result<(), E>>,
+        batch: Vec<BatchFailure>,
+    ) -> (
+        SdkAggregator<Renewing>,
+        Arc<Mutex<Vec<(usize, StateRoot)>>>,
+        Vec<u8>,
+    ) {
+        let newer = w.agg.certify(&request(9)).unwrap();
+        let newer = InclusionProof::from_cbor(Decoder::new(&newer)).unwrap();
+        let asked = Arc::new(Mutex::new(vec![]));
+        let client = Renewing {
+            held: held
+                .iter()
+                .map(|raw| InclusionProof::from_cbor(Decoder::new(raw)).unwrap())
+                .collect(),
+            uc: newer.unicity_certificate.clone(),
+            single: Mutex::new(single),
+            batch: Mutex::new(batch),
+            asked: asked.clone(),
+        };
+        let aggregator = SdkAggregator::new(
+            client,
+            Box::new(|e| *e == E::NotYet),
+            Box::new(|e| *e == E::Unreachable),
+        );
+        (aggregator, asked, newer.unicity_certificate.to_cbor())
+    }
+
+    /// Every renewed proof certifies the transaction that was asked for, in its place, under the given certificate.
+    fn check(renewed: &[Vec<u8>], held: &[Vec<u8>], uc: &[u8]) {
+        assert_eq!(renewed.len(), held.len());
+        for (new, old) in renewed.iter().zip(held) {
+            let [new, old] =
+                [new, old].map(|raw| decode_proof(&scan_native(raw).unwrap(), raw).unwrap());
+            assert_eq!(new.cd, old.cd);
+            assert_eq!(new.uc, uc);
+        }
+    }
+
+    #[test]
+    fn the_proofs_of_a_token_come_back_in_order_and_a_long_list_from_one_state_root() {
+        let w = setup();
+        let held = held(&w, 260);
+        let (aggregator, asked, uc) = renewing(&w, &held, vec![], vec![]);
+        let trust = &w.root.trust;
+        check(
+            &aggregator.renew(&held[..3], trust).unwrap(),
+            &held[..3],
+            &uc,
+        );
+        assert!(asked.lock().unwrap().is_empty());
+        let aggregator = aggregator.with_batch_proofs();
+        check(&aggregator.renew(&held, trust).unwrap(), &held, &uc);
+        let root = decode_uc(&uc).unwrap().input_record.hash.unwrap();
+        let root = StateRoot::Exact(root.try_into().unwrap());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(256, StateRoot::Latest), (4, root)]
+        );
+    }
+
+    #[test]
+    fn an_aggregator_that_does_not_answer_is_asked_again_later_and_a_refusal_is_final() {
+        let w = setup();
+        let held = held(&w, 3);
+        let trust = &w.root.trust;
+        let judge = |error: Error, again: bool| {
+            let reason = match again {
+                true => WalletReason::AggregatorUnavailable,
+                false => WalletReason::EvidenceMissing,
+            };
+            assert_eq!(error.reason(), Some(reason), "{error}");
+            assert_eq!(error.retryable(), again);
+        };
+        for (fault, again) in [
+            (E::NotYet, true),
+            (E::Unreachable, true),
+            (E::Unknown, false),
+        ] {
+            // the second of three reads fails
+            let (aggregator, ..) = renewing(&w, &held, vec![Err(fault), Ok(())], vec![]);
+            judge(aggregator.renew(&held, trust).unwrap_err(), again);
+        }
+        let rpc = |code, retryable| BatchFailure::Rpc {
+            code,
+            message: String::new(),
+            reason: None,
+            detail: None,
+            retryable,
+            indexes: Default::default(),
+        };
+        for (fault, again) in [
+            (BatchFailure::Timeout, true),
+            (BatchFailure::Transport("connection refused".into()), true),
+            (BatchFailure::Http { status: 503 }, true),
+            (rpc(-32006, None), true),
+            (rpc(-32008, Some(true)), true),
+            (rpc(-32008, Some(false)), false),
+            (BatchFailure::Http { status: 401 }, false),
+            (BatchFailure::Decode("shape".into()), false),
+        ] {
+            let (aggregator, ..) = renewing(&w, &held, vec![], vec![fault]);
+            let aggregator = aggregator.with_batch_proofs();
+            judge(aggregator.renew(&held, trust).unwrap_err(), again);
+        }
     }
 }
 
@@ -2231,24 +2438,21 @@ fn history_refresh_extends_the_installed_pin() {
     use native_bridge_sdk_ext::nb2::trust::TrustInput;
     use unicity_token::api::bft::TrustBaseHistory;
 
-    const CORPUS: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../protocol/vectors/nb2-continuation-v1.1/"
-    );
+    const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/vectors/");
     let read = |file: &str| std::fs::read(format!("{CORPUS}{file}")).unwrap();
-    let gamma = read("gamma.bin");
+    let gamma = read("nb2-continuation-v1.1/gamma.bin");
     let cfg = native_bridge_sdk_ext::nb2::config::decode_config(
         &gamma,
         &native_bridge_sdk_ext::nb2::config::production_params(),
     )
     .unwrap();
     let pin = cfg.root_genesis;
-    let bundle = read("transcripts/held-sibling-0/utb.cbor");
+    let bundle = read("nb2-fresh-history-v1/transcripts/held-sibling-0/utb.cbor");
     let extended = TrustInput::from_bundle(&bundle, &pin).unwrap();
     let lagging = TrustBaseHistory::from_trusted_chain(vec![extended.history().genesis().clone()])
         .unwrap()
         .to_bundle();
-    let held = read("transcripts/held-sibling-0/evidence.bin");
+    let held = read("nb2-fresh-history-v1/transcripts/held-sibling-0/evidence.bin");
     let store = World::store();
     {
         let world = setup();

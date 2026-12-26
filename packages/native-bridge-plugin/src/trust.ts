@@ -22,14 +22,42 @@ import { Secp256k1SignatureVerifier } from '@unicitylabs/state-transition-sdk/li
 import type { VerificationResult } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationResult.js';
 import { VerificationStatus } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationStatus.js';
 
+import type { ExecutionChain, HistoryRecord } from './nb2/block-history.js';
+import { toHex } from './bytes.js';
 import { preflightUc } from './resources.js';
 import { fail, type NativeReason } from './errors.js';
+
+const recordKey = ({ evmPartition, evmShard, executionGenesis }: ExecutionChain, epoch: bigint): string =>
+  [evmPartition, toHex(evmShard), toHex(executionGenesis), epoch].join('/');
 
 export class TrustInput {
   private constructor(
     /** The held history; the wallet appends newer entries to it (each verified from its predecessor), never replaces held ones. */
     public readonly history: TrustBaseHistory,
   ) {}
+
+  /** The seal registries' block history records by chain and epoch, each proven under a certificate this history verified. */
+  private readonly blockHistory = new Map<string, HistoryRecord>();
+
+  /** Whether a seal of this epoch counts by its signatures: the newest known epoch or the one before (bft-core#1702). */
+  public isFresh(epoch: bigint): boolean {
+    const tip = this.history.tip?.epoch ?? 0n;
+    return epoch <= tip && epoch + 1n >= tip;
+  }
+
+  /** The proven record of an epoch in the block history of a chain. */
+  public blockHistoryRecord(chain: ExecutionChain, epoch: bigint): HistoryRecord | undefined {
+    return this.blockHistory.get(recordKey(chain, epoch));
+  }
+
+  public recordBlockHistory(chain: ExecutionChain, epoch: bigint, record: HistoryRecord): void {
+    this.blockHistory.set(recordKey(chain, epoch), record);
+  }
+
+  /** Keep what was proven under a history this one extends. */
+  public adoptBlockHistory(from: TrustInput): void {
+    for (const [key, record] of from.blockHistory) if (this.isFresh(record.sealEpoch)) this.blockHistory.set(key, record);
+  }
 
   /** The genesis EntryID: the value a lock proof's `trustBaseId` and the manifest pin must equal. */
   public get id(): Uint8Array {
@@ -68,7 +96,9 @@ export class TrustInput {
     // Capture independent entries before the source can append while we validate.
     const entries = this.history.entries.map((entry) => RootTrustBaseV2.decode(entry.encode()));
     for (const entry of entries) await history.append(entry);
-    return new TrustInput(history);
+    const copy = new TrustInput(history);
+    copy.adoptBlockHistory(this);
+    return copy;
   }
 
   public get network(): NetworkId {
