@@ -3,6 +3,7 @@ import { publishTable, issuerTable } from './table-fixture.js';
  * The reference wallet's core against the plug-in's offline simulator (packages/native-bridge-plugin/test/nb2/world.ts): the transfer
  * journal, the durable store under a power loss, the wallet lock and the installation check at init (the review of nbp#79).
  */
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -296,19 +297,23 @@ test('durability: a power loss right after the burn is certified rolls back to a
 
 test('the wallet lock excludes another handle in the same process and keeps the first signed packet', async () => {
   const d = tmp();
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.ppid, host: hostname(), at: 'then' }));
-  assert.throws(() => lockWallet(d), /in use by process/);
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), at: 'then' }));
+  // A previous container can have exactly the same host and PID.
+  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: process.pid, host: hostname(), at: 'then' }));
   const release = lockWallet(d);
-  assert.equal(JSON.parse(readFileSync(join(d, 'lock'), 'utf8')).pid, process.pid);
-  assert.throws(() => lockWallet(d), /already open in this process/);
+  assert.throws(() => lockWallet(d), /already open/);
+  const child = () => spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { lockWallet } from './wallet/core.ts';
+    lockWallet(process.argv[1]);
+    process.kill(process.pid, 'SIGKILL');
+  `, d], { timeout: 30_000 });
+  const blocked = child();
+  assert.match(blocked.stderr.toString(), /already open/);
   release();
+  assert.equal(child().signal, 'SIGKILL');
   const releaseAgain = lockWallet(d);
   release();
-  assert.throws(() => lockWallet(d), /already open in this process/);
+  assert.throws(() => lockWallet(d), /already open/);
   releaseAgain();
-  writeFileSync(join(d, 'lock'), JSON.stringify({ pid: 1, host: 'another-host', at: 'then' }));
-  assert.throws(() => lockWallet(d), /delete .*lock/);
 
   const x = await world();
   using first = await x.openAt(undefined, { lock: true });
@@ -321,7 +326,7 @@ test('the wallet lock excludes another handle in the same process and keeps the 
   const staged = { route: 'recovery' as const, raw: hex(packet.raw), continuation: { pending: hex(packet.hash) } };
   await j.stageB1Payout(id, staged);
   await j.indexDurableSend(packet.raw);
-  await assert.rejects(x.openAt(undefined, { lock: true }), /already open in this process/);
+  await assert.rejects(x.openAt(undefined, { lock: true }), /already open/);
   first.close();
   const failingRpc = { call: async () => { throw new Error('RPC failed during wallet open'); } };
   const fresh = tmp();

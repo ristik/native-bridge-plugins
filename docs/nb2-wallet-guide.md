@@ -587,8 +587,8 @@ release without contacting the gateway. A different release needs its own check.
 endpoint before sending. A damaged or incomplete file prompts a full live check. The wallet replaces it only after
 that check succeeds. With intact evidence you can reopen an existing burn offline. Sending and confirming payment still need connectivity.
 
-One process at a time uses a wallet directory: its `lock` file names the owner, and a stale lock from a process that no longer
-runs on the same host is taken over.
+The wallet holds an exclusive filesystem lock on `lock` until it closes or the process exits. Keep this file in place.
+The wallet uses `flock` on Linux and Python 3 with `fcntl` on macOS. Stop older wallets before upgrading a shared directory.
 
 ## The two flows
 
