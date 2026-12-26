@@ -407,6 +407,17 @@ test('native circulation and B1 return planning share the deployment caps', asyn
   }
 });
 
+test('an immediate ERC20 return estimates one transaction while reserving the full recovery route', async t => {
+  const { holder, policy } = await qualified(t, { wuct: true, ordinary: true, reserveSegments: 256, maxCalls: 1024 });
+  const plan = await planReturn(holder, 'coin', undefined, undefined, policy);
+  const price = plan.price!;
+  assert.equal(price.estimatedFee, plan.gasLimit * 8n);
+  assert.equal(price.calls, 91n);
+  assert.equal(price.totalFee, BigInt(plan.record.recovery!.totalFee));
+  assert.match(price.marketFeeDisclosure, /^Expect 1 transaction using up to [\d,]+ gas\./);
+  assert.match(price.marketFeeDisclosure, /available for up to 91 transactions/);
+});
+
 test('a qualified quote prices the whole route at the payer cap and refuses what it cannot fund', async (t) => {
   const { holder, chain, open, policy, bounds } = await qualified(t);
   const balance = await holder.bridge.evm.balance(holder.signer.address);
@@ -414,8 +425,10 @@ test('a qualified quote prices the whole route at the payer cap and refuses what
   // one Run, the settlement and its retries; 32 later seals still fit the settlement's own 63 gaps
   assert.equal(price!.calls, BigInt(1 + 1 + bounds.settlementRetries));
   assert.equal(price!.baseFeePerGas, 7n);
-  assert.equal(price!.estimatedFee, price!.totalFee / policy.maxFeePerGas * 8n);
-  assert.match(price!.marketFeeDisclosure, /Fees can use up this budget while the principal is still in the vault\..*no deadline/);
+  assert.ok(price!.estimatedFee < price!.totalFee / policy.maxFeePerGas * 8n);
+  assert.match(price!.marketFeeDisclosure, /^Expect 2 transactions using up to [\d,]+ gas\. At current fees, that costs about [\d.]+ UCT\./);
+  assert.match(price!.marketFeeDisclosure, /available for up to 4 transactions/);
+  assert.doesNotMatch(price!.marketFeeDisclosure, /wei/);
   assert.deepEqual(Object.keys(record.recovery!.admission!).sort(),
     ['binding', 'block', 'blockHash', 'maxReplacementsPerNonce', 'receiptBytes', 'schema', 'startingNonce']);
   assert.equal(record.recovery!.qualifiedForMs, undefined);

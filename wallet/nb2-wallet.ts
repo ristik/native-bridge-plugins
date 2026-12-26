@@ -24,6 +24,7 @@
  * Reopening verifies the saved deployment evidence. The lock admits one process per wallet.
  */
 import { randomBytes } from 'node:crypto';
+import { formatUctFee } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -458,19 +459,17 @@ async function main(): Promise<void> {
       need(rest, 1, 'plan-return NAME [--recipient ADDR]');
       const p = await planReturn(w, rest[0], recipient, retrying('the seal receipt'), policy);
       say(`the preflight passes: ${rest[0]} (${formatAmount(p.amount)}) to ${hx(p.recipient)} at index a = ${p.a}, vault at segment ${p.cObs}`);
-      if (p.record.recovery) {
+      if (p.price) {
+        say(p.price.marketFeeDisclosure);
+      } else if (p.record.recovery) {
         const q = p.record.recovery;
-        say(`  recovery reserves ${q.calls} calls and at most ${q.totalFee} wei through settlement`);
-        if (p.price) {
-          say(`  at current fees the same calls cost about ${p.price.estimatedFee} wei, with a base fee of ${p.price.baseFeePerGas} wei/gas at certified block ${q.admission!.block}`);
-          say(`  priced at segment ${q.observed} with room for ${p.price.reserveSegments} more seals and ${p.price.settlementRetries} settlement retries`);
-        } else {
-          say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
-        }
+        say(`  Keep ${formatUctFee(BigInt(q.totalFee))} available for up to ${q.calls} transactions.`);
+        say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
+        say(RETURN_MARKET_FEES);
       } else {
         say(`  ordinary gas limit ${p.gasLimit} of ${w.pins.userGasLimit}; room for ${p.pMax} historical proofs, ${p.marginSegments} beyond the reserve`);
+        say(RETURN_MARKET_FEES);
       }
-      say(`  ${p.price?.marketFeeDisclosure ?? RETURN_MARKET_FEES}`);
       for (const x of p.warnings) say(`  warning: ${x}`);
       say(`nothing is burned. Run burn ${rest[0]} to return it: the preflight runs again on fresh state first`);
       return;
@@ -480,8 +479,6 @@ async function main(): Promise<void> {
       if (erc20) say('The signed burn fixes this recipient. Keep the private backup to resume that return.');
       if (!w.pins.b1Admission) say(RETURN_MARKET_FEES);
       const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
-        say(`Before signing, keep ${price.totalFee} wei in reserve for up to ${price.calls} transactions. At current fees they cost about ${price.estimatedFee} wei.`);
-        say(`The bid cap is ${price.maxFeePerGas} wei/gas. The current base fee is ${price.baseFeePerGas} wei/gas.`);
         say(price.marketFeeDisclosure);
       });
       if (b.plan === null) say(`${rest[0]} was already burned: resumed`);
