@@ -356,11 +356,78 @@ async function reachSettlement(w: Wallet, rec: ReturnRecord, policy: PayerPolicy
   for (let i = 0; i < rec.recovery!.runCuts.length; i++) assert.equal((await recoverStep(w, rec, policy)).state, 'checkpoint');
 }
 
+for (const childArrives of [true, false]) test(`a fresh seal awaits its child, which ${childArrives ? 'arrives' : 'never arrives'}`, async (t) => {
+  const world = await setup(t);
+  const { w, chain, open, dir } = world;
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const main = await verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), w.trust, TEST_PARAMS);
+  scriptRoute(t, world, rec, main);
+  await reachSettlement(w, rec, caps);
+  const file = join(dir, 'complete.json');
+  await publishReturnBackup(w, rec, file);
+  const sealer = await open('sealer');
+  const flush = t.mock.method(chain, 'flush', () => chain.mineUncertified());
+  await sealOthers(chain, sealer, 1);
+  flush.mock.restore();
+  const relay = await open('relay');
+  chain.fund(relay.signer.address, 10n ** 18n);
+  const reader = relay.bridge.evm;
+  const seal = (await reader.newestSeal(w.bridge.cfg.vault, 1n))!;
+  const block = (await reader.headerByNumber(seal.blockNumber))!;
+  let now = Number(block.header.timestamp) * 1000;
+  t.mock.method(Date, 'now', () => now);
+  const sign = t.mock.method(relay.signer, 'signTransaction');
+  const send = t.mock.method(reader, 'sendRaw');
+  const copy = await restoreReturn(relay, file, caps);
+  const resume = () => resumePayout(relay, copy, caps, false, true);
+  chain.faults.hideAllSeals = true;
+  await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+  chain.faults.hideAllSeals = false;
+  assert.deepEqual(await resume(), { state: 'pending', txHash: seal.transactionHash });
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+  if (childArrives) {
+    await chain.mine([]);
+    assert.equal((await resume()).state, 'paid');
+    assert.equal(send.mock.callCount(), 1);
+  } else {
+    now += 120_000;
+    await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(send.mock.callCount(), 0);
+  }
+});
+
 const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<never> => {
   const error = new RpcError(429, 0, reason);
   error.retryAfterMs = retryAfterMs;
   throw error;
 };
+
+test('a fresh seal overtaking a saved settlement keeps the signed bytes offline until certification', async (t) => {
+  const { holder, chain, rec, policy, open, paidEvents } = await burned(t);
+  await reachSettlement(holder, rec, policy);
+  const reader = holder.bridge.evm;
+  const offline = t.mock.method(reader, 'sendRaw', throttled('offline'));
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'pending');
+  offline.mock.restore();
+  const sealer = await open('sealer');
+  await sealOthers(chain, sealer, 1);
+  const flush = t.mock.method(chain, 'flush', () => chain.mineUncertified());
+  await sealOthers(chain, sealer, 1);
+  flush.mock.restore();
+  const seal = (await reader.newestSeal(holder.bridge.cfg.vault, 1n))!;
+  const block = (await reader.headerByNumber(seal.blockNumber))!;
+  t.mock.method(Date, 'now', () => Number(block.header.timestamp) * 1000);
+  const send = t.mock.method(reader, 'sendRaw');
+  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'pending', txHash: seal.transactionHash });
+  assert.equal(send.mock.callCount(), 0);
+  await chain.mine([]);
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(paidEvents(), 1);
+});
 
 test('native circulation uses the qualified batch limit before signing', async (t) => {
   const { holder, aggregator } = await qualified(t, { maxRunCalls: 1 });

@@ -1164,6 +1164,32 @@ function definitiveArchiveError(e: unknown): boolean {
 
 type CertifiedExecutionHead = Awaited<ReturnType<EvmReader['certifiedExecutionHead']>>;
 
+class PendingSeal extends WalletError {
+  constructor(readonly txHash: Uint8Array, detail: string) { super('CompanionUnknown', detail); }
+}
+
+/** Only the visible seal at the tip can be waiting for its child. Use the block time
+ * so a stalled chain, repeated polls or a new wallet process cannot restart the wait. */
+async function refuseUncertifiedSeal(w: Wallet, segment: bigint, detail: string): Promise<never> {
+  const reader = w.bridge.evm;
+  const { vault } = w.bridge.cfg;
+  const height = await reader.blockNumber();
+  const block = await reader.headerByNumber(height);
+  if (block && block.header.number === height) {
+    const age = Date.now() - Number(block.header.timestamp) * 1000;
+    if (age >= 0 && age < 120_000) {
+      const logs = await reader.logs(vault, [hx(TOPIC.SegmentSealed)], height, height);
+      const seal = logs.find(log => log.blockNumber === height && eq(log.blockHash, block.hash) &&
+        eq(log.address, vault) && log.topics.length === 2 && eq(log.topics[0], TOPIC.SegmentSealed) &&
+        beInt(log.topics[1]) + 1n === segment);
+      if (seal && await reader.headerByNumber(height + 1n) === null) {
+        throw new PendingSeal(seal.transactionHash, detail);
+      }
+    }
+  }
+  throw new WalletError('CompanionUnknown', detail);
+}
+
 /** Select the newest authenticated block independently of which reader supplies its storage proof. */
 async function checkpointHistory(w: Wallet, rec: ReturnRecord, session: RecoverySession, archive: readonly EvmReader[],
   start: bigint, head: Uint8Array, limit: number, state?: B1PayoutState) {
@@ -1207,7 +1233,9 @@ async function checkpointHistory(w: Wallet, rec: ReturnRecord, session: Recovery
   // A newer seal can already be visible in execution while its child certificate is pending.
   // An unsigned observation may make us wait, but never shortens the authenticated endpoint.
   const observed = await w.bridge.evm.vaultState(cfg.vault);
-  if (observed.segment > anchor.segment) throw new WalletError('CompanionUnknown', 'the newest visible vault seal is not certified yet');
+  if (observed.segment > anchor.segment) {
+    await refuseUncertifiedSeal(w, observed.segment, 'the newest visible vault seal is not certified yet');
+  }
   return gapHistory(w, rec, session, archive, start, head, anchor, limit);
 }
 
@@ -1449,7 +1477,8 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
       // exact latest and finalized simulations of its signed type and fees run, and a refusal of either is recorded (bft-core#1355)
       await checkReplacements(w, rec, journal, lower.request, attempts);
       const cursor = await replay(w, session, active, journal);
-      const state = await w.bridge.checkB1Payout(rec, lower.from, savedCall(w, journal, lower), payoutTerms(w, policy, attempts));
+      const call = savedCall(w, journal, lower);
+      const state = await w.bridge.checkB1Payout(rec, lower.from, call, payoutTerms(w, policy, attempts));
       if (state && !recoveryBidCovers(lower.request, state.market)) {
         const txHash = await rebidLowerRecovery(w, active, release, journal, cursor, lower, attempts, policy!, epochs, state);
         return { record: rec, result: { state: 'pending', txHash } };
@@ -1460,7 +1489,7 @@ async function reconcileForPayout(w: Wallet, rec: ReturnRecord, route: 'ordinary
         () => recoveryReceiptPreflight(w, rec, journal, lower.from, lower.request));
       const stale = expired ? settlement : await savedSettlementIsStale(settlement,
         () => recoveryImportPreflight(w, rec, journal, lower.from, lower.request, epochs));
-      if (latestStale && !stale) throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      if (latestStale && !stale) await refuseStaleSettlement(w, call.endpoint);
       if (state) {
         if (stale) throw new Nb2Error('StaleEndpoint', 'the vault sealed past this settlement');
         // A live settlement pays at this nonce. An overtaken checkpoint still needs a separate slot.
@@ -1496,6 +1525,13 @@ async function checkReplacements(w: Wallet, rec: ReturnRecord, journal: Recovery
 /** Every bid signed at this nonce. Refuses when the index and the saved packets differ, for example after another process signed one. */
 function signedBids(w: Wallet, rec: ReturnRecord, payer: Uint8Array, nonce: bigint, attempts: readonly SavedRecoverySend[]) {
   return w.bridge.journal.qualifiedPayerBids(rec, w.bridge.cfg.chainId, payer, nonce, attempts.map(({ hash }) => hx(hash)), !!w.bridge.cfg.erc20);
+}
+
+async function refuseStaleSettlement(w: Wallet, endpoint?: bigint): Promise<never> {
+  const detail = 'wait for the newer settlement endpoint to certify';
+  const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
+  if (endpoint === undefined || endpoint < 0n || segment <= endpoint + 1n) throw new WalletError('CompanionUnknown', detail);
+  return refuseUncertifiedSeal(w, segment, detail);
 }
 
 /** A saved settlement is offered only while the vault still accepts the segment it ends at. Without a saved segment it counts as overtaken. */
@@ -1604,7 +1640,12 @@ function recoveryBidCovers(request: TxRequest, fees: { priority: bigint; baseFee
 
 /** Execute at most one new packet. Reconcile the same saved bytes after an ambiguous send. */
 export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
-  return runRecoveryStep(w, rec, policy).catch(error => reconcileAdvancedNonce(w, rec, error, policy));
+  try {
+    return await runRecoveryStep(w, rec, policy);
+  } catch (error) {
+    if (error instanceof PendingSeal) return { state: 'pending', txHash: error.txHash };
+    return reconcileAdvancedNonce(w, rec, error, policy);
+  }
 }
 
 async function runRecoveryStep(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
@@ -2049,8 +2090,9 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
     if (state && expired) throw new PendingNeedsReplacement(true);
     if (state && endpoint !== undefined) {
       if (state.segment > endpoint + 1n) throw new PendingNeedsReplacement(true);
-      if ((await w.bridge.evm.vaultState(w.bridge.cfg.vault)).segment > endpoint + 1n) {
-        throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
+      const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
+      if (segment > endpoint + 1n) {
+        await refuseUncertifiedSeal(w, segment, 'wait for the newer settlement endpoint to certify');
       }
     }
     if (state && !recoveryBidCovers(request, state.market)) {
@@ -2072,9 +2114,7 @@ async function reconcilePendingPacket(w: Wallet, rec: ReturnRecord, release: Rel
       // the finalized check of the signed packet records its refusal too: a resume does not repeat it unchanged
       const stale = await savedSettlementIsStale(settlement,
         () => recoveryImportPreflight(w, rec, journal, from, request, epochs));
-      if (latestStale && !stale) {
-        throw new WalletError('CompanionUnknown', 'wait for the newer settlement endpoint to certify');
-      }
+      if (latestStale && !stale) await refuseStaleSettlement(w, endpoint);
       if (state && stale) throw new PendingNeedsReplacement(true);
       saveEpochs(journal, hash, epochs);
       saveRecovery(w, rec, journal);
