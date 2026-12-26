@@ -1806,7 +1806,13 @@ for (const wuct of [false, true]) for (const oversizedIndex of [0, 2]) test(
     vault.redeem(eta, 0n, history.history, { ret: verdictAbi({ ...verdict, asset: ASSET_UCT }) });
     return [];
   };
-  assert.equal((await recoverStep(w, rec, policy)).state, 'paid');
+  const send = t.mock.method(w.bridge.evm, 'sendRaw');
+  const paid = await recoverStep(w, rec, policy);
+  assert.equal(paid.state, 'paid');
+  const sends = send.mock.callCount();
+  const repeated = await recoverStep(w, rec, policy);
+  assert.deepEqual(repeated, paid);
+  assert.equal(send.mock.callCount(), sends);
   assert.equal(chain.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, eta)).length, 1);
   assert.equal(chain.vault.q, 0n);
 });
@@ -1830,6 +1836,9 @@ for (const wuct of [false, true]) test(
   await chain.mineUncertified();
   assert.equal(chain.vault.c, beforeSegment + 1n, 'the settlement closed the 64-payment segment');
   assert.equal(chain.blocks[Number(blockNumber)].uc, null, 'the payment block is not certified yet');
+  const uncertified = await recoverStep(holder, rec, policy);
+  assert.deepEqual(uncertified, { state: 'pending', txHash: hash });
+  assert.equal(sent.mock.callCount(), 1);
   chain.autoMine = true;
   // This seal lands as the certifying child of the payment block.
   await sealOthers(chain, sealer, 1);
