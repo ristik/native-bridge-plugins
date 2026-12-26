@@ -1779,7 +1779,6 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     }
     const endpoint = cut.kind === 'settle' ? (cursor.gap!.cursor?.next ?? uint(rec.a)) + BigInt(cut.gaps.length) : undefined;
     if (state) {
-      await checkRouteFunds(w, current, release, journal, cursor, w.signer.address, request, state, policy);
       await w.bridge.checkB1Payout(rec, w.signer.address, { ...request, bid: request, endpoint }, terms);
       await signedBids(w, current, w.signer.address, nonce, attempts);
       await w.bridge.journal.reservePayerFee(current, w.signer.address, request);
