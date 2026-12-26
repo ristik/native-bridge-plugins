@@ -546,6 +546,43 @@ for (const late of [false, true]) for (const wuct of [false, true]) test(
     assert.equal(paidEvents(), 1);
   });
 
+test('an earlier WUCT bid that finalizes during the replacement checks closes the same return', async (t) => {
+  const { holder, chain, rec, policy, paidEvents } = await burned(t, { wuct: true });
+  await reachSettlement(holder, rec, policy);
+  const { evm } = holder.bridge;
+  const offer = t.mock.method(evm, 'sendRaw', throttled('offline'));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  const [raw] = offer.mock.calls[0].arguments;
+  assert.ok(raw);
+  const original = decodeSignedTx(raw);
+  const market = evm.fees.bind(evm);
+  let priority = 2n;
+  t.mock.method(evm, 'fees', async () => ({ ...await market(), priority }));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  assert.equal(offer.mock.callCount(), 2);
+  priority = 3n;
+  const sign = t.mock.method(holder.signer, 'signTransaction');
+  const check = holder.bridge.checkErc20Payer.bind(holder.bridge);
+  let landed = false;
+  t.mock.method(holder.bridge, 'checkErc20Payer', async (...args: Parameters<typeof check>) => {
+    if (!landed && args[2] !== true) {
+      landed = true;
+      await chain.mine([raw]);
+      await chain.mine([]);
+      await chain.mine([]);
+    }
+    const other = await check(...args);
+    return { ...other, finalizedNonce: await evm.nonce(holder.signer.address, 'finalized') };
+  });
+  const result = await recoverStep(holder, rec, policy);
+  assert.ok(landed);
+  assert.equal(result.state, 'paid');
+  assert.deepEqual(result.txHash, original.hash);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(offer.mock.callCount(), 2);
+  assert.equal(paidEvents(), 1);
+});
+
 for (const ordinary of [false, true]) test(`an acknowledged ${ordinary ? 'ordinary' : 'WUCT recovery'} payout waits for certification without a second wire send`, async (t) => {
   const recovery = ordinary ? undefined : await burned(t, { wuct: true });
   const { chain, open, rpc, w } = recovery ?? await setup(t, true);

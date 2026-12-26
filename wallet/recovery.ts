@@ -161,6 +161,12 @@ async function checkGraph(w: Wallet, release: ReleaseRecovery): Promise<void> {
 
 function maxFee(a: bigint, b: bigint): bigint { return a > b ? a : b; }
 
+class FinalizedPayoutNonce extends Nb2Error {
+  constructor(readonly nonce: bigint) {
+    super('CapacityPreflight', 'current payer nonce, bids or remaining budget exceed the declared limits');
+  }
+}
+
 interface FeeReservations { total: bigint; replacementFee: bigint; attempts: { nonce: bigint; fee: bigint }[] }
 
 async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?: FeeReservations, replacementNonce?: bigint,
@@ -177,8 +183,10 @@ async function limitsOf(w: Wallet, p: PayerPolicy, payer: Uint8Array, reserved?:
   const currentBid = qualified ? 0n : 2n * fees.baseFee + fees.priority;
   const maxNonce = payerNonceLimit(p.maxNonce, otherReturns);
   const currentNonce = replacementNonce ?? nonce;
-  if (currentNonce > maxNonce || (otherReturns.finalizedNonce !== undefined && currentNonce < otherReturns.finalizedNonce)
-    || (!qualified && (currentBid > p.maxFeePerGas || fees.priority > p.maxPriorityFeePerGas || spent > p.feeBudget))) {
+  if (otherReturns.finalizedNonce !== undefined && currentNonce < otherReturns.finalizedNonce) {
+    throw new FinalizedPayoutNonce(currentNonce);
+  }
+  if (currentNonce > maxNonce || (!qualified && (currentBid > p.maxFeePerGas || fees.priority > p.maxPriorityFeePerGas || spent > p.feeBudget))) {
     throw new Nb2Error('CapacityPreflight', 'current payer nonce, bids or remaining budget exceed the declared limits');
   }
   const free = balance - outstanding;
@@ -1548,6 +1556,19 @@ async function rebidLowerRecovery(w: Wallet, rec: ReturnRecord, release: Release
   return tx.hash;
 }
 
+/** A bid can land between the first receipt scan and the final balance/nonce check.
+ * Only certified payment evidence closes the return. Never replay here. */
+async function reconcileAdvancedNonce(w: Wallet, rec: ReturnRecord, error: unknown, policy?: PayerPolicy): Promise<Exclude<ReconcileResult, { state: 'not-paid' }>> {
+  if (!(error instanceof FinalizedPayoutNonce)) throw error;
+  const journal = loadRecovery(w, rec);
+  const packets = [...rec.sends.map(({ raw }) => raw), ...recoveryPackets(journal)];
+  const attempt = packets.map(raw => parseRecoverySend(w, raw)).find(({ from, request }) =>
+    eq(from, w.signer.address) && request.chainId === w.bridge.cfg.chainId && request.nonce === error.nonce);
+  if (!attempt) throw error;
+  const { result } = await reconcileReturn(w, rec, policy, undefined, false);
+  return result.state === 'not-paid' ? { state: 'pending', txHash: attempt.hash } : result;
+}
+
 /** Ordinary redeem shares payment closure and nonce reconciliation with recovery. */
 export async function redeemOrdinary(w: Wallet, rec: ReturnRecord, policy?: PayerPolicy): Promise<ReconcileResult> {
   const { record, result } = await reconcileForPayout(w, rec, 'ordinary', policy);
@@ -1555,7 +1576,8 @@ export async function redeemOrdinary(w: Wallet, rec: ReturnRecord, policy?: Paye
   const local = result.state === 'pending' && last && !record.paidProof &&
     last.failureProofReads === undefined && hx(result.txHash) === last.hash;
   if (result.state !== 'not-paid' && !local) return result;
-  const payout = await w.bridge.submitRedeem(bytes(record.returnId, 32), w.signer, ordinaryPayout(w, record, policy));
+  const payout = await w.bridge.submitRedeem(bytes(record.returnId, 32), w.signer, ordinaryPayout(w, record, policy))
+    .catch(error => reconcileAdvancedNonce(w, record, error, policy));
   if (payout.state === 'paid') await reconcileReturn(w, record, policy);
   return payout;
 }
@@ -1581,6 +1603,10 @@ function recoveryBidCovers(request: TxRequest, fees: { priority: bigint; baseFee
 
 /** Execute at most one new packet. Reconcile the same saved bytes after an ambiguous send. */
 export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
+  return runRecoveryStep(w, rec, policy).catch(error => reconcileAdvancedNonce(w, rec, error, policy));
+}
+
+async function runRecoveryStep(w: Wallet, rec: ReturnRecord, policy: PayerPolicy): Promise<RecoveryResult> {
   const archive = readers(w, policy);
   const first = await reconcileForPayout(w, rec, 'recovery', policy);
   if (first.result.state !== 'not-paid') return first.result;
@@ -1612,7 +1638,11 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
     } catch (error) {
       if (!(error instanceof PendingNeedsReplacement)) throw error;
       const previous = parseRecoverySend(w, journal.pending.raw);
-      if (!eq(previous.from, w.signer.address) || await w.bridge.evm.nonce(previous.from, 'latest') !== previous.request.nonce) {
+      const latest = await w.bridge.evm.nonce(previous.from, 'latest');
+      if (eq(previous.from, w.signer.address) && latest > previous.request.nonce) {
+        return reconcilePendingPacket(w, rec, release, s, journal, cursor, archive, reconcile, policy);
+      }
+      if (!eq(previous.from, w.signer.address) || latest !== previous.request.nonce) {
         return { state: 'pending', txHash: previous.hash };
       }
       expired = previous;
