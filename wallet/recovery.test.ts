@@ -5145,16 +5145,19 @@ async function widen(holder: Wallet, aggregator: FakeAggregator): Promise<Uint8A
   return token;
 }
 
-interface LongRoute { wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'plan' | 'burn' | 'certification' }
+interface LongRoute {
+  wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'plan' | 'burn' | 'certification'; limits?: Partial<PayerPolicy>; cuts?: number[];
+}
 
 /**
  * A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. Three epochs pass right before the step
  * `epochsBefore`, so that all proofs have to be replaced.
  */
-async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, epochsBefore }: LongRoute = {}) {
+async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, epochsBefore, limits,
+  cuts = wide && (epochsBefore === 'plan' || epochsBefore === 'burn') ? [15, 2] : [16, 1] }: LongRoute = {}) {
   const world = isQualified ? await qualified(t, bounds) : await setup(t);
   const { open, rpc, chain, root, aggregator, dir } = world;
-  const policy = isQualified ? (world as Awaited<ReturnType<typeof qualified>>).policy : caps;
+  const policy: PayerPolicy = { ...isQualified ? (world as Awaited<ReturnType<typeof qualified>>).policy : caps, ...limits };
   const reopen = () => open('holder', rpc, { trustSource: followingTrust(world) });
   const holder = await reopen();
   let label = 'coin';
@@ -5181,7 +5184,7 @@ async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, e
   }
   const { eta, plan } = await burn(holder, label, undefined, undefined, policy, join(dir, 'long.json'), () => undefined);
   const rec = await holder.returnRecord(label);
-  assert.deepEqual(rec.recovery!.runCuts, wide && (epochsBefore === 'plan' || epochsBefore === 'burn') ? [15, 2] : [16, 1]);
+  assert.deepEqual(rec.recovery!.runCuts, cuts);
   const main = await holder.bridge.verifyWithTrust((trust) =>
     verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), trust, isQualified ? PRODUCTION_PARAMS : TEST_PARAMS));
   scriptRoute(t, world, rec, main);
@@ -5267,6 +5270,27 @@ test('a return of a token with expired proofs is planned, priced and burned on t
     assert.equal((await saved()).recoverySession, undefined);
     assert.equal(paid(), 1);
   }
+});
+
+test('without a qualified schedule a new session is planned within the limits of the payer', async (t) => {
+  const uncapped = await longRoute(t, false, { wide: true });
+  await uncapped.epochs(3);
+  assert.equal((await uncapped.step()).state, 'checkpoint');
+  const [raw] = uncapped.journal().attempts;
+  const { gas, maxFeePerGas } = decodeSignedTx(unhex(raw)).request;
+  // 15 records with the witness cost one wei more than one transaction may cost
+  const limits = { maxTransactionFee: gas * maxFeePerGas - 1n };
+  const { epochs, journal, saved, step, paid, finish, rec } = await longRoute(t, false, { wide: true, limits, cuts: [15, 2] });
+  assert.equal(rec.recovery!.envelope!.maxFeePerGas, String(caps.maxFeePerGas));
+  assert.equal((await step()).state, 'checkpoint');
+  await epochs(3);
+  assert.equal((await step()).state, 'checkpoint');
+  const { recoverySession } = await saved();
+  assert.deepEqual(recoverySession!.runCuts, [14, 3]);
+  assert.ok(BigInt(recoverySession!.totalFee) > gas * maxFeePerGas, 'the reserve is a fee');
+  assert.equal(journal().cuts[0].cut.count, 14);
+  assert.equal(await finish(), 2);
+  assert.equal(paid(), 1);
 });
 
 test('a new session that needs a larger budget names it, signs nothing and goes on once it is allowed', async (t) => {

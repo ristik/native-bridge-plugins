@@ -664,8 +664,8 @@ export class Journal {
     for (const { key, record } of await this.allReturns()) {
       const registered = await this.store.get(`nb2/domain-chain/v1/${record.domain.slice(2)}`);
       const own = record.domain === hex(this.domain);
-      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined ||
-          (registered === null && record.recovery?.envelope === undefined)) && isNativeReturn(record)) continue;
+      if (!own && record.erc20PayerState === undefined && (record.recovery?.admission !== undefined || registered === null) &&
+          isNativeReturn(record)) continue;
       const first = record.sends[0];
       const signedChain = first && decodeSignedTx(unhex(first.raw)).request.chainId;
       const chain = own ? chainId : registered === null ? signedChain : undec(registered);

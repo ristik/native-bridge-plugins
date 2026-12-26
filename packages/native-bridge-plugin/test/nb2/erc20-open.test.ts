@@ -792,7 +792,9 @@ test('ERC20 open rejects an unregistered foreign pending send on any chain', asy
   const { record } = await bridge.planReturn(held, recipient, payer, { admission: { erc20Recovery: admissionFor(x) } });
   const native = JSON.parse(readFileSync(new URL('../../../../tests/nb2-journal/rust-written.json', import.meta.url), 'utf8'));
   for (const [key, value] of Object.entries(native.journal)) {
-    if (key.includes('/return/')) await store.putIf(key, null, value as string);
+    if (!key.includes('/return/')) continue;
+    // a native plan names the payer's limits too, and the deposit says what it is
+    await store.putIf(key, null, JSON.stringify({ ...JSON.parse(value as string), recovery: { envelope: record.recovery!.envelope } }));
   }
   await NativeBridgeV2.open({ ...x.options(), journal: store });
   const { Assets } = JSON.parse(readFileSync(new URL('../../../../protocol/vectors/erc20-nb2/vectors.json', import.meta.url), 'utf8'));

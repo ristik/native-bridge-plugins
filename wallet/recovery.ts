@@ -336,7 +336,10 @@ export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string
         runCuts: plan.run.map((quote) => quote.shape.operations), advanceGaps: plan.advance.quote.shape.gaps,
         observed: String(segment < a ? a : segment), progressEnd: String((segment < a ? a : segment) + release.backlog.duringProgress),
         receiptP99Ms: String(release.backlog.receiptP99Ms),
-        finalInclusionMs: String(release.backlog.finalInclusionMs), qualifiedForMs: String(release.backlog.qualifiedForMs) };
+        finalInclusionMs: String(release.backlog.finalInclusionMs), qualifiedForMs: String(release.backlog.qualifiedForMs),
+        // a later session is planned with these limits too
+        envelope: { gas: String(limits.gas), signedBytes: limits.signedBytes, calldataBytes: limits.calldataBytes, maxNonce: String(limits.maxNonce),
+          maxFeePerGas: String(limits.maxFeePerGas), maxPriorityFeePerGas: String(limits.maxPriorityFeePerGas) } };
     },
     beforeCertification,
   };

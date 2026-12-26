@@ -1388,9 +1388,12 @@ fn erc20_open_refuses_an_unregistered_foreign_pending_send_on_any_chain() {
     .unwrap();
     for (key, value) in native["journal"].as_object().unwrap() {
         if key.contains("/return/") {
+            // a native plan names the payer's limits too, and the deposit says what it is
+            let mut native: Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+            native["recovery"] = json!({ "envelope": record.extra["recovery"]["envelope"] });
             journal
                 .store
-                .put_if(key, None, value.as_str().unwrap())
+                .put_if(key, None, &native.to_string())
                 .unwrap();
         }
     }

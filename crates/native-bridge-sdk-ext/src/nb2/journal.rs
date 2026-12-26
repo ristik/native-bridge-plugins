@@ -969,11 +969,6 @@ impl Journal {
             if !own
                 && registered.is_none()
                 && !record.extra.contains_key("erc20PayerState")
-                && record
-                    .extra
-                    .get("recovery")
-                    .and_then(|r| r.get("envelope"))
-                    .is_none()
                 && is_native_return(&record).unwrap_or(false)
             {
                 continue;

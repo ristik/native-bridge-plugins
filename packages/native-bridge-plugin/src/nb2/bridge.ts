@@ -2581,9 +2581,8 @@ export class NativeBridgeV2 {
     if (record.recoverySession ? record.recoverySession.id === id : isBurnOf(burned, unhex(record.source))) return;
     const { admission } = plan;
     const erc20 = !!this.cfg.erc20;
-    const limits = { ...this.admittedRecoveryLimits(plan), maxTransactionFee };
-    const run = planSessionRuns(burned, { qualified: !!admission, receiptBytes: admission?.receiptBytes }, calibration,
-      { ...limits, worstCaseEnvelope: !!admission || limits.worstCaseEnvelope }, erc20, this.issuerBatches());
+    const limits = { ...this.admittedRecoveryLimits(plan), maxTransactionFee, worstCaseEnvelope: !!admission || !erc20 };
+    const run = planSessionRuns(burned, { qualified: !!admission, receiptBytes: admission?.receiptBytes }, calibration, limits, erc20, this.issuerBatches());
     const runCuts = run.map(({ shape }) => shape.operations);
     const calls = undec(plan.calls) - BigInt(plan.runCuts.length) + BigInt(runCuts.length);
     const attempts = remainingOrdinaryAttempts(plan);
