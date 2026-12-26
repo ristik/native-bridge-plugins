@@ -219,6 +219,9 @@ Hash the ASCII label `NB2 private B1 admission commitment v1`, the 32-byte
 private `b1Opening` and that digest in order. A restore opens the certified burn
 before reusing its original schedule.
 
+`recoverySession` is optional and written by the Rust wallet: the SHA-256 (hex, no 0x) of the return token whose recovery session is
+in use. It appears when the proofs were replaced after an earlier session had started, and keeps the two sessions' progress apart.
+
 ## Send records
 
 The `sends` arrays of deposits and returns hold objects of this shape:

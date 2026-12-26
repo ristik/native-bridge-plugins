@@ -1,9 +1,9 @@
 {
-  "artifactVersion": 8,
-  "nativeBridgeProtocolVersion": 10,
+  "artifactVersion": 9,
+  "nativeBridgeProtocolVersion": 11,
   "name": "native-bridge-v2",
   "status": "development-frozen-unactivated",
-  "specification": "ristik/bft-core docs/design/nb2-continuation-v1.1.md (NB2-C, bft-core#1108)",
+  "specification": "ristik/bft-core docs/design/nb2-continuation-v1.1.md (NB2-C, bft-core#1108) as amended by docs/design/nb2-fresh-seals-block-history.md (bft-core#1702)",
   "identityFamily": "unicity-native-nb2-11",
   "nativeCodec": {
     "module": "github.com/unicitynetwork/bft-go-base",
@@ -39,9 +39,10 @@
     "config": 2,
     "receiptBacking": 1,
     "depositProof": 1,
+    "receiptByPath": 2,
     "depositProofArity": 6,
     "segmentReturn": 1,
-    "evidence": 257,
+    "evidence": 258,
     "splitJustification": 2
   },
   "cborDomains": {
@@ -186,6 +187,8 @@
     "document": "protocol/trust-base.md",
     "sealRule": "upstream: each signature judged alone; exactly 65 bytes r||s||v recovering to the member counts its weight, anything else counts zero; floor(2W/3)+1 of the seal epoch's entry",
     "missingEpoch": "NoEntryForEpoch, retryable once the history holds the epoch",
+    "freshSeals": "a seal counts by its signatures only in the newest epoch the verifier knows or the one before; an older one is StaleSeal and the receipt or leaf is proven again",
+    "blockHistory": "1,032-byte witness against the seal registry's record of an epoch: u64 epoch and 32 siblings",
     "evaluationOrigin": "externally authenticated B1 usable epoch and inclusive root round for the configured deployment"
   },
   "normativeArtifacts": [
@@ -194,13 +197,13 @@
     "protocol/trust-base.md"
   ],
   "normativeArtifactSha256": {
-    "protocol/interop.md": "60b3abaef0679548bef1368fe30463e921aa9c0e86dc5be294f208caa4ea2a66",
-    "protocol/abi.json": "f5b830d0a2687a73ed11fe9ee4ce2c4cb0ce73bea193bde3541bcaa5fd36b606",
-    "protocol/trust-base.md": "4824915c6c47223dda3db9c943c602eec9664b883d60fde842aba8bb37e8f6ef"
+    "protocol/interop.md": "980f081c3ae1f0abbcb1282798c9d97413e78e6566be440a9be211381019674c",
+    "protocol/abi.json": "169ee01338af48ab236b55aabc055c652ff55c47a8274fc51b9b8de11d93c774",
+    "protocol/trust-base.md": "90f94cf3c52ddd05ff54ced0a692791bdec10f3faa89db20360d3b1ca372fb06"
   },
   "flatEvidence": {
     "magic": "NB2L",
-    "wireVersion": 257,
+    "wireVersion": 258,
     "countBytes": 8,
     "lengthPrefixBytes": 4,
     "parentLinkPrefix": "UNICITY/NB2/1.1/PARENT"

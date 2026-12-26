@@ -6,10 +6,10 @@
   "sha256": "50fdfe019a2cf6802e05c1f032164443108ac5d1e581a081392256c3da0ecaa6",
   "contracts": {
     "repo": "https://github.com/ristik/unicity-pos-contracts.git",
-    "commit": "de62921f10be506f3cd7a559ae8541bcb644d0f4",
+    "commit": "dadc4fc2aa30d01e6c1b7a73ca660bec00d4e9d3",
     "sdkFixture": {
       "file": "sdk-deployment.json.gz",
-      "sha256": "94695194703e52c2ec90e09f7b18706e11f5e174a5747d159b34cd63c71cc763",
+      "sha256": "a42e4ab0dbcaf647d7d2781d423d3e139ad40dabd21388c061388929a90a8d5a",
       "rootTrustPin": "0x8d0759c87fd19a9677e12e605655dd90d8ce1ae78d713c032fd693c53df93366"
     }
   }

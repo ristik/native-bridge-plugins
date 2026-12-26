@@ -1,10 +1,12 @@
 # Native bridge interoperability contract
 
-Status: **NB2 continuation v1.1, `NATIVE_BRIDGE_PROTO_VERSION=10`, development profile.** The plug-ins implement the
-configuration and lineage relation from §§1–2 and the authority and object bounds from §§4–5 and 7 of the
-[NB2 continuation specification](https://github.com/ristik/bft-core/blob/d8800f36d/docs/design/nb2-continuation-v1.1.md).
+Status: **NB2 continuation v1.1 with fresh seals, `NATIVE_BRIDGE_PROTO_VERSION=11`, development profile.** The plug-ins implement
+the configuration and lineage relation from §§1–2 and the authority and object bounds from §§4–5 and 7 of the
+[NB2 continuation specification](https://github.com/ristik/bft-core/blob/d8800f36d/docs/design/nb2-continuation-v1.1.md)
+as amended by [fresh seals and the block-hash history](https://github.com/ristik/bft-core/blob/68b091ec7c6bd6b371dcf28194430b8c675f4346/docs/design/nb2-fresh-seals-block-history.md) ("the
+amendment" below).
 Use a fresh generation and a deployment manifest that authenticates that release, its profile digest and execution history.
-The protocol 10 decoder accepts only the flat wire below.
+The protocol 11 decoder accepts only the flat wire below. It refuses wire version 0x0101 of protocol 10.
 
 The gas bake-off (bft-core#1098, NB2-02; ristik/unicity-pos-contracts#80 `bench/nb2/RESULTS.md`) fixed `K = 64`,
 `B = 16`, position-tag recent buffers, the circular-gap commitment and `gasReserve` 500,000. The remaining **PARAM**
@@ -125,12 +127,25 @@ data = tag(39050,[1,[[b(aid),b(v)]],null])
 
 `J` body arity 5. `DepositProof` has arity 6 and is inline; any other arity, including the arity-7 protocol 8 draft
 that carried a PDR, is rejected (`Shape`). `evmUC` is the complete canonical native UnicityCertificate.
-`n` in [1, 2^56-1], indices below 2^32. The receipt is the value
+`n` in [1, 2^56-1], indices below 2^32. The proof inside `J` is always this one. The receipt is the value
 of the last trie node, never carried twice. Bounds (`profile.json` `limits`, `evmUcBytes` 16,384 for `evmUC`) apply before any cryptography.
 The root reason is bounded at 65,536 bytes and the entire signed root mint at 66,048 bytes.
 
-Verification, in order, each failure a named rule (bft-core §14): `J.D == D` (`MintDomain`); `evmUC` verified under
-the authenticated historical root authority of its own seal epoch for exactly Γ.`evmPartition` and Γ.`evmShard`
+A deposit whose certificate no longer counts (see "Fresh seals") is proven by its block's place in the chain's block history
+instead. The witness then is the root level's allocation in the flat evidence, outside the signed mint:
+
+```
+witness   = u64(epoch) || s[0] || … || s[31]                       // exactly 1,032 bytes
+container = [2,b(witness),b(headerRLP),txIndex,logIndex,[b(receiptNodeRLP)...]]   // a receipt that travels by itself
+```
+
+The verifier reads the seal registry's record `(root, count)` of `epoch` and requires `header.number < count` and that the
+32 siblings lead from `K256(headerRLP)` at leaf `header.number` to `root` (`BlockHistory`). The certificate field of `J` must
+still be a byte string of at most 16,384 bytes. Its content isn't read and it makes no claim. A path counts at any age.
+A root allocation of any length but 0 and 1,032 is `RootAllocation`.
+
+Verification by certificate, in order, each failure a named rule (bft-core §14): `J.D == D` (`MintDomain`); `evmUC` verified under
+the root authority of its own seal epoch, which must be fresh, for exactly Γ.`evmPartition` and Γ.`evmShard`
 (`DepositUC`): no independently expected shard-configuration hash is supplied; the UC's own 32-byte ShardConfHash
 MUST remain part of the authenticated shard-tree leaf, together with its InputRecord and TRHash (never nil or zero in
 that computation); the complete shard/unicity paths and seal, and all structural, network, epoch-interval and quorum
@@ -157,10 +172,10 @@ checked once at installation. An RPC log listing or a transaction inclusion proo
 **Deployment binding and chain continuity.** Acceptance relies on the authenticated deployment binding Γ's root
 genesis, partition/shard and execution genesis to one continuous EVM history, whose authorized assignment changes
 preserve its execution identity and state. A configuration rotation does not change the authoritative vault address
-or invalidate earlier certified receipts. A chain reset or replacement is a new authenticated deployment/domain, not a
+or undo what earlier receipts prove, though their certificates stop counting (see "Fresh seals"). A chain reset or replacement is a new authenticated deployment/domain, not a
 continuation of this vault. D alone does not prove execution ancestry. Wallets MUST authenticate this deployment
 binding and its pinned vault code (bft-core §4.3, §12.1); the on-chain verifier uses the corresponding
-chain-authenticated historical authority. The same rule applies to seal receipts (wallet obligation 2).
+chain-authenticated authority. The same rule applies to seal receipts (wallet obligation 2).
 
 ## SDK transactions and flat token wire
 
@@ -214,15 +229,20 @@ rebuild only paths/UCs against an admitted root. RSMT membership uses raw v32.
 Every UC, aggregator and EVM alike, is verified under the trust-base entry of its own seal epoch by the upstream seal
 rule ([trust-base.md](trust-base.md), its NB2 revision): a signature that fails the weighting rule contributes zero,
 and no legacy pre-scan rejects a seal for a signature's length or recovery byte; `NoEntryForEpoch` is retryable once
-the history holds the epoch. On chain the verifier reads the same history from the chain's permanent seal registry, at any age. Every EVM UC,
-deposit and seal receipt alike, is judged under the deployment-binding and chain-continuity rule above; a validator
-rotation never invalidates an earlier receipt.
+the history holds the epoch. Every EVM UC, deposit and seal receipt alike, is judged under the deployment-binding and
+chain-continuity rule above.
+
+**Fresh seals.** Let `T` be the newest epoch the verifier knows: on chain the tip the seal registry has imported, in a
+wallet the tip of its own verified trust-base history, synchronized within its freshness window. A seal counts by its
+signatures only when its epoch is `T` or `T − 1`. An older one is `StaleSeal`, a newer one `NoEntryForEpoch`. This holds for
+every UC, aggregator and EVM alike. So a validator rotation ends the certificate of a receipt, and the receipt is then
+proven by path.
 
 ## Split lineage and export
 
 ```text
 blob(x) = u32(len(x)) || x
-E       = ASCII("NB2L") || u16(0x0101) || u64(levelCount) || level[0] || …
+E       = ASCII("NB2L") || u16(0x0102) || u64(levelCount) || level[0] || …
 level   = blob(allocation) || blob(M) || blob(proofM) || u64(transferCount) || entry[0] || …
 entry   = blob(C(T, proofT))
 Jchild  = tag(39044,[2,b(parentLink)])
@@ -236,7 +256,8 @@ node = H(0x11 || u8(depth) || leftHash || u256(leftSum) || rightHash || u256(rig
 ```
 
 Export each part as E. Import consumes every byte and verifies all levels from root to leaf. Root allocation
-is empty. Each child allocation is a complete CBOR array of up to 256 leaf-first `[depth,b(siblingHash),A(siblingSum)]`
+is empty or the 1,032-byte witness of the deposit's block. Proofs and the root allocation can be replaced by newer ones at
+any time. No signature covers them, the version or the bytes around the signed transactions. Each child allocation is a complete CBOR array of up to 256 leaf-first `[depth,b(siblingHash),A(siblingSum)]`
 steps in strictly decreasing depth order. A singleton proof is `80` hex. Depth identifies the bit counted from the MSB
 of childId. Fold with checked u256 sums and require both the manifest root and the full amount of the authenticated
 parent. Allocation is bounded at 20,480 bytes. A child mint is bounded at 512 bytes by the framing decoder.
@@ -393,7 +414,18 @@ The recovery packet format and failure ordering are specified in §§3–6 of th
 8. **Burn and retry.** Verify full provenance first; persist the certified burn before reporting success; after a
    timeout look for `Paid(eta)` before retrying; refresh stale history; never alter the certified burn.
 
-9. **RPC.** Evidence comes from the ordinary execution RPC behind the deployment's public gateway, verified offline;
+9. **Fresh proofs.** Before a hand-over replace every aggregator proof older than `T − 1`, at every level, split parents
+   included, and the deposit's certificate by its path. Before a return take `T` from the finalized EVM state and replace
+   everything that isn't of the newest epoch in the lineage or `T`, whichever is higher. If that is above `T`, wait until the
+   EVM has imported it (`ImportLag`). Proofs of one shard asked for in one request share a certificate, which the vault
+   checks and charges once. The replaced lineage must have the same signed bytes, and the redemption ID stays. A session of
+   the continuation route is bound to the exact evidence it started with and continues while its remaining certificates
+   count. Otherwise start a new one.
+   `unicity_getBlockHistoryProofV1(blockNumber, epoch?)` serves a path. Error `-32002` means "not ready yet, retry"
+   (`HistoryPending`). After any other error use another node with every block since the genesis (`EvidencePruned`): a node
+   that started from a checkpoint can never answer. Check the path against the registry's record, proven from the state of
+   a block whose certificate counts.
+10. **RPC.** Evidence comes from the ordinary execution RPC behind the deployment's public gateway, verified offline;
    bft-core §12.7 is the wallet RPC contract (methods, gateway limits, paging, retention and missing-evidence answers).
    `unicity_getSealCompanionV1` answers exactly `{"status":"found","companion":{...}}` on success, otherwise
    `{"status":"unavailable","horizon":H}` or `{"status":"unknown"}`.
@@ -412,12 +444,14 @@ commit `d8800f36d`. Both SDK extension suites verify the transcript lineage agai
 The transcript manifest digest is `41856353c08fa85b87ce59e470ac152213ac7de3031fb8a721989ae08755a651`.
 `protocol/vectors/nb2/` retains protocol 9 vectors for common custody, receipt and primitive regression checks.
 The old gas calibration is retained for historical comparison. The default measured gas model requires its
-calibrated artifacts, so protocol 10 must use a qualified model supplied for its deployment before wallet burns.
+calibrated artifacts, so a deployment must supply a qualified model before wallet burns.
+`protocol/vectors/nb2-fresh-history-v1/` is bft-core's corpus of the amendment, without the files only a contract can
+replay. Its transcripts are those of the earlier corpus with the new wire version.
 
 ## ERC20 profile 11 [bft-core #1038]
 
-The ERC20 profile uses the NB2 v1.1 lineage and continuation framing and the
-imported-tip authority rule. Its semantic profile is `profile-erc20.json`.
+The ERC20 profile uses the lineage and continuation framing above, wire version
+0x0102, and the fresh-seal rule. Its semantic profile is `profile-erc20.json`.
 The profile uses one CREATE2 vault and recovery verifier per token and factory
 generation. The ordinary verifier and lineage helper are shared within the
 generation. The receipt helper can be shared with the native UCT release.

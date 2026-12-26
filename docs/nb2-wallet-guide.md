@@ -10,6 +10,13 @@ On the paired profile, Mint binds the receipt UC to the canonical child's commit
 
 Before broadcasting a return, the wallet checks the destination's imported epoch and simulates the exact transaction at the same canonical finalized block. A delayed import leaves the signed request and burn pending. Ship this wallet with the paired imported-tip verifier and generation from #1296.
 
+A certificate counts only in the newest root epoch or the one before (bft-core#1702). The wallet handles this itself:
+
+- A deposit or seal receipt with an older certificate is proven by its block's place in the chain's block history. This needs a node that has every block since the genesis. A node that started from a checkpoint can never answer (`EvidencePruned`), one that has just started can't yet (`HistoryPending`: ask again).
+- Before a return the wallet replaces every older aggregator proof. It asks for all proofs in one request, so a deposit that is returned at once pays with a single aggregator certificate. In Rust, `SdkAggregator::with_batch_proofs()` turns the common request on; the aggregator has to support it.
+- A return through the recovery contract keeps its session over one change of the epoch. When two epochs have passed, and claims are still open, the wallet starts a new session with new proofs. The redemption ID stays the same, so nothing is paid twice.
+- A token handed over needs fresh proofs too. The receiver refuses older ones as `StaleSeal`. Replace them and send the token again.
+
 This guide is for a wallet developer. It shows how to move native UCT between the EVM chain and Unicity with the TypeScript plug-in
 (`packages/native-bridge-plugin`, entry point `./nb2`). You don't handle segments, gap proofs or receipt tries yourself: the plug-in builds and
 checks them. The guide walks through the reference command-line wallet in [`wallet/`](../wallet), which runs every step, and you can follow it
@@ -746,6 +753,9 @@ The table says what each error means and what your wallet does when it reaches y
 | `JournalConflict` | any journaled step | another process advanced the same record | reload; the record that won is the truth. Run one writer per journal. |
 | `CompanionUnknown` | collectDepositProof, planReturn | the block's certificate is not served yet (no child block), or the node is on another chain | retry after a block |
 | `CompanionProvider` | any certificate read | the companion's witnesses are not exactly `[certificate, technical record]` | use another provider |
+| `StaleSeal` | verification | a proof is of an epoch before the last two | have the sender replace the proofs, or replace them yourself; the token is not invalid |
+| `HistoryPending` | any receipt with an old certificate | the node is still computing its block history | ask again shortly |
+| `SealsExpired` | submitting a return | the destination has moved two epochs past a proof of the packet | submit again: the wallet replaces the proofs and builds the packet again |
 | `EvidencePruned` | any evidence read | this node no longer serves the companion, block or receipts | use another provider or an archive |
 | `ProviderFault` | any evidence read | the provider served data that contradicts itself (a wrong hash or root), or an answer over the gateway's 8 MiB cap (HTTP 413) | use another provider; for a 413 on logs the plug-in narrows the window itself |
 | `EvidenceMissing` | buildRedeem | a segment log was not served | use another provider. A missing log is never read as "not paid". |
@@ -915,6 +925,7 @@ Use the operator’s paired RPC for canonical-child selection when minting or re
 | Segment logs, the newest seal, `Paid(eta)` | `eth_getLogs` with exactly one address and explicit windows of at most 10,000 blocks |
 | Vault views | `eth_call` of `config()`, `state()`, `domain()` |
 | Simulation and submission | `eth_call`, `eth_estimateGas`, `eth_sendRawTransaction` |
+| The place of a block in the chain's history, for receipts with an old certificate | `unicity_getBlockHistoryProofV1(number)`, and `eth_getProof` of the seal registry's record |
 | Retention | `unicity_sealCompanionHorizonV1` answers `null`: nothing is pruned |
 | Trust-base history | `GET /api/v1/trustbases` on the same host (the SDK's trust-base path) |
 
