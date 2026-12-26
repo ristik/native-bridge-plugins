@@ -1555,7 +1555,7 @@ export class NativeBridgeV2 {
    * Plan the return of a whole held part to `recipient` on the EVM: verify its full provenance, pick the index from a verified seal
    * receipt, and run the capacity preflight (section 12.5): the complete prospective return with the history already owed from `a` plus
    * `returnReserveSegments` must fit the encoded-transaction limit and `userGasLimit`, and `payer` must fund that gas limit. Journals the
-   * plan; nothing irreversible happens here.
+   * plan; nothing irreversible happens here. Proofs that no longer count are replaced first, and the plan is made for the replaced ones.
    */
   public async planReturn(token: Uint8Array, recipient: Uint8Array, payer: Uint8Array, opts: { useStateRead?: boolean; verifiedIndex?: bigint; admission?: ReturnAdmission } = {}): Promise<ReturnPlan> {
     token = Uint8Array.from(token);
@@ -1602,7 +1602,7 @@ export class NativeBridgeV2 {
       const existing = saved && this.cfg.erc20 ? await this.journal.requireErc20ReturnState(this.cfg.chainId, saved) : saved;
       if (existing !== null && existing.status !== 'planned') refuse('NotPending', `this part's return is already ${existing.status}`);
       const record: ReturnRecord = {
-        ...this.journal.base(), kind: 'return', returnId: hex(returnId), source: hex(token), amount: dec(held.amount), recipient: hex(recipient), a: dec(a),
+        ...this.journal.base(), kind: 'return', returnId: hex(returnId), source: hex(held.token), amount: dec(held.amount), recipient: hex(recipient), a: dec(a),
         startHead: hex(startHead), fromBlock: dec(fromBlock), ...(sealReceipt ? { sealReceipt: hex(sealReceipt) } : {}), payer: hex(payer), status: 'planned', sends: [],
       };
       if (this.cfg.erc20) record.erc20PayerState = 1;
@@ -2438,11 +2438,13 @@ export class NativeBridgeV2 {
       const recipient = unhex(rec.recipient);
       this.checkReturnRecipient(recipient);
       if (expectedRecipient && !eq(recipient, expectedRecipient)) refuse('BadInput', 'planned return does not match the authorized recipient');
-      const source = unhex(rec.source);
-      const held = await this.verifyToken(source);
+      // the burn is planned and signed on the proofs it will carry
+      const held = await this.verifyToken(unhex(rec.source));
+      const source = held.token;
       if (rec.returnId !== hex(returnId) || !eq(lineageId(decodeToken(source)), returnId) || held.amount !== undec(rec.amount)) {
         refuse('BadInput', 'planned return does not match the verified source and amount');
       }
+      rec.source = hex(source);
       const admissionSnapshot = this.cfg.erc20 && admission?.erc20Recovery
         ? { ...admission, erc20Recovery: structuredClone(admission.erc20Recovery) } : admission;
       const { price } = await this.admitReturn(rec, held.amount, admissionSnapshot);

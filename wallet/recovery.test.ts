@@ -17,7 +17,7 @@ import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/a
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
 import {
-  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, domainOf,
+  AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, encodeToken, domainOf,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
   type Aggregator, type GasModel, type JsonRpc, type ReturnRecord, type RecoveryEvent,
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
@@ -5145,7 +5145,7 @@ async function widen(holder: Wallet, aggregator: FakeAggregator): Promise<Uint8A
   return token;
 }
 
-interface LongRoute { wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'certification' }
+interface LongRoute { wide?: boolean; bounds?: Partial<AdmissionBounds>; epochsBefore?: 'plan' | 'burn' | 'certification' }
 
 /**
  * A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. Three epochs pass right before the step
@@ -5171,9 +5171,17 @@ async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, e
     await epochs(3);
     return aggregator.certify(request);
   });
-  const { eta } = await burn(holder, label, undefined, undefined, policy, join(dir, 'long.json'), () => undefined);
+  if (epochsBefore === 'plan') await epochs(3);
+  if (epochsBefore === 'burn') {
+    const signed = holder.bridge.burn.bind(holder.bridge);
+    t.mock.method(holder.bridge, 'burn').mock.mockImplementationOnce(async (...args: Parameters<typeof signed>) => {
+      await epochs(3);
+      return signed(...args);
+    });
+  }
+  const { eta, plan } = await burn(holder, label, undefined, undefined, policy, join(dir, 'long.json'), () => undefined);
   const rec = await holder.returnRecord(label);
-  assert.deepEqual(rec.recovery!.runCuts, [16, 1]);
+  assert.deepEqual(rec.recovery!.runCuts, wide && (epochsBefore === 'plan' || epochsBefore === 'burn') ? [15, 2] : [16, 1]);
   const main = await holder.bridge.verifyWithTrust((trust) =>
     verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), trust, isQualified ? PRODUCTION_PARAMS : TEST_PARAMS));
   scriptRoute(t, world, rec, main);
@@ -5188,7 +5196,7 @@ async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, e
   };
   /** The calls of the session in use that count for the payer's reserve. */
   const progress = async (w = holder) => (await w.bridge.journal.finalizedRecoveryProgress(w.bridge.cfg.chainId, await saved(w), async () => true))?.completed;
-  return { ...world, holder, reopen, policy, rec, epochs, journal, saved, step, paid, finish, progress };
+  return { ...world, holder, reopen, policy, plan: plan!.record, rec, epochs, journal, saved, step, paid, finish, progress };
 }
 
 test('a session survives one epoch switch between its Runs and starts again after two', async (t) => {
@@ -5241,6 +5249,22 @@ test('a burn that was certified with replaced proofs keeps the Runs planned for 
     assert.deepEqual(journal().recoverySession, recoverySession);
     if (isQualified) assert.equal(await progress(), 1n);
     assert.equal(await finish(), 2);
+    assert.equal(paid(), 1);
+  }
+});
+
+test('a return of a token with expired proofs is planned, priced and burned on the replaced ones', async (t) => {
+  for (const [isQualified, epochsBefore] of [[true, 'plan'], [true, 'burn'], [false, 'burn']] as const) {
+    const { holder, saved, finish, paid, plan, rec } = await longRoute(t, isQualified, { wide: true, epochsBefore });
+    assert.equal(plan.source === rec.source, epochsBefore === 'plan');
+    assert.deepEqual(plan.recovery!.runCuts, epochsBefore === 'plan' ? [15, 2] : [16, 1]);
+    assert.notEqual(rec.source, hx(holder.token('coin')));
+    const { allocation, transfers, proofs, transfersRaw, ...level } = decodeToken(unhex(rec.burned!));
+    assert.equal(allocation.length, 1032);
+    assert.equal(rec.source, hx(encodeToken({ ...level, allocation, transfers: transfers.slice(0, -1), proofs: proofs.slice(0, -1),
+      transfersRaw: transfersRaw.slice(0, -1) })), 'the burn carries the proofs of the plan');
+    assert.equal(await finish(), 3);
+    assert.equal((await saved()).recoverySession, undefined);
     assert.equal(paid(), 1);
   }
 });

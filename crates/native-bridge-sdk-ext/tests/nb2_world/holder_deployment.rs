@@ -1936,6 +1936,48 @@ fn widen(holder: &mut Holder) {
 }
 
 #[test]
+fn a_return_of_a_token_with_expired_proofs_is_planned_on_the_replaced_ones() {
+    // the epochs pass before the plan, or between the plan and the burn
+    for before_plan in [true, false] {
+        let mut holder = Holder::new(false);
+        widen(&mut holder);
+        let epochs = || {
+            for _ in 0..3 {
+                holder.world.next_epoch();
+            }
+        };
+        if before_plan {
+            epochs();
+        }
+        let bridge = holder.open();
+        let id = holder.plan(&bridge).unwrap();
+        let planned = bridge.journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(planned.source == hex(&holder.token), !before_plan);
+        let cuts = |record: &ReturnRecord| record.extra["recovery"]["runCuts"].clone();
+        assert_eq!(
+            cuts(&planned),
+            if before_plan {
+                json!([15, 2])
+            } else {
+                json!([16, 1])
+            }
+        );
+        if !before_plan {
+            epochs();
+        }
+        let bridge = holder.open();
+        bridge.burn(&id, &holder.owner).unwrap();
+        let record = bridge.journal.ret(&hex(&id)).unwrap().unwrap();
+        assert_eq!(cuts(&record), json!([15, 2]));
+        assert_eq!(record.source == planned.source, before_plan);
+        // the burn carries the proofs of the plan, so the first session needs no new one
+        let settled = holder.open().settle_return_seals(&id).unwrap();
+        assert_eq!(settled.burned, record.burned);
+        assert!(!settled.extra.contains_key("recoverySession"));
+    }
+}
+
+#[test]
 fn a_new_session_on_larger_proofs_plans_its_runs_again() {
     let mut holder = Holder::new(false);
     widen(&mut holder);

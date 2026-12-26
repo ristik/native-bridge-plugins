@@ -266,8 +266,11 @@ test('an ERC20 return is priced, and priced again, after the committees of its s
   const bridge = await NativeBridgeV2.open({ ...x.options(), journal: store, refreshTrust: async () => trust });
   const erc20Recovery = admissionFor(x);
   const { record } = await bridge.planReturn(held, recipient, x.payer.address, { admission: { erc20Recovery } });
-  assert.equal(record.source, hex(held));
-  assert.deepEqual((await bridge.qualifyErc20Recovery(record, erc20Recovery)).runCuts, record.recovery!.runCuts);
+  assert.notEqual(record.source, hex(held));
+  assert.equal(hex((await bridge.verifyToken(bytes(record.source))).token), record.source, 'the plan holds proofs that count');
+  for (const source of [record.source, hex(held)]) {
+    assert.deepEqual((await bridge.qualifyErc20Recovery({ ...record, source }, erc20Recovery)).runCuts, record.recovery!.runCuts);
+  }
 });
 
 test('the second deposit in one certified receipt mints and the bridge prices the ERC20 burn before calling the signer', async () => {

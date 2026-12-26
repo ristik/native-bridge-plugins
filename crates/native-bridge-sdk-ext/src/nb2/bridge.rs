@@ -2700,7 +2700,9 @@ impl NativeBridgeV2 {
     ) -> Result<ReturnPlan> {
         let return_id = lineage_id(&decode_token(token)?);
         self.locked(&format!("return/{}", hex(&return_id)), || {
+            // the proofs the burn will carry
             let held = self.verify_token(token)?;
+            let token = &held.token[..];
             if recipient.len() != 20 {
                 return refuse(WalletReason::BadInput, "an EVM recipient is 20 bytes");
             }
@@ -4191,28 +4193,27 @@ impl NativeBridgeV2 {
                     "the wallet must back up the holder return before submission",
                 );
             }
-            if self.cfg.erc20.is_some() {
-                if recipient == [0; 20] || recipient == self.cfg.vault {
-                    return refuse(
-                        WalletReason::RecipientRefused,
-                        "the zero address and the vault are refused",
-                    );
-                }
-                let source = unhex(&rec.source)?;
-                let held = self.verify_token(&source)?;
-                if lineage_id(&decode_token(&source)?) != *return_id || held.amount != amount {
-                    return refuse(
-                        WalletReason::BadInput,
-                        "planned return differs from the verified source and amount",
-                    );
-                }
+            if self.cfg.erc20.is_some() && (recipient == [0; 20] || recipient == self.cfg.vault) {
+                return refuse(
+                    WalletReason::RecipientRefused,
+                    "the zero address and the vault are refused",
+                );
             }
+            // the burn is planned and signed on the proofs it will carry
+            let held = self.verify_token(&unhex(&rec.source)?)?;
+            let source = held.token;
+            if lineage_id(&decode_token(&source)?) != *return_id || held.amount != amount {
+                return refuse(
+                    WalletReason::BadInput,
+                    "planned return differs from the verified source and amount",
+                );
+            }
+            rec.source = hex(&source);
             // the last check before the irreversible step: the preflight again, at the journaled index, against a fresh state
             let payer = match &rec.payer {
                 None => recipient.to_vec(),
                 Some(p) => unhex(p)?,
             };
-            let source = unhex(&rec.source)?;
             if self.holder_commitment {
                 let seal = self.newest_seal_receipt()?;
                 let (latest, head) = burn_index(
