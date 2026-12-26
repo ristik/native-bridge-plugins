@@ -11,18 +11,32 @@
 //! retryable once the history holds the newer entries (fetched by the wallet, never by the
 //! plug-in).
 
+use alloc::collections::BTreeMap;
+
 use unicity_token::api::bft::{HistoryError, TrustBaseHistory, UnicityCertificate};
 use unicity_token::api::NetworkId;
 use unicity_token::verify::{verify_certificate_of_partition, SealSession, VerificationError};
 
 use crate::error::{NativeError as E, Result};
+use crate::nb2::block_history::HistoryRecord;
 
 /// The installed trust: the held SDK history and its genesis EntryID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TrustInput {
     history: TrustBaseHistory,
     id: [u8; 32],
+    /// The seal registry's block history records by epoch, each proven under a certificate this history verified.
+    block_history: BTreeMap<u64, HistoryRecord>,
 }
+
+/// Two inputs are the same trust when they hold the same history. The proven records are only kept along with it.
+impl PartialEq for TrustInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.history == other.history
+    }
+}
+
+impl Eq for TrustInput {}
 
 impl TrustInput {
     /// Install a release bundle: complete (no continuation), contiguous from its genesis, every
@@ -32,12 +46,48 @@ impl TrustInput {
             HistoryError::PinMismatch => E::TrustBaseDigest,
             _ => E::TrustBase,
         })?;
-        Ok(TrustInput { history, id: *pin })
+        Ok(TrustInput {
+            history,
+            id: *pin,
+            block_history: BTreeMap::new(),
+        })
     }
 
     /// The held authenticated history.
     pub fn history(&self) -> &TrustBaseHistory {
         &self.history
+    }
+
+    /// The newest known root epoch.
+    pub fn tip_epoch(&self) -> u64 {
+        self.history.latest().epoch
+    }
+
+    /// Whether a seal of this epoch counts by its signatures: the newest known epoch or the one before (bft-core#1702).
+    pub fn is_fresh(&self, epoch: u64) -> bool {
+        let tip = self.tip_epoch();
+        epoch <= tip && tip - epoch <= 1
+    }
+
+    /// The proven block history record of an epoch, while the certificate it was proven under counts.
+    pub fn block_history(&self, epoch: u64) -> Option<&HistoryRecord> {
+        self.block_history
+            .get(&epoch)
+            .filter(|record| self.is_fresh(record.seal_epoch))
+    }
+
+    /// Keep a record the caller has proven under a certificate of `record.seal_epoch`.
+    pub fn record_block_history(&mut self, epoch: u64, record: HistoryRecord) {
+        self.block_history.insert(epoch, record);
+    }
+
+    /// Keep what was proven under a history this one extends.
+    pub fn adopt_block_history(&mut self, from: &TrustInput) {
+        for (&epoch, &record) in &from.block_history {
+            if self.is_fresh(record.seal_epoch) {
+                self.block_history.insert(epoch, record);
+            }
+        }
     }
 
     pub fn network_id(&self) -> NetworkId {

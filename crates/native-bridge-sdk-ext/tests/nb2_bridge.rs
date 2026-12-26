@@ -19,12 +19,15 @@ use native_bridge_sdk_ext::nb2::deposit::{first_owner_of, topic};
 use native_bridge_sdk_ext::nb2::errors::{Error, Nb2Error, Result, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{sign_tx, EvmSigner, LocalKeySigner, TxRequest};
 use native_bridge_sdk_ext::nb2::gas::{GasModel, RedeemShape};
-use native_bridge_sdk_ext::nb2::journal::{hex, unhex, MemoryJournalStore, JOURNAL_FORMAT};
+use native_bridge_sdk_ext::nb2::journal::{
+    hex, unhex, MemoryJournalStore, ReturnRecord, JOURNAL_FORMAT,
+};
 use native_bridge_sdk_ext::nb2::rpc::{
     Estimate, EvmReader, HttpJsonRpc, HttpPost, JsonRpc, RpcError, SendError,
 };
 use native_bridge_sdk_ext::nb2::rules::topic_index;
 use native_bridge_sdk_ext::nb2::segment::{build_history, check_segment_log};
+use native_bridge_sdk_ext::nb2::token::{decode_token, signed_lineage};
 use native_bridge_sdk_ext::nb2::tokenops::{local_owner, LocalOwner, OwnerSigner};
 use native_bridge_sdk_ext::nb2::util::{arr, from_hex, hex0x, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::RecipientBehaviour;
@@ -1094,7 +1097,10 @@ fn never_broadcast_return_rebuilds_after_two_rollovers_during_import_lag() {
         ReconcileResult::Paid { .. }
     ));
     let paid = x.b.journal.ret(&hex(&id)).unwrap().unwrap();
-    assert_eq!(paid.burned, pending.burned);
+    let lineage = |record: &ReturnRecord| {
+        signed_lineage(&decode_token(&unhex(record.burned.as_deref().unwrap()).unwrap()).unwrap())
+    };
+    assert_eq!(lineage(&paid), lineage(&pending));
     assert_eq!(paid.sends.len(), 1);
 }
 
@@ -2231,24 +2237,21 @@ fn history_refresh_extends_the_installed_pin() {
     use native_bridge_sdk_ext::nb2::trust::TrustInput;
     use unicity_token::api::bft::TrustBaseHistory;
 
-    const CORPUS: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../protocol/vectors/nb2-continuation-v1.1/"
-    );
+    const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/vectors/");
     let read = |file: &str| std::fs::read(format!("{CORPUS}{file}")).unwrap();
-    let gamma = read("gamma.bin");
+    let gamma = read("nb2-continuation-v1.1/gamma.bin");
     let cfg = native_bridge_sdk_ext::nb2::config::decode_config(
         &gamma,
         &native_bridge_sdk_ext::nb2::config::production_params(),
     )
     .unwrap();
     let pin = cfg.root_genesis;
-    let bundle = read("transcripts/held-sibling-0/utb.cbor");
+    let bundle = read("nb2-fresh-history-v1/transcripts/held-sibling-0/utb.cbor");
     let extended = TrustInput::from_bundle(&bundle, &pin).unwrap();
     let lagging = TrustBaseHistory::from_trusted_chain(vec![extended.history().genesis().clone()])
         .unwrap()
         .to_bundle();
-    let held = read("transcripts/held-sibling-0/evidence.bin");
+    let held = read("nb2-fresh-history-v1/transcripts/held-sibling-0/evidence.bin");
     let store = World::store();
     {
         let world = setup();

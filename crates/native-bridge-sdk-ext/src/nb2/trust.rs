@@ -119,6 +119,19 @@ pub fn decode_uc(raw: &[u8]) -> Result<UnicityCertificate> {
     Ok(uc)
 }
 
+/// Epoch of a certificate's seal, not verified. Zero for an absent certificate.
+pub fn seal_epoch(uc: &[u8]) -> Result<u64> {
+    if uc.is_empty() {
+        return Ok(0);
+    }
+    Ok(decode_uc(uc)?.unicity_seal.epoch)
+}
+
+/// Whether a certificate is absent or too old to count under this history. A malformed one is left for its verification to refuse.
+pub fn seal_expired(t: &TrustInput, uc: &[u8]) -> bool {
+    seal_epoch(uc).is_ok_and(|epoch| epoch < t.tip_epoch().saturating_sub(1))
+}
+
 fn native_to_rule(e: NativeError) -> Rule {
     match e {
         NativeError::SealNetwork => Rule::SealNetwork,
@@ -134,7 +147,8 @@ fn native_to_rule(e: NativeError) -> Rule {
 /// One UC for the expected partition and shard, in the order of bft-core `nb2ref` (after the NB2-05 UC order): the seal's
 /// network (`SealNetwork`), the structure (`CertStructure`: partition, shard, input record, a 32-byte ShardConfHash), the shard
 /// and unicity tree folds over the UC's own ShardConfHash to the seal hash (`SealRoot`), then the entry of the seal's epoch
-/// (`NoEntryForEpoch`, `SealEpoch`) and the quorum under it (`QuorumNotMet`). No expected configuration hash is supplied.
+/// (`NoEntryForEpoch`, `SealEpoch`) and the quorum under it (`QuorumNotMet`). No expected configuration hash is supplied. Only
+/// seals of the newest known epoch and the one before are looked at (`StaleSeal`).
 pub fn uc_check(
     t: &TrustInput,
     uc: &UnicityCertificate,
@@ -143,6 +157,15 @@ pub fn uc_check(
 ) -> Result<()> {
     if uc.unicity_seal.network_id != t.network_id() {
         return fail(Rule::SealNetwork);
+    }
+    // Whoever later holds the keys of a retired committee can sign anything in its name, so its seals count for nothing. An epoch
+    // above the tip is the history's to refuse, as one it doesn't know yet.
+    let epoch = uc.unicity_seal.epoch;
+    if epoch <= t.tip_epoch() && !t.is_fresh(epoch) {
+        return fail_d(
+            Rule::StaleSeal,
+            alloc::format!("a seal of epoch {epoch} at tip {}", t.tip_epoch()),
+        );
     }
     if uc.shard_configuration_hash.len() != 32 {
         return fail_d(Rule::CertStructure, "ShardConfHash is not 32 bytes");

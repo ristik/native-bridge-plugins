@@ -8,11 +8,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 macro_rules! rules {
-    (erc20 = [$($erc20:ident),*]; pacing = [$($pacing:ident),*]; $($sec:literal => [$($name:ident),* $(,)?]),* $(,)?) => {
+    (erc20 = [$($erc20:ident),*]; pacing = [$($pacing:ident),*]; fresh = [$($fresh:ident),*]; $($sec:literal => [$($name:ident),* $(,)?]),* $(,)?) => {
         /// A section 14 rule.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[allow(missing_docs)]
-        pub enum Rule { $($($name,)*)* $($erc20,)* $($pacing,)* }
+        pub enum Rule { $($($name,)*)* $($erc20,)* $($pacing,)* $($fresh,)* }
 
         impl Rule {
             /// Every rule, in section 14 order.
@@ -24,19 +24,23 @@ macro_rules! rules {
             /// The seal spacing check, added to the vault after section 14.5.
             pub const PACING: &'static [Rule] = &[$(Rule::$pacing),*];
 
+            /// Bridge protocol 11: a seal older than the previous epoch, a root allocation that is no witness, a block outside the
+            /// history.
+            pub const FRESH: &'static [Rule] = &[$(Rule::$fresh),*];
+
             /// The rule's name (`AlreadyPaid`).
             pub fn name(self) -> &'static str {
-                match self { $($(Rule::$name => stringify!($name),)*)* $(Rule::$erc20 => stringify!($erc20),)* $(Rule::$pacing => stringify!($pacing),)* }
+                match self { $($(Rule::$name => stringify!($name),)*)* $(Rule::$erc20 => stringify!($erc20),)* $(Rule::$pacing => stringify!($pacing),)* $(Rule::$fresh => stringify!($fresh),)* }
             }
 
             /// Its section (`14.5`).
             pub fn section(self) -> &'static str {
-                match self { $($(Rule::$name => $sec,)*)* $(Rule::$erc20 => "ERC20",)* $(Rule::$pacing => "pacing",)* }
+                match self { $($(Rule::$name => $sec,)*)* $(Rule::$erc20 => "ERC20",)* $(Rule::$pacing => "pacing",)* $(Rule::$fresh => "fresh",)* }
             }
 
             /// The rule of a name.
             pub fn from_name(s: &str) -> Option<Rule> {
-                match s { $($(stringify!($name) => Some(Rule::$name),)*)* $(stringify!($erc20) => Some(Rule::$erc20),)* $(stringify!($pacing) => Some(Rule::$pacing),)* _ => None }
+                match s { $($(stringify!($name) => Some(Rule::$name),)*)* $(stringify!($erc20) => Some(Rule::$erc20),)* $(stringify!($pacing) => Some(Rule::$pacing),)* $(stringify!($fresh) => Some(Rule::$fresh),)* _ => None }
             }
         }
     };
@@ -45,6 +49,7 @@ macro_rules! rules {
 rules! {
     erc20 = [BadCredit, ExcessDebit, InsufficientBacking, TokenCallFailed];
     pacing = [SealTooSoon];
+    fresh = [StaleSeal, RootAllocation, BlockHistory];
     "14.1" => [Truncated, Trailing, NonCanonical, Shape, Tag, Version, Length, IntRange, InputTooLarge, ConfigShape, EvidenceShape],
     "14.2" => [MintDomain, DepositUC, DepositHeader, ReceiptPath, ReceiptType, ReceiptStatus, LogIndex, LogEmitter, LogTopics,
         LogData, SecretOpening, MintSalt, MintType, MintOwner, MintData, MintReason],
@@ -83,6 +88,9 @@ pub struct Nb2Error {
     pub args: Vec<String>,
     pub inner: Option<Box<Nb2Error>>,
     pub config_field: Option<usize>,
+    /// The block history record of this epoch isn't proven yet, or was proven under a certificate that no longer counts
+    /// (`BlockHistory`). Prove it and verify again.
+    pub history_epoch: Option<u64>,
 }
 
 impl Nb2Error {
@@ -93,6 +101,7 @@ impl Nb2Error {
             args: Vec::new(),
             inner: None,
             config_field: None,
+            history_epoch: None,
         }
     }
 
@@ -126,6 +135,12 @@ impl Nb2Error {
                 i.retryable()
                     || (self.rule == Rule::VerifierRefused && is_retryable_verifier_refusal(i.rule))
             })
+    }
+
+    /// The block history record a refusal asks for, however deep.
+    pub fn history_needed(&self) -> Option<u64> {
+        self.history_epoch
+            .or_else(|| self.inner.as_ref().and_then(|i| i.history_needed()))
     }
 
     /// The innermost rule of a wrapper chain.
@@ -168,6 +183,10 @@ pub enum WalletReason {
     TrustInput,
     TrustSyncRequired,
     ImportLag,
+    /// The destination has moved past a seal of the packet: replace the proofs and build it again.
+    SealsExpired,
+    /// The node is still computing its block history: ask again, or ask another node.
+    HistoryPending,
     /// A step on a plan whose journal entry was not durably written first.
     JournalNotPersisted,
     /// A compare-and-swap of a journal record lost to another writer.
@@ -204,6 +223,8 @@ impl WalletReason {
             WalletReason::TrustInput => "TrustInput",
             WalletReason::TrustSyncRequired => "TrustSyncRequired",
             WalletReason::ImportLag => "ImportLag",
+            WalletReason::SealsExpired => "SealsExpired",
+            WalletReason::HistoryPending => "HistoryPending",
             WalletReason::JournalNotPersisted => "JournalNotPersisted",
             WalletReason::JournalConflict => "JournalConflict",
             WalletReason::RecipientRefused => "RecipientRefused",
@@ -275,7 +296,11 @@ impl Error {
         matches!(self, Error::Rule(e) if e.retryable())
             || matches!(
                 self.reason(),
-                Some(WalletReason::ImportLag | WalletReason::TrustSyncRequired)
+                Some(
+                    WalletReason::ImportLag
+                        | WalletReason::TrustSyncRequired
+                        | WalletReason::HistoryPending
+                )
             )
     }
 }

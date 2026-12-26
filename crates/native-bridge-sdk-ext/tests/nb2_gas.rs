@@ -12,7 +12,7 @@ use native_bridge_sdk_ext::nb2::verify::decode_evidence;
 use serde_json::Value;
 
 const EVIDENCE: &[u8] = include_bytes!(
-    "../../../protocol/vectors/nb2-continuation-v1.1/transcripts/one-split/evidence.bin"
+    "../../../protocol/vectors/nb2-fresh-history-v1/transcripts/one-split/evidence.bin"
 );
 
 #[test]

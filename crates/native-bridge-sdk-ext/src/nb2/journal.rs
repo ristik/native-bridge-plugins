@@ -1643,8 +1643,14 @@ impl Journal {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        // a session opened again on newer seals starts from its first Run
+        let session = record
+            .extra
+            .get("recoverySession")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |session| format!("{session}/"));
         Ok(format!(
-            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/",
+            "nb2/payer-progress/v2/{chain_id}/{}/{}/{}/{}/{}/{}/{cuts}/{session}",
             &record.base.domain[2..],
             &record.return_id[2..],
             &generation[2..],
@@ -1654,6 +1660,19 @@ impl Journal {
                 .unwrap_or("0"),
             plan["advanceGaps"]
         ))
+    }
+
+    /// Whether a recovery session of this return has published progress.
+    pub(crate) fn has_recovery_progress(
+        &self,
+        chain_id: u64,
+        record: &ReturnRecord,
+    ) -> Result<bool> {
+        if !record.extra.contains_key("recovery") {
+            return Ok(false);
+        }
+        let path = self.recovery_progress_path(chain_id, record)?;
+        Ok(!self.store.list(&path)?.is_empty())
     }
 
     pub(crate) fn finalized_recovery_progress(

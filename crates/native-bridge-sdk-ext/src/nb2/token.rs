@@ -1,8 +1,9 @@
 use alloc::vec::Vec;
 use num_bigint::BigUint;
 
+use super::block_history::HISTORY_WITNESS_BYTES;
 use super::cbor::*;
-use super::config::tag;
+use super::config::{tag, WIRE_VERSION};
 use super::crypto::{hu, imprint, parse_key};
 use super::errors::{fail, Result, Rule};
 use super::util::{arr, cat, min_bytes};
@@ -203,7 +204,7 @@ pub const MAX_MINT_PROOF: usize = MAX_TRANSFER_PAIR - 8;
 pub const MAX_ROOT_MINT: usize = 66_048;
 pub const MAX_CHILD_MINT: usize = 512;
 pub const MAX_ALLOCATION: usize = 20_480;
-const FLAT_HEADER: &[u8] = b"NB2L\x01\x01";
+const FLAT_HEADER: [u8; 6] = [b'N', b'B', b'2', b'L', WIRE_VERSION[0], WIRE_VERSION[1]];
 
 fn push_blob(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(
@@ -254,6 +255,57 @@ pub fn encode_token(t: &Token) -> Vec<u8> {
     frame_lineage(&t.levels().map(encode_level).collect::<Vec<_>>())
 }
 
+/// Every certified transaction of a lineage in evidence order: each level's mint, then its transfers.
+pub fn proofs_of(t: &Token) -> impl Iterator<Item = &InclusionProof> {
+    t.levels()
+        .flat_map(|level| core::iter::once(&level.mint_proof).chain(&level.proofs))
+}
+
+/// The same lineage with other certificates: `replace` returns a proof whose path and certificate are taken over, or `None` to keep
+/// the old one. Signed bytes, certified data and reference times stay. A witness becomes the root allocation.
+pub fn replace_proofs(
+    t: &Token,
+    mut replace: impl FnMut(usize, &InclusionProof) -> Option<InclusionProof>,
+    witness: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut index = 0;
+    let mut swap = |proof: &mut InclusionProof| {
+        if let Some(next) = replace(index, proof) {
+            proof.bitmap = next.bitmap;
+            proof.siblings = next.siblings;
+            proof.uc = next.uc;
+        }
+        index += 1;
+    };
+    let levels: Vec<_> = t
+        .levels()
+        .enumerate()
+        .map(|(i, level)| {
+            let mut level = level.clone();
+            if let Some(witness) = witness.filter(|_| i == 0) {
+                level.allocation = witness.to_vec();
+            }
+            swap(&mut level.mint_proof);
+            level.proofs.iter_mut().for_each(&mut swap);
+            encode_level(&level)
+        })
+        .collect();
+    frame_lineage(&levels)
+}
+
+/// What the holders signed and the aggregator certified: a lineage without paths, certificates and block history witness.
+pub fn signed_lineage(t: &Token) -> Vec<u8> {
+    let bare = |_: usize, old: &InclusionProof| {
+        Some(InclusionProof {
+            bitmap: Vec::new(),
+            siblings: Vec::new(),
+            uc: Vec::new(),
+            ..old.clone()
+        })
+    };
+    replace_proofs(t, bare, Some(&[]))
+}
+
 fn take<'a>(left: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     if n > left.len() {
         return fail(Rule::Length);
@@ -282,7 +334,15 @@ pub fn decode_token(mut left: &[u8]) -> Result<Token> {
     }
     let mut levels = Vec::new();
     for i in 0..n {
-        let allocation = framed(&mut left, if i == 0 { 0 } else { MAX_ALLOCATION })?.to_vec();
+        let allocation = if i == 0 {
+            let n = u32::from_be_bytes(arr(take(&mut left, 4)?)) as usize;
+            if n != 0 && n != HISTORY_WITNESS_BYTES {
+                return fail(Rule::RootAllocation);
+            }
+            take(&mut left, n)?.to_vec()
+        } else {
+            framed(&mut left, MAX_ALLOCATION)?.to_vec()
+        };
         if i != 0 && allocation.is_empty() {
             return fail(Rule::SplitProofShape);
         }
@@ -382,7 +442,7 @@ pub(crate) fn decode_cd(it: &Item<'_>) -> Result<Certification> {
 
 const MAX_PROOF_UC_BYTES: usize = 24 << 10;
 
-pub(crate) fn decode_proof(it: &Item<'_>, b: &[u8]) -> Result<InclusionProof> {
+pub fn decode_proof(it: &Item<'_>, b: &[u8]) -> Result<InclusionProof> {
     let k = array(tag_content(it, tag::INCLUSION)?, 5)?;
     version(&k[0], INCLUSION_VERSION)?;
     let cd = decode_cd(&k[1])?;

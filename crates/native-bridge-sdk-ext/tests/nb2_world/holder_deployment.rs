@@ -12,8 +12,8 @@ use native_bridge_sdk_ext::nb2::config::{
 };
 use native_bridge_sdk_ext::nb2::crypto::he;
 use native_bridge_sdk_ext::nb2::deposit::{
-    deposit_salt, deposited_data, encode_receipt_backing, first_owner_of, rho_of, topic,
-    ReceiptBacking,
+    decode_deposit_proof, deposit_salt, deposited_data, encode_deposit_proof,
+    encode_receipt_backing, first_owner_of, rho_of, topic, ReceiptBacking,
 };
 use native_bridge_sdk_ext::nb2::errors::{Error, Result, Rule, WalletReason};
 use native_bridge_sdk_ext::nb2::evm::{
@@ -38,6 +38,7 @@ use native_bridge_sdk_ext::nb2::token::{signature_predicate, value_data, MintTx}
 use native_bridge_sdk_ext::nb2::tokenops::{
     certify_checked, local_owner, mint_request, token_of_mint, LocalOwner, OwnerSigner,
 };
+use native_bridge_sdk_ext::nb2::trust::TrustInput;
 use native_bridge_sdk_ext::nb2::util::{arr, hex0x, u256, u256_64};
 use native_bridge_sdk_ext::nb2::vaultmodel::{ModelState, RecipientBehaviour, VerifierAnswer};
 use native_bridge_sdk_ext::nb2::verify::{evidence_of, verdict_abi, verify_return};
@@ -177,9 +178,10 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
         vault_runtime_hash: Some(pins.vault_runtime_code_hash),
     };
     chain.with(|state| {
-        for address in [factory, recovery, helper, registry] {
+        for address in [factory, recovery, helper] {
             state.code.insert(address, code.to_vec());
         }
+        state.code.insert(registry, registry_code());
         if wuct {
             state.code.insert(token, code.to_vec());
         }
@@ -225,10 +227,10 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
             }));
         } else if to == hex0x(&recovery) && (is("RECEIPTS()") || is("LINEAGE()")) {
             address_word(&helper).to_vec()
-        } else if to == hex0x(&recovery)
-            && (is("RECEIPTS_HASH()") || is("LINEAGE_HASH()") || is("REGISTRY_HASH()"))
-        {
+        } else if to == hex0x(&recovery) && (is("RECEIPTS_HASH()") || is("LINEAGE_HASH()")) {
             runtime.to_vec()
+        } else if to == hex0x(&recovery) && is("REGISTRY_HASH()") {
+            he(&[&registry_code()]).to_vec()
         } else if to == hex0x(&factory) && data.starts_with(&hex0x(&sel("config(address)"))) {
             gamma.clone()
         } else if to == hex0x(&factory) && is("VAULT_INITCODE_HASH()") {
@@ -329,7 +331,8 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
         deadline: None,
     })
     .unwrap();
-    token_of_mint(&mint.tx, &certify_checked(&*world.agg, &mint.cd).unwrap())
+    let proof = certify_checked(&*world.agg, &mint.cd).unwrap();
+    token_of_mint(&mint.tx, &proof, None)
 }
 
 fn digest(value: &Value) -> [u8; 32] {
@@ -566,11 +569,16 @@ impl Holder {
         (id, bridge.journal.ret(&hex(&id)).unwrap().unwrap())
     }
 
+    /// The newest history, with every record of the chain's block history.
+    fn trust(&self) -> TrustInput {
+        self.world.chain.with(|state| state.verifier_trust.clone())
+    }
+
     fn session(&self, record: &ReturnRecord) -> RecoverySession {
         RecoverySession::create(
             &self.world.chain.gamma,
             &evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap()),
-            RecoveryAuthority::new(self.world.root.trust.clone(), |_| Ok(())),
+            RecoveryAuthority::new(self.trust(), |_| Ok(())),
             &production_params(),
             self.deployment.clone(),
         )
@@ -657,13 +665,14 @@ impl Holder {
     /// Mine a signed recovered settlement through the vault model, which checks the history and pays at most once.
     fn pay(&self, signed: &SignedTx, record: &ReturnRecord) {
         let world = &self.world;
-        let mut verdict = verify_return(
-            &world.chain.gamma,
-            &evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap()),
-            &world.root.trust,
-            &production_params(),
-        )
-        .unwrap();
+        let evidence = evidence_of(&unhex(record.burned.as_deref().unwrap()).unwrap());
+        // the recovery contract checked the seals in its Runs, maybe before they expired
+        let mut verdict = [world.root.trust.clone(), self.trust()]
+            .iter()
+            .find_map(|trust| {
+                verify_return(&world.chain.gamma, &evidence, trust, &production_params()).ok()
+            })
+            .unwrap();
         assert_eq!(verdict.asset, world.cfg.asset);
         // The fixture uses the native vault model for payout accounting after verifying the asset.
         verdict.asset = asset_uct();
@@ -770,7 +779,7 @@ impl<'a> Route<'a> {
     fn run(&self) -> (Vec<u8>, RecoveryEvent) {
         let done = self.receipts.len();
         let from = self.cuts[..done].iter().sum();
-        let trust = &self.holder.world.root.trust;
+        let trust = &self.holder.trust();
         let run = self
             .session
             .run(from, self.cuts[done], trust, self.prior())
@@ -793,7 +802,7 @@ impl<'a> Route<'a> {
             .session
             .gaps(
                 entry,
-                &self.holder.world.root.trust,
+                &self.holder.trust(),
                 &GapPredecessor {
                     seq,
                     receipt,
@@ -1800,6 +1809,84 @@ fn a_payment_by_another_account_stops_the_signed_payout() {
         assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
         assert_eq!((route.paid_count(), holder.sends()), (1, 0));
     }
+}
+
+/// The next Run of a route, accepted and indexed.
+fn one_run(route: &mut Route<'_>, nonce: u64) {
+    let bridge = route.holder.open();
+    let event = route.run().1;
+    let signed = route
+        .sign(&bridge, route.run_request(nonce), &[], None)
+        .unwrap();
+    route.receipts.push(route.holder.accept(&signed, &event));
+    route.index(&bridge);
+}
+
+#[test]
+fn runs_continue_over_an_epoch_switch_and_a_complete_outlives_its_committee() {
+    let holder = Holder::new(true);
+    let (id, record) = holder.burned();
+    let mut route = Route::new(&holder, id, record);
+    assert_eq!(route.cuts.len(), 2);
+    one_run(&mut route, 1);
+    holder.world.next_epoch();
+    one_run(&mut route, 2);
+    for _ in 0..3 {
+        holder.world.next_epoch();
+    }
+    let bridge = holder.open();
+    // the receipts are read again as they were saved
+    route.index(&bridge);
+    let reader = EvmReader::new(holder.world.chain.clone());
+    let complete = route.receipts.last_mut().unwrap();
+    let saved = decode_deposit_proof(complete).unwrap();
+    let current = reader
+        .current_receipt(&holder.world.cfg, &mut holder.trust(), saved)
+        .unwrap();
+    assert!(current.witness.is_some());
+    *complete = encode_deposit_proof(&current);
+    let request = holder.request(3, holder.world.cfg.vault, route.gaps(GapEntry::Redeem, 0).0);
+    let signed = route.sign(&bridge, request, &[], None).unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
+}
+
+#[test]
+fn a_session_with_expired_seals_starts_again_on_newer_ones() {
+    let holder = Holder::new(true);
+    let (id, record) = holder.burned();
+    let mut old = Route::new(&holder, id, record);
+    one_run(&mut old, 1);
+    let second = old.run_request(2);
+    for _ in 0..3 {
+        holder.world.next_epoch();
+    }
+    let bridge = holder.open();
+    let settled = bridge.settle_return_seals(&id).unwrap();
+    assert_eq!(settled.eta, old.record.eta);
+    assert_ne!(settled.burned, old.record.burned);
+    // nothing to do a second time
+    assert_eq!(
+        bridge.settle_return_seals(&id).unwrap().burned,
+        settled.burned
+    );
+    refused(
+        bridge.holder_recovery_bid(&id, &second, &[], None),
+        Rule::CapacityPreflight,
+        "does not continue the authorized recovery session",
+    );
+    let mut route = Route::new(&holder, id, settled);
+    route.signed = Mutex::new(old.signed_before(2));
+    for nonce in [2, 3] {
+        one_run(&mut route, nonce);
+    }
+    let request = holder.request(4, holder.world.cfg.vault, route.gaps(GapEntry::Redeem, 0).0);
+    let bridge = holder.open();
+    let signed = route.sign(&bridge, request, &[], None).unwrap();
+    holder.pay(&signed, &route.record);
+    assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
+    assert_eq!(route.paid_count(), 1);
 }
 
 /// The payout that would close a segment waits for the vault's next admitted seal without spending anything.

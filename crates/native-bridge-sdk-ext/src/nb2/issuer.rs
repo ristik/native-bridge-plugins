@@ -26,7 +26,7 @@ use super::recovery_cost::{
     ISSUER_CHILD_SPAN, ISSUER_TRANSFER_SPAN, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS,
     MAX_QUALIFIED_TRANSFERS,
 };
-use super::rpc::{EvmReader, JsonRpc};
+use super::rpc::{EvmReader, JsonRpc, ReceiptQuery, ReceiptWitness};
 use super::token::decode_token;
 use super::trust::{bind_trust, TrustInput};
 use super::util::{arr, cat, hex0x, u256};
@@ -132,7 +132,7 @@ fn locate<R: JsonRpc + ?Sized>(
 
 pub fn discover_issuer<R: JsonRpc + ?Sized>(
     evm: &EvmReader<R>,
-    trust: &TrustInput,
+    trust: &mut TrustInput,
     network: &IssuerNetwork,
     token: &[u8; 20],
     hints: &IssuerLocators,
@@ -215,13 +215,14 @@ pub fn discover_issuer<R: JsonRpc + ?Sized>(
     };
     let domain = domain_of(&gamma);
     let data = cat(&[&domain, &vault_runtime, &recovery_runtime]);
-    let activation = evm.matching_mint_receipt_proof(
+    let query = ReceiptQuery::exact(
         &activation_tx,
         &network.factory,
         &topics,
         Some(&data),
-        true,
-    )?;
+        ReceiptWitness::Mint,
+    );
+    let activation = evm.current_receipt_proof(&cfg, trust, &query)?;
     let activated = verify_receipt_log_at(&cfg, trust, &activation.proof, &network.factory)?;
     let activation_block = activated.header.number_u64();
     if activation_block < network.factory_block
@@ -249,7 +250,8 @@ pub fn discover_issuer<R: JsonRpc + ?Sized>(
         Some(tx) => tx,
         None => locate(evm, token, &[transfer, [0; 32]], 0, activation_block)?,
     };
-    let creation = evm.issuer_creation_receipt(&creation_tx, token, &transfer)?;
+    let query = ReceiptQuery::first(&creation_tx, token, &transfer, ReceiptWitness::Mint);
+    let creation = evm.current_receipt_proof(&cfg, trust, &query)?;
     let minted = verify_receipt_log_at(&cfg, trust, &creation.proof, token)?;
     let creation_block = minted.header.number_u64();
     if (creation_block, creation.proof.tx_index) >= (activation_block, activation.proof.tx_index) {

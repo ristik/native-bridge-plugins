@@ -1,6 +1,10 @@
 #![cfg(feature = "host")]
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use native_bridge_sdk_ext::nb2::{
     config::{decode_config, production_params, test_params},
@@ -23,8 +27,24 @@ const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/vectors/"
 const BASE: &str = "nb2-continuation-v1.1";
 const EXTRA: &str = "nb2-continuation-v1.1-supplement";
 
+/// The transcripts were made again with the new evidence version. Everything else of the earlier corpus still holds.
+fn path_of(base: &str, name: &str) -> PathBuf {
+    let corpus = if name.starts_with("transcripts/") {
+        "nb2-fresh-history-v1"
+    } else {
+        base
+    };
+    Path::new(DIR).join(corpus).join(name)
+}
+
 fn read(base: &str, name: &str) -> Vec<u8> {
-    fs::read(Path::new(DIR).join(base).join(name)).unwrap()
+    let mut raw = fs::read(path_of(base, name)).unwrap();
+    if base == EXTRA && name.ends_with("evidence.bin") {
+        // wire version 0x0101, and no signature covers it
+        assert_eq!(raw[4..6], [1, 1]);
+        raw[5] = 2;
+    }
+    raw
 }
 
 fn json(base: &str, name: &str) -> Value {
@@ -65,15 +85,18 @@ fn load(base: &str, lineage: &str) -> (RecoverySession, TrustInput, Vec<u8>, [u8
         },
     )
     .unwrap();
-    assert_eq!(session.id(), hex(&context["Session"]));
-    assert_eq!(session.page_root(), hex(&context["PageRoot"]));
+    // the version is part of the pages, so the supplement's recorded names no longer hold
+    if base == BASE {
+        assert_eq!(session.id(), hex(&context["Session"]));
+        assert_eq!(session.page_root(), hex(&context["PageRoot"]));
+    }
     (session, trust, gamma, recovery)
 }
 
 fn trace(base: &str, lineage: &str) -> Vec<u8> {
     let output = Command::new("gzip")
         .arg("-cd")
-        .arg(Path::new(DIR).join(base).join(lineage).join("trace.bin.gz"))
+        .arg(path_of(base, lineage).join("trace.bin.gz"))
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -296,7 +319,6 @@ fn prescribed_runs_match_t1() {
         (BASE, "transcripts/capped-root"),
         (BASE, "transcripts/parent-over-32-pages"),
         (BASE, "transcripts/combined-large-receipt-and-paths"),
-        (EXTRA, "b1-rollover"),
     ] {
         let (session, trust, _, _) = load(base, path);
         let cuts = widths["runs"]
@@ -370,10 +392,28 @@ fn prescribed_runs_match_t1() {
 }
 
 #[test]
+fn a_run_crosses_an_epoch_like_the_supplement() {
+    let (session, trust, _, _) = load(EXTRA, "b1-rollover");
+    let trace = trace(EXTRA, "b1-rollover");
+    let mut pos = 0;
+    let [calldata, _, state, topics, data] = core::array::from_fn(|_| {
+        let width = u32_at(&trace, pos);
+        let field = &trace[pos + 4..pos + 4 + width];
+        pos += 4 + width;
+        field
+    });
+    let run = session.run(0, op_count(calldata), &trust, None).unwrap();
+    assert_eq!(run.calldata.len(), calldata.len());
+    assert_eq!(run.state.unwrap_or_default().len(), state.len());
+    assert_eq!(run.event.topics.concat().len(), topics.len());
+    assert_eq!(run.event.data.len(), data.len());
+}
+
+#[test]
 fn prescribed_cold_calls_match_t1() {
     let (session, trust, gamma, recovery) = load(BASE, "transcripts/root");
     let mut cfg = decode_config(&gamma, &production_params()).unwrap();
-    for entry in fs::read_dir(Path::new(DIR).join(BASE).join("transcripts/cold")).unwrap() {
+    for entry in fs::read_dir(path_of(BASE, "transcripts/cold")).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         let base = format!("transcripts/cold/{name}");
         let calldata = read(BASE, &format!("{base}/calldata.bin"));

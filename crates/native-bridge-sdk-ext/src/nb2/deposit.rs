@@ -3,15 +3,16 @@
 use alloc::vec::Vec;
 use num_bigint::BigUint;
 
+use super::block_history::{decode_history_witness, history_contains, HISTORY_WITNESS_BYTES};
 use super::cbor::*;
 use super::config::{domain, tag, Config, MAX_DEPOSIT, MAX_INDEX, V2_VERSION};
 use super::crypto::{he, hmac_sha256, hu};
-use super::errors::{fail, Result, Rule};
-use super::header::{bind_header, Header};
+use super::errors::{fail, fail_d, Error, Nb2Error, Result, Rule};
+use super::header::{bind_header, historical_header, Header};
 use super::mpt::mpt_verify;
 use super::rlp::{rlp_decode, rlp_index_key, rlp_uint, RlpItem};
 use super::token::{encode_predicate, value_data, MintTx};
-use super::trust::{verify_evm_uc, TrustInput};
+use super::trust::{bind_trust, verify_evm_uc, TrustInput};
 use super::util::{be_int, cat, u256, u256_64};
 
 /// Profile bounds of the deposit evidence (`profile.json` `limits`), checked before any cryptography.
@@ -95,20 +96,33 @@ pub fn first_owner_of(key33: &[u8]) -> Vec<u8> {
     cat(&[&FIRST_OWNER_PREFIX, key33])
 }
 
-/// DepositProof = [1, b(evmUC), b(headerRLP), txIndex, logIndex, [b(receiptNodeRLP), ...]], also the seal receipt container.
+/// DepositProof = [1, b(evmUC), b(headerRLP), txIndex, logIndex, [b(receiptNodeRLP), ...]], also the seal receipt container. With a
+/// witness the block history vouches for the header instead of the certificate: [2, b(witness), ...] when the proof travels by
+/// itself. The proof inside a signed mint reason is always version 1, and its witness is the root level's allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepositProof {
     pub uc: Vec<u8>,
+    pub witness: Option<Vec<u8>>,
     pub header: Vec<u8>,
     pub tx_index: u64,
     pub log_index: u64,
     pub nodes: Vec<Vec<u8>>,
 }
 
+/// The container of a receipt by path.
+pub const PATH_VERSION: u64 = 2;
+
 pub fn encode_deposit_proof(p: &DepositProof) -> Vec<u8> {
+    match &p.witness {
+        Some(witness) => encode_proof_as(PATH_VERSION, witness, p),
+        None => encode_proof_as(V2_VERSION, &p.uc, p),
+    }
+}
+
+fn encode_proof_as(version: u64, authority: &[u8], p: &DepositProof) -> Vec<u8> {
     c_arr_v(&[
-        c_uint(V2_VERSION),
-        c_bytes(&p.uc),
+        c_uint(version),
+        c_bytes(authority),
         c_bytes(&p.header),
         c_uint(p.tx_index),
         c_uint(p.log_index),
@@ -144,7 +158,7 @@ pub fn encode_receipt_backing(j: &ReceiptBacking) -> Vec<u8> {
             c_bytes(&j.d),
             c_uint(j.n),
             c_bytes(&j.r),
-            encode_deposit_proof(&j.proof),
+            encode_proof_as(V2_VERSION, &j.proof.uc, &j.proof),
         ]),
     )
 }
@@ -163,8 +177,20 @@ pub fn decode_receipt_backing(b: &[u8]) -> Result<ReceiptBacking> {
         d,
         n,
         r,
-        proof: decode_deposit_proof_item(&k[4])?,
+        proof: decode_deposit_proof_item(&k[4], false)?,
     })
+}
+
+/// J of a root level, with the block history witness its allocation holds, if any.
+pub fn root_receipt(justification: &[u8], allocation: &[u8]) -> Result<ReceiptBacking> {
+    if !allocation.is_empty() && allocation.len() != HISTORY_WITNESS_BYTES {
+        return fail(Rule::RootAllocation);
+    }
+    let mut j = decode_receipt_backing(justification)?;
+    if !allocation.is_empty() {
+        j.proof.witness = Some(allocation.to_vec());
+    }
+    Ok(j)
 }
 
 /// A standalone DepositProof container (a seal receipt).
@@ -175,17 +201,16 @@ pub fn decode_deposit_proof(b: &[u8]) -> Result<DepositProof> {
     if b.first().is_some_and(|head| head >> 5 != MAJ_ARRAY) {
         return fail(Rule::Shape);
     }
-    decode_deposit_proof_item(&scan_bounded_array(
-        b,
-        &[5],
-        limits::RECEIPT_NODES,
-        Rule::InputTooLarge,
-    )?)
+    let it = scan_bounded_array(b, &[5], limits::RECEIPT_NODES, Rule::InputTooLarge)?;
+    decode_deposit_proof_item(&it, true)
 }
 
-fn decode_deposit_proof_item(it: &Item<'_>) -> Result<DepositProof> {
+fn decode_deposit_proof_item(it: &Item<'_>, standalone: bool) -> Result<DepositProof> {
     let k = array(it, 6)?;
-    version(&k[0], V2_VERSION)?;
+    let by_path = standalone && is_uint(&k[0]) && k[0].arg == PATH_VERSION;
+    if !by_path {
+        version(&k[0], V2_VERSION)?;
+    }
     let blob = |x: &Item<'_>, max: usize| -> Result<Vec<u8>> {
         let v = bstr(x)?;
         if v.len() > max {
@@ -193,7 +218,10 @@ fn decode_deposit_proof_item(it: &Item<'_>) -> Result<DepositProof> {
         }
         Ok(v.to_vec())
     };
-    let uc = blob(&k[1], limits::UC_BYTES)?;
+    let authority = blob(&k[1], limits::UC_BYTES)?;
+    if by_path && authority.len() != HISTORY_WITNESS_BYTES {
+        return fail_d(Rule::Length, "block history witness");
+    }
     let header = blob(&k[2], limits::HEADER_BYTES)?;
     let tx_index = uint_in(&k[3], 0, MAX_INDEX)?;
     let log_index = uint_in(&k[4], 0, MAX_INDEX)?;
@@ -212,8 +240,14 @@ fn decode_deposit_proof_item(it: &Item<'_>) -> Result<DepositProof> {
             },
         )?);
     }
+    let (uc, witness) = if by_path {
+        (Vec::new(), Some(authority))
+    } else {
+        (authority, None)
+    };
     Ok(DepositProof {
         uc,
+        witness,
         header,
         tx_index,
         log_index,
@@ -290,7 +324,8 @@ pub fn deposit_topics(topics: &[Vec<u8>], token: Option<&[u8; 20]>) -> bool {
 
 /// Section 6.2 steps 2 to 5 up to the emitter: the EVM UC (`DepositUC`), the header bound to its input record
 /// (`DepositHeader`), the receipt path keyed by RLP(txIndex) (`ReceiptPath`), type and status, `logs[logIndex]` (`LogIndex`)
-/// and its address (`LogEmitter`). The caller checks its event's topics and data.
+/// and its address (`LogEmitter`). With a witness the block history record of its epoch replaces the EVM UC (`BlockHistory`). The
+/// caller checks its event's topics and data.
 pub fn verify_receipt_log(c: &Config, t: &TrustInput, p: &DepositProof) -> Result<ReceiptLog> {
     verify_receipt_log_at(c, t, p, &c.vault)
 }
@@ -301,12 +336,19 @@ pub(crate) fn verify_receipt_log_at(
     p: &DepositProof,
     emitter: &[u8; 20],
 ) -> Result<ReceiptLog> {
-    let uc = verify_evm_uc(t, &p.uc, c)?;
-    let header = bind_header(
-        &p.header,
-        uc.input_record.block_hash.as_deref(),
-        uc.input_record.hash.as_deref(),
-    )?;
+    let header = if let Some(witness) = &p.witness {
+        bind_trust(t, c)?;
+        let header = historical_header(&p.header)?;
+        verify_block_in_history(t, witness, header.number_u64(), &he(&[&p.header]))?;
+        header
+    } else {
+        let uc = verify_evm_uc(t, &p.uc, c)?;
+        bind_header(
+            &p.header,
+            uc.input_record.block_hash.as_deref(),
+            uc.input_record.hash.as_deref(),
+        )?
+    };
     let value = deposit_receipt_value(p, &header)?;
     let l = deposit_receipt_log(p, &value)?;
     // the emitter before the topics (section 6.2 step 5)
@@ -326,6 +368,35 @@ pub(crate) fn verify_receipt_log_at(
         data: l.kids[2].str.to_vec(),
         header,
     })
+}
+
+/// The registry's `blockInHistory` over the wallet's own proven record. A path counts at any age.
+pub fn verify_block_in_history(
+    t: &TrustInput,
+    witness: &[u8],
+    number: u64,
+    block_hash: &[u8; 32],
+) -> Result<()> {
+    let w = decode_history_witness(witness)?;
+    let Some(record) = t.block_history(w.epoch) else {
+        return Err(Error::Rule(Nb2Error {
+            history_epoch: Some(w.epoch),
+            ..Nb2Error::with_detail(
+                Rule::BlockHistory,
+                alloc::format!(
+                    "the block history record of epoch {} is not proven",
+                    w.epoch
+                ),
+            )
+        }));
+    };
+    if !history_contains(record, number, block_hash, &w.siblings) {
+        return fail_d(
+            Rule::BlockHistory,
+            alloc::format!("block {number} is not in the record of epoch {}", w.epoch),
+        );
+    }
+    Ok(())
 }
 
 fn deposit_receipt_value(p: &DepositProof, header: &Header) -> Result<Vec<u8>> {
@@ -434,17 +505,18 @@ pub fn verify_deposit_evidence(
     })
 }
 
-/// Section 6.2 for a root mint whose reason is J, in order: J and the deposited amount v.
+/// Section 6.2 for a root mint whose reason is J, in order: J and the deposited amount v. The allocation is empty or J's witness.
 pub fn verify_root_mint(
     c: &Config,
     d: &[u8],
     t: &TrustInput,
     m: &MintTx,
+    allocation: &[u8],
 ) -> Result<(ReceiptBacking, BigUint)> {
     let Some(just) = &m.justification else {
         return fail(Rule::MintReason);
     };
-    let j = decode_receipt_backing(just)?;
+    let j = root_receipt(just, allocation)?;
     let ev = verify_deposit_evidence(c, d, t, &j)?;
     if m.salt != deposit_salt(d, j.n, &j.r) {
         return fail(Rule::MintSalt);

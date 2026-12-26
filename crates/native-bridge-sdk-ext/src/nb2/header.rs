@@ -150,6 +150,15 @@ pub fn bind_header(
         (Some(bh), Some(sh)) if he(&[raw]) == bh && h.state_root == sh => {}
         _ => return fail_d(Rule::DepositHeader, "not the certified block"),
     }
+    check_profile(h)
+}
+
+/// A header whose hash the block history vouches for: the same constraints without a certificate to compare with.
+pub fn historical_header(raw: &[u8]) -> Result<Header> {
+    check_profile(decode_header(raw)?)
+}
+
+fn check_profile(h: Header) -> Result<Header> {
     let base = &h.base_fee_per_gas;
     if h.number.bits() > 63
         || h.ommers_hash != empty_uncle_hash()

@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use native_bridge_sdk_ext::nb2::abi::{revert_data, selector, ErrArg};
+use native_bridge_sdk_ext::nb2::block_history::{
+    history_record_slots, HistoryRecord, HISTORY_DEPTH, SEAL_REGISTRY,
+};
 use native_bridge_sdk_ext::nb2::bridge::{derive_bridge_key, BridgeOptions, DeploymentPins};
-use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_arr_v, c_bytes, c_tag, c_uint};
+use native_bridge_sdk_ext::nb2::cbor::{c_arr, c_arr_v, c_bytes, c_tag, c_uint, scan_native};
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, derive_coin, derive_type, domain_of, encode_config, production_params, test_params,
     Build, Config,
@@ -33,9 +36,9 @@ use native_bridge_sdk_ext::nb2::mpt::build_trie;
 use native_bridge_sdk_ext::nb2::rlp::{
     rlp_bytes, rlp_index_key, rlp_list, rlp_u64_enc, rlp_uint_enc,
 };
-use native_bridge_sdk_ext::nb2::rpc::{JsonRpc, RpcError};
+use native_bridge_sdk_ext::nb2::rpc::{JsonRpc, RpcError, HISTORY_NOT_READY_CODE};
 use native_bridge_sdk_ext::nb2::segment::segment_sealed_data;
-use native_bridge_sdk_ext::nb2::token::leaf_value;
+use native_bridge_sdk_ext::nb2::token::{decode_proof, encode_certification, leaf_value};
 use native_bridge_sdk_ext::nb2::tokenops::Aggregator;
 use native_bridge_sdk_ext::nb2::trust::TrustInput;
 use native_bridge_sdk_ext::nb2::util::{arr, be_int, from_hex, hex0x, to_u64, u256, u256_64};
@@ -157,8 +160,50 @@ pub fn root_of(bundle: &[u8], pin: [u8; 32], n: usize) -> Root {
     }
 }
 
+/// The next epoch of `root`: a new committee, witnessed by every member of the current one.
+pub fn next_root(root: &Root) -> Root {
+    let mut entries = root.trust.history().entries().to_vec();
+    let tip = entries.last().unwrap();
+    let signers: Vec<_> = (0..4)
+        .map(|i| {
+            let seed = format!("root {} {i}", tip.epoch + 1);
+            (
+                format!("root-{}-{i:02}", tip.epoch + 1),
+                Secp256k1Signer::from_bytes(&key(&seed)).unwrap(),
+            )
+        })
+        .collect();
+    let mut next = TrustBaseEntry::new(
+        NetworkId::new(NETWORK).unwrap(),
+        tip.epoch + 1,
+        ROUND.load(Ordering::SeqCst) + 1,
+        signers
+            .iter()
+            .map(|(id, s)| TrustBaseMember::new(id.clone(), s.public_key(), 1))
+            .collect(),
+        TrustBaseEntry::threshold_for(4).unwrap(),
+        None,
+        None,
+        tip.entry_id(),
+    );
+    for (id, signer) in &root.signers {
+        next.sign(id, signer);
+    }
+    entries.push(next);
+    let bundle = TrustBaseHistory::from_trusted_chain(entries)
+        .unwrap()
+        .to_bundle();
+    Root {
+        signers,
+        trust: TrustInput::from_bundle(&bundle, &root.pin).unwrap(),
+        bundle,
+        pin: root.pin,
+    }
+}
+
 static ROUND: AtomicU64 = AtomicU64::new(1000);
 
+/// A certificate of the root's newest epoch.
 pub fn make_uc(
     root: &Root,
     partition: u32,
@@ -214,7 +259,7 @@ pub fn make_uc_with_technical_record(
         unicity_seal: UnicitySeal {
             network_id: NetworkId::new(NETWORK).unwrap(),
             root_chain_round_number: round,
-            epoch: 1,
+            epoch: root.trust.tip_epoch(),
             timestamp,
             previous_hash: None,
             hash: vec![],
@@ -262,12 +307,16 @@ pub fn make_config(root: &Root, k: u64, b: u64) -> Config {
 #[derive(Default)]
 pub struct AggState {
     pub certified: BTreeMap<[u8; 32], Vec<u8>>,
+    pub renewals: u64,
+    leaves: BTreeMap<[u8; 32], [u8; 32]>,
     pub time: u64,
     pub calls: u64,
 }
 
 pub struct FakeAggregator {
-    root: Arc<Root>,
+    pub root: Mutex<Arc<Root>>,
+    /// The client can't ask for newer proofs.
+    pub no_renewal: AtomicBool,
     pub st: Mutex<AggState>,
     /// The aggregator is unreachable.
     pub down: AtomicBool,
@@ -278,7 +327,8 @@ pub struct FakeAggregator {
 impl FakeAggregator {
     pub fn new(root: Arc<Root>) -> Self {
         FakeAggregator {
-            root,
+            root: Mutex::new(root),
+            no_renewal: AtomicBool::new(false),
             st: Mutex::new(AggState {
                 time: 1_700_000_000,
                 ..Default::default()
@@ -289,6 +339,40 @@ impl FakeAggregator {
     }
 }
 
+/// The hash of the subtree over these leaves, and the path of `of` in it: bitmap and siblings from the root down.
+fn radix_tree(
+    leaves: &[([u8; 32], [u8; 32])],
+    of: Option<&[u8; 32]>,
+    path: &mut (Vec<u8>, Vec<Vec<u8>>),
+) -> [u8; 32] {
+    if let [(key, value)] = leaves {
+        return hu(&[&[0x00], key, value]);
+    }
+    let bit = |key: &[u8; 32], at: usize| key[at / 8] >> (7 - at % 8) & 1;
+    let (first, last) = (&leaves[0].0, &leaves[leaves.len() - 1].0);
+    let depth = (0..256)
+        .find(|&at| bit(first, at) != bit(last, at))
+        .expect("distinct keys");
+    let (left, right) = leaves.split_at(leaves.partition_point(|(key, _)| bit(key, depth) == 0));
+    let mut region = [0u8; 32];
+    for at in (0..depth).filter(|&at| bit(first, at) == 1) {
+        region[at / 8] |= 0x80 >> (at % 8);
+    }
+    let sides = match of {
+        Some(key) => {
+            let own = usize::from(bit(key, depth));
+            let sibling = radix_tree([left, right][1 - own], None, path);
+            path.0[depth / 8] |= 0x80 >> (depth % 8);
+            path.1.push(sibling.to_vec());
+            let mut sides = [sibling; 2];
+            sides[own] = radix_tree([left, right][own], of, path);
+            sides
+        }
+        None => [left, right].map(|side| radix_tree(side, None, path)),
+    };
+    hu(&[&[0x01, depth as u8], &region, &sides[0], &sides[1]])
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -296,6 +380,48 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 impl Aggregator for FakeAggregator {
     fn lookup_certified_spend(&self, sid: &[u8; 32]) -> Option<Vec<u8>> {
         self.st.lock().unwrap().certified.get(sid).cloned()
+    }
+
+    /// Every asked proof again, from one tree and under one certificate of the current epoch.
+    fn renew(&self, proofs: &[Vec<u8>], _trust: &TrustInput) -> Result<Vec<Vec<u8>>> {
+        if self.no_renewal.load(Ordering::SeqCst) {
+            return Err(Error::Other("this client cannot renew".into()));
+        }
+        let mut st = self.st.lock().unwrap();
+        st.renewals += 1;
+        let mut asked = vec![];
+        for raw in proofs {
+            let proof = decode_proof(&scan_native(raw)?, raw)?;
+            let request = encode_certification(&proof.cd);
+            let cd = CertificationData::from_cbor(Decoder::new(&request))
+                .map_err(|e| Error::Other(format!("{e:?}")))?;
+            let sid = *StateId::derive(cd.lock_script(), cd.source_state_hash()).bytes();
+            st.leaves
+                .insert(sid, leaf_value(cd.transaction_hash().data(), proof.t));
+            asked.push((sid, request, proof.t));
+        }
+        st.time += 1;
+        let leaves: Vec<_> = st.leaves.iter().map(|(k, v)| (*k, *v)).collect();
+        let root = radix_tree(&leaves, None, &mut (vec![], vec![]));
+        let uc = make_uc(
+            &self.root.lock().unwrap().clone(),
+            AGG_PARTITION,
+            &root,
+            &sha(&[b"aggregator block".as_slice(), &root].concat()),
+            st.time + 1,
+        );
+        Ok(asked
+            .into_iter()
+            .map(|(sid, request, t)| {
+                let mut path = (vec![0u8; 32], Vec::<Vec<u8>>::new());
+                assert_eq!(radix_tree(&leaves, Some(&sid), &mut path), root);
+                let path = [path.0, path.1.concat()].concat();
+                c_tag(
+                    39033,
+                    &c_arr(&[&c_uint(1), &request, &c_uint(t), &c_bytes(&path), &uc]),
+                )
+            })
+            .collect())
     }
 
     fn certify(&self, request: &[u8]) -> Result<Vec<u8>> {
@@ -328,7 +454,7 @@ impl Aggregator for FakeAggregator {
         let t = st.time;
         let root = hu(&[&[0x00], &sid, &leaf_value(cd.transaction_hash().data(), t)]);
         let uc = make_uc(
-            &self.root,
+            &self.root.lock().unwrap().clone(),
             AGG_PARTITION,
             &root,
             &sha(&[b"aggregator block".as_slice(), &root].concat()),
@@ -341,6 +467,24 @@ impl Aggregator for FakeAggregator {
         st.certified.insert(sid, proof.clone());
         Ok(proof)
     }
+}
+
+// ---- the seal registry's block history ------------------------------------------------------------------
+
+/// The root over these block hashes, and the path of one of them.
+fn history_tree(leaves: &[[u8; 32]], index: usize) -> ([u8; 32], Vec<[u8; 32]>) {
+    let (mut level, mut at, mut empty) = (leaves.to_vec(), index, [0u8; 32]);
+    let mut siblings = vec![];
+    for _ in 0..HISTORY_DEPTH {
+        siblings.push(level.get(at ^ 1).copied().unwrap_or(empty));
+        level = level
+            .chunks(2)
+            .map(|pair| he(&[&pair[0], pair.get(1).unwrap_or(&empty)]))
+            .collect();
+        empty = he(&[&empty, &empty]);
+        at >>= 1;
+    }
+    (level[0], siblings)
 }
 
 // ---- the EVM gateway --------------------------------------------------------------------------------------
@@ -394,6 +538,17 @@ pub struct ChainState {
     pub auto_mine: bool,
     pub pool: Vec<Vec<u8>>,
     pub calls: Vec<String>,
+    /// The committee that seals the blocks.
+    pub authority: Arc<Root>,
+    /// The registry's records by epoch, and what the vault's verifier trusts.
+    pub records: BTreeMap<u64, HistoryRecord>,
+    pub verifier_trust: TrustInput,
+    /// What the finalized state answers. By default the epoch that seals the blocks.
+    pub imported_tip_epoch: Option<u64>,
+    /// The node still computes its history: answer "not ready" this many times.
+    pub history_not_ready: u32,
+    /// The node started from a checkpoint and has no older block.
+    pub missing_blocks: bool,
 }
 
 type PreHook =
@@ -410,6 +565,7 @@ pub struct HolderState {
     pub ids: Vec<[u8; 32]>,
     pub accounts: BTreeMap<[u8; 20], (u64, BigUint)>,
     pub codes: BTreeMap<[u8; 20], Vec<u8>>,
+    pub records: BTreeMap<u64, HistoryRecord>,
 }
 
 pub struct FakeChain {
@@ -446,7 +602,7 @@ impl FakeChain {
         let mut code = HashMap::new();
         code.insert(VAULT, vault_code.clone());
         let c = FakeChain {
-            root,
+            root: root.clone(),
             gamma,
             cfg,
             vault_code,
@@ -460,6 +616,12 @@ impl FakeChain {
                 auto_mine: true,
                 pool: vec![],
                 calls: vec![],
+                verifier_trust: root.trust.clone(),
+                authority: root,
+                records: BTreeMap::new(),
+                imported_tip_epoch: None,
+                history_not_ready: 0,
+                missing_blocks: false,
             }),
             pre: Mutex::new(None),
             post: Mutex::new(None),
@@ -611,6 +773,16 @@ impl FakeChain {
         address: &[u8; 20],
         slots: &[u64],
     ) -> ([u8; 32], Value) {
+        let slots: Vec<_> = slots.iter().map(|&slot| u256_64(slot)).collect();
+        self.state_proof(state, address, &slots)
+    }
+
+    fn state_proof(
+        &self,
+        state: &HolderState,
+        address: &[u8; 20],
+        slots: &[[u8; 32]],
+    ) -> ([u8; 32], Value) {
         let packed = (BigUint::from(state.segment) << 152usize)
             + (BigUint::from(state.population) << 144usize)
             + 1u8;
@@ -630,11 +802,22 @@ impl FakeChain {
             entries.push((he(&[&u256_64(first + index as u64)]).to_vec(), word(id)));
         }
         let (storage_root, _) = build_trie(&entries, None);
+        let mut records = vec![];
+        for (&epoch, record) in &state.records {
+            let [root, count] = history_record_slots(epoch);
+            records.push((he(&[&root]).to_vec(), word(&record.root)));
+            records.push((he(&[&count]).to_vec(), rlp_u64_enc(record.count)));
+        }
+        let storage = if *address == SEAL_REGISTRY {
+            &records
+        } else {
+            &entries
+        };
         let slots: Vec<_> = slots
             .iter()
-            .map(|&index| {
-                let (_, proof) = build_trie(&entries, Some(&he(&[&u256_64(index)])));
-                json!({"key": q(index), "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() })
+            .map(|slot| {
+                let (_, proof) = build_trie(storage, Some(&he(&[slot])));
+                json!({"key": q(BigUint::from_bytes_be(slot)), "proof": proof.iter().map(|p| h(p)).collect::<Vec<_>>() })
             })
             .collect();
         let account = |nonce: u64, balance: &BigUint, storage: &[u8; 32], code: &[u8; 32]| {
@@ -669,6 +852,17 @@ impl FakeChain {
                 &he(&[&self.vault_code]),
             ),
         ));
+        if !records.is_empty() {
+            accounts.push((
+                he(&[&SEAL_REGISTRY]).to_vec(),
+                account(
+                    1,
+                    &BigUint::default(),
+                    &build_trie(&records, None).0,
+                    &he(&[&state.codes[&SEAL_REGISTRY]]),
+                ),
+            ));
+        }
         let (state_root, proof) = build_trie(&accounts, Some(&he(&[address])));
         (
             state_root,
@@ -693,6 +887,7 @@ impl FakeChain {
             head: vault.head,
             ids: st.vault.live_ids().0,
             codes: st.code.clone().into_iter().collect(),
+            records: st.records.clone(),
             accounts,
         }
     }
@@ -742,10 +937,8 @@ impl FakeChain {
             state_pre.extend_from_slice(r);
             txs_pre.extend_from_slice(r);
         }
-        let holder = self
-            .holder_proofs
-            .load(Ordering::SeqCst)
-            .then(|| self.holder_snapshot(st));
+        let proves_state = self.holder_proofs.load(Ordering::SeqCst) || !st.records.is_empty();
+        let holder = proves_state.then(|| self.holder_snapshot(st));
         let mut header = Header {
             parent_hash: if n == 0 {
                 vec![0; 32]
@@ -789,13 +982,13 @@ impl FakeChain {
         if n > 0 {
             let ts = header.timestamp;
             let parent = &st.blocks[n as usize - 1];
-            let technical = if self.holder_proofs.load(Ordering::SeqCst) {
+            let technical = if proves_state {
                 Self::holder_technical_record()
             } else {
                 b"technical record".to_vec()
             };
             let uc = make_uc_with_technical_record(
-                &self.root,
+                &st.authority,
                 EVM_PARTITION,
                 &parent.header.state_root,
                 &parent.hash,
@@ -803,7 +996,7 @@ impl FakeChain {
                 &technical,
             );
             st.blocks[n as usize - 1].uc = Some(uc);
-            if self.holder_proofs.load(Ordering::SeqCst) {
+            if proves_state {
                 header.extra_data =
                     sha(&Self::holder_root_input(&st.blocks[n as usize - 1])).to_vec();
             }
@@ -825,13 +1018,13 @@ impl FakeChain {
     }
 
     /// The verifier inside the vault: the plug-in's own relation (the Solidity verifier is NB2-05's).
-    fn verifier_answer(&self, evidence: &[u8]) -> VerifierAnswer {
+    fn verifier_answer(&self, trust: &TrustInput, evidence: &[u8]) -> VerifierAnswer {
         let params = if self.holder_proofs.load(Ordering::SeqCst) {
             production_params()
         } else {
             test_params()
         };
-        match verify_return(&self.gamma, evidence, &self.root.trust, &params) {
+        match verify_return(&self.gamma, evidence, trust, &params) {
             Ok(v) => VerifierAnswer::Ret(verdict_abi(&v)),
             Err(Error::Rule(e)) => VerifierAnswer::Revert(revert_data(e.rule, &[])),
             Err(e) => panic!("fake chain verifier: {e}"),
@@ -843,6 +1036,7 @@ impl FakeChain {
         &self,
         v: &mut VaultModel,
         faults: &Faults,
+        trust: &TrustInput,
         to: &[u8],
         value: &BigUint,
         data: &[u8],
@@ -864,7 +1058,7 @@ impl FakeChain {
         let r = if sel == selector::deposit() {
             v.deposit(value, &dynamic(0), &word(1))
         } else if sel == selector::redeem() {
-            let ver = self.verifier_answer(&dynamic(0));
+            let ver = self.verifier_answer(trust, &dynamic(0));
             let rcpt = match &ver {
                 VerifierAnswer::Ret(r) => faults
                     .recipients
@@ -915,7 +1109,14 @@ impl FakeChain {
         assert!(bal >= &fee + &t.value, "fake chain: insufficient funds");
         st.balances.insert(d.from, bal - &fee);
         let mut vault = st.vault.clone();
-        let r = self.run(&mut vault, &st.faults, &t.to, &t.value, &t.data);
+        let r = self.run(
+            &mut vault,
+            &st.faults,
+            &st.verifier_trust,
+            &t.to,
+            &t.value,
+            &t.data,
+        );
         match r {
             Err(revert) => Rcpt {
                 status: 0,
@@ -1085,20 +1286,65 @@ impl FakeChain {
                 match i {
                     None | Some(0) => Ok(json!({"status": "unknown"})),
                     Some(i) => {
-                        let technical = if self.holder_proofs.load(Ordering::SeqCst) {
-                            Self::holder_technical_record()
+                        let parent = &st.blocks[i - 1];
+                        let uc = native_bridge_sdk_ext::nb2::trust::decode_uc(
+                            parent.uc.as_ref().unwrap(),
+                        )
+                        .unwrap();
+                        let holder = Self::holder_technical_record();
+                        let proves_state = uc.technical_record_hash == Some(sha(&holder).to_vec());
+                        let technical = if proves_state {
+                            holder
                         } else {
                             b"technical record".to_vec()
                         };
-                        let parent = &st.blocks[i - 1];
                         let mut reply = json!({"status": "found", "companion": {"witnesses": [h(parent.uc.as_ref().unwrap()), h(&technical)]}});
-                        if self.holder_proofs.load(Ordering::SeqCst) {
+                        if proves_state {
                             reply["companion"]["rootInput"] =
                                 json!(h(&Self::holder_root_input(parent)));
                         }
                         Ok(reply)
                     }
                 }
+            }
+            "eth_getProof" if p[0] == json!(h(&SEAL_REGISTRY)) => {
+                let states = self.holder_segments.lock().unwrap();
+                let Some(state) = states.get(&arr::<32>(&unh(&p[2]["blockHash"]))) else {
+                    return Err(err(200, -32000, "missing trie node"));
+                };
+                let slots: Vec<[u8; 32]> = p[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|slot| {
+                        let slot = &slot.as_str().unwrap()[2..];
+                        u256(&BigUint::parse_bytes(slot.as_bytes(), 16).unwrap())
+                    })
+                    .collect();
+                Ok(self.state_proof(state, &SEAL_REGISTRY, &slots).1)
+            }
+            "unicity_getBlockHistoryProofV1" => {
+                if st.history_not_ready > 0 {
+                    st.history_not_ready -= 1;
+                    return Err(err(200, HISTORY_NOT_READY_CODE, "not ready yet"));
+                }
+                if st.missing_blocks {
+                    return Err(err(200, -32603, "the node does not have every block"));
+                }
+                let number = qn(&p[0]);
+                let Some((epoch, record)) = st.records.iter().find(|(_, r)| r.count > number)
+                else {
+                    return Err(err(200, -32603, "the block is not covered yet"));
+                };
+                let leaves: Vec<_> = st.blocks[..record.count as usize]
+                    .iter()
+                    .map(|b| b.hash)
+                    .collect();
+                let (root, siblings) = history_tree(&leaves, number as usize);
+                Ok(json!({
+                    "epoch": epoch, "count": record.count, "root": h(&root), "blockHash": h(&leaves[number as usize]),
+                    "siblings": siblings.iter().map(|s| h(s)).collect::<Vec<_>>(),
+                }))
             }
             "eth_getProof" if self.holder_proofs.load(Ordering::SeqCst) => {
                 let slots: Vec<_> = p[1].as_array().unwrap().iter().map(qn).collect();
@@ -1213,7 +1459,14 @@ impl FakeChain {
                         BigUint::parse_bytes(&v.as_bytes()[2..], 16).unwrap()
                     });
                 let mut copy = st.vault.clone();
-                match self.run(&mut copy, &st.faults, &to, &value, &data) {
+                match self.run(
+                    &mut copy,
+                    &st.faults,
+                    &st.verifier_trust,
+                    &to,
+                    &value,
+                    &data,
+                ) {
                     Err(revert) => Err(RpcError {
                         status: 200,
                         code: 3,
@@ -1227,7 +1480,10 @@ impl FakeChain {
                     }),
                 }
             }
-            "eth_getStorageAt" => Ok(json!(h(&u256_64(100)))),
+            "eth_getStorageAt" => Ok(json!(h(&u256_64(
+                st.imported_tip_epoch
+                    .unwrap_or(st.authority.trust.tip_epoch())
+            )))),
             "eth_getCode" => Ok(json!(h(st
                 .code
                 .get(&arr::<20>(&unh(&p[0])))
@@ -1271,6 +1527,34 @@ impl FakeChain {
             }
             _ => Err(err(200, -32601, &format!("fake chain: no method {method}"))),
         }
+    }
+
+    /// Import the next root epoch: its committee seals the coming blocks, and the registry records the history up to here.
+    pub fn import_epoch(&self, next: Arc<Root>) {
+        self.with(|st| {
+            let epoch = next.trust.tip_epoch();
+            let leaves: Vec<_> = st.blocks.iter().map(|b| b.hash).collect();
+            st.records.insert(
+                epoch,
+                HistoryRecord {
+                    root: history_tree(&leaves, 0).0,
+                    count: leaves.len() as u64,
+                    seal_epoch: epoch,
+                },
+            );
+            st.code.entry(SEAL_REGISTRY).or_insert_with(registry_code);
+            st.verifier_trust = next.trust.clone();
+            for (&at, &record) in &st.records {
+                let record = HistoryRecord {
+                    seal_epoch: epoch,
+                    ..record
+                };
+                st.verifier_trust.record_block_history(at, record);
+            }
+            st.authority = next;
+            self.mine(st, vec![]);
+            self.mine(st, vec![]);
+        });
     }
 
     fn flush_locked(&self, st: &mut ChainState) {
@@ -1318,6 +1602,11 @@ impl JsonRpc for FakeChain {
 }
 
 // ---- a whole simulated deployment --------------------------------------------------------------------
+
+/// bft-core's registry runtime. The simulator only needs its hash: it answers the registry's state itself.
+pub fn registry_code() -> Vec<u8> {
+    from_hex(include_str!("../../../../tests/fixtures/seal-registry.runtime.hex").trim()).unwrap()
+}
 
 pub struct World {
     pub root: Arc<Root>,
@@ -1379,7 +1668,7 @@ impl World {
     pub fn options(&self, seed: &str, store: Arc<dyn JournalStore>) -> BridgeOptions {
         let mut o = BridgeOptions::new(
             self.pins.clone(),
-            self.root.trust.clone(),
+            self.chain.with(|st| st.authority.trust.clone()),
             self.chain.clone(),
             self.agg.clone(),
             store,
@@ -1393,6 +1682,16 @@ impl World {
         // the world's verifier is a stand-in, not the calibrated build: its tests supply the bound as a wallet supplies its own model
         o.gas = Some(Box::new(WorldGas));
         o
+    }
+
+    /// The root chain moves one epoch on: a new committee, known to the aggregator and imported by the EVM. The wallet still needs the
+    /// returned history.
+    pub fn next_epoch(&self) -> TrustInput {
+        let held = self.chain.with(|st| st.authority.clone());
+        let next = Arc::new(next_root(&held));
+        *self.agg.root.lock().unwrap() = next.clone();
+        self.chain.import_epoch(next.clone());
+        next.trust.clone()
     }
 
     pub fn store() -> Arc<MemoryJournalStore> {

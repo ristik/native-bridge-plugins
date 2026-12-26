@@ -8,8 +8,8 @@ use num_bigint::BigUint;
 
 use super::crypto::he;
 use super::deposit::{deposit_topics, topic};
-use super::errors::{is_retryable_verifier_refusal, Rule};
-use super::util::{arr, be_int, cat, to_u64, u256, u256_64};
+use super::errors::{is_retryable_verifier_refusal, wallet_err, Result, Rule, WalletReason};
+use super::util::{arr, be_int, cat, to_u64, u256, u256_64, word_u64};
 
 pub(crate) fn sel(sig: &str) -> [u8; 4] {
     arr(&he(&[sig.as_bytes()])[..4])
@@ -176,6 +176,20 @@ pub fn redeem_calldata(
             AbiArg::Bytes(history.to_vec()),
         ]),
     ])
+}
+
+/// The evidence of a redeem this wallet built.
+pub fn redeem_evidence(calldata: &[u8]) -> Result<Vec<u8>> {
+    let at = 4 + 4 * 32 + 32;
+    calldata
+        .strip_prefix(&selector::redeem()[..])
+        .and_then(|_| calldata.get(at - 32..at))
+        .and_then(word_u64)
+        .and_then(|length| usize::try_from(length).ok())
+        .filter(|&length| length != 0)
+        .and_then(|length| calldata.get(at..at.checked_add(length)?))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| wallet_err(WalletReason::BadInput, "not a redeem call"))
 }
 
 /// The calldata length of a redeem with `evidence` bytes and `history` bytes (selector, four heads, two length words, padding).

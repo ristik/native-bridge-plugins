@@ -1288,7 +1288,7 @@ mod tests {
         let limits = QuoteLimits::portable(&limit);
         for case in vectors["runs"].as_array().unwrap() {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../protocol/vectors/nb2-continuation-v1.1/transcripts")
+                .join("../../protocol/vectors/nb2-fresh-history-v1/transcripts")
                 .join(case["transcript"].as_str().unwrap())
                 .join("evidence.bin");
             let mut token = decode_token(&std::fs::read(path).unwrap()).unwrap();

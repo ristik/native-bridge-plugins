@@ -192,10 +192,10 @@ fn check_origin(
     if let Some(parent) = parent {
         return check_split_edge(c, parent, tok);
     }
-    if !tok.allocation.is_empty() {
-        return fail(Rule::SplitProofShape);
+    let (reason, _) = verify_root_mint(c, d, t, &tok.mint, &tok.allocation)?;
+    if reason.proof.witness.is_some() {
+        return Ok(());
     }
-    let (reason, _) = verify_root_mint(c, d, t, &tok.mint)?;
     checks
         .claims
         .check(&decode_uc(&reason.proof.uc)?, &reason.proof.uc)
