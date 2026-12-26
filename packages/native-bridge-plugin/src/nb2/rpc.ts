@@ -10,7 +10,7 @@
 import { concat, eq, fromHex, toHex } from '../bytes.js';
 import { receiptLimitOf } from './receipt-limit.js';
 import { decodeRevert, decodeBytesReturn, decodeStateReturn, SELECTOR, type RawLog, type VaultState } from './abi.js';
-import { encodeHistoryWitness, historyRecordSlots, HISTORY_DEPTH, IMPORTED_TIP_SLOT, SEAL_REGISTRY, SEAL_REGISTRY_CODE_HASH, type HistoryRecord } from './block-history.js';
+import { encodeHistoryWitness, historyRecordSlots, HISTORY_DEPTH, IMPORTED_TIP_SLOT, SEAL_REGISTRY, SEAL_REGISTRY_CODE_HASH, type HistoryRecord, type HistoryWitness } from './block-history.js';
 import { TOPIC, encodeDepositProof, verifyBlockInHistory, type DepositProof } from './deposit.js';
 import { Nb2Error, SealTooSoonError, WalletError, fail, refuse } from './errors.js';
 import { bindHeader, decodeHeader, encodeHeader, historicalHeader, type Header } from './header.js';
@@ -340,9 +340,6 @@ export interface CertifiedExecution { header: Header; hash: Uint8Array; sealEpoc
 /** Gives the block history witness of a block. */
 export type WitnessOf = (number: bigint, hash: Uint8Array) => Promise<Uint8Array>;
 
-/** A node's untrusted path of a block in the registry's block history, under the record of `epoch`. */
-export interface BlockHistoryPath { epoch: bigint; siblings: Uint8Array[] }
-
 /** A built receipt proof and the facts it was built from. */
 export interface ReceiptProof { proof: DepositProof; encoded: Uint8Array; blockNumber: bigint; blockHash: Uint8Array; log: RawLog; receiptLogIndex: number }
 
@@ -497,7 +494,7 @@ export class EvmReader {
    * every block back to the genesis: one that started from a checkpoint can never answer (`EvidencePruned`), one that has just started
    * can't yet (`HistoryPending`). The caller checks the path against a proven record.
    */
-  public async blockHistoryPath(number: bigint, epoch?: bigint): Promise<BlockHistoryPath> {
+  public async blockHistoryPath(number: bigint, epoch?: bigint): Promise<HistoryWitness> {
     let answer: { epoch?: unknown; siblings?: unknown } | null;
     try {
       answer = await this.rpc.call('unicity_getBlockHistoryProofV1', epoch === undefined ? [qty(number)] : [qty(number), qty(epoch)]);
@@ -515,9 +512,9 @@ export class EvmReader {
 
   /** Prove the registry's record of an epoch under a certificate that counts, and keep it on `trust`. */
   public async proveHistoryRecord(cfg: Config, trust: TrustInput, epoch: bigint): Promise<void> {
-    const held = trust.blockHistory.get(epoch);
+    const held = trust.blockHistoryRecord(cfg, epoch);
     if (held && trust.isFresh(held.sealEpoch)) return;
-    trust.blockHistory.set(epoch, await this.historyRecordAt(await this.certifiedExecutionHead(cfg, trust), epoch));
+    trust.recordBlockHistory(cfg, epoch, await this.historyRecordAt(await this.certifiedExecutionHead(cfg, trust), epoch));
   }
 
   /** The registry's record of an epoch in the state of a certified block. */
@@ -535,7 +532,7 @@ export class EvmReader {
     await this.proveHistoryRecord(cfg, trust, path.epoch);
     const witness = encodeHistoryWitness(path);
     try {
-      verifyBlockInHistory(trust, witness, number, hash);
+      verifyBlockInHistory(trust, cfg, witness, number, hash);
     } catch (e) {
       return refuse('ProviderFault', `the served path does not place block ${number} in the block history`, e);
     }

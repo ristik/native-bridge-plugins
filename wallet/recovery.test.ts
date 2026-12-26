@@ -1,6 +1,6 @@
 import { issuerTable, publishTable } from './table-fixture.js';
 import { B1_ADMISSION_SCHEMA, b1CalibrationDigest, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, type AdmissionBounds } from '../packages/native-bridge-plugin/src/nb2/admission.js';
-import { addressWord } from '../packages/native-bridge-plugin/src/nb2/abi.js';
+import { addressWord, redeemCalldata } from '../packages/native-bridge-plugin/src/nb2/abi.js';
 import { ASSET_UCT, configIdentities, PRODUCTION_PARAMS, type Config } from '../packages/native-bridge-plugin/src/nb2/config.js';
 import { erc20Create2 } from '../packages/native-bridge-plugin/src/nb2/erc20.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -23,7 +23,7 @@ import {
 } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { ascii, u256 } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
-import { LIMITS, encodeReceiptBacking } from '../packages/native-bridge-plugin/src/nb2/deposit.js';
+import { LIMITS, decodeDepositProof, encodeReceiptBacking } from '../packages/native-bridge-plugin/src/nb2/deposit.js';
 import { segmentSealedData } from '../packages/native-bridge-plugin/src/nb2/segment.js';
 import { signaturePredicate } from '../packages/native-bridge-plugin/src/nb2/token.js';
 import { FakeChain, FakeAggregator, REGISTRY_CODE, evmAccount, key, makeConfig, makeRoot, roundNow, roundAtLeast } from '../packages/native-bridge-plugin/test/nb2/world.js';
@@ -177,35 +177,52 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   return { w, open, root, cfg, chain, deployment, aggregator, dir, rpc, rpcOn, views, manifest };
 }
 
-async function sealTestSegments(chain: FakeChain, payer: Wallet, count: number, ...oversizedIndices: bigint[]) {
-  const cfg = payer.bridge.cfg;
-  const owner = firstOwnerOf(payer.owner(0).publicKey);
-  const marker = new Uint8Array(20).fill(0x62);
+type VaultCall = (vault: Parameters<NonNullable<FakeChain['coldCall']>>[0]) => { address: Uint8Array; topics: Uint8Array[]; data: Uint8Array }[];
+const MARKER = new Uint8Array(20).fill(0x62);
+
+/** Mine one transaction for each call, which works on the vault as other holders would. */
+async function vaultCalls(chain: FakeChain, payer: Wallet, calls: VaultCall[]) {
   const previous = chain.coldCall;
   chain.fund(payer.signer.address, 10n ** 18n);
-  chain.coldCall = async (vault, to, data) => {
-    if (!eq(to, marker)) return previous?.(vault, to, data);
-    const index = vault.c;
-    for (let i = 0n; i < cfg.K; i++) {
-      const id = HE(u256(index * cfg.K + i + 1n));
-      vault.deposit(1n, owner, id);
-      vault.redeem(id, index, new Uint8Array(), { ret: verdictAbi({
-        domain: chain.domain, eta: id, minSegment: index, asset: ASSET_UCT, recipient: payer.signer.address, amount: 1n,
-      }) });
-    }
-    return oversizedIndices.includes(index) ? [{ address: marker, topics: [], data: new Uint8Array(LIMITS.receiptLeafNodeBytes) }] : [];
-  };
   try {
-    for (let i = 0; i < count; i++) {
+    for (const call of calls) {
+      chain.coldCall = async (vault, to, data) => eq(to, MARKER) ? call(vault) : previous?.(vault, to, data);
       const nonce = await payer.bridge.evm.nonce(payer.signer.address);
-      const tx = await signTx(payer.signer, { chainId: cfg.chainId, nonce, maxFeePerGas: 15n,
-        maxPriorityFeePerGas: 1n, gas: 1_000_000n, to: marker, value: 0n, data: new Uint8Array() });
+      const tx = await signTx(payer.signer, { chainId: payer.bridge.cfg.chainId, nonce, maxFeePerGas: 15n,
+        maxPriorityFeePerGas: 1n, gas: 1_000_000n, to: MARKER, value: 0n, data: new Uint8Array() });
       await payer.bridge.evm.sendRaw(tx.raw);
     }
   } finally {
     chain.coldCall = previous;
   }
 }
+
+/** Pay out returns of others in the open segment, from the `from`-th up to the `to`-th. */
+function payOthers(chain: FakeChain, payer: Wallet, vault: Parameters<VaultCall>[0], from: bigint, to: bigint) {
+  const owner = firstOwnerOf(payer.owner(0).publicKey);
+  const index = vault.c;
+  for (let i = from; i < to; i++) {
+    const id = HE(u256(index * payer.bridge.cfg.K + i + 1n));
+    vault.deposit(1n, owner, id);
+    vault.redeem(id, index, new Uint8Array(), { ret: verdictAbi({
+      domain: chain.domain, eta: id, minSegment: index, asset: ASSET_UCT, recipient: payer.signer.address, amount: 1n,
+    }) });
+  }
+}
+
+const sealTestSegments = (chain: FakeChain, payer: Wallet, count: number, ...oversizedIndices: bigint[]) =>
+  vaultCalls(chain, payer, Array.from({ length: count }, (): VaultCall => (vault) => {
+    const index = vault.c;
+    payOthers(chain, payer, vault, 0n, payer.bridge.cfg.K);
+    return oversizedIndices.includes(index) ? [{ address: MARKER, topics: [], data: new Uint8Array(LIMITS.receiptLeafNodeBytes) }] : [];
+  }));
+
+/** Seal a segment as single payouts do: the transaction that closes it has no other payout, so its receipt fits the qualified class. */
+const sealBySinglePayout = (chain: FakeChain, payer: Wallet) => {
+  const { K } = payer.bridge.cfg;
+  const pay = (from: bigint, to: bigint): VaultCall => (vault) => (payOthers(chain, payer, vault, from, to), []);
+  return vaultCalls(chain, payer, [pay(0n, K - 1n), pay(K - 1n, K)]);
+};
 
 /** The explicit payer consent a copied journal needs, with the original terms and the smallest earlier total it accepts. */
 async function restoredTerms(w: Wallet, rec: ReturnRecord, policy: PayerPolicy, earlierFees?: 'unknown'): Promise<PayerPolicy> {
@@ -5094,19 +5111,23 @@ test('an interrupted deliberate retry of a refused recovery packet keeps the ref
   assert.deepEqual(simulations, held);
 });
 
+/** Serves the trust-base history up to the epoch the root chain is in. */
+const followingTrust = ({ chain, root, cfg }: Pick<Awaited<ReturnType<typeof setup>>, 'chain' | 'root' | 'cfg'>): ITrustBaseSource => ({
+  getTrustBasePage: async ({ fromEpoch }) => {
+    const history = (chain.certificateAuthority?.root ?? root).trust.history;
+    const entries = history.entries.filter((entry) => entry.epoch >= fromEpoch);
+    return encodeTrustBaseResponse({ effectiveEnd: history.tip!.epoch, endEntryId: entries.length ? await history.tip!.entryId() : null,
+      entries: entries.map((entry) => entry.encode()), fromEpoch, network: cfg.network, nextEpoch: null,
+      status: BigInt(entries.length ? TrustBaseStatus.OK : TrustBaseStatus.NOT_YET_AVAILABLE) });
+  },
+});
+
 /** A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. */
 async function longRoute(t: TestContext, isQualified: boolean) {
   const world = isQualified ? await qualified(t) : await setup(t);
   const { open, rpc, chain, root, aggregator, dir } = world;
   const policy = isQualified ? (world as Awaited<ReturnType<typeof qualified>>).policy : caps;
-  const trustSource: ITrustBaseSource = { getTrustBasePage: async ({ fromEpoch }) => {
-    const history = (chain.certificateAuthority?.root ?? root).trust.history;
-    const entries = history.entries.filter((entry) => entry.epoch >= fromEpoch);
-    return encodeTrustBaseResponse({ effectiveEnd: history.tip!.epoch, endEntryId: entries.length ? await history.tip!.entryId() : null,
-      entries: entries.map((entry) => entry.encode()), fromEpoch, network: world.cfg.network, nextEpoch: null,
-      status: BigInt(entries.length ? TrustBaseStatus.OK : TrustBaseStatus.NOT_YET_AVAILABLE) });
-  } };
-  const holder = await open('holder', rpc, { trustSource });
+  const holder = await open('holder', rpc, { trustSource: followingTrust(world) });
   let label = 'coin';
   for (let i = 0; i < 15; i++) {
     await transfer(holder, label, `coin-${i}`, 0);
@@ -5202,4 +5223,45 @@ test('without a qualified schedule an expired Run uses up its nonce before the s
   assert.ok(journal().attempts.includes(pending.raw));
   assert.ok(await finish() >= 3);
   assert.equal(paid(), 1);
+});
+
+test('a qualified return is planned over a vault seal whose committee has retired, and is paid', async (t) => {
+  const world = await qualified(t);
+  const { chain, root, aggregator, open, rpc, policy, dir } = world;
+  await sealBySinglePayout(chain, await open('sealer'));
+  for (let i = 0; i < 3; i++) await nextRootEpoch({ root, chain, agg: aggregator });
+  const holder = await open('holder', rpc, { trustSource: followingTrust(world) });
+  await holder.bridge.syncTrust();
+  const { record } = await planReturn(holder, 'coin', undefined, undefined, policy);
+  assert.equal(record.a, '1');
+  assert.ok(decodeDepositProof(unhex(record.sealReceipt!)).witness);
+  const { eta, burned } = await burn(holder, 'coin', undefined, undefined, policy, join(dir, 'old-seal.json'), () => undefined);
+  const rec = await holder.returnRecord('coin');
+  scriptRoute(t, world, rec, await holder.bridge.verifyWithTrust((trust) =>
+    verifyReturn(chain.gamma, evidenceOf(burned), trust, PRODUCTION_PARAMS)));
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'checkpoint');
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'paid');
+  assert.equal(chain.vault.events.filter((event) => event.name === 'Paid' && eq(event.eta, eta)).length, 1);
+});
+
+test('a return without a qualified schedule is priced again after the committees of its seals retired', async (t) => {
+  const world = await setup(t);
+  const { chain, root, aggregator, open, rpc } = world;
+  await sealBySinglePayout(chain, await open('sealer'));
+  const holder = await open('holder', rpc, { trustSource: followingTrust(world) });
+  const { record } = await planReturn(holder, 'coin', undefined, undefined, caps);
+  assert.equal(record.a, '1');
+  for (let i = 0; i < 3; i++) await nextRootEpoch({ root, chain, agg: aggregator });
+  await holder.bridge.syncTrust();
+  const { seal } = await holder.bridge.verifyWithTrust((trust) => holder.bridge.planSeals(record, trust));
+  assert.ok(decodeDepositProof(seal!).witness);
+  assert.deepEqual((await walletAdmission(holder, caps).recover!(record))!.runCuts, record.recovery!.runCuts);
+});
+
+test('a qualified ordinary settlement of another burn is refused', async (t) => {
+  const { holder, rec } = await burned(t, { ordinary: true });
+  const check = (token: string) => holder.bridge.checkB1Payout(rec, holder.signer.address, { to: holder.bridge.cfg.vault,
+    ordinary: redeemCalldata(evidenceOf(unhex(token)), unhex(rec.eta!), BigInt(rec.a), new Uint8Array()) });
+  assert.ok(await check(rec.burned!));
+  await assert.rejects(check(rec.source), { rule: 'ClaimMismatch' });
 });

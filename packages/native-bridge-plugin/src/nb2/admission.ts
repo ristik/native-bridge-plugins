@@ -6,6 +6,7 @@ import { fail, Nb2Error } from './errors.js';
 import { array, ascii, scanNative, tagContent } from './cbor.js';
 import { HU } from './crypto.js';
 import type { ReturnRecord } from './journal.js';
+import { HISTORY_WITNESS_BYTES } from './block-history.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
@@ -318,12 +319,14 @@ function checkAuthorityWidth(raw: Uint8Array): void {
   }
 }
 
+/** A receipt by path has a block history witness where the others have their certificate. */
 export function checkB1Receipt(proof: DepositProof): void {
   if (encodeDepositProof(proof).length > B1_RECEIPT_BYTES || proof.header.length > 637 || proof.uc.length > 16_384 ||
     proof.nodes.length < 1 || proof.nodes.length > 11 || proof.nodes.at(-1)!.length > 4096 || proof.nodes.slice(0, -1).some((n) => n.length > 532)) {
     fail('CapacityPreflight', 'receipt proof exceeds the qualified class');
   }
-  checkAuthorityWidth(proof.uc);
+  if (!proof.witness) checkAuthorityWidth(proof.uc);
+  else if (proof.witness.length !== HISTORY_WITNESS_BYTES) fail('CapacityPreflight', 'block history witness exceeds the qualified class');
 }
 
 /** Count the calls from the signed anchor through payment, with the release's reserve of later seals. */

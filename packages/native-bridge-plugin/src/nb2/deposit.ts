@@ -152,7 +152,7 @@ export async function verifyReceiptLog(c: Config, t: TrustInput, p: DepositProof
   if (p.witness) {
     bindTrust(t, c);
     header = historicalHeader(p.header);
-    verifyBlockInHistory(t, p.witness, header.number, HE(p.header));
+    verifyBlockInHistory(t, c, p.witness, header.number, HE(p.header));
   } else {
     const uc = await verifyEvmUc(t, p.uc, c);
     header = bindHeader(p.header, uc.inputRecord.blockHash, uc.inputRecord.nullableHash);
@@ -168,10 +168,13 @@ export async function verifyReceiptLog(c: Config, t: TrustInput, p: DepositProof
   return { address: l.kids[0].str, topics, data: l.kids[2].str, header };
 }
 
-/** The registry's `blockInHistory` over the wallet's own proven record. A path counts at any age. */
-export function verifyBlockInHistory(t: TrustInput, witness: Uint8Array, number: bigint, blockHash: Uint8Array): void {
+/**
+ * The registry's `blockInHistory` over the wallet's own proven record of that chain. A path counts at any age. A trust input drops the
+ * records of an old certificate when its history moves on, so their age is checked here only as defence in depth.
+ */
+export function verifyBlockInHistory(t: TrustInput, c: Config, witness: Uint8Array, number: bigint, blockHash: Uint8Array): void {
   const { epoch, siblings } = decodeHistoryWitness(witness);
-  const record = t.blockHistory.get(epoch);
+  const record = t.blockHistoryRecord(c, epoch);
   if (!record || !t.isFresh(record.sealEpoch)) throw new HistoryRecordNeeded(epoch);
   if (!historyContains(record, number, blockHash, siblings)) fail('BlockHistory', `block ${number} is not in the record of epoch ${epoch}`);
 }

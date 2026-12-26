@@ -22,7 +22,7 @@ export {
   TOPIC, depositIntentSecret, rhoOf, depositSalt, firstOwnerOf, decodeReceiptBacking, encodeReceiptBacking, decodeDepositProof, encodeDepositProof,
   verifyDepositEvidence, verifyReceiptLog, type DepositProof, type ReceiptBacking,
 } from './deposit.js';
-export { decodeToken, encodeToken, type Token, type LineageLevel } from './token.js';
+export { decodeToken, encodeToken, lineageId, type Token, type LineageLevel } from './token.js';
 export { TrustInput, verifyEvmUc, isCertificationTrustPending } from './trust.js';
 export { VaultModel } from './vaultmodel.js';
 export { parentLink, splitOutputCommitment, decodeSplitJustification, decodeSumProof, type SumStep } from './split.js';

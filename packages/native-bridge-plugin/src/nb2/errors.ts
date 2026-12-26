@@ -92,6 +92,7 @@ export type WalletReason =
   | 'ImportLag' // the finalized destination is still missing the required signer epoch
   | 'SealsExpired' // the destination has moved past a seal of the packet: replace the proofs and build it again
   | 'HistoryPending' // the node is still computing its block history: ask again, or ask another node
+  | 'AggregatorUnavailable' // the aggregator, or one shard, did not answer or is busy: ask again
   | 'TrustInput' // the trust-base history is not the one Γ names
   | 'JournalNotPersisted' // submitDeposit on a plan whose journal entry was not durably written first
   | 'JournalConflict' // a compare-and-swap of a journal record lost to another writer
@@ -109,6 +110,8 @@ export type WalletReason =
   | 'SealTooSoon' // the payout would close a segment before the vault admits its next seal: wait, then retry the same burn
   | 'BadInput'; // a caller argument outside the API's contract
 
+const RETRYABLE_REASONS: readonly WalletReason[] = ['ImportLag', 'HistoryPending', 'TrustSyncRequired', 'SealTooSoon', 'AggregatorUnavailable'];
+
 export class WalletError extends Error {
   public constructor(public readonly reason: WalletReason, detail?: string, public readonly cause?: unknown) {
     super(`nb2 wallet: ${reason}${detail ? `: ${detail}` : ''}`);
@@ -116,7 +119,7 @@ export class WalletError extends Error {
   }
 
   public get retryable(): boolean {
-    return this.reason === 'ImportLag' || this.reason === 'HistoryPending' || this.reason === 'TrustSyncRequired' || this.reason === 'SealTooSoon';
+    return RETRYABLE_REASONS.includes(this.reason);
   }
 }
 

@@ -16,12 +16,18 @@ export function currentVersion(evidence: Uint8Array): Uint8Array {
 
 export const successor = (root: Root, start: bigint) => nextEpoch({ ...root, entries: [root.trust.history.tip!.encode()] }, start, 4, 55);
 
-/** The root chain moves one epoch on: a new committee, known to the aggregator and imported by the EVM. Offer `trust` to the wallet. */
-export async function nextRootEpoch(w: { root: Root; chain: FakeChain; agg: FakeAggregator }): Promise<TrustInput> {
+/** The root chain moves one epoch on: a new committee, known to the aggregator and not yet imported by the EVM (`chain.importEpoch`). */
+export async function nextRoot(w: { root: Root; chain: FakeChain; agg: FakeAggregator }): Promise<Root> {
   const held = w.chain.certificateAuthority?.root ?? w.root;
   const entries = held.trust.history.entries.map((e) => e.encode());
   const next = await nextEpoch({ ...held, entries }, roundNow() + 1n, 4, 60 + entries.length);
   Object.assign(w.agg, { root: next, epoch: next.trust.history.tip!.epoch });
+  return next;
+}
+
+/** The root chain moves one epoch on and the EVM imports it. Offer the result to the wallet. */
+export async function nextRootEpoch(w: { root: Root; chain: FakeChain; agg: FakeAggregator }): Promise<TrustInput> {
+  const next = await nextRoot(w);
   await w.chain.importEpoch(next);
   return next.trust;
 }

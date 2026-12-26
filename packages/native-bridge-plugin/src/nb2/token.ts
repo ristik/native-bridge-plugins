@@ -137,6 +137,9 @@ export function signedLineage(token: Token): Uint8Array {
   })));
 }
 
+/** What an operation on a token is filed under: it stays when the proofs are replaced. */
+export const lineageId = (token: Token): Uint8Array => HU(signedLineage(token));
+
 /** Import exact signed bytes. Counts drive reads only after checking remaining bytes. */
 export function decodeToken(input: Uint8Array): Token {
   // Verification awaits historical authority, so keep the decoded signed bytes independent of the caller buffer.

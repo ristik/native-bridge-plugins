@@ -33,9 +33,6 @@ export function sealEpochs(token: Token): SealEpochs {
 /** Every seal of a lineage: the certified transactions', then the deposit's when it has one. */
 export const allSeals = ({ proofs, deposit }: SealEpochs): bigint[] => deposit === undefined ? proofs : [...proofs, deposit];
 
-/** Positions of the seals too old for tip T. They are replaced before a token is handed over. */
-export const staleSeals = (tip: bigint, seals: readonly bigint[]): number[] => seals.flatMap((epoch, i) => epoch + 1n < tip ? [i] : []);
-
 export interface ReturnSeals {
   /** The epoch every seal of the return should have. */
   target: bigint;
@@ -70,9 +67,12 @@ export async function renewLineage(aggregator: Aggregator, trust: TrustInput, to
   return replaceProofs(token, (i) => next[i]);
 }
 
-/** The lineage with its seals older than `oldest` replaced, the deposit's by `witnessOf`. Undefined when there are none. Unverified. */
+/**
+ * The lineage with its seals older than `oldest` replaced, the deposit's by `witnessOf`, which can leave its certificate in place.
+ * Undefined when nothing changes. Unverified.
+ */
 export async function replaceOldSeals(aggregator: Aggregator, trust: TrustInput, token: Token, oldest: bigint,
-  witnessOf: (deposit: DepositProof) => Promise<Uint8Array>): Promise<Uint8Array | undefined> {
+  witnessOf: (deposit: DepositProof) => Promise<Uint8Array | undefined>): Promise<Uint8Array | undefined> {
   const { proofs, deposit } = sealEpochs(token);
   const witness = deposit !== undefined && deposit < oldest ? await witnessOf(depositOf(token)) : undefined;
   const renewed = proofs.some((epoch) => epoch < oldest) ? await renewLineage(aggregator, trust, token) : undefined;

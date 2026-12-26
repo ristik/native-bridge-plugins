@@ -599,7 +599,7 @@ export class FakeChain implements JsonRpc {
     this.accountSlots.set(registry, slots);
     this.certificateAuthority = { root: next, epoch };
     this.verifierTrust = await next.trust.snapshot();
-    for (const [e, r] of this.records) this.verifierTrust.blockHistory.set(e, { root: r.root, count: BigInt(r.count), sealEpoch: epoch });
+    for (const [e, r] of this.records) this.verifierTrust.recordBlockHistory(this.cfg, e, { root: r.root, count: BigInt(r.count), sealEpoch: epoch });
     await this.mine([]);
     await this.mine([]);
   }

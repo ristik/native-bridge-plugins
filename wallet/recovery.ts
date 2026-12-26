@@ -323,9 +323,11 @@ export function walletAdmission(w: Wallet, policy?: PayerPolicy, backup?: string
         await otherErc20Reserves(w, rec, payer));
       const a = uint(rec.a);
       const { segment } = await w.bridge.evm.vaultState(w.bridge.cfg.vault);
-      const plan = await preflightRecovery(w.pins.gamma, bytes(rec.source), w.trust, buildParams(w.pins.build),
-        release.deployment, release.calibration, limits, { ...release.backlog, signedStart: a, observed: segment },
-        rec.sealReceipt ? bytes(rec.sealReceipt) : undefined);
+      const plan = await w.bridge.verifyWithTrust(async (trust) => {
+        const { source, seal } = await w.bridge.planSeals(rec, trust);
+        return preflightRecovery(w.pins.gamma, source, trust, buildParams(w.pins.build), release.deployment, release.calibration, limits,
+          { ...release.backlog, signedStart: a, observed: segment }, seal);
+      });
       const calls = BigInt(plan.run.length) + plan.advance.calls + 1n;
       if ((replacing ?? await w.bridge.evm.nonce(payer)) + calls - 1n > limits.maxNonce) {
         throw new Nb2Error('CapacityPreflight', 'recovery schedule exceeds the declared nonce horizon');

@@ -26,11 +26,11 @@ const hex = (s: string): Uint8Array => fromHex(s)!;
 const { genesis, bundles } = load<{ genesis: string; bundles: { tip: number; bundle: string }[] }>('trust-bases.json');
 
 /** The wallet's history at a tip, with the records its registry has by then. */
-async function trustAt(tip: number, history?: History): Promise<TrustInput> {
+async function trustAt(tip: number, history?: History, gamma = native): Promise<TrustInput> {
   const trust = await TrustInput.fromBundle(hex(bundles.find((b) => b.tip === tip)!.bundle), hex(genesis));
   assert.equal(trust.history.tip!.epoch, BigInt(tip));
   for (const { epoch, root, count } of history?.records ?? []) {
-    if (epoch <= tip) trust.blockHistory.set(BigInt(epoch), { root: hex(root), count: BigInt(count), sealEpoch: BigInt(tip) });
+    if (epoch <= tip) trust.recordBlockHistory(decodeConfig(gamma, PRODUCTION_PARAMS), BigInt(epoch), { root: hex(root), count: BigInt(count), sealEpoch: BigInt(tip) });
   }
   return trust;
 }
@@ -53,7 +53,7 @@ const lineage = load<Base & { cases: { id: string; context: string; tip: number;
 for (const c of lineage.cases) {
   test(`lineage ${c.id}`, async () => {
     const gamma = hex(named(lineage.contexts, c.context).gamma);
-    const verified = verifyReturn(gamma, hex(c.evidence), await trustAt(c.tip, named(lineage.histories, c.history)), PRODUCTION_PARAMS);
+    const verified = verifyReturn(gamma, hex(c.evidence), await trustAt(c.tip, named(lineage.histories, c.history), gamma), PRODUCTION_PARAMS);
     if (c.reason === undefined) assert.equal(toHex(verdictAbi(await verified)), c.verdict);
     else await refused(verified, c.reason, c.id);
   });
@@ -77,13 +77,13 @@ for (const c of recovery.sessions) {
   test(`recovery ${c.id}`, async () => {
     const context = named(recovery.contexts, c.context);
     const history = named(recovery.histories, c.history);
-    const session = await RecoverySession.create(hex(context.gamma), hex(c.evidence), new RecoveryAuthority(await trustAt(c.steps[0].tip, history), async () => {}),
+    const session = await RecoverySession.create(hex(context.gamma), hex(c.evidence), new RecoveryAuthority(await trustAt(c.steps[0].tip, history, hex(context.gamma)), async () => {}),
       PRODUCTION_PARAMS, { salt: hex(context.generationSalt), pins: hex(context.pins), recovery: hex(context.recovery), runtimeHash: hex(context.recoveryRuntimeHash) });
     let from = 0;
     let seq = 0n;
     for (const [i, step] of c.steps.entries()) {
       const { count, receipt } = partsOf(hex(step.calldata));
-      const running = session.run(from, count, await trustAt(step.tip, history), receipt && { seq, receipt });
+      const running = session.run(from, count, await trustAt(step.tip, history, hex(context.gamma)), receipt && { seq, receipt });
       if (step.reason !== undefined) {
         // the wallet refuses the old receipt, or builds a packet whose oldest seal tells it that the chain at this tip won't take it
         assert.equal(step.reason, 'stale epoch');
@@ -137,7 +137,7 @@ for (const c of wallet.receives) {
     if (c.stateProof) {
       const proof = named(wallet.stateProofs, c.stateProof);
       const proven = await trustAt(c.tip);
-      proven.blockHistory.set(BigInt(proof.epoch), await recordOf(proven, proof));
+      proven.recordBlockHistory(cfg, BigInt(proof.epoch), await recordOf(proven, proof));
       trust.adoptBlockHistory(proven);
     }
     const held = verifyHeld(cfg, domainOf(native), trust, decodeToken(hex(c.evidence)));

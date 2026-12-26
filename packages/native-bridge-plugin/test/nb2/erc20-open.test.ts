@@ -26,7 +26,7 @@ import { genesisHead } from '../../src/nb2/segment.js';
 import { localOwner } from '../../src/nb2/tokenops.js';
 import { decodeUc } from '../../src/nb2/trust.js';
 import { nextEpoch } from '../rootfixture.js';
-import { successor } from './certification-fixtures.js';
+import { nextRootEpoch, successor } from './certification-fixtures.js';
 import { FakeAggregator, evmAccount, key, roundNow, setup } from './world.js';
 
 const hex = (b: Uint8Array) => `0x${toHex(b)}`;
@@ -258,6 +258,17 @@ function admissionFor(x: Awaited<ReturnType<typeof world>>): NonNullable<ReturnA
 }
 
 const recipient = bytes('0x' + 'ab'.repeat(20));
+
+test('an ERC20 return is priced, and priced again, after the committees of its seals retired', async () => {
+  const { x, held, store } = await heldPair();
+  let trust = x.tip.trust;
+  for (let i = 0; i < 3; i++) trust = await nextRootEpoch({ root: x.tip, chain: x.chain, agg: x.agg });
+  const bridge = await NativeBridgeV2.open({ ...x.options(), journal: store, refreshTrust: async () => trust });
+  const erc20Recovery = admissionFor(x);
+  const { record } = await bridge.planReturn(held, recipient, x.payer.address, { admission: { erc20Recovery } });
+  assert.equal(record.source, hex(held));
+  assert.deepEqual((await bridge.qualifyErc20Recovery(record, erc20Recovery)).runCuts, record.recovery!.runCuts);
+});
 
 test('the second deposit in one certified receipt mints and the bridge prices the ERC20 burn before calling the signer', async () => {
   const { x, bridge, owner, held } = await heldPair();

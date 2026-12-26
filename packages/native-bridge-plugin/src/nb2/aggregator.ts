@@ -6,6 +6,9 @@ import { UnicitySealQuorumSignaturesVerificationRule } from '@unicitylabs/state-
 import { CertificationData } from '@unicitylabs/state-transition-sdk/lib/api/CertificationData.js';
 import { BATCH_MAX_STATE_IDS, type InclusionProofBatch } from '@unicitylabs/state-transition-sdk/lib/api/IBatchAggregatorClient.js';
 import { InclusionProof } from '@unicitylabs/state-transition-sdk/lib/api/InclusionProof.js';
+import { JsonRpcDataError } from '@unicitylabs/state-transition-sdk/lib/api/json-rpc/JsonRpcDataError.js';
+import { JsonRpcNetworkError } from '@unicitylabs/state-transition-sdk/lib/api/json-rpc/JsonRpcNetworkError.js';
+import { JsonRpcResponseError } from '@unicitylabs/state-transition-sdk/lib/api/json-rpc/JsonRpcResponseError.js';
 import { StateId } from '@unicitylabs/state-transition-sdk/lib/api/StateId.js';
 import { ConsolidationError } from '@unicitylabs/state-transition-sdk/lib/consolidation/ConsolidationError.js';
 import { ProofConsolidator } from '@unicitylabs/state-transition-sdk/lib/consolidation/ProofConsolidator.js';
@@ -25,18 +28,48 @@ export interface SdkAggregatorOptions {
   routing?: ShardRouting;
 }
 
+/** How long one shard has to answer a request for newer proofs. */
+const RENEW_TIMEOUT_MS = 30_000;
+/** The aggregator's code for its limit of requests at a time. */
+const BUSY = -32006;
+
+/** Whether a failed read can succeed when it is repeated: no answer in time, a refused connection, a busy or failing server. */
+function worthRepeating(e: unknown): boolean {
+  if (BatchProofError.is(e)) return e.retryable;
+  const answer = e instanceof JsonRpcNetworkError ? e.rpcError : e;
+  if (answer instanceof JsonRpcDataError) return answer.code === BUSY || (answer.data as { retryable?: unknown } | null | undefined)?.retryable === true;
+  if (e instanceof JsonRpcNetworkError) return e.status !== 401 && e.status !== 403;
+  // the platform's own errors: a timeout, or a connection that failed
+  return !(e instanceof JsonRpcResponseError);
+}
+
+function notRenewed(e: unknown): never {
+  const what = `the aggregator did not prove the token's transactions again (${(BatchProofError.is(e) && e.detail) || (e as Error).message})`;
+  return worthRepeating(e) ? refuse('AggregatorUnavailable', `${what}. Try again shortly`, e) : refuse('EvidenceMissing', what, e);
+}
+
+/** Each proof by itself, from a shard whose aggregator doesn't know the common request. */
+async function singleProofs(endpoint: IShardEndpoint, states: readonly StateId[], timeoutMs: number): Promise<Uint8Array[]> {
+  const out: Uint8Array[] = [];
+  for (const state of states) {
+    const { inclusionProof } = await endpoint.client.getInclusionProof(state, { signal: AbortSignal.timeout(timeoutMs) }).catch(notRenewed);
+    if (!inclusionProof) return refuse('ProviderFault', 'the aggregator answered without a proof');
+    out.push(inclusionProof.toCBOR());
+  }
+  return out;
+}
+
 /** One shard's proofs of these states, all under one certificate: the latest one, and the rest of a long list by the same root. */
-async function shardProofs(endpoint: IShardEndpoint, states: readonly StateId[]): Promise<Uint8Array[]> {
+async function shardProofs(endpoint: IShardEndpoint, states: readonly StateId[], timeoutMs: number): Promise<Uint8Array[]> {
   const out: Uint8Array[] = [];
   let stateRoot: DataHash | undefined;
   for (let from = 0; from < states.length; from += BATCH_MAX_STATE_IDS) {
     let batch: InclusionProofBatch;
     try {
-      batch = await endpoint.client.getInclusionProofs(states.slice(from, from + BATCH_MAX_STATE_IDS), { stateRoot });
+      batch = await endpoint.client.getInclusionProofs(states.slice(from, from + BATCH_MAX_STATE_IDS), { stateRoot, signal: AbortSignal.timeout(timeoutMs) });
     } catch (e) {
-      if (!BatchProofError.is(e)) throw e;
-      const what = `the aggregator did not prove the token's transactions again (${e.detail ?? e.kind})`;
-      return refuse('EvidenceMissing', e.retryable ? `${what}. Try again shortly` : what, e);
+      if (BatchProofError.is(e) && e.kind === 'unsupported') return singleProofs(endpoint, states, timeoutMs);
+      return notRenewed(e);
     }
     for (const { inclusionProof } of batch.proofs) {
       if (!inclusionProof) return refuse('ProviderFault', 'the aggregator answered without a proof');
@@ -52,7 +85,7 @@ async function shardProofs(endpoint: IShardEndpoint, states: readonly StateId[])
  * Ask for the proofs of already certified transactions again: one batch per shard. The proofs of one shard share a certificate. With a
  * partition view all shards share a seal, without one each shard has its own. The answers are untrusted.
  */
-export async function renewProofs(routing: ShardRouting, proofs: readonly Uint8Array[], trust: TrustInput): Promise<Uint8Array[]> {
+export async function renewProofs(routing: ShardRouting, proofs: readonly Uint8Array[], trust: TrustInput, timeoutMs = RENEW_TIMEOUT_MS): Promise<Uint8Array[]> {
   const held = proofs.map((p) => InclusionProof.fromCBOR(p));
   const states = await Promise.all(held.map((p) => StateId.fromCertificationData(p.certificationData)));
   // two transactions of one state cannot both be certified: the verifier refuses the lineage, a batch request does too
@@ -73,7 +106,7 @@ export async function renewProofs(routing: ShardRouting, proofs: readonly Uint8A
   }
   const out: Uint8Array[] = [];
   await Promise.all([...groups].map(async ([endpoint, indexes]) => {
-    const renewed = await shardProofs(endpoint, indexes.map((i) => states[i]));
+    const renewed = await shardProofs(endpoint, indexes.map((i) => states[i]), timeoutMs);
     if (renewed.length !== indexes.length) refuse('ProviderFault', 'the aggregator returned another number of proofs');
     indexes.forEach((index, i) => { out[index] = renewed[i]; });
   }));
@@ -90,7 +123,7 @@ export class SdkAggregator implements Aggregator {
   }
 
   public renew(proofs: readonly Uint8Array[], trust: TrustInput): Promise<Uint8Array[]> {
-    return renewProofs(this.routing, proofs, trust);
+    return renewProofs(this.routing, proofs, trust, this.opts.timeoutMs);
   }
 
   public async certify(request: Uint8Array): Promise<Uint8Array> {

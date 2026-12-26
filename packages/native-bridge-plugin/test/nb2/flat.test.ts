@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { concat } from '../../src/bytes.js';
 import { decodeConfig, domainOf, PRODUCTION_PARAMS } from '../../src/nb2/config.js';
 import { TrustInput } from '../../src/nb2/trust.js';
-import { decodeToken, encodeToken, encodeMint, encodeTransfer, encodeCertification, lineageOf, stateId, tokenIdOf, valueData } from '../../src/nb2/token.js';
+import { decodeToken, encodeToken, encodeMint, encodeTransfer, encodeCertification, lineageId, lineageOf, stateId, tokenIdOf, valueData } from '../../src/nb2/token.js';
 import { decodeSplitJustification, decodeSumProof, encodeSplitJustification, encodeSumProof, parentLink, splitOutputCommitment, SumTree } from '../../src/nb2/split.js';
 import { mintRequest } from '../../src/nb2/tokenops.js';
 import { ascii, u16, u64, u256 } from '../../src/nb2/cbor.js';
@@ -363,7 +363,7 @@ test('transfer, split and return planning use the caller bytes captured at entry
   recipient.fill(0);
   const returned = await planning;
   assert.deepEqual(returned.recipient, payer.address);
-  assert.deepEqual(returned.returnId, HU(child));
+  assert.deepEqual(returned.returnId, lineageId(decodeToken(child)));
   const { burned } = await bridge.burn(returned.returnId, alice);
   assert.equal(decodeToken(burned).ancestors.length, 1);
 });

@@ -24,6 +24,9 @@ const EPOCH_RECORD = field('history.epoch');
 export const historyRecordSlots = (epoch: bigint): [bigint, bigint] =>
   [0n, 1n].map((i) => beInt(HE(EPOCH_RECORD, u256(epoch), u256(i)))) as [bigint, bigint];
 
+/** The chain a seal registry keeps the history of, as a configuration names it. */
+export interface ExecutionChain { evmPartition: number; evmShard: Uint8Array; executionGenesis: Uint8Array }
+
 /** What the registry stored when it installed an epoch: the root over blocks 0 .. count-1. */
 export interface HistoryRecord {
   root: Uint8Array;
@@ -32,7 +35,7 @@ export interface HistoryRecord {
   sealEpoch: bigint;
 }
 
-/** A block's place in the tree of one epoch's record. */
+/** A block's place in the tree of one epoch's record. As a node serves it, it is untrusted. */
 export interface HistoryWitness { epoch: bigint; siblings: Uint8Array[] }
 
 export const encodeHistoryWitness = (w: HistoryWitness): Uint8Array => concatBytes([u64(w.epoch), ...w.siblings]);
@@ -42,7 +45,10 @@ export function decodeHistoryWitness(b: Uint8Array): HistoryWitness {
   return { epoch: beInt(b.subarray(0, 8)), siblings: Array.from({ length: HISTORY_DEPTH }, (_, h) => b.slice(8 + 32 * h, 40 + 32 * h)) };
 }
 
-/** Whether block `number` with this hash is one of the blocks the record covers. */
+/**
+ * Whether block `number` with this hash is one of the blocks the record covers. The path alone decides that, because a leaf at or above
+ * the count is empty. The count is checked as well, as defence in depth.
+ */
 export function historyContains(record: HistoryRecord, number: bigint, blockHash: Uint8Array, siblings: readonly Uint8Array[]): boolean {
   if (number < 0n || number >= record.count || siblings.length !== HISTORY_DEPTH) return false;
   let node = blockHash;

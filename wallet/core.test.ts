@@ -17,7 +17,7 @@ import { toHex } from '../packages/native-bridge-plugin/src/bytes.js';
 import { B1_ADMISSION_SCHEMA, DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound } from '../packages/native-bridge-plugin/src/nb2/receipt-limit.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
-import { Nb2Error } from '../packages/native-bridge-plugin/src/nb2/errors.js';
+import { Nb2Error, WalletError, type WalletReason } from '../packages/native-bridge-plugin/src/nb2/errors.js';
 import { LocalKeySigner, signTx } from '../packages/native-bridge-plugin/src/nb2/evm.js';
 import { Journal } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { EvmReader } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
@@ -28,7 +28,7 @@ import { WORLD_GAS, key, roundNow, setup } from '../packages/native-bridge-plugi
 import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
 import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode } from './issuer.js';
 import { readRecoveryRelease } from './recovery.js';
-import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
+import { REGISTRY_LAG_MS, FileJournalStore, RegistryLagExpired, Wallet, burn, connectionOf, io, lockWallet, mint, pinsOf, planDeposit, planReturn, receive, redeem, retry, sendDeposit, split, transfer, type OpenOptions, type WalletConfig } from './core.js';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -417,6 +417,27 @@ test('redeem waits out a possible seal import lag before sending once', async ()
   assert.equal(notes.length, 1);
   assert.match(notes[0], /waiting for B1 registry import/);
   assert.equal(sends, 1);
+});
+
+test('mint and redeem wait for a node or an aggregator that cannot give a proof yet', async (t) => {
+  const { w } = await withCoin();
+  await burn(w, 'coin');
+  const { submitRedeem } = w.bridge;
+  const later: WalletReason[] = ['HistoryPending', 'AggregatorUnavailable'];
+  const failures = [...later];
+  const notes: string[] = [];
+  t.mock.method(w.bridge, 'submitRedeem', async (...args: Parameters<typeof submitRedeem>) => {
+    const reason = failures.shift();
+    if (reason) throw new WalletError(reason);
+    return submitRedeem.apply(w.bridge, args);
+  });
+  assert.equal((await redeem(w, 'coin', 0, 0, (note) => notes.push(note))).state, 'paid');
+  assert.deepEqual([failures.length, notes], [0, ['HistoryPending']]);
+  for (const reason of later) {
+    let calls = 0;
+    await retry(async () => { if (calls++ === 0) throw new WalletError(reason); }, undefined, 1, 0);
+    assert.equal(calls, 2, reason);
+  }
 });
 
 test('redeem opens no retry at the registry wait deadline', async (t) => {
