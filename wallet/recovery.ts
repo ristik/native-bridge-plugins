@@ -1168,23 +1168,18 @@ class PendingSeal extends WalletError {
   constructor(readonly txHash: Uint8Array, detail: string) { super('CompanionUnknown', detail); }
 }
 
-/** Only the visible seal at the tip can be waiting for its child. Use the block time
- * so a stalled chain, repeated polls or a new wallet process cannot restart the wait. */
+/** The child may arrive between the certified and latest reads. Use the seal's block
+ * time so a stalled chain, repeated polls or a new wallet process cannot restart the wait. */
 async function refuseUncertifiedSeal(w: Wallet, segment: bigint, detail: string): Promise<never> {
   const reader = w.bridge.evm;
   const { vault } = w.bridge.cfg;
-  const height = await reader.blockNumber();
-  const block = await reader.headerByNumber(height);
-  if (block && block.header.number === height) {
-    const age = Date.now() - Number(block.header.timestamp) * 1000;
-    if (age >= 0 && age < 120_000) {
-      const logs = await reader.logs(vault, [hx(TOPIC.SegmentSealed)], height, height);
-      const seal = logs.find(log => log.blockNumber === height && eq(log.blockHash, block.hash) &&
-        eq(log.address, vault) && log.topics.length === 2 && eq(log.topics[0], TOPIC.SegmentSealed) &&
-        beInt(log.topics[1]) + 1n === segment);
-      if (seal && await reader.headerByNumber(height + 1n) === null) {
-        throw new PendingSeal(seal.transactionHash, detail);
-      }
+  const seal = await reader.newestSeal(vault, w.pins.deploymentBlock);
+  if (seal && eq(seal.address, vault) && seal.topics.length === 2 && eq(seal.topics[0], TOPIC.SegmentSealed) &&
+      beInt(seal.topics[1]) + 1n === segment) {
+    const block = await reader.headerByNumber(seal.blockNumber);
+    if (block && block.header.number === seal.blockNumber && eq(block.hash, seal.blockHash)) {
+      const age = Date.now() - Number(block.header.timestamp) * 1000;
+      if (age >= -60_000 && age < 120_000) throw new PendingSeal(seal.transactionHash, detail);
     }
   }
   throw new WalletError('CompanionUnknown', detail);
@@ -1326,7 +1321,8 @@ async function gapHistory(w: Wallet, rec: ReturnRecord, session: RecoverySession
 
 export type PacketResult = { state: 'checkpoint'; txHash: Uint8Array }
   | { state: 'retry'; txHash: Uint8Array; packet: Cut['kind'] };
-export type RecoveryResult = Exclude<ReconcileResult, { state: 'not-paid' }> | PacketResult;
+export type RecoveryResult = Exclude<ReconcileResult, { state: 'not-paid' }> | PacketResult
+  | { state: 'pending'; waitingFor: 'seal'; txHash: Uint8Array };
 
 function retainPayment(w: Wallet, rec: ReturnRecord, txHash: string): void {
   const saved = loadRecovery(w, rec);
@@ -1643,7 +1639,7 @@ export async function recoverStep(w: Wallet, rec: ReturnRecord, policy: PayerPol
   try {
     return await runRecoveryStep(w, rec, policy);
   } catch (error) {
-    if (error instanceof PendingSeal) return { state: 'pending', txHash: error.txHash };
+    if (error instanceof PendingSeal) return { state: 'pending', waitingFor: 'seal', txHash: error.txHash };
     return reconcileAdvancedNonce(w, rec, error, policy);
   }
 }

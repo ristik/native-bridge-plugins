@@ -375,24 +375,45 @@ for (const childArrives of [true, false]) test(`a fresh seal awaits its child, w
   const reader = relay.bridge.evm;
   const seal = (await reader.newestSeal(w.bridge.cfg.vault, 1n))!;
   const block = (await reader.headerByNumber(seal.blockNumber))!;
-  let now = Number(block.header.timestamp) * 1000;
+  const sealTime = Number(block.header.timestamp) * 1000;
+  let now = sealTime;
   t.mock.method(Date, 'now', () => now);
   const sign = t.mock.method(relay.signer, 'signTransaction');
   const send = t.mock.method(reader, 'sendRaw');
   const copy = await restoreReturn(relay, file, caps);
   const resume = () => resumePayout(relay, copy, caps, false, true);
+  const pending = { state: 'pending', waitingFor: 'seal', txHash: seal.transactionHash };
   chain.faults.hideAllSeals = true;
   await assert.rejects(resume(), { reason: 'CompanionUnknown' });
   chain.faults.hideAllSeals = false;
-  assert.deepEqual(await resume(), { state: 'pending', txHash: seal.transactionHash });
+  now = sealTime - 60_001;
+  await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+  now = sealTime - 60_000;
+  assert.deepEqual(await resume(), pending);
+  now = sealTime;
+  if (childArrives) {
+    // The certified state still precedes the seal, but the latest read sees the child.
+    const vaultHeadAt = reader.vaultHeadAt.bind(reader);
+    const race = t.mock.method(reader, 'vaultHeadAt', async (...args: Parameters<typeof vaultHeadAt>) => {
+      const head = await vaultHeadAt(...args);
+      await chain.mine([]);
+      return head;
+    });
+    assert.deepEqual(await resume(), pending);
+    assert.equal(race.mock.callCount(), 1);
+    race.mock.restore();
+  } else {
+    now += 119_999;
+    assert.deepEqual(await resume(), pending);
+  }
+  assert.deepEqual((await relay.bridge.journal.ret(copy.returnId))!.sends, []);
   assert.equal(sign.mock.callCount(), 0);
   assert.equal(send.mock.callCount(), 0);
   if (childArrives) {
-    await chain.mine([]);
     assert.equal((await resume()).state, 'paid');
     assert.equal(send.mock.callCount(), 1);
   } else {
-    now += 120_000;
+    now = sealTime + 120_000;
     await assert.rejects(resume(), { reason: 'CompanionUnknown' });
     assert.equal(sign.mock.callCount(), 0);
     assert.equal(send.mock.callCount(), 0);
@@ -421,7 +442,7 @@ test('a fresh seal overtaking a saved settlement keeps the signed bytes offline 
   const block = (await reader.headerByNumber(seal.blockNumber))!;
   t.mock.method(Date, 'now', () => Number(block.header.timestamp) * 1000);
   const send = t.mock.method(reader, 'sendRaw');
-  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'pending', txHash: seal.transactionHash });
+  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'pending', waitingFor: 'seal', txHash: seal.transactionHash });
   assert.equal(send.mock.callCount(), 0);
   await chain.mine([]);
   assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');

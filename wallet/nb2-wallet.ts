@@ -308,10 +308,11 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       waitingFor = undefined;
       continue;
     }
-    const hash = hx(result.txHash);
-    if (hash !== waitingFor) {
-      say(`waiting for certification of ${hash}`);
-      waitingFor = hash;
+    const message = 'waitingFor' in result ? "waiting for certification of the vault's newest seal"
+      : `waiting for certification of ${hx(result.txHash)}`;
+    if (message !== waitingFor) {
+      say(message);
+      waitingFor = message;
     }
     await delay(PAYOUT_POLL_MS);
   }
