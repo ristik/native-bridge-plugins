@@ -339,7 +339,7 @@ pub(crate) fn verify_receipt_log_at(
     let header = if let Some(witness) = &p.witness {
         bind_trust(t, c)?;
         let header = historical_header(&p.header)?;
-        verify_block_in_history(t, witness, header.number_u64(), &he(&[&p.header]))?;
+        verify_block_in_history(t, c, witness, header.number_u64(), &he(&[&p.header]))?;
         header
     } else {
         let uc = verify_evm_uc(t, &p.uc, c)?;
@@ -370,15 +370,17 @@ pub(crate) fn verify_receipt_log_at(
     })
 }
 
-/// The registry's `blockInHistory` over the wallet's own proven record. A path counts at any age.
+/// The registry's `blockInHistory` over the wallet's own proven record. A path counts at any age. That the
+/// record is recent enough is checked here as well as where records are kept.
 pub fn verify_block_in_history(
     t: &TrustInput,
+    c: &Config,
     witness: &[u8],
     number: u64,
     block_hash: &[u8; 32],
 ) -> Result<()> {
     let w = decode_history_witness(witness)?;
-    let Some(record) = t.block_history(w.epoch) else {
+    let Some(record) = t.block_history(c, w.epoch) else {
         return Err(Error::Rule(Nb2Error {
             history_epoch: Some(w.epoch),
             ..Nb2Error::with_detail(

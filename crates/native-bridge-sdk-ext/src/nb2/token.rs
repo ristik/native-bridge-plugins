@@ -306,6 +306,11 @@ pub fn signed_lineage(t: &Token) -> Vec<u8> {
     replace_proofs(t, bare, Some(&[]))
 }
 
+/// What an operation on a token is filed under: it stays when the proofs are replaced.
+pub fn lineage_id(token: &Token) -> [u8; 32] {
+    hu(&[&signed_lineage(token)])
+}
+
 fn take<'a>(left: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     if n > left.len() {
         return fail(Rule::Length);

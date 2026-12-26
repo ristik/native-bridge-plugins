@@ -1549,7 +1549,8 @@ impl FakeChain {
                     seal_epoch: epoch,
                     ..record
                 };
-                st.verifier_trust.record_block_history(at, record);
+                st.verifier_trust
+                    .record_block_history(&self.cfg, at, record);
             }
             st.authority = next;
             self.mine(st, vec![]);

@@ -74,6 +74,7 @@ pub fn history_contains(
     block_hash: &[u8; 32],
     siblings: &[[u8; 32]],
 ) -> bool {
+    // A position from the count on is an empty leaf of the committed tree, so its path fails below too.
     if number >= record.count || siblings.len() != HISTORY_DEPTH {
         return false;
     }

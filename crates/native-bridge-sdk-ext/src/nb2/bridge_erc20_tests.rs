@@ -547,7 +547,7 @@ fn continuation_only_refuses_an_unaffordable_or_unqualified_plan() {
     );
     assert!(bridge
         .journal
-        .ret_for_update(&hex(&hu(&[&held])))
+        .ret_for_update(&hex(&lineage_id(&decode_token(&held).unwrap())))
         .unwrap()
         .is_none());
 
@@ -2125,7 +2125,8 @@ fn advance_after_portable_complete_uses_the_receipt_sequence() {
     assert_eq!(
         session
             .check_checkpoint(&trust, &advance.calldata, &plan, &archive)
-            .unwrap(),
+            .unwrap()
+            .endpoint,
         None
     );
 }

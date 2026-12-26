@@ -50,7 +50,7 @@ impl Trust {
     }
 
     /// The history at a tip, with the records its registry has by then.
-    fn at(&self, tip: u64, history: Option<&Value>) -> TrustInput {
+    fn at(&self, tip: u64, history: Option<(&Config, &Value)>) -> TrustInput {
         let bundle = rows(&self.0["bundles"])
             .iter()
             .find(|row| row["tip"] == tip)
@@ -59,10 +59,14 @@ impl Trust {
             TrustInput::from_bundle(&hex(&bundle["bundle"]), &arr(&hex(&self.0["genesis"])))
                 .unwrap();
         assert_eq!(trust.tip_epoch(), tip);
-        for record in history.map_or(&[][..], |history| rows(&history["records"])) {
+        for (cfg, record) in history
+            .into_iter()
+            .flat_map(|(cfg, history)| rows(&history["records"]).iter().map(move |r| (cfg, r)))
+        {
             let epoch = record["epoch"].as_u64().unwrap();
             if epoch <= tip {
                 trust.record_block_history(
+                    cfg,
                     epoch,
                     HistoryRecord {
                         root: arr(&hex(&record["root"])),
@@ -117,11 +121,12 @@ fn lineages() {
     let (file, trust) = (load("lineage.json"), Trust::new());
     assert_eq!(rows(&file["cases"]).len(), 47);
     for case in rows(&file["cases"]) {
+        let gamma = hex(&named(&file["contexts"], &case["context"])["gamma"]);
+        let cfg = decode_config(&gamma, &production_params()).unwrap();
         let trust = trust.at(
             case["tip"].as_u64().unwrap(),
-            Some(named(&file["histories"], &case["history"])),
+            Some((&cfg, named(&file["histories"], &case["history"]))),
         );
-        let gamma = hex(&named(&file["contexts"], &case["context"])["gamma"]);
         let verdict = verify_return(
             &gamma,
             &hex(&case["evidence"]),
@@ -166,7 +171,8 @@ fn recovery_sessions() {
     assert_eq!(rows(&file["sessions"]).len(), 7);
     for case in rows(&file["sessions"]) {
         let context = named(&file["contexts"], &case["context"]);
-        let history = Some(named(&file["histories"], &case["history"]));
+        let cfg = decode_config(&hex(&context["gamma"]), &production_params()).unwrap();
+        let history = Some((&cfg, named(&file["histories"], &case["history"])));
         let steps = rows(&case["steps"]);
         let first = trust.at(steps[0]["tip"].as_u64().unwrap(), history);
         let session = RecoverySession::create(
@@ -286,7 +292,7 @@ fn registry_records_and_received_tokens() {
             let proof = named(&file["stateProofs"], &case["stateProof"]);
             let mut proven = trust.at(tip, None);
             let record = record_of(&cfg, &proven, proof, &code).unwrap();
-            proven.record_block_history(proof["epoch"].as_u64().unwrap(), record);
+            proven.record_block_history(&cfg, proof["epoch"].as_u64().unwrap(), record);
             held.adopt_block_history(&proven);
         }
         let token = decode_token(&hex(&case["evidence"]))
@@ -311,6 +317,7 @@ fn registry_records_and_received_tokens() {
 fn replaced_proofs() {
     let (file, trust) = (load("wallet.json"), Trust::new());
     let gamma = hex(&file["contexts"][0]["gamma"]);
+    let cfg = decode_config(&gamma, &production_params()).unwrap();
     assert_eq!(rows(&file["replacements"]).len(), 3);
     for case in rows(&file["replacements"]) {
         let after = hex(&case["after"]);
@@ -322,7 +329,7 @@ fn replaced_proofs() {
         assert_eq!(seals.len() as u64, case["seals"].as_u64().unwrap());
         let trust = trust.at(
             case["tip"].as_u64().unwrap(),
-            Some(named(&file["histories"], &case["history"])),
+            Some((&cfg, named(&file["histories"], &case["history"]))),
         );
         let verdict = verify_return(&gamma, &after, &trust, &production_params()).unwrap();
         assert_eq!(

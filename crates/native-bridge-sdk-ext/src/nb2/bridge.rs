@@ -59,8 +59,8 @@ use super::issuer::{
 };
 use super::journal::*;
 use super::recovery::{
-    ArchivedSeals, CheckpointPlan, GapCursor, GapEntry, GapPredecessor, RecoveryAuthority,
-    RecoveryDeployment, RecoverySession,
+    ArchivedSeals, CheckedPacket, CheckpointPlan, GapCursor, GapEntry, GapPredecessor,
+    RecoveryAuthority, RecoveryDeployment, RecoverySession,
 };
 use super::recovery_cost::{
     admitted_recovery_gas, check_qualified_lineage, check_recovery_calibration,
@@ -79,15 +79,15 @@ use super::rules::{
 };
 use super::segment::{build_history, check_segment_log, genesis_head, Segment};
 use super::token::{
-    burn_predicate, decode_token, signature_predicate, signed_lineage, value_data, LineageLevel,
-    MintTx, Token, TransferTx, PRED_SIGNATURE,
+    burn_predicate, decode_token, lineage_id, signature_predicate, signed_lineage, value_data,
+    LineageLevel, MintTx, Token, TransferTx, PRED_SIGNATURE,
 };
 use super::tokenops::{
     append_transfer, certify_checked, child_mint, fresh_mask, mint_request, split_plan,
     token_of_child, token_of_mint, transfer_request, transfer_request_with, Aggregator,
     OwnerSigner, SplitOutput,
 };
-use super::trust::{bind_trust, TrustInput};
+use super::trust::{bind_trust, seal_epoch, TrustInput};
 use super::util::{arr, be_int, cat, u256, u256_64};
 use super::verify::{
     decode_evidence, encode_return_data, evidence_of, verify_held, verify_part, verify_split,
@@ -1357,15 +1357,20 @@ impl NativeBridgeV2 {
                 .as_ref()
                 .err()
                 .and_then(|e| e.rule().and_then(Nb2Error::history_needed));
-            if let Some(epoch) = needed.filter(|&e| !proven.contains(&(e, held.tip_epoch()))) {
+            // A record of an epoch the wallet doesn't know can't be proven. Unless the history is behind, the refusal is final.
+            let unknown = needed.is_some_and(|epoch| epoch > held.tip_epoch());
+            if let Some(epoch) =
+                needed.filter(|&e| !unknown && !proven.contains(&(e, held.tip_epoch())))
+            {
                 missing = Some(epoch);
                 continue;
             }
             if !refreshed
                 && self.refresh_trust.is_some()
-                && result
-                    .as_ref()
-                    .is_err_and(|e| e.rule().is_some_and(|rule| rule.retryable()))
+                && (unknown
+                    || result
+                        .as_ref()
+                        .is_err_and(|e| e.rule().is_some_and(|rule| rule.retryable())))
             {
                 self.sync_trust(Some(&held))?;
                 refreshed = true;
@@ -1929,15 +1934,17 @@ impl NativeBridgeV2 {
             ),
         );
         self.retrying_trust(|trust| {
-            let rp = self.evm.current_receipt_proof(&self.cfg, trust, &query)?;
-            let witness = rp.proof.witness.clone();
-            // The reason keeps the block's certificate even when that is too old to count: another device then rebuilds the same
-            // mint.
+            let held = self.evm.receipt_proof_mode(&query, None)?.proof;
+            // The reason always holds the block's certificate, however old, so every device builds the same mint from the seed. A
+            // witness that gives an old certificate its authority goes beside it.
+            let proof = self.evm.current_receipt(&self.cfg, trust, held)?;
+            let witness = proof.witness.clone();
+            let receipt_proof = encode_deposit_proof(&proof);
             let reason = encode_receipt_backing(&ReceiptBacking {
                 d: self.domain,
                 n,
                 r: self.secret_of(i),
-                proof: rp.proof,
+                proof,
             });
             // Enforce the offline verifier's framing before persisting a mint reason.
             let mut j = Self::decode_deposit_reason(&reason)?;
@@ -1949,7 +1956,7 @@ impl NativeBridgeV2 {
                     "the certified deposit is not the planned one",
                 );
             }
-            Ok((rp.encoded, reason))
+            Ok((receipt_proof, reason))
         })
     }
 
@@ -2318,7 +2325,15 @@ impl NativeBridgeV2 {
             replace_old_seals(&*self.aggregator, trust, &part, oldest, |trust, deposit| {
                 let number = super::header::decode_header(&deposit.header)?.number_u64();
                 let hash = he(&[&deposit.header]);
-                self.evm.history_witness(&self.cfg, trust, number, &hash)
+                match self.evm.history_witness(&self.cfg, trust, number, &hash) {
+                    Err(e)
+                        if e.rule().is_some_and(|r| r.rule == Rule::EvidencePruned)
+                            && trust.is_fresh(seal_epoch(&deposit.uc)?) =>
+                    {
+                        Ok(None)
+                    }
+                    witness => witness.map(Some),
+                }
             })?;
         Ok(renewed.unwrap_or_else(|| token.to_vec()))
     }
@@ -2439,12 +2454,12 @@ impl NativeBridgeV2 {
         Ok(self.verify_token(&out)?.token)
     }
 
-    /// The default split ID: H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(source))).
-    pub fn default_split_id(token: &[u8]) -> [u8; 32] {
-        hu(&[&c_arr(&[
+    /// The default split ID: H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(lineage ID of the source))).
+    pub fn default_split_id(token: &[u8]) -> Result<[u8; 32]> {
+        Ok(hu(&[&c_arr(&[
             &c_bytes(b"UNICITY_NB2_WALLET_SPLIT"),
-            &c_bytes(token),
-        ])])
+            &c_bytes(&lineage_id(&decode_token(token)?)),
+        ])]))
     }
 
     /// Split a held token into whole parts. The plan is journaled first, then
@@ -2467,7 +2482,7 @@ impl NativeBridgeV2 {
         split_id: Option<[u8; 32]>,
         allow_unreturnable: bool,
     ) -> Result<Vec<Vec<u8>>> {
-        let id = split_id.unwrap_or_else(|| Self::default_split_id(token));
+        let id = split_id.map_or_else(|| Self::default_split_id(token), Ok)?;
         self.locked(&format!("split/{}", hex(&id)), || {
             self.split_inner(token, owner, outputs, &id, allow_unreturnable)
         })
@@ -2673,7 +2688,7 @@ impl NativeBridgeV2 {
         payer: &[u8],
         state_read: Option<u64>,
     ) -> Result<ReturnPlan> {
-        let return_id = hu(&[token]);
+        let return_id = lineage_id(&decode_token(token)?);
         self.locked(&format!("return/{}", hex(&return_id)), || {
             let held = self.verify_token(token)?;
             if recipient.len() != 20 {
@@ -4175,7 +4190,7 @@ impl NativeBridgeV2 {
                 }
                 let source = unhex(&rec.source)?;
                 let held = self.verify_token(&source)?;
-                if hu(&[&source]) != *return_id || held.amount != amount {
+                if lineage_id(&decode_token(&source)?) != *return_id || held.amount != amount {
                     return refuse(
                         WalletReason::BadInput,
                         "planned return differs from the verified source and amount",
@@ -4443,21 +4458,27 @@ impl NativeBridgeV2 {
             ))
         };
         let (mut next, mut certificates, mut part) = plan(&burned)?;
-        // A replaced proof can bring a newer epoch, and the others follow it.
+        // A replaced proof can bring a newer epoch, and the others follow it. Until the EVM has imported that epoch nothing is asked
+        // for: the registry has no record yet that covers the blocks of the last one.
         for _ in 0..3 {
-            if next.replace.is_empty() {
+            if next.wait || next.replace.is_empty() {
                 break;
             }
-            burned = self.verify_burn_from(&burned, Some(next.target))?.0;
+            let current = self.verify_burn_from(&burned, Some(next.target))?.0;
+            if current == burned {
+                break; // there is nothing newer, and the check before the send judges what is held
+            }
+            burned = current;
             (next, certificates, part) = plan(&burned)?;
         }
-        if join && certificates > 1 {
+        if join && !next.wait && certificates > 1 {
             let joined = renew_lineage(&*self.aggregator, &self.trust(), &part)
                 .and_then(|joined| self.verify_burn(&joined))
                 .and_then(|(joined, _)| Ok((plan(&joined)?, joined)));
             // the held proofs pay as well
             if let Ok(((seals, count, _), joined)) = joined {
-                if !seals.wait && seals.replace.is_empty() && count < certificates {
+                if !seals.wait && seals.replace.len() <= next.replace.len() && count < certificates
+                {
                     burned = joined;
                 }
             }
@@ -5389,18 +5410,43 @@ impl NativeBridgeV2 {
             }
         }
         // Certified progress can overtake a signed Run or Advance. Its nonce still has to be used before the route goes on.
+        // The same holds when its proofs have expired, while a new call is only signed with proofs that count.
         let signed = checkpoint && packets.values().any(|old| request.same_call(old));
-        let (endpoint, lower) = match self.check_holder_checkpoint(record, &request.data) {
+        let checked = self
+            .check_holder_checkpoint(record, &request.data)
+            .and_then(|packet| {
+                if !signed {
+                    let (newest, oldest) = (packet.newest_seal, packet.oldest_seal);
+                    self.evm
+                        .check_return_import(&self.cfg, newest, oldest, None)?;
+                }
+                Ok(packet.endpoint)
+            });
+        let (endpoint, lower) = match checked {
             Ok(endpoint) => (endpoint, false),
-            Err(error)
-                if signed
-                    && error
+            Err(error) => {
+                let rule = |is: Rule| {
+                    error
                         .rule()
-                        .is_some_and(|rule| rule.rule == Rule::CapacityPreflight) =>
-            {
-                (None, true)
+                        .is_some_and(|rule| rule.rule == is || rule.innermost() == is)
+                };
+                let expired =
+                    rule(Rule::StaleSeal) || error.reason() == Some(WalletReason::SealsExpired);
+                if signed && (expired || rule(Rule::CapacityPreflight)) {
+                    (None, true)
+                } else if expired {
+                    return refuse(
+                        WalletReason::SealsExpired,
+                        if method == Some(&sel("run(bytes)")) {
+                            "a certificate of this Run or a later one has expired. Call settle_return_seals and open a new session on the burn it returns. When it returns the same burn, only the predecessor receipt needs its path (current_receipt)"
+                        } else {
+                            "the certificate of the predecessor receipt has expired. Give the receipt its path (current_receipt) and build the packet again"
+                        },
+                    );
+                } else {
+                    return Err(error);
+                }
             }
-            Err(error) => return Err(error),
         };
         self.check_earlier_checkpoints(record, &payer, request.nonce, &earlier)?;
         let mut packet = request.clone();
@@ -5529,12 +5575,12 @@ impl NativeBridgeV2 {
         Ok(true)
     }
 
-    /// Bind calldata to this return's session at its finalized checkpoint. Returns the segment a settlement proves through.
+    /// Bind calldata to this return's session at its finalized checkpoint.
     fn check_holder_checkpoint(
         &self,
         record: &ReturnRecord,
         calldata: &[u8],
-    ) -> Result<Option<u64>> {
+    ) -> Result<CheckedPacket> {
         let policy = self.holder_policy()?;
         let plan = &record.extra["recovery"];
         let progress = self.journal.finalized_recovery_progress(

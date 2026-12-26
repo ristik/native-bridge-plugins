@@ -718,12 +718,12 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         trust: &mut TrustInput,
         epoch: u64,
     ) -> Result<()> {
-        if trust.block_history(epoch).is_some() {
+        if trust.block_history(cfg, epoch).is_some() {
             return Ok(());
         }
         let head = self.certified_execution_head(cfg, trust)?;
         let record = self.history_record_at(&head, epoch, &SEAL_REGISTRY_CODE_HASH)?;
-        trust.record_block_history(epoch, record);
+        trust.record_block_history(cfg, epoch, record);
         Ok(())
     }
 
@@ -772,7 +772,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         let path = self.block_history_path(number)?;
         self.prove_history_record(cfg, trust, path.epoch)?;
         let witness = encode_history_witness(&path);
-        if verify_block_in_history(trust, &witness, number, hash).is_err() {
+        if verify_block_in_history(trust, cfg, &witness, number, hash).is_err() {
             return refuse(
                 WalletReason::ProviderFault,
                 format!("the served path does not place block {number} in the block history"),
@@ -796,8 +796,8 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
         Ok(proof)
     }
 
-    /// Read a receipt by its certificate, or by path where the certificate is no longer served, and give it an authority that
-    /// counts.
+    /// Read a receipt that may have lost its certificate: by path where that is no longer served or too old. A deposit is read by
+    /// `receipt_proof`, because its mint reason needs the certificate.
     pub(crate) fn current_receipt_proof(
         &self,
         cfg: &Config,
@@ -1337,7 +1337,7 @@ impl<R: JsonRpc + ?Sized> EvmReader<R> {
     }
 
     /// Without `witness_of` the proof carries the certificate of the receipt's block, with it only the block history witness.
-    fn receipt_proof_mode(
+    pub(crate) fn receipt_proof_mode(
         &self,
         query: &ReceiptQuery<'_>,
         witness_of: Option<&mut WitnessOf<'_>>,

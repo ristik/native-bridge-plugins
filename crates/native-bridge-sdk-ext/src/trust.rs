@@ -12,6 +12,7 @@
 //! plug-in).
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use unicity_token::api::bft::{HistoryError, TrustBaseHistory, UnicityCertificate};
 use unicity_token::api::NetworkId;
@@ -19,14 +20,27 @@ use unicity_token::verify::{verify_certificate_of_partition, SealSession, Verifi
 
 use crate::error::{NativeError as E, Result};
 use crate::nb2::block_history::HistoryRecord;
+use crate::nb2::config::Config;
+
+/// EVM partition, shard, execution genesis and epoch.
+type RecordKey = (u32, Vec<u8>, [u8; 32], u64);
+
+fn record_key(cfg: &Config, epoch: u64) -> RecordKey {
+    (
+        cfg.evm_partition,
+        cfg.evm_shard.clone(),
+        cfg.execution_genesis,
+        epoch,
+    )
+}
 
 /// The installed trust: the held SDK history and its genesis EntryID.
 #[derive(Debug, Clone)]
 pub struct TrustInput {
     history: TrustBaseHistory,
     id: [u8; 32],
-    /// The seal registry's block history records by epoch, each proven under a certificate this history verified.
-    block_history: BTreeMap<u64, HistoryRecord>,
+    /// The seal registries' block history records by chain and epoch, each proven under a certificate this history verified.
+    block_history: BTreeMap<RecordKey, HistoryRecord>,
 }
 
 /// Two inputs are the same trust when they hold the same history. The proven records are only kept along with it.
@@ -69,23 +83,23 @@ impl TrustInput {
         epoch <= tip && tip - epoch <= 1
     }
 
-    /// The proven block history record of an epoch, while the certificate it was proven under counts.
-    pub fn block_history(&self, epoch: u64) -> Option<&HistoryRecord> {
+    /// The proven record of an epoch in the block history of a chain, while the certificate it was proven under counts.
+    pub fn block_history(&self, cfg: &Config, epoch: u64) -> Option<&HistoryRecord> {
         self.block_history
-            .get(&epoch)
+            .get(&record_key(cfg, epoch))
             .filter(|record| self.is_fresh(record.seal_epoch))
     }
 
     /// Keep a record the caller has proven under a certificate of `record.seal_epoch`.
-    pub fn record_block_history(&mut self, epoch: u64, record: HistoryRecord) {
-        self.block_history.insert(epoch, record);
+    pub fn record_block_history(&mut self, cfg: &Config, epoch: u64, record: HistoryRecord) {
+        self.block_history.insert(record_key(cfg, epoch), record);
     }
 
     /// Keep what was proven under a history this one extends.
     pub fn adopt_block_history(&mut self, from: &TrustInput) {
-        for (&epoch, &record) in &from.block_history {
+        for (key, &record) in &from.block_history {
             if self.is_fresh(record.seal_epoch) {
-                self.block_history.insert(epoch, record);
+                self.block_history.insert(key.clone(), record);
             }
         }
     }

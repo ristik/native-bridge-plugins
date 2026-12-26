@@ -187,6 +187,8 @@ pub enum WalletReason {
     SealsExpired,
     /// The node is still computing its block history: ask again, or ask another node.
     HistoryPending,
+    /// The aggregator, or one shard, did not answer or is busy: ask again.
+    AggregatorUnavailable,
     /// A step on a plan whose journal entry was not durably written first.
     JournalNotPersisted,
     /// A compare-and-swap of a journal record lost to another writer.
@@ -225,6 +227,7 @@ impl WalletReason {
             WalletReason::ImportLag => "ImportLag",
             WalletReason::SealsExpired => "SealsExpired",
             WalletReason::HistoryPending => "HistoryPending",
+            WalletReason::AggregatorUnavailable => "AggregatorUnavailable",
             WalletReason::JournalNotPersisted => "JournalNotPersisted",
             WalletReason::JournalConflict => "JournalConflict",
             WalletReason::RecipientRefused => "RecipientRefused",
@@ -300,6 +303,7 @@ impl Error {
                     WalletReason::ImportLag
                         | WalletReason::TrustSyncRequired
                         | WalletReason::HistoryPending
+                        | WalletReason::AggregatorUnavailable
                 )
             )
     }

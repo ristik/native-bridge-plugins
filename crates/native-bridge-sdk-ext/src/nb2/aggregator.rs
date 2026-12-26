@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use unicity_token::api::{CertificationData, StateId};
 use unicity_token::cbor::Decoder;
 use unicity_token::client::{
-    AggregatorClient, BatchAggregatorClient, BatchFailure, BatchProof, BatchRequest,
+    rpc_code, AggregatorClient, BatchAggregatorClient, BatchFailure, BatchProof, BatchRequest,
     RequestOptions, StateRoot, MAX_BATCH_STATE_IDS,
 };
 
@@ -30,6 +30,10 @@ use super::trust::TrustInput;
 /// `StateUnknown`, authentication, configuration and transport errors are not.
 pub type NotYet<E> = Box<dyn Fn(&E) -> bool + Send + Sync>;
 
+/// Which errors mean that the aggregator could not be reached. For the SDK's `HttpAggregatorClient` that is
+/// `|e| matches!(e, HttpError::Transport(_)) || matches!(e, HttpError::Http { status, .. } if !matches!(status, 401 | 403))`.
+pub type Unreachable<E> = Box<dyn Fn(&E) -> bool + Send + Sync>;
+
 /// Reads the proofs of these states from one certified view.
 type ReadBatch<C> = fn(&C, &[StateId], Duration) -> Result<Vec<Vec<u8>>>;
 
@@ -37,6 +41,7 @@ type ReadBatch<C> = fn(&C, &[StateId], Duration) -> Result<Vec<Vec<u8>>>;
 pub struct SdkAggregator<C: AggregatorClient> {
     pub client: C,
     pub not_yet: NotYet<C::Error>,
+    pub unreachable: Unreachable<C::Error>,
     pub poll: Duration,
     pub timeout: Duration,
     pub sleep: Box<dyn Fn(Duration) + Send + Sync>,
@@ -44,10 +49,11 @@ pub struct SdkAggregator<C: AggregatorClient> {
 }
 
 impl<C: AggregatorClient> SdkAggregator<C> {
-    pub fn new(client: C, not_yet: NotYet<C::Error>) -> Self {
+    pub fn new(client: C, not_yet: NotYet<C::Error>, unreachable: Unreachable<C::Error>) -> Self {
         SdkAggregator {
             client,
             not_yet,
+            unreachable,
             poll: Duration::from_millis(2_000),
             timeout: Duration::from_millis(120_000),
             sleep: Box::new(std::thread::sleep),
@@ -63,6 +69,27 @@ impl<C: BatchAggregatorClient> SdkAggregator<C> {
         self.batch = Some(read_batch);
         self
     }
+}
+
+/// Whether a failed batch read can succeed when it is repeated: no answer in time, a refused connection, a busy or failing server.
+fn worth_repeating(e: &BatchFailure) -> bool {
+    match e {
+        BatchFailure::Timeout | BatchFailure::Transport(_) => true,
+        BatchFailure::Http { status } => !matches!(status, 401 | 403),
+        BatchFailure::Rpc {
+            code, retryable, ..
+        } => *code == rpc_code::CONCURRENCY_LIMIT || *retryable == Some(true),
+        _ => false,
+    }
+}
+
+fn not_renewed(again: bool, e: &dyn core::fmt::Display) -> Error {
+    let what = format!("the aggregator did not prove the token's transactions again ({e})");
+    if again {
+        let what = format!("{what}. Try again shortly");
+        return super::errors::wallet_err(WalletReason::AggregatorUnavailable, what);
+    }
+    super::errors::wallet_err(WalletReason::EvidenceMissing, what)
 }
 
 /// The proofs of these states under one certificate: the latest one, and the rest of a long list by the same root.
@@ -83,22 +110,7 @@ fn read_batch<C: BatchAggregatorClient>(
         };
         let batch = client
             .get_inclusion_proofs(&request, &options)
-            .map_err(|e| {
-                let again = matches!(
-                    e,
-                    BatchFailure::Rpc {
-                        retryable: Some(true),
-                        ..
-                    } | BatchFailure::Timeout
-                );
-                super::errors::wallet_err(
-                    WalletReason::EvidenceMissing,
-                    format!(
-                        "the aggregator did not prove the token's transactions again ({e}){}",
-                        if again { ". Try again shortly" } else { "" }
-                    ),
-                )
-            })?;
+            .map_err(|e| not_renewed(worth_repeating(&e), &e))?;
         for BatchProof { proof, .. } in &batch.proofs {
             out.push(proof.to_cbor());
             if let (StateRoot::Latest, Some(Ok(root))) = (
@@ -189,10 +201,10 @@ where
             .iter()
             .map(|sid| match self.client.get_inclusion_proof(sid) {
                 Ok(proof) => Ok(proof.to_cbor()),
-                Err(e) => refuse(
-                    WalletReason::EvidenceMissing,
-                    format!("the aggregator did not prove the token's transactions again: {e:?}"),
-                ),
+                Err(e) => Err(not_renewed(
+                    (self.not_yet)(&e) || (self.unreachable)(&e),
+                    &format_args!("{e:?}"),
+                )),
             })
             .collect()
     }

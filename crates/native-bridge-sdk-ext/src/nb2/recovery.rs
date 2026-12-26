@@ -652,7 +652,6 @@ impl RecoverySession {
     /// construction authenticates, and require byte equality. An Advance must carry the admitted
     /// batch, a settlement less. Their witnesses must equal the exclusion proofs of the archived
     /// seals that fold to the vault head certified with the vault's current segment count.
-    /// Returns the segment a settlement proves through.
     #[cfg(feature = "host")]
     pub(crate) fn check_checkpoint(
         &self,
@@ -660,7 +659,7 @@ impl RecoverySession {
         calldata: &[u8],
         plan: &CheckpointPlan<'_>,
         archive: &dyn Fn(u64, &TrustInput) -> Result<ArchivedSeals>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<CheckedPacket> {
         let CheckpointPlan {
             run_cuts,
             advance_gaps,
@@ -681,7 +680,7 @@ impl RecoverySession {
         };
         let settle = calldata[..4] == he(&[b"redeemRecovered(bytes)"])[..4];
         let mut endpoint = None;
-        let rebuilt = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
+        let (rebuilt, newest_seal, oldest_seal) = if calldata[..4] == he(&[b"run(bytes)"])[..4] {
             if covered.is_some() || completed >= run_cuts.len() {
                 return mismatch();
             }
@@ -701,7 +700,13 @@ impl RecoverySession {
                 };
                 Some((sequence, receipt))
             };
-            self.run(from, run_cuts[completed], trust, prior)?.calldata
+            let run = self.run(from, run_cuts[completed], trust, prior)?;
+            let oldest = self.oldest_seal(from).into_iter();
+            (
+                run.calldata,
+                run.required_signer_epoch,
+                oldest.chain(run.oldest_signer_epoch).min(),
+            )
         } else if settle || calldata[..4] == he(&[b"advanceGaps(bytes)"])[..4] {
             if completed < run_cuts.len()
                 || (completed == run_cuts.len()) != covered.is_none()
@@ -810,14 +815,23 @@ impl RecoverySession {
             } else {
                 GapEntry::Advance
             };
-            self.gaps(entry, trust, &prior, &gaps, start)?.calldata
+            let packet = self.gaps(entry, trust, &prior, &gaps, start)?;
+            (
+                packet.calldata,
+                packet.required_signer_epoch,
+                packet.oldest_signer_epoch,
+            )
         } else {
             return mismatch();
         };
         if rebuilt != calldata {
             return mismatch();
         }
-        Ok(endpoint)
+        Ok(CheckedPacket {
+            endpoint,
+            newest_seal,
+            oldest_seal,
+        })
     }
 
     fn event(&self, kind: EventKind, data: Vec<u8>) -> RecoveryEvent {
@@ -1164,21 +1178,6 @@ pub fn recovery_rpc_source<'a, R: super::rpc::JsonRpc + ?Sized>(
     }
 }
 
-/// A recovery receipt with an authority that counts under `trust`: its certificate, or its block's place in the block history once
-/// that is too old or no longer served. The records it proves are kept on `trust`.
-#[cfg(feature = "host")]
-pub fn current_recovery_receipt<R: super::rpc::JsonRpc + ?Sized>(
-    reader: &super::rpc::EvmReader<R>,
-    cfg: &Config,
-    trust: &mut TrustInput,
-    tx_hash: &Hash,
-    emitter: &[u8; 20],
-    event: &RecoveryEvent,
-) -> Result<Vec<u8>> {
-    let query = super::rpc::ReceiptQuery::recovery(tx_hash, emitter, event);
-    Ok(reader.current_receipt_proof(cfg, trust, &query)?.encoded)
-}
-
 pub struct GapCursor {
     pub next: u64,
     pub head: Hash,
@@ -1201,6 +1200,15 @@ pub(crate) struct CheckpointPlan<'a> {
     pub sequence: u64,
     pub covered: Option<u64>,
     pub start_head: Hash,
+}
+/// A packet that continues its session.
+#[cfg(feature = "host")]
+pub(crate) struct CheckedPacket {
+    /// The segment a settlement proves through.
+    pub endpoint: Option<u64>,
+    pub newest_seal: u64,
+    /// The oldest seal of the packet and, for a Run, of those after it.
+    pub oldest_seal: Option<u64>,
 }
 pub struct GapPredecessor<'a> {
     pub seq: u64,

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use native_bridge_sdk_ext::nb2::abi::{address_word, selector};
+use native_bridge_sdk_ext::nb2::abi::{address_word, redeem_calldata, selector};
 use native_bridge_sdk_ext::nb2::bridge::{
     B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
     Erc20ReturnRecovery, HolderAdmissionPrice, HolderReleaseAdmission, NativeBridgeV2,
@@ -287,12 +287,12 @@ fn world(wuct: bool) -> (World, RecoveryDeployment) {
     )
 }
 
-fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
+fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner, n: u64) -> Vec<u8> {
     let amount = 100u64.into();
     let domain = bridge.domain;
-    let secret = [0x50; 32];
-    let tx = [0x51; 32];
-    let mut topics = vec![topic::deposited(), u256_64(1)];
+    let secret = [0x4f + n as u8; 32];
+    let tx = [0x5f + n as u8; 32];
+    let mut topics = vec![topic::deposited(), u256_64(n)];
     if let Some(erc20) = &world.cfg.erc20 {
         topics[0] = topic::erc20_deposited();
         topics.push(address_word(&erc20.token));
@@ -317,14 +317,14 @@ fn mint(world: &World, bridge: &NativeBridgeV2, owner: &CountOwner) -> Vec<u8> {
         .unwrap();
     let reason = encode_receipt_backing(&ReceiptBacking {
         d: domain,
-        n: 1,
+        n,
         r: secret,
         proof: proof.proof,
     });
     let mint = mint_request(&MintTx {
         network: world.cfg.network,
         recipient: signature_predicate(&owner.public_key()),
-        salt: deposit_salt(&domain, 1, &secret).to_vec(),
+        salt: deposit_salt(&domain, n, &secret).to_vec(),
         ty: world.cfg.ty.to_vec(),
         justification: Some(reason),
         data: Some(value_data(&world.cfg.aid, &amount)),
@@ -479,7 +479,7 @@ impl Holder {
             prices: Default::default(),
             gaps: Default::default(),
         };
-        holder.token = mint(&holder.world, &holder.open(), &holder.owner);
+        holder.token = mint(&holder.world, &holder.open(), &holder.owner, 1);
         holder
     }
 
@@ -1863,6 +1863,11 @@ fn a_session_with_expired_seals_starts_again_on_newer_ones() {
         holder.world.next_epoch();
     }
     let bridge = holder.open();
+    waits(
+        bridge.holder_recovery_bid(&id, &second, &[], None),
+        WalletReason::SealsExpired,
+        "settle_return_seals",
+    );
     let settled = bridge.settle_return_seals(&id).unwrap();
     assert_eq!(settled.eta, old.record.eta);
     assert_ne!(settled.burned, old.record.burned);
@@ -1887,6 +1892,29 @@ fn a_session_with_expired_seals_starts_again_on_newer_ones() {
     holder.pay(&signed, &route.record);
     assert_eq!(holder.open().reconcile(&id).unwrap().state(), "paid");
     assert_eq!(route.paid_count(), 1);
+}
+
+/// A Run whose certificates have expired is not signed. One signed before that can still be priced again: its nonce has to be used.
+#[test]
+fn a_run_with_expired_seals_is_only_priced_when_it_was_signed_before() {
+    for sign in [false, true] {
+        let holder = Holder::new(true);
+        let (id, record) = holder.burned();
+        let route = Route::new(&holder, id, record);
+        let run = route.run_request(1);
+        let bridge = holder.open();
+        let signed = sign.then(|| route.sign(&bridge, run.clone(), &[], None).unwrap());
+        for _ in 0..3 {
+            holder.world.next_epoch();
+        }
+        let history: Vec<_> = signed.iter().map(|tx| &tx.raw[..]).collect();
+        let bid = holder.open().holder_recovery_bid(&id, &run, &history, None);
+        if sign {
+            bid.unwrap();
+        } else {
+            waits(bid, WalletReason::SealsExpired, "settle_return_seals");
+        }
+    }
 }
 
 /// The payout that would close a segment waits for the vault's next admitted seal without spending anything.
@@ -2037,6 +2065,60 @@ fn an_ordinary_payout_is_replayed_rebid_or_rebuilt_at_its_nonce() {
         "paid"
     );
     assert_eq!((payer.count(), route.paid_count()), (2, 1));
+}
+
+#[test]
+fn a_saved_settlement_of_another_burn_is_not_sent() {
+    let holder = Holder::new(false);
+    let to = holder.payer.address();
+    let token = mint(&holder.world, &holder.open(), &holder.owner, 2);
+    // returned with another journal, because this one's payer is reserved for the first return
+    let elsewhere = holder.open_at(World::store());
+    let other = elsewhere
+        .plan_return(&token, &to, &to, None)
+        .unwrap()
+        .return_id;
+    elsewhere.burn(&other, &holder.owner).unwrap();
+    let other_burn = elsewhere.journal.ret(&hex(&other)).unwrap().unwrap();
+    let (id, _) = holder.burned();
+    let set_base = |fee| {
+        let chain = &holder.world.chain;
+        chain.holder_base_fee.store(fee, Ordering::SeqCst);
+        chain.mine_empty();
+        chain.mine_empty();
+    };
+    // fees rise during the signature, so that the packet is saved and not sent
+    let slow = SlowPayer::new(&holder.payer, || set_base(FEE_CAP));
+    refused(
+        holder.open().submit_redeem(&id, &slow),
+        Rule::CapacityPreflight,
+        "cannot cover current fees",
+    );
+    set_base(7);
+    let saved = holder.open().journal.ret(&hex(&id)).unwrap().unwrap();
+    let saved = &saved.sends[0];
+    let mut other = decode_signed_tx(&unhex(&saved.raw).unwrap())
+        .unwrap()
+        .request;
+    other.data = redeem_calldata(
+        &evidence_of(&unhex(other_burn.burned.as_deref().unwrap()).unwrap()),
+        &unhex(other_burn.eta.as_deref().unwrap()).unwrap(),
+        other_burn.a.parse().unwrap(),
+        &[],
+    );
+    let other = sign_tx(&holder.payer, &other).unwrap();
+    let swap = |text: String| {
+        text.replace(&saved.raw[2..], &hex(&other.raw)[2..])
+            .replace(&saved.hash[2..], &hex(&other.hash)[2..])
+    };
+    let entries = holder.store.dump().into_iter();
+    *holder.store.map.lock().unwrap() = entries.map(|(k, v)| (swap(k), swap(v))).collect();
+    refused(
+        holder.open().submit_redeem(&id, &holder.payer),
+        Rule::ClaimMismatch,
+        "carries another burn",
+    );
+    assert_eq!(holder.sends(), 0);
 }
 
 #[test]

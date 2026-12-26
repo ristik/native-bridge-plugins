@@ -52,11 +52,6 @@ pub fn seal_epochs(token: &Token) -> Result<SealEpochs> {
     })
 }
 
-/// Positions of the seals too old for tip T. They are replaced before a token is handed over.
-pub fn stale_seals(tip: u64, seals: &[u64]) -> Vec<usize> {
-    positions(seals, |epoch| epoch < tip.saturating_sub(1))
-}
-
 fn positions(seals: &[u64], replace: impl Fn(u64) -> bool) -> Vec<usize> {
     (0..seals.len()).filter(|&i| replace(seals[i])).collect()
 }
@@ -116,17 +111,18 @@ pub fn renew_lineage(
     Ok(replace_proofs(token, |i, _| Some(next[i].clone()), None))
 }
 
-/// The lineage with its seals older than `oldest` replaced, the deposit's by `witness_of`. `None` when there are none. Unverified.
+/// The lineage with its seals older than `oldest` replaced, the deposit's by `witness_of`, which can leave its certificate in place.
+/// `None` when nothing changes. Unverified.
 pub fn replace_old_seals(
     aggregator: &dyn Aggregator,
     trust: &mut TrustInput,
     token: &Token,
     oldest: u64,
-    witness_of: impl FnOnce(&mut TrustInput, &DepositProof) -> Result<Vec<u8>>,
+    witness_of: impl FnOnce(&mut TrustInput, &DepositProof) -> Result<Option<Vec<u8>>>,
 ) -> Result<Option<Vec<u8>>> {
     let SealEpochs { proofs, deposit } = seal_epochs(token)?;
     let witness = if deposit.is_some_and(|epoch| epoch < oldest) {
-        Some(witness_of(trust, &deposit_of(token)?)?)
+        witness_of(trust, &deposit_of(token)?)?
     } else {
         None
     };
