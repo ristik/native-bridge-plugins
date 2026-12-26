@@ -13,9 +13,18 @@ Before broadcasting a return, the wallet checks the destination's imported epoch
 A certificate counts only in the newest root epoch or the one before (bft-core#1702). The wallet handles this itself:
 
 - A deposit or seal receipt with an older certificate is proven by its block's place in the chain's block history. This needs a node that has every block since the genesis. A node that started from a checkpoint can never answer (`EvidencePruned`), one that has just started can't yet (`HistoryPending`: ask again).
-- Before a return the wallet replaces every older aggregator proof. It asks for all proofs in one request, so a deposit that is returned at once pays with a single aggregator certificate. In Rust, `SdkAggregator::with_batch_proofs()` turns the common request on; the aggregator has to support it.
+- To collect a deposit, the node also has to serve the certificate of its block, however old: the mint reason always holds it, so every device builds the same mint from the seed. Without it the wallet reports `EvidencePruned` and writes nothing.
+- Before a return the wallet replaces every older aggregator proof. It asks for all proofs in one request, so a deposit that is returned at once pays with a single aggregator certificate. In Rust, `SdkAggregator::with_batch_proofs()` turns the common request on; the aggregator has to support it. `SdkAggregator::new` takes two functions that tell it which client errors mean "not certified yet" and "not reachable". The TypeScript client falls back to single reads by itself.
 - A return through the recovery contract keeps its session over one change of the epoch. When two epochs have passed, and claims are still open, the wallet starts a new session with new proofs. The redemption ID stays the same, so nothing is paid twice.
 - A token handed over needs fresh proofs too. The receiver refuses older ones as `StaleSeal`. Replace them and send the token again.
+- `verifyToken` returns the token with its renewed proofs. A transfer, split or return started with the earlier bytes is found again with these.
+
+A recovery session is bound to the certificates its lineage had when it was opened. The reference wallet replaces an expired session itself. An integrator that builds the packets with `RecoverySession` does this:
+
+1. Before each packet, compare its oldest seal with the epoch the vault's chain has imported: `checkReturnImport(cfg, { epoch: requiredSignerEpoch, oldest })`, in Rust `check_return_import`. For a Run, `oldest` is the older one of the packet's `oldestSignerEpoch` and `session.oldestSeal(from)`, because the later Runs have to open their certificates too. Rust's `holder_recovery_bid` makes this check and reports `SealsExpired`.
+2. When a certificate of a Run has expired, call `settleReturnSeals(returnId)` (`settle_return_seals`). Open a new session on the `burned` bytes it returns and start again with the first Run. The redemption ID stays. The Runs are paid for again, so check the remaining budget.
+3. When it returns the same bytes, or all Runs are done, only the predecessor receipt is too old. Give it its path with `currentReceipt` (`current_receipt`) and build the packet again.
+4. A packet that is already signed still has to use its nonce. Replace its fee, or let it fail.
 
 This guide is for a wallet developer. It shows how to move native UCT between the EVM chain and Unicity with the TypeScript plug-in
 (`packages/native-bridge-plugin`, entry point `./nb2`). You don't handle segments, gap proofs or receipt tries yourself: the plug-in builds and
@@ -755,10 +764,12 @@ The table says what each error means and what your wallet does when it reaches y
 | `CompanionProvider` | any certificate read | the companion's witnesses are not exactly `[certificate, technical record]` | use another provider |
 | `StaleSeal` | verification | a proof is of an epoch before the last two | have the sender replace the proofs, or replace them yourself; the token is not invalid |
 | `HistoryPending` | any receipt with an old certificate | the node is still computing its block history | ask again shortly |
-| `SealsExpired` | submitting a return | the destination has moved two epochs past a proof of the packet | submit again: the wallet replaces the proofs and builds the packet again |
+| `AggregatorUnavailable` | replacing old proofs | the aggregator, or one shard, did not answer in time or is busy | ask again shortly |
+| `BlockHistory` | verification | the block isn't in the chain's history, or its path names an epoch the wallet doesn't know | refuse the token |
+| `SealsExpired` | submitting a return | the destination has moved two epochs past a proof of the packet | submit again: the wallet replaces the proofs and builds the packet again. For your own recovery session, see the top of this guide. |
 | `EvidencePruned` | any evidence read | this node no longer serves the companion, block or receipts | use another provider or an archive |
 | `ProviderFault` | any evidence read | the provider served data that contradicts itself (a wrong hash or root), or an answer over the gateway's 8 MiB cap (HTTP 413) | use another provider; for a 413 on logs the plug-in narrows the window itself |
-| `EvidenceMissing` | buildRedeem | a segment log was not served | use another provider. A missing log is never read as "not paid". |
+| `EvidenceMissing` | buildRedeem, replacing old proofs | a segment log was not served, or the aggregator refused to prove a transaction again | use another provider. A missing log is never read as "not paid". |
 | `SegmentLog` | buildRedeem | a served log has the wrong length, order or chain link | use another provider |
 | `NoEntryForEpoch` (also inside `SealReceipt`) | verification | a certificate's epoch is newer than the held trust history | extend the history (`refreshTrust`) and retry; the evidence is not invalid |
 | `SealReceipt` (other inner rules) | planReturn | the newest seal receipt does not verify | use another provider; nothing is burned |

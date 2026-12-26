@@ -68,6 +68,9 @@ An EVM signing attempt records its intended nonce in the slot before invoking th
 - `format` is `"unicity-nb2-journal"` and `version` is the number `1`. A reader refuses any other format, version or `kind`.
 - Unknown fields: a version 1 reader keeps them on rewrite and does not interpret them. A field this document marks optional may be
   absent.
+- The lineage ID of a token is `H_U` of its signed lineage: the token encoded with empty paths and certificates in its aggregator
+  proofs and without a block history witness (`lineageId`, Rust `lineage_id`). Those parts can be replaced, so an operation is found
+  again with the renewed bytes of its token.
 
 Every record carries `format`, `version`, `kind` and `domain`. The tables below list the remaining fields.
 
@@ -133,7 +136,7 @@ whose `rho` does not derive from this wallet's `k_w`.
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `"split"` | |
-| `splitId` | hex | 32 bytes; by default `H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(source)))` |
+| `splitId` | hex | 32 bytes; by default `H_U(C(b("UNICITY_NB2_WALLET_SPLIT"), b(lineageId)))` with the source's lineage ID |
 | `source` | hex | the held token being split |
 | `outputs` | array of `{ownerKey, amount, salt, token}` | each child's owner key (33 bytes), amount (dec), mint salt (32 bytes) and certified token (hex or `null`) |
 | `mask` | hex | the state mask of the manifest burn |
@@ -148,7 +151,7 @@ Each output may retain `mintProof` until its verified `token` is installed.
 
 ## `transfer`
 
-The TypeScript plug-in journals `transferId`, the recipient key (`recipient`), the signed `tx`, and its exact `request` before
+The TypeScript plug-in journals `transferId` (the lineage ID of the source), the recipient key (`recipient`), the signed `tx`, and its exact `request` before
 certification. It saves the returned `proof` before offline verification. Repeating the same source and recipient resumes this
 record. A different recipient for the same source is refused. Readers of the shared deposit, split and return records can
 leave this separate key alone.
@@ -169,7 +172,7 @@ hook and full burn verification before it can be used to redeem.
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `"return"` | |
-| `returnId` | hex | `H_U(source)` |
+| `returnId` | hex | the lineage ID of `source` |
 | `source` | hex | the held part before its burn |
 | `amount` | dec | its whole amount |
 | `recipient` | hex | the EVM recipient (20 bytes) |
