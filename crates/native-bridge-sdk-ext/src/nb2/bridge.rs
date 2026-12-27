@@ -390,7 +390,7 @@ impl HolderReleaseAdmission {
                 ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 1 } else { 64 })?,
                 max_run_calls: bounded("maxRunCalls", 1..=MAX_QUALIFIED_OPERATIONS as u64)?
                     as usize,
-                advance_batch: bounded("advanceBatch", if erc20 { 3..=3 } else { 1..=1024 })?
+                advance_batch: bounded("advanceBatch", if erc20 { 3..=64 } else { 1..=1024 })?
                     as usize,
                 reserve_segments: bounded("reserveSegments", 1..=1024)?,
                 settlement_retries: bounded("settlementRetries", 0..=64)?,

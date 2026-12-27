@@ -10,7 +10,7 @@ import { HISTORY_WITNESS_BYTES } from './block-history.js';
 import { MAX_SEGMENT } from './config.js';
 import { decodeReceiptBacking, encodeDepositProof, type DepositProof } from './deposit.js';
 import { decodeToken, type Token } from './token.js';
-import { B1_RECEIPT_BYTES, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
+import { B1_RECEIPT_BYTES, MAX_ISSUER_ADVANCE_BATCH, MAX_QUALIFIED_OPERATIONS, MAX_QUALIFIED_SPLITS, MAX_QUALIFIED_TRANSFERS, type RecoveryQuote, type RecoveryLimits } from './recovery-cost.js';
 
 export { B1_RECEIPT_BYTES } from './recovery-cost.js';
 export const B1_ROOT_REASON_BYTES = 26_571;
@@ -288,7 +288,7 @@ export function requireB1Envelope(envelope: AdmissionEnvelope | undefined): Admi
   const erc20 = bounds.assetClass === 'erc20-exact';
   if ((!erc20 && bounds.assetClass !== 'native-eoa') || !digest(bounds.evidenceSha256) ||
     !boundedInt(bounds.ordinaryAttempts, 0, erc20 ? 1 : 64) || !boundedInt(bounds.maxRunCalls, 1, MAX_QUALIFIED_OPERATIONS) ||
-    !boundedInt(bounds.advanceBatch, erc20 ? 3 : 1, erc20 ? 3 : 1024) || !boundedInt(bounds.reserveSegments, 1, 1024) ||
+    !boundedInt(bounds.advanceBatch, erc20 ? 3 : 1, erc20 ? MAX_ISSUER_ADVANCE_BATCH : 1024) || !boundedInt(bounds.reserveSegments, 1, 1024) ||
     !boundedInt(bounds.settlementRetries, 0, 64) ||
     !boundedInt(bounds.maxCalls, 1) || !boundedInt(bounds.maxReplacementsPerNonce, 0, 64)) {
     fail('CapacityPreflight', 'invalid B1 admission bounds');

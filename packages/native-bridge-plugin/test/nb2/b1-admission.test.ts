@@ -135,6 +135,8 @@ test('a release admits only its exact schema, class limits and bound digest', ()
   const erc20 = { assetClass: 'erc20-exact' } as const;
   assert.deepEqual(requireB1Envelope(envelope(erc20)), { ...release, ...erc20 });
   assert.equal(requireB1Envelope(envelope({ ...erc20, ordinaryAttempts: 1 })).ordinaryAttempts, 1);
+  assert.equal(requireB1Envelope(envelope({ ...erc20, advanceBatch: 64 })).advanceBatch, 64);
+  assert.throws(() => requireB1Envelope(envelope({ ...erc20, advanceBatch: 65 })), refusal);
   assert.equal(requireB1Envelope(envelope({ ...erc20, maxRunCalls: 604, maxCalls: 1024 })).maxRunCalls, 604);
   for (const change of [{ assetClass: 'other' as never }, { evidenceSha256: '0x' + '00'.repeat(32) }, { ordinaryAttempts: 65 }, { maxRunCalls: 0 },
     { maxRunCalls: 605 }, { advanceBatch: 0 }, { advanceBatch: 1025 }, { reserveSegments: 0 }, { reserveSegments: 1025 }, { settlementRetries: -1 }, { settlementRetries: 65 },
@@ -176,6 +178,14 @@ test('B1 class limits, complete cut selection and every Advance and settlement s
   }
   const calibration = { pins: new Uint8Array(32), runtimeHash: new Uint8Array(32), ranges: rows };
   const quote = (erc20: boolean, ranges = rows, maxCalls = 32) => quoteB1Recovery(token, held, 64n, 3, { ...calibration, ranges }, bounds, erc20, maxCalls);
+  const wide = [...rows.slice(0, 2), ...Array.from({ length: 64 }, (_, n) => row('advanceGaps', 0, n + 1)),
+    ...Array.from({ length: 64 }, (_, n) => row('redeemRecovered', 0, n))];
+  const issuer = (batch: number, ranges = wide) => quoteB1Recovery(token, held, 64n, batch, { ...calibration, ranges }, bounds, true, 32, true);
+  assert.equal(issuer(64).advance.shape.gaps, 64);
+  assert.throws(() => issuer(65), refusal);
+  for (const missing of wide.slice(2)) {
+    assert.throws(() => issuer(64, wide.filter((r) => r !== missing)), /unqualified full or short Advance or settlement suffix/);
+  }
   assert.deepEqual(quote(false).run.map((q) => q.shape.operations), [2]);
   const narrowRun = (operations: number, receipt: boolean, openingBytes: number): RecoveryCalibrationRange => ({
     ...row('run', operations, 0), minReceiptBytes: receipt ? 1 : 0,

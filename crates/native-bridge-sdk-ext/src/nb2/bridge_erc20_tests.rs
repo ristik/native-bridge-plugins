@@ -3040,6 +3040,30 @@ fn qualified_bids_follow_the_market_and_stay_within_the_payer_caps() {
 }
 
 #[test]
+fn issuer_batch_bounds_accept_the_old_profile_and_the_full_segment_batch() {
+    for (batch, valid) in [(2, false), (3, true), (64, true), (65, false)] {
+        let bounds = serde_json::json!({
+            "assetClass": "erc20-exact", "evidenceSha256": "01".repeat(32),
+            "ordinaryAttempts": 1, "maxRunCalls": 604, "advanceBatch": batch,
+            "reserveSegments": 256, "settlementRetries": 2, "maxCalls": 1024,
+            "maxReplacementsPerNonce": 2
+        });
+        let binding = serde_json::json!({
+            "specification": HOLDER_TERMS_SPECIFICATION.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+            "admissionBoundsSha256": hex0x(&release_json_digest(&bounds).unwrap())
+        });
+        let digest = release_json_digest(&binding).unwrap();
+        let envelope = serde_json::json!({
+            "schema": B1_ADMISSION_SCHEMA, "qualification": "qualified", "binding": binding, "bounds": bounds
+        });
+        assert_eq!(
+            HolderReleaseAdmission::from_envelope(&envelope, digest).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn the_release_bounds_the_route_from_the_signed_start() {
     let release = |max_calls| HolderReleaseAdmission {
         binding: [0; 32],

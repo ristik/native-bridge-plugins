@@ -420,7 +420,7 @@ The release publishes one `admissionEnvelope`:
 | `assetClass` | `native-eoa` or `erc20-exact` | |
 | `ordinaryAttempts` | ordinary settlements priced before the recovered route | 0 to 64, 0 or 1 for ERC20 |
 | `maxRunCalls` | Run transactions | 1 to 604, at most 32 for ERC20 |
-| `advanceBatch` | segments in one Advance | 1 to 1,024, 3 for ERC20 |
+| `advanceBatch` | segments in one Advance | 1 to 1,024, 3 to 64 for ERC20 |
 | `reserveSegments` | seals priced beyond those certified at the quote | 1 to 1,024 |
 | `settlementRetries` | recovered settlements that can be mined without paying | 0 to 64 |
 | `maxCalls` | all transactions of the route | at least 1 |
