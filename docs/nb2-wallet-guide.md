@@ -190,8 +190,10 @@ bounded by one durable `feeBudget` for the return.
 Your return competes with other EVM transactions at market fees. Before the burn is signed, the
 wallet prices the whole route at the payer's fee cap. The price covers every Run, the gap advances
 for the seals certified so far plus the release's `reserveSegments`, the settlement with its
-`settlementRetries`, and the admitted ordinary attempts. The CLI shows this reserve next to an
-estimate at the current base fee. It refuses the burn if the balance, the budget or the nonce limit
+`settlementRetries`, and the admitted ordinary attempts. The CLI first shows the expected transaction count,
+the gas limit for that route and its cost at the current base fee plus tip. It then shows the
+maximum reserve. The estimate assumes no new seals or failed payments. Actual gas use can be lower.
+The wallet refuses the burn if the balance, the budget or the nonce limit
 doesn't cover the reserve. Fees can use up the budget while the principal is still in the vault. The
 principal stays there for this return until the return is paid, and the CLI says so before the burn.
 Rust wallets show `HolderAdmissionPrice`, including its

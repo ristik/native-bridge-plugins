@@ -211,11 +211,12 @@ function payOthers(chain: FakeChain, payer: Wallet, vault: Parameters<VaultCall>
   }
 }
 
-const sealTestSegments = (chain: FakeChain, payer: Wallet, count: number, ...oversizedIndices: bigint[]) =>
+const sealTestSegments = (chain: FakeChain, payer: Wallet, count: number, oversizedIndices: bigint[] = [],
+  padding: number = LIMITS.receiptLeafNodeBytes) =>
   vaultCalls(chain, payer, Array.from({ length: count }, (): VaultCall => (vault) => {
     const index = vault.c;
     payOthers(chain, payer, vault, 0n, payer.bridge.cfg.K);
-    return oversizedIndices.includes(index) ? [{ address: MARKER, topics: [], data: new Uint8Array(LIMITS.receiptLeafNodeBytes) }] : [];
+    return oversizedIndices.includes(index) ? [{ address: MARKER, topics: [], data: new Uint8Array(padding) }] : [];
   }));
 
 /** Seal a segment as single payouts do: the transaction that closes it has no other payout, so its receipt fits the qualified class. */
@@ -357,6 +358,70 @@ async function reachSettlement(w: Wallet, rec: ReturnRecord, policy: PayerPolicy
   for (let i = 0; i < rec.recovery!.runCuts.length; i++) assert.equal((await recoverStep(w, rec, policy)).state, 'checkpoint');
 }
 
+for (const childArrives of [true, false]) test(`a fresh seal awaits its child, which ${childArrives ? 'arrives' : 'never arrives'}`, async (t) => {
+  const world = await setup(t);
+  const { w, chain, open, dir } = world;
+  await burn(w, 'coin', undefined, undefined, caps);
+  const rec = await w.returnRecord('coin');
+  const main = await verifyReturn(chain.gamma, evidenceOf(unhex(rec.burned!)), w.trust, TEST_PARAMS);
+  scriptRoute(t, world, rec, main);
+  await reachSettlement(w, rec, caps);
+  const file = join(dir, 'complete.json');
+  await publishReturnBackup(w, rec, file);
+  const sealer = await open('sealer');
+  const flush = t.mock.method(chain, 'flush', () => chain.mineUncertified());
+  await sealOthers(chain, sealer, 1);
+  flush.mock.restore();
+  const relay = await open('relay');
+  chain.fund(relay.signer.address, 10n ** 18n);
+  const reader = relay.bridge.evm;
+  const seal = (await reader.newestSeal(w.bridge.cfg.vault, 1n))!;
+  const block = (await reader.headerByNumber(seal.blockNumber))!;
+  const sealTime = Number(block.header.timestamp) * 1000;
+  let now = sealTime;
+  t.mock.method(Date, 'now', () => now);
+  const sign = t.mock.method(relay.signer, 'signTransaction');
+  const send = t.mock.method(reader, 'sendRaw');
+  const copy = await restoreReturn(relay, file, caps);
+  const resume = () => resumePayout(relay, copy, caps, false, true);
+  const pending = { state: 'pending', waitingFor: 'seal', txHash: seal.transactionHash };
+  chain.faults.hideAllSeals = true;
+  await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+  chain.faults.hideAllSeals = false;
+  now = sealTime - 60_001;
+  await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+  now = sealTime - 60_000;
+  assert.deepEqual(await resume(), pending);
+  now = sealTime;
+  if (childArrives) {
+    // The certified state still precedes the seal, but the latest read sees the child.
+    const vaultHeadAt = reader.vaultHeadAt.bind(reader);
+    const race = t.mock.method(reader, 'vaultHeadAt', async (...args: Parameters<typeof vaultHeadAt>) => {
+      const head = await vaultHeadAt(...args);
+      await chain.mine([]);
+      return head;
+    });
+    assert.deepEqual(await resume(), pending);
+    assert.equal(race.mock.callCount(), 1);
+    race.mock.restore();
+  } else {
+    now += 119_999;
+    assert.deepEqual(await resume(), pending);
+  }
+  assert.deepEqual((await relay.bridge.journal.ret(copy.returnId))!.sends, []);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+  if (childArrives) {
+    assert.equal((await resume()).state, 'paid');
+    assert.equal(send.mock.callCount(), 1);
+  } else {
+    now = sealTime + 120_000;
+    await assert.rejects(resume(), { reason: 'CompanionUnknown' });
+    assert.equal(sign.mock.callCount(), 0);
+    assert.equal(send.mock.callCount(), 0);
+  }
+});
+
 const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<never> => {
   const error = new RpcError(429, 0, reason);
   error.retryAfterMs = retryAfterMs;
@@ -393,6 +458,30 @@ for (const { name, wuct, batch, slow } of [
     ...Array.from({ length: advances }, () => ({ method: selector('advanceGaps(bytes)'), gaps: batch })),
     { method: selector('redeemRecovered(bytes)'), gaps: 1030 - advances * batch },
   ]);
+});
+
+test('a fresh seal overtaking a saved settlement keeps the signed bytes offline until certification', async (t) => {
+  const { holder, chain, rec, policy, open, paidEvents } = await burned(t);
+  await reachSettlement(holder, rec, policy);
+  const reader = holder.bridge.evm;
+  const offline = t.mock.method(reader, 'sendRaw', throttled('offline'));
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'pending');
+  offline.mock.restore();
+  const sealer = await open('sealer');
+  await sealOthers(chain, sealer, 1);
+  const flush = t.mock.method(chain, 'flush', () => chain.mineUncertified());
+  await sealOthers(chain, sealer, 1);
+  flush.mock.restore();
+  const seal = (await reader.newestSeal(holder.bridge.cfg.vault, 1n))!;
+  const block = (await reader.headerByNumber(seal.blockNumber))!;
+  t.mock.method(Date, 'now', () => Number(block.header.timestamp) * 1000);
+  const send = t.mock.method(reader, 'sendRaw');
+  assert.deepEqual(await resumePayout(holder, rec, policy), { state: 'pending', waitingFor: 'seal', txHash: seal.transactionHash });
+  assert.equal(send.mock.callCount(), 0);
+  await chain.mine([]);
+  assert.equal((await resumePayout(holder, rec, policy)).state, 'paid');
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(paidEvents(), 1);
 });
 
 test('native circulation uses the qualified batch limit before signing', async (t) => {
@@ -440,6 +529,17 @@ test('native circulation and B1 return planning share the deployment caps', asyn
   }
 });
 
+test('an immediate ERC20 return estimates one transaction while reserving the full recovery route', async t => {
+  const { holder, policy } = await qualified(t, { wuct: true, ordinary: true, reserveSegments: 256, maxCalls: 1024 });
+  const plan = await planReturn(holder, 'coin', undefined, undefined, policy);
+  const price = plan.price!;
+  assert.equal(price.estimatedFee, plan.gasLimit * 8n);
+  assert.equal(price.calls, 91n);
+  assert.equal(price.totalFee, BigInt(plan.record.recovery!.totalFee));
+  assert.match(price.marketFeeDisclosure, /^Expect 1 transaction using up to [\d,]+ gas\./);
+  assert.match(price.marketFeeDisclosure, /available for up to 91 transactions/);
+});
+
 test('a qualified quote prices the whole route at the payer cap and refuses what it cannot fund', async (t) => {
   const { holder, chain, open, policy, bounds } = await qualified(t);
   const balance = await holder.bridge.evm.balance(holder.signer.address);
@@ -447,8 +547,10 @@ test('a qualified quote prices the whole route at the payer cap and refuses what
   // one Run, the settlement and its retries; 32 later seals still fit the settlement's own 63 gaps
   assert.equal(price!.calls, BigInt(1 + 1 + bounds.settlementRetries));
   assert.equal(price!.baseFeePerGas, 7n);
-  assert.equal(price!.estimatedFee, price!.totalFee / policy.maxFeePerGas * 8n);
-  assert.match(price!.marketFeeDisclosure, /Fees can use up this budget while the principal is still in the vault\..*no deadline/);
+  assert.ok(price!.estimatedFee < price!.totalFee / policy.maxFeePerGas * 8n);
+  assert.match(price!.marketFeeDisclosure, /^Expect 2 transactions using up to [\d,]+ gas\. At current fees, that costs about [\d.]+ UCT\./);
+  assert.match(price!.marketFeeDisclosure, /available for up to 4 transactions/);
+  assert.doesNotMatch(price!.marketFeeDisclosure, /wei/);
   assert.deepEqual(Object.keys(record.recovery!.admission!).sort(),
     ['binding', 'block', 'blockHash', 'maxReplacementsPerNonce', 'receiptBytes', 'schema', 'startingNonce']);
   assert.equal(record.recovery!.qualifiedForMs, undefined);
@@ -1717,27 +1819,33 @@ test('a deposit with an oversized certified receipt cannot mint offline', async 
   assert.equal(aggregator.calls, calls);
 });
 
-for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole archived suffix and settles with oversized seal ${oversizedIndex}`, async (t) => {
-  const { w, open, chain, cfg, deployment } = await setup(t);
-  const release = w.release.recovery as { ranges: { max: { entry: string; gaps: number } }[] };
+for (const wuct of [false, true]) for (const oversizedIndex of [0, 2]) test(
+  `continuation authenticates the whole archived suffix and settles with oversized seal ${oversizedIndex} for ${wuct ? 'ERC20' : 'native'}`, async (t) => {
+  const production = wuct;
+  const params = production ? PRODUCTION_PARAMS : TEST_PARAMS;
+  const { w, open, chain, cfg, deployment } = await setup(t, false, production, wuct);
+  const release = w.release.recovery as { ranges: { max: { entry: string; gaps: number } }[]; signingWindows?: object };
+  if (wuct) release.signingWindows = { progressWindowMs: '1000', maxRunCalls: 32, advanceWindowMs: '1000' };
+  const policy = wuct ? { ...caps, feeWindowMs: 1_000_000n } : caps;
   release.ranges = release.ranges.filter(({ max }) => max.entry === 'run' || max.gaps <= 2);
-  const { eta } = await burn(w, 'coin', undefined, undefined, caps);
+  const { eta } = await burn(w, 'coin', undefined, undefined, policy);
   const rec = await w.returnRecord('coin');
   const evidence = evidenceOf(unhex(rec.burned!));
-  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), TEST_PARAMS, deployment);
-  const verdict = await verifyReturn(chain.gamma, evidence, w.trust, TEST_PARAMS);
+  const session = await RecoverySession.create(chain.gamma, evidence, new RecoveryAuthority(w.trust, async () => undefined), params, deployment);
+  const verdict = await verifyReturn(chain.gamma, evidence, w.trust, params);
   const complete = await session.run(0, session.operationCount, w.trust);
   chain.coldCall = async (_vault, to, data) => {
     if (!eq(to, deployment.recovery)) return;
     assert.deepEqual(data, complete.calldata);
     return [{ address: to, topics: complete.event.topics, data: complete.event.data }];
   };
-  const checkpoint = await recoverStep(w, rec, caps);
+  const checkpoint = await recoverStep(w, rec, policy);
   assert.equal(checkpoint.state, 'checkpoint');
   assert.ok('txHash' in checkpoint);
   const completion = await recoveryRpcSource(w.bridge.evm, checkpoint.txHash)(deployment.recovery, complete.event);
 
-  await sealTestSegments(chain, await open('shared-seal-producer'), 3, BigInt(oversizedIndex));
+  await sealTestSegments(chain, await open('shared-seal-producer'), 3, [BigInt(oversizedIndex)],
+    wuct ? 14_200 : LIMITS.receiptLeafNodeBytes);
   assert.equal(chain.vault.c, 3n);
   const before = unhex(rec.startHead);
   const seals = await w.bridge.evm.segmentLogs(cfg.vault, BigInt(rec.fromBlock), 0n, 3n);
@@ -1751,7 +1859,7 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
     ? [{ index: e.segment, before: e.before, after: e.after, z: e.ids, root: GapTree.build(e.ids)!.root }] : []);
   if (oversizedIndex === 0) {
     const fetchLogs = w.bridge.evm.segmentLogs.bind(w.bridge.evm);
-    const counterfeitIds = [1n, 2n, 3n, 4n].map(u256);
+    const counterfeitIds = Array.from({ length: Number(cfg.K) }, (_, i) => u256(BigInt(i + 1)));
     const tail = segments[2];
     const wrongData = segmentSealedData(tail.before, nextHead(chain.domain, tail.index, tail.before, GapTree.build(counterfeitIds)!.root), counterfeitIds);
     const sign = t.mock.method(w.signer, 'signTransaction', async () => { throw new Error('signer reached'); });
@@ -1763,7 +1871,7 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
       [(rows: typeof seals) => rows.filter((l) => !eq(l.topics[1], u256(2))), /archived segment range is incomplete/],
     ] as const) {
       w.bridge.evm.segmentLogs = async (...args) => change(await fetchLogs(...args));
-      await assert.rejects(recoverStep(w, rec, caps), error);
+      await assert.rejects(recoverStep(w, rec, policy), error);
       assert.equal(sign.mock.callCount(), 0);
       assert.equal(send.mock.callCount(), 0);
       assert.equal(chain.balanceOf(w.signer.address), payerBefore);
@@ -1775,7 +1883,7 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
     const sign = t.mock.method(w.signer, 'signTransaction', async () => { throw new Error('signer reached'); });
     const send = t.mock.method(w.bridge.evm, 'sendRaw', async () => { throw new Error('sender reached'); });
     chain.faults.hideSegments.add(2n);
-    await assert.rejects(recoverStep(w, rec, caps), /no SegmentSealed log of segment 2/);
+    await assert.rejects(recoverStep(w, rec, policy), /no SegmentSealed log of segment 2/);
     chain.faults.hideSegments.clear();
     const call = w.bridge.evm.rpc.call.bind(w.bridge.evm.rpc);
     const corrupt = t.mock.method(w.bridge.evm.rpc, 'call', async (method: string, params: unknown[]) => {
@@ -1784,11 +1892,11 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
       const proof = answer as { accountProof: string[] };
       return { ...proof, accountProof: ['0xc0'] };
     });
-    await assert.rejects(recoverStep(w, rec, caps), /certified state proof does not verify/);
+    await assert.rejects(recoverStep(w, rec, policy), /certified state proof does not verify/);
     corrupt.mock.restore();
     const state = await w.bridge.evm.vaultState(cfg.vault);
     const ahead = t.mock.method(w.bridge.evm, 'vaultState', async () => ({ ...state, segment: state.segment + 1n }));
-    await assert.rejects(recoverStep(w, rec, caps), { reason: 'CompanionUnknown' });
+    await assert.rejects(recoverStep(w, rec, policy), { reason: 'CompanionUnknown' });
     ahead.mock.restore();
     assert.equal(sign.mock.callCount(), 0);
     assert.equal(send.mock.callCount(), 0);
@@ -1805,7 +1913,7 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
     assert.deepEqual(data, advance.calldata);
     return [{ address: to, topics: gapEvent.topics, data: gapEvent.data }];
   };
-  const advanced = await recoverStep(w, rec, caps);
+  const advanced = await recoverStep(w, rec, policy);
   assert.equal(advanced.state, 'checkpoint');
   assert.ok('txHash' in advanced);
   const gapReceipt = await recoveryRpcSource(w.bridge.evm, advanced.txHash)(deployment.recovery, gapEvent);
@@ -1816,12 +1924,51 @@ for (const oversizedIndex of [0, 2]) test(`continuation authenticates the whole 
     if (!eq(to, cfg.vault) || hx(data.subarray(0, 4)) !== selector('redeemRecovered(bytes)')) return;
     assert.deepEqual(data, settle.calldata);
     const history = buildHistory(segments, eta, 0n, endpoint, before);
-    vault.redeem(eta, 0n, history.history, { ret: verdictAbi(verdict) });
+    vault.redeem(eta, 0n, history.history, { ret: verdictAbi({ ...verdict, asset: ASSET_UCT }) });
     return [];
   };
-  assert.equal((await recoverStep(w, rec, caps)).state, 'paid');
+  const send = t.mock.method(w.bridge.evm, 'sendRaw');
+  const paid = await recoverStep(w, rec, policy);
+  assert.equal(paid.state, 'paid');
+  const sends = send.mock.callCount();
+  const repeated = await recoverStep(w, rec, policy);
+  assert.deepEqual(repeated, paid);
+  assert.equal(send.mock.callCount(), sends);
   assert.equal(chain.vault.events.filter((e) => e.name === 'Paid' && eq(e.eta, eta)).length, 1);
   assert.equal(chain.vault.q, 0n);
+});
+
+for (const wuct of [false, true]) test(
+  `a ${wuct ? 'WUCT' : 'native'} settlement that closes the 64-payment segment stays paid while another seal arrives before certification`, async (t) => {
+  const { holder, open, chain, rec, policy, paidEvents } = await burned(t, { wuct });
+  await reachSettlement(holder, rec, policy);
+  const sealer = await open('sealer');
+  await sealOthers(chain, sealer, 2);
+  // Leave the next segment one payment short so the settlement itself is the 64th payment and seals it.
+  await vaultCalls(chain, sealer, [(vault) => (payOthers(chain, sealer, vault, 0n, chain.vault.cfg.K - 1n), [])]);
+  const beforeSegment = chain.vault.c;
+  const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+  chain.autoMine = false;
+  assert.equal((await recoverStep(holder, rec, policy)).state, 'pending');
+  assert.equal(sent.mock.callCount(), 1);
+  const raw = sent.mock.calls[0].arguments[0];
+  const { hash } = decodeSignedTx(raw);
+  const blockNumber = BigInt(chain.blocks.length);
+  await chain.mineUncertified();
+  assert.equal(chain.vault.c, beforeSegment + 1n, 'the settlement closed the 64-payment segment');
+  assert.equal(chain.blocks[Number(blockNumber)].uc, null, 'the payment block is not certified yet');
+  const uncertified = await recoverStep(holder, rec, policy);
+  assert.deepEqual(uncertified, { state: 'pending', txHash: hash });
+  assert.equal(sent.mock.callCount(), 1);
+  chain.autoMine = true;
+  // This seal lands as the certifying child of the payment block.
+  await sealOthers(chain, sealer, 1);
+  assert.equal(chain.vault.c, beforeSegment + 2n, 'another seal arrived while the payment was awaiting certification');
+  assert.ok(chain.blocks[Number(blockNumber)].uc, 'the final payment is in a certified block');
+  const paid = await recoverStep(holder, rec, policy);
+  assert.deepEqual(paid, { state: 'paid', txHash: hash, blockNumber });
+  assert.equal(paidEvents(), 1);
+  assert.equal(sent.mock.callCount(), 1);
 });
 
 for (const empty of [false, true]) test(
@@ -1848,7 +1995,7 @@ for (const empty of [false, true]) test(
     const state = await w.bridge.evm.vaultState(cfg.vault);
     t.mock.method(w.bridge.evm, 'vaultState', async () => ({ ...state, segment: start - 1n }));
   } else {
-    await sealTestSegments(chain, await open('two-wide-seals'), 2, 0n, 1n);
+    await sealTestSegments(chain, await open('two-wide-seals'), 2, [0n, 1n]);
     const seals = await w.bridge.evm.segmentLogs(cfg.vault, BigInt(rec.fromBlock), start, endpoint);
     assert.equal(seals.length, 2);
     for (const seal of seals) {
@@ -1949,7 +2096,7 @@ test('Run uses the certified endpoint when the unsigned vault read omits an over
   const { w, open, chain, cfg } = await setup(t);
   await burn(w, 'coin', undefined, undefined, caps);
   const rec = await w.returnRecord('coin');
-  await sealTestSegments(chain, await open('run-seal-producer'), 1, 0n);
+  await sealTestSegments(chain, await open('run-seal-producer'), 1, [0n]);
   chain.faults.hideSegments.add(0n);
   const state = await w.bridge.evm.vaultState(cfg.vault);
   t.mock.method(w.bridge.evm, 'vaultState', async () => ({ ...state, segment: 0n }));
@@ -1979,7 +2126,7 @@ for (const badFirst of [true, false]) test(`terminal previous-buffer settlement 
   assert.ok('txHash' in step);
   // Reopen the same journal for the faulty primary order.
   const relay = badFirst ? await open('holder', faulty) : w;
-  await sealTestSegments(chain, await open('previous-buffer-producer'), 2, 1n);
+  await sealTestSegments(chain, await open('previous-buffer-producer'), 2, [1n]);
   const [first] = chain.vault.events.filter((e) => e.name === 'SegmentSealed');
   const gap = GapTree.build(first.ids)!.prove(session.redemptionId)!;
   const proof = await recoveryRpcSource(w.bridge.evm, step.txHash)(deployment.recovery, complete.event);

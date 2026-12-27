@@ -5,7 +5,7 @@ use native_bridge_sdk_ext::nb2::abi::{address_word, redeem_calldata, selector};
 use native_bridge_sdk_ext::nb2::bridge::{
     B1PayerRenewal, BridgeOptions, Erc20ActivationPins, Erc20RecoveryCheckpoint,
     Erc20ReturnRecovery, HolderAdmissionPrice, HolderReleaseAdmission, NativeBridgeV2,
-    RestoredConsent, ReturnAdmission, HOLDER_TERMS_SPECIFICATION, RETURN_MARKET_FEES,
+    RestoredConsent, ReturnAdmission, HOLDER_TERMS_SPECIFICATION,
 };
 use native_bridge_sdk_ext::nb2::config::{
     asset_uct, config_identities, production_params, Build, Erc20Config,
@@ -1034,7 +1034,7 @@ fn a_burn_checks_the_release_deployment_and_market_before_signing() {
         refused(
             bridge.burn(&id, &holder.owner),
             Rule::CapacityPreflight,
-            &format!("this return reserves {reserve} wei"),
+            "this return reserves",
         );
         unsigned();
         holder.world.chain.set_balance(&payer, reserve.clone());
@@ -1076,12 +1076,18 @@ fn a_burn_checks_the_release_deployment_and_market_before_signing() {
         assert_eq!(BigUint::from(price.calls), recorded(&record, "calls"));
         assert_eq!(price.max_fee_per_gas, FEE_CAP.into());
         assert_eq!(price.base_fee_per_gas, 7u8.into());
-        assert_eq!(price.estimated_fee, &price.total_fee / FEE_CAP * 8u8);
+        let max_fee = &price.total_fee / FEE_CAP * 8u8;
+        assert!(price.estimated_fee < max_fee);
         assert_eq!((price.reserve_segments, price.settlement_retries), (4, 1));
-        assert!(price.market_fee_disclosure.starts_with(RETURN_MARKET_FEES));
-        assert!(price
-            .market_fee_disclosure
-            .contains("Fees can use up this budget while the principal is still in the vault."));
+        let text = &price.market_fee_disclosure;
+        assert!(text.starts_with(if wuct {
+            "Expect 3 transactions"
+        } else {
+            "Expect 1 transaction"
+        }));
+        assert!(text.contains("Your fee cap is 0.0000000001 UCT per million gas."));
+        assert!(text.contains("Your funds stay in the vault for this return until it is paid."));
+        assert!(!text.contains("wei"));
         assert!(price.market_fee_disclosure.contains("no deadline"));
         let plan = &record.extra["recovery"];
         assert_eq!(plan["admission"]["schema"], "unicity-nb2-admission-v2");

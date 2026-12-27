@@ -1,10 +1,59 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { discoverIssuer, EvmReader, inspectIssuerCreation, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { discoverIssuer, EvmReader, HttpJsonRpc, inspectIssuerCreation, LocalKeySigner, WalletError } from '../packages/native-bridge-plugin/src/nb2/index.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
-import { certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
-import { waitForIssuerEvidence } from './issuer.js';
+import { admissionFixture, certifiedIssuerFixture } from '../packages/native-bridge-plugin/test/nb2/issuer-fixture.js';
+import { DEFAULT_ISSUER_FEE_CAPS, issuerSend, waitForIssuerEvidence } from './issuer.js';
+
+for (const scenario of ['retry', 'accepted', 'busy', 'limit'] as const) test(`issuer send after gateway throttling: ${scenario}`, async t => {
+  const { policy } = admissionFixture();
+  const signer = new LocalKeySigner(new Uint8Array(32).fill(41));
+  const sign = t.mock.method(signer, 'signTransaction');
+  const sends: string[] = [];
+  const reads: string[] = [];
+  const waits: number[] = [];
+  const messages: string[] = [];
+  const events: string[] = [];
+  let hash = '';
+  const rpc = new HttpJsonRpc('http://gateway', { fetch: async (_url, init) => {
+    const { method, params } = JSON.parse(String(init?.body));
+    if (method === 'eth_sendRawTransaction') {
+      events.push('send');
+      sends.push(params[0]);
+      hash = '0x' + Buffer.from(HE(Buffer.from(params[0].slice(2), 'hex'))).toString('hex');
+      if (sends.length === 1 || scenario === 'limit') {
+        return new Response('transaction relay busy before broadcast', {
+          status: scenario === 'busy' ? 503 : 429, headers: { 'Retry-After': scenario === 'limit' ? '61' : '1' },
+        });
+      }
+      return Response.json({ result: hash });
+    }
+    assert.equal(method, 'eth_getTransactionReceipt');
+    events.push('receipt');
+    reads.push(params[0]);
+    return Response.json({ result: scenario === 'accepted' ? { transactionHash: hash } : null });
+  } });
+  const evm = new EvmReader(rpc);
+  const nonce = t.mock.method(evm, 'nonce', async () => 3n);
+  t.mock.method(evm, 'fees', async () => ({ baseFee: 10n, priority: 1n }));
+  t.mock.method(evm, 'estimateGas', async () => ({ gas: 50_000n }));
+  const send = issuerSend(evm, policy, signer, policy.network.factory, Uint8Array.of(1), DEFAULT_ISSUER_FEE_CAPS,
+    line => messages.push(line), async ms => { events.push('wait'); waits.push(ms); });
+  if (scenario === 'limit') {
+    await assert.rejects(send, (error: Error) => error.message.includes('retry limit') && error.message.includes(hash));
+  } else {
+    assert.equal('0x' + Buffer.from((await send).hash).toString('hex'), hash);
+  }
+  assert.equal(nonce.mock.callCount(), 1);
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(sends, scenario === 'accepted' ? [sends[0]] : [sends[0], sends[0]]);
+  assert.deepEqual(reads, scenario === 'limit' ? [hash, hash] : [hash]);
+  assert.deepEqual(waits, scenario === 'accepted' ? [] : [scenario === 'limit' ? 61_000 : 1_000]);
+  assert.equal(messages.some(line => line.includes('Waiting') && line.includes(hash)), scenario !== 'accepted');
+  assert.deepEqual(events, scenario === 'accepted' ? ['send', 'receipt'] :
+    ['send', 'receipt', 'wait', 'send', ...(scenario === 'limit' ? ['receipt'] : [])]);
+});
 
 test('issuer commands wait for a certified head covering creation and activation', async () => {
   const {root, chain, rpc, network, token, creation, activation} = await certifiedIssuerFixture();

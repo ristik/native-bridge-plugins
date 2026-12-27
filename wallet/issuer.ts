@@ -9,8 +9,8 @@ import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { isCertificationTrustPending } from '../packages/native-bridge-plugin/src/nb2/trust.js';
 import { refreshAll } from './trust.js';
 
-import { b1CalibrationDigest, deriveIssuerAdmission, EvmReader, HttpJsonRpc, RECEIPT_RULE_V2, TrustInput, WalletError,
-  type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerMeasurement, type IssuerNetwork, type IssuerTemplate } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { b1CalibrationDigest, deriveIssuerAdmission, EvmReader, HttpJsonRpc, RECEIPT_RULE_V2, signTx, TrustInput, WalletError,
+  type EvmSigner, type IssuerAdmissionPolicy, type IssuerIdentity, type IssuerMeasurement, type IssuerNetwork, type IssuerTemplate } from '../packages/native-bridge-plugin/src/nb2/index.js';
 
 export interface IssuerProfilePin { path: string; sha256: string }
 const hex = (b: Uint8Array) => '0x' + Buffer.from(b).toString('hex');
@@ -176,4 +176,26 @@ export function checkedIssuerFees(gas: bigint, baseFee: bigint, suggestedTip: bi
       + `Caps are ${caps.maxFeePerGas} (--max-fee-per-gas), ${caps.maxPriorityFeePerGas} (--max-priority-fee-per-gas) and ${caps.maxTotalFee} (--max-total-fee)`);
   }
   return { maxFeePerGas, maxPriorityFeePerGas, totalFee };
+}
+
+export async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer: EvmSigner, to: Uint8Array,
+  data: Uint8Array, caps: IssuerFeeCaps, say: (message: string) => void, sleep: (ms: number) => Promise<void> = delay) {
+  const [nonce, fees, estimate] = await Promise.all([evm.nonce(signer.address), evm.fees(),
+    evm.estimateGas({from: signer.address, to, data, value: 0n})]);
+  if (!('gas' in estimate)) throw new Error(`issuer transaction simulation refused: ${estimate.message}`);
+  const gas = (estimate.gas * 6n + 4n) / 5n;
+  if (gas > BigInt(policy.ingress.gas) || data.length > policy.ingress.calldataBytes) throw new Error('issuer call exceeds the network ingress limits');
+  const { maxFeePerGas, maxPriorityFeePerGas, totalFee } = checkedIssuerFees(gas, fees.baseFee, fees.priority, caps);
+  say(`Signing issuer transaction with gas limit ${gas}, fee ${maxFeePerGas} wei/gas, tip ${maxPriorityFeePerGas} wei/gas and maximum total ${totalFee} wei.`);
+  const signed = await signTx(signer, {chainId: policy.network.chainId, nonce, gas, to, data, value: 0n, maxPriorityFeePerGas, maxFeePerGas});
+  if (signed.raw.length > Math.min(policy.ingress.signedBytes, policy.ingress.peerSignedBytes, policy.ingress.frameBytes)) {
+    throw new Error('signed issuer call exceeds the network ingress limits');
+  }
+  say(`transaction ${hex(signed.hash)}`);
+  const sent = await evm.sendSavedRaw(signed.raw, async ms => {
+    say(`Gateway busy. Waiting ${ms} ms before retrying the same transaction ${hex(signed.hash)}.`);
+    await sleep(ms);
+  }, undefined, { maxWaitMs: 120_000, maxRetries: 120 });
+  if (!eq(sent, signed.hash)) throw new Error('RPC returned another transaction hash');
+  return { ...signed, nonce };
 }

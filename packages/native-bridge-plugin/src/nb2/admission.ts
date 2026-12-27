@@ -218,24 +218,51 @@ export function b1PayoutBid(caps: B1Bid, replacementLimit: number, live: { baseF
   return { maxFeePerGas, maxPriorityFeePerGas };
 }
 
+/** Display UCT amounts without rounding a positive fee to zero or understating a reserve. */
+export function formatUctFee(wei: bigint, round = true): string {
+  const scale = round ? 10n ** BigInt(Math.max(0, wei.toString().length - 6)) : 1n;
+  const digits = (((wei + scale - 1n) / scale) * scale).toString().padStart(19, '0');
+  const fraction = digits.slice(-18).replace(/0+$/, '');
+  return digits.slice(0, -18) + (fraction ? '.' + fraction : '') + ' UCT';
+}
+
+function feeRate(weiPerGas: bigint): string {
+  return formatUctFee(weiPerGas * 1_000_000n, false);
+}
+
+export function returnFeeText(expected: { calls: bigint; gas: bigint; fee: bigint }, reserve: B1PayoutSchedule, cap: bigint): string {
+  const transactions = (calls: bigint) => calls === 1n ? '1 transaction' : `${calls} transactions`;
+  return `Expect ${transactions(expected.calls)} using up to ${expected.gas.toLocaleString('en-US')} gas. `
+    + `At current fees, that costs about ${formatUctFee(expected.fee)}.\n`
+    + `Keep ${formatUctFee(reserve.fee)} available for up to ${transactions(reserve.calls)}. `
+    + `Your fee cap is ${feeRate(cap)} per million gas.\n`
+    + 'The wallet may need more transactions if someone else makes the 64th payment in the vault’s current group before you. '
+    + 'Higher market fees can also use more of the reserve. Other returns can delay yours.\n'
+    + 'If fees exceed your cap or the reserve runs out, the wallet pauses. Wait for fees to fall or raise the cap or budget. '
+    + 'Fees can use up the reserve before you are paid. Your funds stay in the vault for this return until it is paid. There is no deadline.';
+}
+
 /** A bid must stay within the payer's caps and be able to pay for the next block. */
 export function checkB1Market(bid: B1Bid, caps: B1Bid, live: { baseFee: bigint; priority: bigint }): void {
   if (bid.maxFeePerGas > caps.maxFeePerGas || bid.maxPriorityFeePerGas > caps.maxPriorityFeePerGas ||
       bid.maxPriorityFeePerGas < live.priority || bid.maxFeePerGas < live.baseFee + bid.maxPriorityFeePerGas) {
-    fail('CapacityPreflight', `the payer's fee caps cannot cover current fees (base ${live.baseFee}, tip ${live.priority} wei per gas). Wait for fees to fall or raise the caps`);
+    fail('CapacityPreflight', `Your fee caps cannot cover current fees. Per million gas, the base fee is ${feeRate(live.baseFee)} `
+      + `and the tip is ${feeRate(live.priority)}. Your caps are ${feeRate(caps.maxFeePerGas)} total and ${feeRate(caps.maxPriorityFeePerGas)} for the tip. `
+      + 'Wait for fees to fall or raise the caps.');
   }
 }
 
 export interface AdmissionPrice {
   /** The reserve: every priced call at its gas limit and the payer's fee cap. */
   totalFee: bigint;
-  /** The same calls at the certified base fee and the current tip. */
+  /** The selected route at its gas limits, the certified base fee and the current tip. */
   estimatedFee: bigint;
   baseFeePerGas: bigint;
   /** Show the market terms alongside the priced limits before owner signing. */
   marketFeeDisclosure: string;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
+  /** Maximum transactions covered by the reserve. */
   calls: bigint;
   /** Seals after the quote that the reserve still covers. */
   reserveSegments: number;

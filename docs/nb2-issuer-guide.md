@@ -85,6 +85,8 @@ export ISSUER_KEY
 
 To deploy `CappedMintToken`, use that template name and pass `--cap` in base units and `--minter` with the fixed mint authority’s EVM address. The cap must cover the initial supply. Both signing commands wait up to one minute for finality. If a transaction is still pending, keep the printed details and continue with the next command once it finalizes.
 
+On HTTP 429 or 503, the issuer checks the receipt and retries the same signed transaction after the gateway’s requested delay if no receipt is available. The retry window lasts up to two minutes. If it expires, check the printed transaction hash before starting another transaction.
+
 Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
 If the creation has finalized and its certificate is still pending, the CLI waits up to one minute for an authenticated head covering it before signing activation.
 

@@ -14,7 +14,7 @@
  *   - the burn index comes from a verified SegmentSealed receipt (or is zero), never from a plain RPC number outside test deployments.
  */
 import { B1_ADMISSION_SCHEMA, B1_RECEIPT_BYTES, b1BurnMask, b1CalibrationDigest, b1IngressLimits, b1LineageCounts, b1PayerCaps, b1PayerRenewalId, b1PayoutBid, boundedInt, checkB1Lineage, checkB1Market,
-  checkB1Receipt, checkB1RenewedPayout, checkGenerationProfile, decodeB1Held, forwardReserve, requireB1Envelope, requirePayerBudget, RETURN_MARKET_FEES, wholePathPrice,
+  checkB1Receipt, checkB1RenewedPayout, checkGenerationProfile, decodeB1Held, b1Advances, forwardReserve, requireB1Envelope, requirePayerBudget, returnFeeText, wholePathPrice,
   type AdmissionBinding, type AdmissionEnvelope, type AdmissionPrice, type B1Bid, type B1PayerRenewal, type B1PayoutSchedule } from './admission.js';
 import { concat, eq, toHex } from '../bytes.js';
 import { type LogShape, MAX_BRIDGE_RECEIPT_BYTES, payoutReceiptBound, receiptLimitOf, validateLogShapes } from './receipt-limit.js';
@@ -1845,14 +1845,16 @@ export class NativeBridgeV2 {
     const funds = await this.b1PayerFunds(record, payer, state);
     limits.balance = min(limits.balance, funds.balance);
     const totalFee = wholePathPrice(schedule.run, schedule.advance, schedule.settle, ordinaryFee, reserve, effective, limits, funds.nonce);
-    const gas = totalFee / limits.maxFeePerGas;
-    const price: AdmissionPrice = { totalFee, estimatedFee: gas * (market.baseFee + estimate.maxPriorityFeePerGas), baseFeePerGas: market.baseFee,
+    // The reserve covers future seals and retries. The estimate uses the selected route at this head.
+    const advances = b1Advances(pNow, bounds.advanceBatch);
+    const calls = ordinary ? 1n : BigInt(schedule.run.length) + advances + 1n;
+    const gas = ordinary ? undec(ordinary.gas) : schedule.run.reduce((sum, quote) => sum + quote.gas, 0n)
+      + advances * schedule.advance.gas + schedule.settle.gas;
+    const estimatedFee = gas * (market.baseFee + estimate.maxPriorityFeePerGas);
+    const price: AdmissionPrice = { totalFee, estimatedFee, baseFeePerGas: market.baseFee,
       maxFeePerGas: limits.maxFeePerGas, maxPriorityFeePerGas: limits.maxPriorityFeePerGas, calls: reserve.calls,
       reserveSegments: bounds.reserveSegments, settlementRetries: bounds.settlementRetries,
-      marketFeeDisclosure: `${RETURN_MARKET_FEES} This quote reserves ${totalFee} wei for ${reserve.calls} transactions at no more than ${limits.maxFeePerGas} wei/gas. `
-        + 'Above that cap, or once the reserve is used, the wallet pauses. Wait for fees to fall, or raise the cap or the budget. '
-        + 'Fees can use up this budget while the principal is still in the vault. It stays there for this return until the return is paid. '
-        + 'The payout has no deadline, and other returns can delay it.' };
+      marketFeeDisclosure: returnFeeText({ calls, gas, fee: estimatedFee }, { calls: reserve.calls, fee: totalFee }, limits.maxFeePerGas) };
     record.recovery = { generation: hex(recoveryGeneration(deployment.salt, this.domain)), calls: dec(price.calls), totalFee: dec(totalFee),
       runCuts: schedule.run.map(({ shape }) => shape.operations), advanceGaps: bounds.advanceBatch, observed: dec(c),
       admission: { schema: B1_ADMISSION_SCHEMA, binding: pins.b1Admission!.expectedBinding!, receiptBytes: B1_RECEIPT_BYTES,

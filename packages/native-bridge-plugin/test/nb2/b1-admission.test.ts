@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { eq, toHex } from '../../src/bytes.js';
 import {
-  B1_ADMISSION_SCHEMA, b1Advances, b1CalibrationDigest, b1PayerRenewalId, b1PayoutBid, B1_RECEIPT_BYTES, checkB1Lineage, checkB1Market, forwardReserve,
+  B1_ADMISSION_SCHEMA, b1Advances, b1CalibrationDigest, b1PayerRenewalId, b1PayoutBid, B1_RECEIPT_BYTES, checkB1Lineage, checkB1Market, forwardReserve, formatUctFee, returnFeeText,
   DEADLINE_TERMS_SPECIFICATION, HOLDER_TERMS_SPECIFICATION, requireB1Envelope, requirePayerBudget, wholePathPrice, type AdmissionBinding, type AdmissionBounds, type AdmissionEnvelope,
 } from '../../src/nb2/admission.js';
 import { addressWord, redeemCalldataLength } from '../../src/nb2/abi.js';
@@ -37,6 +37,19 @@ const bounds = { signedBytes: 524_288, calldataBytes: 393_216, gas: 24_000_000n,
   maxFeePerGas: 100n, maxPriorityFeePerGas: 2n, maxTransactionFee: 10n ** 18n, balance: 10n ** 24n, feeBudget: 10n ** 24n };
 const refusal = { rule: 'CapacityPreflight' };
 
+test('the immediate return comes before the maximum reserve, in UCT', () => {
+  const text = returnFeeText({ calls: 1n, gas: 5_196_642n, fee: 5_196_642n * 1_000_000_000n },
+    { calls: 91n, fee: 631_267_988_000_000_000n }, 4_000_000_000n);
+  const [expected, reserve] = text.split('\n');
+  assert.equal(expected, 'Expect 1 transaction using up to 5,196,642 gas. At current fees, that costs about 0.00519665 UCT.');
+  assert.equal(reserve, 'Keep 0.631268 UCT available for up to 91 transactions. Your fee cap is 0.004 UCT per million gas.');
+  assert.match(text, /64th payment.*Higher market fees/);
+  assert.match(text, /vault for this return until it is paid. There is no deadline/);
+  assert.doesNotMatch(text, /wei/);
+  assert.equal(formatUctFee(1n), '0.000000000000000001 UCT');
+  assert.equal(formatUctFee(999_999_999_999_999_999n), '1 UCT');
+});
+
 test('a payout bid covers two doublings of the certified base fee within the payer caps', () => {
   const caps = { maxFeePerGas: 100n, maxPriorityFeePerGas: 5n };
   assert.deepEqual(b1PayoutBid(caps, 2, { baseFee: 10n, priority: 0n }), { maxFeePerGas: 21n, maxPriorityFeePerGas: 1n });
@@ -45,6 +58,10 @@ test('a payout bid covers two doublings of the certified base fee within the pay
   for (const live of [{ baseFee: 99n, priority: 2n }, { baseFee: 1n, priority: 6n }]) {
     assert.throws(() => b1PayoutBid(caps, 2, live), { rule: 'CapacityPreflight', message: /Wait for fees to fall or raise the caps/ });
   }
+  assert.throws(() => b1PayoutBid({ maxFeePerGas: 4_000_000_000n, maxPriorityFeePerGas: 2_000_000_000n }, 0,
+    { baseFee: 4_000_000_000n, priority: 1_000_000_000n }), {
+    message: /base fee is 0\.004 UCT and the tip is 0\.001 UCT\. Your caps are 0\.004 UCT total and 0\.002 UCT for the tip\. Wait for fees to fall or raise the caps/,
+  });
   const first = { maxFeePerGas: 21n, maxPriorityFeePerGas: 1n };
   const second = b1PayoutBid(caps, 2, { baseFee: 1n, priority: 0n }, [first]);
   assert.deepEqual(second, { maxFeePerGas: 24n, maxPriorityFeePerGas: 2n });
@@ -293,6 +310,8 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
   });
   const r = encodeReturnData({ d: chain.domain, asset: cfg.asset, recipient: payer.address,
     amount: ordinaryPlan.amount, minIndex: ordinaryPlan.a });
+  assert.equal(ordinaryPlan.price!.estimatedFee, ordinaryPlan.gasLimit * (ordinaryPlan.price!.baseFeePerGas + 1n));
+  assert.match(ordinaryPlan.price!.marketFeeDisclosure, /^Expect 1 transaction /);
   const proofs = ordinaryPlan.pNow + BigInt(release.reserveSegments);
   assert.equal(ordinaryPlan.record.recovery?.ordinary?.calldataBytes,
     redeemCalldataLength(token.length + burnPairBound(r.length), 32 + Number(proofs) * gapProofLen(cfg.K)));
@@ -384,8 +403,8 @@ for (const spacing of [0, 11]) test(`native planReturn and burn admit a vault wi
   const result = await strict.burn(admitted.returnId, signer, { b1: admission, showPrice: async (shown) => {
     assert.equal(signed, 0);
     assert.equal(shown.totalFee, price.totalFee);
-    assert.match(shown.marketFeeDisclosure, /competes with other EVM transactions at market fees/);
-    assert.match(shown.marketFeeDisclosure, /Wait for fees to fall, or raise the cap or the budget/);
+    assert.equal(shown.marketFeeDisclosure, price.marketFeeDisclosure);
+    assert.match(shown.marketFeeDisclosure, /Wait for fees to fall or raise the cap or budget/);
     for (let i = 0; i < 300; i++) await chain.mine([]);
   } });
   assert.ok(result.burned.length > token.length);

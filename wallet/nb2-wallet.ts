@@ -24,6 +24,7 @@
  * Reopening verifies the saved deployment evidence. The lock admits one process per wallet.
  */
 import { randomBytes } from 'node:crypto';
+import { formatUctFee } from '../packages/native-bridge-plugin/src/nb2/admission.js';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -31,9 +32,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
 import { abiEncode, addressWord, discoverIssuer, inspectIssuerCreation,
-  issuerInitcode, LocalKeySigner, Nb2Error, PayerCertificationPendingError, RETURN_MARKET_FEES, signTx, WalletError,
-  type IssuerTemplate, type EvmReader, type IssuerAdmissionPolicy } from '../packages/native-bridge-plugin/src/nb2/index.js';
-import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
+  issuerInitcode, LocalKeySigner, Nb2Error, PayerCertificationPendingError, RETURN_MARKET_FEES, WalletError,
+  type IssuerTemplate, type EvmReader } from '../packages/native-bridge-plugin/src/nb2/index.js';
+import { concat } from '../packages/native-bridge-plugin/src/bytes.js';
 import { HE } from '../packages/native-bridge-plugin/src/nb2/crypto.js';
 import { rlpBytes, rlpList, rlpUintEnc } from '../packages/native-bridge-plugin/src/nb2/rlp.js';
 import {
@@ -44,7 +45,7 @@ import { archiveRequired, circulationHeadroomText, paymentVanished, publishRetur
 import type { ReturnRecord } from '../packages/native-bridge-plugin/src/nb2/journal.js';
 import { verifyTable, verifyVault } from '../packages/native-bridge-plugin/src/nb2/rpc.js';
 import { nativeAddresses } from './deployment.js';
-import { checkedIssuerFees, DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, localIssuerRelease, type IssuerFeeCaps } from './issuer.js';
+import { DEFAULT_ISSUER_FEE_CAPS, issuerActivationCode, issuerReader, issuerSend, localIssuerRelease } from './issuer.js';
 
 const formatUct = (wei: bigint | string): string => `${uct(wei)} UCT`;
 function assetDisplay(w: Wallet): (amount: bigint | string) => string {
@@ -104,23 +105,6 @@ function checksumAddress(addr: Uint8Array): string {
   return '0x' + [...body].map((c, i) => parseInt(digest[i], 16) >= 8 ? c.toUpperCase() : c).join('');
 }
 
-async function issuerSend(evm: EvmReader, policy: IssuerAdmissionPolicy, signer: LocalKeySigner, to: Uint8Array, data: Uint8Array, caps: IssuerFeeCaps) {
-  const [nonce, fees, estimate] = await Promise.all([evm.nonce(signer.address), evm.fees(),
-    evm.estimateGas({from: signer.address, to, data, value: 0n})]);
-  if (!('gas' in estimate)) throw new Error(`issuer transaction simulation refused: ${estimate.message}`);
-  const gas = (estimate.gas * 6n + 4n) / 5n;
-  if (gas > BigInt(policy.ingress.gas) || data.length > policy.ingress.calldataBytes) throw new Error('issuer call exceeds the network ingress limits');
-  const { maxFeePerGas, maxPriorityFeePerGas, totalFee } = checkedIssuerFees(gas, fees.baseFee, fees.priority, caps);
-  say(`Signing issuer transaction with gas limit ${gas}, fee ${maxFeePerGas} wei/gas, tip ${maxPriorityFeePerGas} wei/gas and maximum total ${totalFee} wei.`);
-  const signed = await signTx(signer, {chainId: policy.network.chainId, nonce, gas, to, data, value: 0n, maxPriorityFeePerGas, maxFeePerGas});
-  if (signed.raw.length > Math.min(policy.ingress.signedBytes, policy.ingress.peerSignedBytes, policy.ingress.frameBytes)) {
-    throw new Error('signed issuer call exceeds the network ingress limits');
-  }
-  say(`transaction ${hx(signed.hash)}`);
-  if (!eq(await evm.sendRaw(signed.raw), signed.hash)) throw new Error('RPC returned another transaction hash');
-  return { ...signed, nonce };
-}
-
 async function waitForIssuerFinality(evm: EvmReader, hash: Uint8Array, next: string): Promise<void> {
   const until = Date.now() + 60_000;
   while (Date.now() < until) {
@@ -172,7 +156,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const payer = signer();
     const caps = feeCaps();
     checkArgs();
-    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, caps);
+    const signed = await issuerSend(env.evm, env.policy, payer, new Uint8Array(), input, caps, say);
     const deployed = HE(rlpList([rlpBytes(payer.address), rlpUintEnc(signed.nonce)])).subarray(12);
     say(`For issuer-activate, use --token ${checksumAddress(deployed)} --creation-tx ${hx(signed.hash)}.`);
     await waitForIssuerFinality(env.evm, signed.hash, 'issuer-activate');
@@ -189,7 +173,7 @@ async function issuerCommand(cmd: string, dir: string, args: string[]) {
     const [vaultCode, recoveryCode] = await issuerActivationCode(profile, n, env.evm, located.head.hash);
     const data = concat(HE(new TextEncoder().encode('activate(address,bytes,bytes)')).subarray(0, 4),
       abiEncode([{ word: concat(new Uint8Array(12), token) }, {bytes: vaultCode}, {bytes: recoveryCode}]));
-    const signed = await issuerSend(env.evm, env.policy, payer, n.factory, data, caps);
+    const signed = await issuerSend(env.evm, env.policy, payer, n.factory, data, caps, say);
     say(`Predicted vault ${checksumAddress(located.vault)}, recovery ${checksumAddress(located.recovery)}.`);
     await waitForIssuerFinality(env.evm, signed.hash, 'issuer-export');
     return;
@@ -307,10 +291,11 @@ async function continueReturn(w: Wallet, rec: ReturnRecord, policy: PayerPolicy,
       waitingFor = undefined;
       continue;
     }
-    const hash = hx(result.txHash);
-    if (hash !== waitingFor) {
-      say(`waiting for certification of ${hash}`);
-      waitingFor = hash;
+    const message = 'waitingFor' in result ? "waiting for certification of the vault's newest seal"
+      : `waiting for certification of ${hx(result.txHash)}`;
+    if (message !== waitingFor) {
+      say(message);
+      waitingFor = message;
     }
     await delay(PAYOUT_POLL_MS);
   }
@@ -458,19 +443,17 @@ async function main(): Promise<void> {
       need(rest, 1, 'plan-return NAME [--recipient ADDR]');
       const p = await planReturn(w, rest[0], recipient, retrying('the seal receipt'), policy);
       say(`the preflight passes: ${rest[0]} (${formatAmount(p.amount)}) to ${hx(p.recipient)} at index a = ${p.a}, vault at segment ${p.cObs}`);
-      if (p.record.recovery) {
+      if (p.price) {
+        say(p.price.marketFeeDisclosure);
+      } else if (p.record.recovery) {
         const q = p.record.recovery;
-        say(`  recovery reserves ${q.calls} calls and at most ${q.totalFee} wei through settlement`);
-        if (p.price) {
-          say(`  at current fees the same calls cost about ${p.price.estimatedFee} wei, with a base fee of ${p.price.baseFeePerGas} wei/gas at certified block ${q.admission!.block}`);
-          say(`  priced at segment ${q.observed} with room for ${p.price.reserveSegments} more seals and ${p.price.settlementRetries} settlement retries`);
-        } else {
-          say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
-        }
+        say(`  Keep ${formatUctFee(BigInt(q.totalFee))} available for up to ${q.calls} transactions.`);
+        say(`  funded at segment ${q.observed} with certified receipt p99 ${q.receiptP99Ms} ms, final settlement allowance ${q.finalInclusionMs} ms and qualified horizon ${q.qualifiedForMs} ms`);
+        say(RETURN_MARKET_FEES);
       } else {
         say(`  ordinary gas limit ${p.gasLimit} of ${w.pins.userGasLimit}; room for ${p.pMax} historical proofs, ${p.marginSegments} beyond the reserve`);
+        say(RETURN_MARKET_FEES);
       }
-      say(`  ${p.price?.marketFeeDisclosure ?? RETURN_MARKET_FEES}`);
       for (const x of p.warnings) say(`  warning: ${x}`);
       say(`nothing is burned. Run burn ${rest[0]} to return it: the preflight runs again on fresh state first`);
       return;
@@ -480,8 +463,6 @@ async function main(): Promise<void> {
       if (erc20) say('The signed burn fixes this recipient. Keep the private backup to resume that return.');
       if (!w.pins.b1Admission) say(RETURN_MARKET_FEES);
       const b = await burn(w, rest[0], recipient, retrying('the burn'), policy, backup && resolve(backup), (price) => {
-        say(`Before signing, keep ${price.totalFee} wei in reserve for up to ${price.calls} transactions. At current fees they cost about ${price.estimatedFee} wei.`);
-        say(`The bid cap is ${price.maxFeePerGas} wei/gas. The current base fee is ${price.baseFeePerGas} wei/gas.`);
         say(price.marketFeeDisclosure);
       });
       if (b.plan === null) say(`${rest[0]} was already burned: resumed`);
