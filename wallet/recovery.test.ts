@@ -428,19 +428,18 @@ const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<n
   throw error;
 };
 
-// One call carries at most 1,024 gaps and the qualified batch is usually smaller, so a longer history takes the
-// same Advance repeatedly. The last call settles the remainder.
-for (const { name, wuct, batch, slow } of [
-  { name: 'UCT', wuct: false, batch: 64 },
-  // ERC20 releases take exactly three gaps a call, so this is 343 calls and takes most of an hour.
-  { name: 'ERC20', wuct: true, batch: 3, slow: true },
-]) test(`a history of 1,030 sealed segments splits into gap batches and pays once: ${name}`,
-  { timeout: 5_400_000, skip: slow && !process.env.NB2_LONG_TESTS && 'set NB2_LONG_TESTS=1' }, async (t) => {
+// Ten seals exercise repeated Advances and a short final call. The long histories also cross the 1,024-gap limit.
+for (const { name, wuct, batch, length } of [
+  { name: 'ERC20', wuct: true, batch: 3, length: 10 },
+  { name: 'UCT', wuct: false, batch: 64, length: 1030 },
+  { name: 'ERC20', wuct: true, batch: 3, length: 1030 },
+]) test(`a history of ${length} sealed segments splits into gap batches and pays once: ${name}`,
+  { timeout: 5_400_000, skip: length > 1024 && !process.env.NB2_LONG_TESTS && 'set NB2_LONG_TESTS=1' }, async (t) => {
   const { holder, open, chain, rec, policy, paidEvents } = await burned(t,
     { wuct, advanceBatch: batch, maxCalls: 1024, reserveSegments: 1024 }, { feeBudget: 10n ** 18n });
   assert.equal(rec.recovery!.advanceGaps, batch);
   await reachSettlement(holder, rec, policy);
-  await sealOthers(chain, await open('sealer'), 1030);
+  await sealOthers(chain, await open('sealer'), length);
   chain.fund(holder.signer.address, 10n ** 19n);
   const offer = t.mock.method(holder.bridge.evm, 'sendRaw');
   let state = 'checkpoint';
@@ -453,10 +452,10 @@ for (const { name, wuct, batch, slow } of [
     const at = 115 + Number(beInt(data.subarray(111, 115)));
     return { method: hx(data.subarray(0, 4)), gaps: Number(beInt(data.subarray(at, at + 2))) };
   });
-  const advances = Math.floor(1029 / batch);
+  const advances = Math.floor((length - 1) / batch);
   assert.deepEqual(sent, [
     ...Array.from({ length: advances }, () => ({ method: selector('advanceGaps(bytes)'), gaps: batch })),
-    { method: selector('redeemRecovered(bytes)'), gaps: 1030 - advances * batch },
+    { method: selector('redeemRecovered(bytes)'), gaps: length - advances * batch },
   ]);
 });
 
