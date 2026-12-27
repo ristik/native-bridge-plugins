@@ -31,7 +31,7 @@ import { FeeBudgetError, Nb2Error, PayerCertificationPendingError, SealTooSoonEr
 import { decodeSignedTx, replacementBid, requireFeeOnlyReplacement, signTx, type EvmSigner, type SignedTx, type TxRequest } from './evm.js';
 import { allSeals, certificateCount, depositOf, planReturnSeals, replaceOldSeals, renewLineage, sealEpochs } from './fresh.js';
 import { discoverIssuer } from './issuer-rpc.js';
-import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
+import { deriveIssuerAdmission, ISSUER_PLANNER, LEGACY_ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER, type IssuerIdentity } from './issuer.js';
 import { decodeHeader, type Header } from './header.js';
 import { MeasuredGasModel, createAddress, redeemTxFraming, type GasModel, type RedeemShape } from './gas.js';
 import {
@@ -647,7 +647,7 @@ export class NativeBridgeV2 {
 
   private checkIssuerPlanner(): void {
     const issuer = this.opts.pins.erc20?.issuer;
-    if (issuer && issuer.policy.planner !== ISSUER_PLANNER && issuer.policy.planner !== LEGACY_ISSUER_PLANNER) {
+    if (issuer && ![ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER, LEGACY_ISSUER_PLANNER].includes(issuer.policy.planner)) {
       fail('CapacityPreflight', 'issuer measurements do not match this wallet planner');
     }
   }
@@ -1021,7 +1021,8 @@ export class NativeBridgeV2 {
 
   /** Whether the authenticated issuer profile authorizes measured multi-operation Runs. */
   public issuerBatches(): boolean {
-    return this.opts.pins.erc20?.issuer?.policy.planner === ISSUER_PLANNER;
+    const planner = this.opts.pins.erc20?.issuer?.policy.planner;
+    return planner === ISSUER_PLANNER || planner === PREVIOUS_ISSUER_PLANNER;
   }
 
   /** Issuer-only check retained for SDK callers. */

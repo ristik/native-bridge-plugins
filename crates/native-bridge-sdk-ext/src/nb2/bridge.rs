@@ -57,7 +57,7 @@ use super::gas::{
 use super::issuer::{
     derive_issuer_admission, discover_issuer, CirculationAdmission, IssuerActivation,
     IssuerAdmission, IssuerLocators, IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
-    LEGACY_ISSUER_PLANNER,
+    LEGACY_ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER,
 };
 use super::journal::*;
 use super::recovery::{
@@ -3073,7 +3073,12 @@ impl NativeBridgeV2 {
             .as_ref()
             .and_then(|pins| pins.issuer.as_ref())
             .is_some_and(|issuer| {
-                ![ISSUER_PLANNER, LEGACY_ISSUER_PLANNER].contains(&issuer.policy.planner.as_str())
+                ![
+                    ISSUER_PLANNER,
+                    PREVIOUS_ISSUER_PLANNER,
+                    LEGACY_ISSUER_PLANNER,
+                ]
+                .contains(&issuer.policy.planner.as_str())
             })
         {
             return fail_d(
@@ -3087,10 +3092,10 @@ impl NativeBridgeV2 {
     fn run_batch_policy(&self) -> RunBatchPolicy {
         match self.pins.erc20.as_ref() {
             Some(pins)
-                if pins
-                    .issuer
-                    .as_ref()
-                    .is_some_and(|issuer| issuer.policy.planner == ISSUER_PLANNER) =>
+                if pins.issuer.as_ref().is_some_and(|issuer| {
+                    [ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER]
+                        .contains(&issuer.policy.planner.as_str())
+                }) =>
             {
                 RunBatchPolicy::IssuerMeasured
             }
