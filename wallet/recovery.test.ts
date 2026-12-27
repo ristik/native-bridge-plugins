@@ -16,6 +16,7 @@ import type { ITrustBaseSource } from '@unicitylabs/state-transition-sdk/lib/api
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
+import { beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import {
   AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, domainOf, encodeToken, sessionPlan,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
@@ -426,6 +427,37 @@ const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<n
   error.retryAfterMs = retryAfterMs;
   throw error;
 };
+
+// Ten seals exercise repeated Advances and a short final call. The long histories also cross the 1,024-gap limit.
+for (const { name, wuct, batch, length } of [
+  { name: 'ERC20', wuct: true, batch: 3, length: 10 },
+  { name: 'UCT', wuct: false, batch: 64, length: 1030 },
+  { name: 'ERC20', wuct: true, batch: 3, length: 1030 },
+]) test(`a history of ${length} sealed segments splits into gap batches and pays once: ${name}`,
+  { timeout: 5_400_000, skip: length > 1024 && !process.env.NB2_LONG_TESTS && 'set NB2_LONG_TESTS=1' }, async (t) => {
+  const { holder, open, chain, rec, policy, paidEvents } = await burned(t,
+    { wuct, advanceBatch: batch, maxCalls: 1024, reserveSegments: 1024 }, { feeBudget: 10n ** 18n });
+  assert.equal(rec.recovery!.advanceGaps, batch);
+  await reachSettlement(holder, rec, policy);
+  await sealOthers(chain, await open('sealer'), length);
+  chain.fund(holder.signer.address, 10n ** 19n);
+  const offer = t.mock.method(holder.bridge.evm, 'sendRaw');
+  let state = 'checkpoint';
+  while (state === 'checkpoint') state = (await recoverStep(holder, rec, policy)).state;
+  assert.equal(state, 'paid');
+  assert.equal(paidEvents(), 1);
+  // Read the gap count from each signed packet: ABI bytes, the 42-byte session header, kind and receipt.
+  const sent = offer.mock.calls.map(({ arguments: [raw] }) => {
+    const { data } = decodeSignedTx(raw).request;
+    const at = 115 + Number(beInt(data.subarray(111, 115)));
+    return { method: hx(data.subarray(0, 4)), gaps: Number(beInt(data.subarray(at, at + 2))) };
+  });
+  const advances = Math.floor((length - 1) / batch);
+  assert.deepEqual(sent, [
+    ...Array.from({ length: advances }, () => ({ method: selector('advanceGaps(bytes)'), gaps: batch })),
+    { method: selector('redeemRecovered(bytes)'), gaps: length - advances * batch },
+  ]);
+});
 
 test('a fresh seal overtaking a saved settlement keeps the signed bytes offline until certification', async (t) => {
   const { holder, chain, rec, policy, open, paidEvents } = await burned(t);
