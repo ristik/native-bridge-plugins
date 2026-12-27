@@ -1,6 +1,6 @@
 # @unicitylabs/native-bridge-plugin
 
-Native bridge v2 plug-in over `@unicitylabs/state-transition-sdk` `4.0.0-utb.c5840ef` (vendored). Not published (`private`). The
+Native bridge v2 plug-in over `@unicitylabs/state-transition-sdk` `4.0.0-rc.4152485` (vendored). Not published (`private`). The
 package root exports the shared bytes, errors and trust input (`TrustInput`, `withTrustRefresh`); the protocol 7 plug-in was removed
 by bft-core#1106.
 

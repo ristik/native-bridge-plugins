@@ -7,14 +7,11 @@
  */
 import { ShardId } from '@unicitylabs/state-transition-sdk/lib/api/bft/ShardId.js';
 import { UnicityCertificate } from '@unicitylabs/state-transition-sdk/lib/api/bft/UnicityCertificate.js';
-import { UnicityCertificateVerifier } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/UnicityCertificateVerifier.js';
-import { UnicitySealQuorumSignaturesVerificationRule } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealQuorumSignaturesVerificationRule.js';
-import { Secp256k1SignatureVerifier } from '@unicitylabs/state-transition-sdk/lib/crypto/secp256k1/Secp256k1SignatureVerifier.js';
 
 import { eq, toHex } from '../bytes.js';
 import { HU } from './crypto.js';
 import { nativeUcScan } from '../resources.js';
-import { certificateFailure, TrustInput } from '../trust.js';
+import { certificateFailure, MAX_B1_SIGNATURES, TrustInput, verifyPartitionCertificate } from '../trust.js';
 import { NativeError } from '../errors.js';
 import { array, isBytes, isUint, scanNative, tagContent, type Item } from './cbor.js';
 import type { Config } from './config.js';
@@ -24,7 +21,6 @@ export { TrustInput };
 
 /** The B1 bound of one certificate's bytes (b1ref.MaxUCBytes). */
 export const MAX_B1_UC_BYTES = 24_576;
-const MAX_B1_SIGNATURES = 16;
 
 /** Wallet installations use the network's fixed EVM route, independent of the candidate configuration. */
 export function requireWalletEvm(cfg: Config): void {
@@ -110,10 +106,6 @@ export function isCertificationTrustPending(error: unknown): boolean {
   return false;
 }
 
-const UC_VERIFIER = new UnicityCertificateVerifier(
-  new UnicitySealQuorumSignaturesVerificationRule(new Secp256k1SignatureVerifier(), undefined, { maxSignatures: MAX_B1_SIGNATURES }),
-);
-
 const NATIVE_TO_RULE: Record<string, Rule> = {
   ErrSealNetwork: 'SealNetwork', ErrNoEntryForEpoch: 'NoEntryForEpoch', ErrSealEpoch: 'SealEpoch', ErrCertStructure: 'CertStructure',
   ErrSealRoot: 'SealRoot', ErrQuorumNotMet: 'QuorumNotMet', ErrTrustBase: 'CertStructure',
@@ -142,7 +134,7 @@ export async function ucCheck(t: TrustInput, uc: UnicityCertificate, partition: 
   if (BigInt(uc.unicityTreeCertificate.partitionIdentifier) !== BigInt(partition)) fail('CertStructure', 'partition');
   let r;
   try {
-    r = await UC_VERIFIER.verifyCertificate(t.history, uc, { partitionId: uc.unicityTreeCertificate.partitionIdentifier });
+    r = await verifyPartitionCertificate(t.history, uc, BigInt(partition));
   } catch (e) {
     return asRule(e);
   }

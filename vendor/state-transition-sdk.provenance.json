@@ -1,19 +1,12 @@
 {
-  "repository": "https://github.com/ristik/state-transition-sdk-js.git",
-  "commit": "c5840ef5f59201c52ea6cf7034ee02cb48d54007",
-  "directory": ".",
+  "repository": "https://registry.npmjs.org/@unicitylabs/state-transition-sdk",
+  "commit": "4152485abd609b9fb6937289088a83f1a3ac37a6",
   "name": "@unicitylabs/state-transition-sdk",
-  "version": "4.0.0-utb.c5840ef",
-  "tarball": "unicitylabs-state-transition-sdk-4.0.0-utb.c5840ef.tgz",
-  "sha256": "6b415c1cadf614099b7eed22262b4a015b486b2e436cb378d85f2e0e79fba282",
-  "integrity": "sha512-hfDThaOZtTWllM2gsh6SEUdseUrW01UzhfF2JU7eH6TaULC7lQSkr5B0FA3blvJlse7Mtsm7wp0U8pzaGxzkQQ==",
+  "version": "4.0.0-rc.4152485",
+  "tarball": "unicitylabs-state-transition-sdk-4.0.0-rc.4152485.tgz",
+  "sha256": "db93b24ed30c0fcf4d0e7403d5c34f144f9103598d5b9251c888c6a57ff2b77c",
+  "integrity": "sha512-SQ/c32H740Eq8FHFM2Nx2f2IK5zhrruUtDiNIGPbZmR340Ke8m88E24zsT7hen9zmUQAYQEqY+U0J8tBupkg5A==",
   "build": [
-    "git archive <commit> | tar -x",
-    "npm pkg set version=4.0.0-utb.c5840ef",
-    "npm ci --ignore-scripts",
-    "npm run build",
-    "npm pack --ignore-scripts"
-  ],
-  "nodeVersion": "24.22.1",
-  "npmVersion": "11.21.0"
+    "npm pack @unicitylabs/state-transition-sdk@4.0.0-rc.4152485 --ignore-scripts"
+  ]
 }

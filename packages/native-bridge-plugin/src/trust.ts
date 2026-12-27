@@ -14,12 +14,14 @@ import { RootTrustBaseV2 } from '@unicitylabs/state-transition-sdk/lib/api/bft/t
 import { TrustBaseBundle } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseBundle.js';
 import { TrustBaseHistory } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseHistory.js';
 import type { UnicityCertificate } from '@unicitylabs/state-transition-sdk/lib/api/bft/UnicityCertificate.js';
-import { UnicityCertificateVerifier } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/UnicityCertificateVerifier.js';
+import type { UnicitySeal } from '@unicitylabs/state-transition-sdk/lib/api/bft/UnicitySeal.js';
+import { SealVerificationSession } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/SealVerificationSession.js';
+import { UnicitySealHashMatchesWithRootHashRule } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealHashMatchesWithRootHashRule.js';
 import { UnicitySealQuorumSignaturesVerificationRule } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealQuorumSignaturesVerificationRule.js';
 import { UnicitySealTrustBaseEntryRule } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealTrustBaseEntryRule.js';
 import { findNoTrustBaseEntry } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/TrustBaseEntryResult.js';
 import { Secp256k1SignatureVerifier } from '@unicitylabs/state-transition-sdk/lib/crypto/secp256k1/Secp256k1SignatureVerifier.js';
-import type { VerificationResult } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationResult.js';
+import { VerificationResult } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationResult.js';
 import { VerificationStatus } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationStatus.js';
 
 import type { ExecutionChain, HistoryRecord } from './nb2/block-history.js';
@@ -130,13 +132,62 @@ export class TrustInput {
   public async verifyEmbeddedUc(uc: UnicityCertificate): Promise<void> {
     preflightUc(uc.toCBOR());
     this.selectEpoch(uc);
-    // the B1 profile bounds the supplied signatures at 16 (ErrTooManySigs)
-    const verifier = new UnicityCertificateVerifier(
-      new UnicitySealQuorumSignaturesVerificationRule(new Secp256k1SignatureVerifier(), undefined, { maxSignatures: 16 }),
-    );
-    const r = await verifier.verifyCertificate(this.history, uc, { partitionId: uc.unicityTreeCertificate.partitionIdentifier });
+    const r = await verifyPartitionCertificate(this.history, uc, uc.unicityTreeCertificate.partitionIdentifier);
     if (r.status !== VerificationStatus.OK) fail(certificateFailure(r) ?? 'ErrQuorumNotMet');
   }
+}
+
+export const MAX_B1_SIGNATURES = 16;
+
+function withinWitnessLimits(seal: UnicitySeal): boolean {
+  const witnesses = seal.witnesses;
+  if (!witnesses) return true;
+  if (witnesses.size > MAX_B1_SIGNATURES) return false;
+  const encoder = new TextEncoder();
+  for (const id of witnesses.keys()) if (encoder.encode(id).length > 128) return false;
+  return true;
+}
+
+/** The SDK's general seal rule allows more witnesses than the bridge can process. */
+export class BridgeQuorumRule extends UnicitySealQuorumSignaturesVerificationRule {
+  constructor() {
+    super(new Secp256k1SignatureVerifier());
+  }
+
+  override async verify(entry: RootTrustBaseV2, seal: UnicitySeal): Promise<VerificationResult<VerificationStatus>> {
+    if (!withinWitnessLimits(seal)) return new VerificationResult('UnicityCertificateFormatRule', VerificationStatus.FAIL);
+    return super.verify(entry, seal);
+  }
+}
+
+const quorum = new BridgeQuorumRule();
+
+function validFormat(uc: UnicityCertificate): boolean {
+  try {
+    const { shard, siblingHashList } = uc.shardTreeCertificate;
+    return uc.toCBOR().length <= 24_576 && siblingHashList.length <= 256 && siblingHashList.length === shard.length
+      && uc.unicityTreeCertificate.steps.length <= 32 && (uc.inputRecord.nullableSummaryValue?.length ?? 0) <= 256
+      && withinWitnessLimits(uc.unicitySeal);
+  } catch {
+    return false;
+  }
+}
+
+/** The SDK's inclusion-proof verifier fixes the aggregation partition. Use its individual rules for the caller's partition. */
+export async function verifyPartitionCertificate(
+  history: TrustBaseHistory, uc: UnicityCertificate, partition: bigint,
+): Promise<VerificationResult<VerificationStatus>> {
+  if (!validFormat(uc)) return new VerificationResult('UnicityCertificateFormatRule', VerificationStatus.FAIL);
+  const seal = uc.unicitySeal;
+  if (uc.unicityTreeCertificate.partitionIdentifier !== partition || uc.inputRecord.structureFailure() !== null
+    || uc.technicalRecordHash?.length !== 32 || SealVerificationSession.checkSealStructure(seal) !== null) {
+    return new VerificationResult('UnicityCertificateStructureRule', VerificationStatus.FAIL);
+  }
+  const root = await UnicitySealHashMatchesWithRootHashRule.verify(uc);
+  if (root.status !== VerificationStatus.OK) return root;
+  const entry = UnicitySealTrustBaseEntryRule.verify(history, seal);
+  if (entry.entry === null) return entry;
+  return quorum.verify(entry.entry, seal);
 }
 
 /**

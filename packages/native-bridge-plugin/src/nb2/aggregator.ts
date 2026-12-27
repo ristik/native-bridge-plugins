@@ -2,7 +2,6 @@
 import { AggregatorClient } from '@unicitylabs/state-transition-sdk/lib/api/AggregatorClient.js';
 import { BatchProofError } from '@unicitylabs/state-transition-sdk/lib/api/BatchProofError.js';
 import { SealVerificationSession } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/SealVerificationSession.js';
-import { UnicitySealQuorumSignaturesVerificationRule } from '@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealQuorumSignaturesVerificationRule.js';
 import { CertificationData } from '@unicitylabs/state-transition-sdk/lib/api/CertificationData.js';
 import { BATCH_MAX_STATE_IDS, type InclusionProofBatch } from '@unicitylabs/state-transition-sdk/lib/api/IBatchAggregatorClient.js';
 import { InclusionProof } from '@unicitylabs/state-transition-sdk/lib/api/InclusionProof.js';
@@ -15,9 +14,9 @@ import { ProofConsolidator } from '@unicitylabs/state-transition-sdk/lib/consoli
 import { ShardRouting, type IShardEndpoint } from '@unicitylabs/state-transition-sdk/lib/consolidation/ShardRouting.js';
 import { DataHash } from '@unicitylabs/state-transition-sdk/lib/crypto/hash/DataHash.js';
 import { HashAlgorithm } from '@unicitylabs/state-transition-sdk/lib/crypto/hash/HashAlgorithm.js';
-import { Secp256k1SignatureVerifier } from '@unicitylabs/state-transition-sdk/lib/crypto/secp256k1/Secp256k1SignatureVerifier.js';
 
 import { eq } from '../bytes.js';
+import { BridgeQuorumRule } from '../trust.js';
 import { refuse } from './errors.js';
 import type { Aggregator } from './tokenops.js';
 import type { TrustInput } from './trust.js';
@@ -95,7 +94,7 @@ export async function renewProofs(routing: ShardRouting, proofs: readonly Uint8A
     groups.set(endpoint, [...groups.get(endpoint) ?? [], i]);
   }
   if (groups.size > 1) {
-    const rule = new UnicitySealQuorumSignaturesVerificationRule(new Secp256k1SignatureVerifier(), undefined, { maxSignatures: 16 });
+    const rule = new BridgeQuorumRule();
     try {
       const attempt = await new ProofConsolidator(routing, new SealVerificationSession(trust.history, rule))
         .consolidate(held.map((proof) => ({ certificationData: proof.certificationData, proof })));
