@@ -16,6 +16,7 @@ import type { ITrustBaseSource } from '@unicitylabs/state-transition-sdk/lib/api
 import { encodeTrustBaseResponse } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseResponseWire.js';
 import { TrustBaseStatus } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseRange.js';
 import { concat, eq } from '../packages/native-bridge-plugin/src/bytes.js';
+import { beInt } from '../packages/native-bridge-plugin/src/nb2/cbor.js';
 import {
   AmbiguousBroadcast, CERTIFICATION_DEPTH, EvmReader, FeeBudgetError, GapTree, IMPORTED_TIP_PROFILE_HASH, Journal, NativeBridgeV2, Nb2Error, PayerCertificationPendingError, SELECTOR, TOPIC, RecoveryAuthority, RecoverySession, RpcError, SealTooSoonError, TEST_PARAMS, WalletError, appendTransfer, buildHistory, decodeSignedTx, decodeToken, domainOf, encodeToken, sessionPlan,
   evidenceOf, firstOwnerOf, nextHead, quoteRecoveryGapBatch, recoveryGeneration, recoveryRpcSource, replacementBid, signTx, transferRequest, verifyReturn, verdictAbi,
@@ -361,6 +362,38 @@ const throttled = (reason: string, retryAfterMs = 60_000) => async (): Promise<n
   error.retryAfterMs = retryAfterMs;
   throw error;
 };
+
+// One call carries at most 1,024 gaps and the qualified batch is usually smaller, so a longer history takes the
+// same Advance repeatedly. The last call settles the remainder.
+for (const { name, wuct, batch, slow } of [
+  { name: 'UCT', wuct: false, batch: 64 },
+  // ERC20 releases take exactly three gaps a call, so this is 343 calls and takes most of an hour.
+  { name: 'ERC20', wuct: true, batch: 3, slow: true },
+]) test(`a history of 1,030 sealed segments splits into gap batches and pays once: ${name}`,
+  { timeout: 5_400_000, skip: slow && !process.env.NB2_LONG_TESTS && 'set NB2_LONG_TESTS=1' }, async (t) => {
+  const { holder, open, chain, rec, policy, paidEvents } = await burned(t,
+    { wuct, advanceBatch: batch, maxCalls: 1024, reserveSegments: 1024 }, { feeBudget: 10n ** 18n });
+  assert.equal(rec.recovery!.advanceGaps, batch);
+  await reachSettlement(holder, rec, policy);
+  await sealOthers(chain, await open('sealer'), 1030);
+  chain.fund(holder.signer.address, 10n ** 19n);
+  const offer = t.mock.method(holder.bridge.evm, 'sendRaw');
+  let state = 'checkpoint';
+  while (state === 'checkpoint') state = (await recoverStep(holder, rec, policy)).state;
+  assert.equal(state, 'paid');
+  assert.equal(paidEvents(), 1);
+  // Read the gap count from each signed packet: ABI bytes, the 42-byte session header, kind and receipt.
+  const sent = offer.mock.calls.map(({ arguments: [raw] }) => {
+    const { data } = decodeSignedTx(raw).request;
+    const at = 115 + Number(beInt(data.subarray(111, 115)));
+    return { method: hx(data.subarray(0, 4)), gaps: Number(beInt(data.subarray(at, at + 2))) };
+  });
+  const advances = Math.floor(1029 / batch);
+  assert.deepEqual(sent, [
+    ...Array.from({ length: advances }, () => ({ method: selector('advanceGaps(bytes)'), gaps: batch })),
+    { method: selector('redeemRecovered(bytes)'), gaps: 1030 - advances * batch },
+  ]);
+});
 
 test('native circulation uses the qualified batch limit before signing', async (t) => {
   const { holder, aggregator } = await qualified(t, { maxRunCalls: 1 });
