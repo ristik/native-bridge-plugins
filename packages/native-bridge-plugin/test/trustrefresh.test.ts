@@ -11,7 +11,7 @@ import { VerificationResult } from '@unicitylabs/state-transition-sdk/lib/verifi
 import { VerificationStatus } from '@unicitylabs/state-transition-sdk/lib/verification/VerificationStatus.js';
 
 import { NativeError } from '../src/errors.js';
-import { TrustInput } from '../src/trust.js';
+import { TrustInput, verifyPartitionCertificate } from '../src/trust.js';
 import { needsNewerEntry, TrustPersistError, withTrustRefresh, type TrustRefreshEvent } from '../src/trustrefresh.js';
 import { rejects } from './util.js';
 import { makeRoot, makeUc, NETWORK, nextEpoch, successorEntry, type Root } from './rootfixture.js';
@@ -128,12 +128,8 @@ test('the missing epoch is recognised from the plug-in and from an SDK consolida
   assert.ok(needsNewerEntry(missing));
   assert.equal(needsNewerEntry(new NativeError('ErrQuorumNotMet')), false);
   // the SDK's own trace of a missing epoch, as a consolidation integrity error carries it
-  const { UnicityCertificateVerifier } = await import('@unicitylabs/state-transition-sdk/lib/api/bft/verification/UnicityCertificateVerifier.js');
-  const { UnicitySealQuorumSignaturesVerificationRule } = await import('@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealQuorumSignaturesVerificationRule.js');
-  const { Secp256k1SignatureVerifier } = await import('@unicitylabs/state-transition-sdk/lib/crypto/secp256k1/Secp256k1SignatureVerifier.js');
   const uc = await ucOf(r3, 3, 3n, 1500n);
-  const trace = await new UnicityCertificateVerifier(new UnicitySealQuorumSignaturesVerificationRule(new Secp256k1SignatureVerifier()))
-    .verifyCertificate(held.history, uc, { partitionId: uc.unicityTreeCertificate.partitionIdentifier });
+  const trace = await verifyPartitionCertificate(held.history, uc, uc.unicityTreeCertificate.partitionIdentifier);
   assert.notEqual(trace.status, VerificationStatus.OK);
   assert.ok(needsNewerEntry(new ConsolidationError('integrity', 'The token does not verify.', { cause: trace, outcome: 'invalid_input' })));
   const other = new VerificationResult('UnicitySealQuorumSignaturesVerificationRule', VerificationStatus.FAIL);

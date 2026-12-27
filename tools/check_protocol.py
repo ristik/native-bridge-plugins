@@ -12,8 +12,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 # the installed SDKs, the ones protocol/interop.md pins: the ristik lines (integration/enshrined-evm)
-SDK_JS_FORK_COMMIT = 'c5840ef5f59201c52ea6cf7034ee02cb48d54007'
-SDK_JS_FORK_VERSION = '4.0.0-utb.c5840ef'
+SDK_JS_COMMIT = '4152485abd609b9fb6937289088a83f1a3ac37a6'
+SDK_JS_VERSION = '4.0.0-rc.4152485'
 SDK_RUST_FORK_COMMIT = 'de79e6c1e393a1846b75bca0640b9ec9a55aa143'
 REQUIRED_ERC20_EVIDENCE = {
     'protocol/calibration/erc20-1349-native.json',
@@ -182,8 +182,8 @@ def main():
     assert package['private'] and package['license'] == 'MIT OR Apache-2.0'
     deps = package['dependencies']
     sp = load('vendor/state-transition-sdk.provenance.json')
-    assert sp['repository'] == 'https://github.com/ristik/state-transition-sdk-js.git'
-    assert sp['commit'] == SDK_JS_FORK_COMMIT and sp['version'] == SDK_JS_FORK_VERSION
+    assert sp['repository'] == 'https://registry.npmjs.org/@unicitylabs/state-transition-sdk'
+    assert sp['commit'] == SDK_JS_COMMIT and sp['version'] == SDK_JS_VERSION
     assert deps['@unicitylabs/state-transition-sdk'] == f"file:../../vendor/{sp['tarball']}"
     assert deps['@unicitylabs/bridge-core'] == 'file:../../vendor/unicitylabs-bridge-core-0.1.0-bridge.2.tgz'
     # one SDK copy for the plug-in and bridge-core: the root declares it and overrides every nested request with it
@@ -195,12 +195,12 @@ def main():
     assert 'sha512-' + base64.b64encode(hashlib.sha512(sb).digest()).decode() == sp['integrity'], 'SDK integrity mismatch'
     with tarfile.open(ROOT / 'vendor' / sp['tarball']) as archive:
         packed = json.load(archive.extractfile('package/package.json'))
-    assert packed['name'] == '@unicitylabs/state-transition-sdk' and packed['version'] == SDK_JS_FORK_VERSION
+    assert packed['name'] == '@unicitylabs/state-transition-sdk' and packed['version'] == SDK_JS_VERSION
     lock = load('package-lock.json')
     copies = [name for name in lock['packages'] if name.endswith('node_modules/@unicitylabs/state-transition-sdk')]
     assert copies == ['node_modules/@unicitylabs/state-transition-sdk'], 'more than one SDK copy'
     sdk = lock['packages']['node_modules/@unicitylabs/state-transition-sdk']
-    assert sdk['version'] == SDK_JS_FORK_VERSION and sdk['integrity'] == sp['integrity']
+    assert sdk['version'] == SDK_JS_VERSION and sdk['integrity'] == sp['integrity']
     p = load('vendor/bridge-core.provenance.json')
     assert p['commit'] == 'deb2b86c0a1fa0398928cb88caac9feccda6f4e9'
     assert p['version'] == '0.1.0-bridge.2'

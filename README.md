@@ -3,7 +3,7 @@
 Bridge-owned native UCT protocol and SDK extensions, licensed MIT OR Apache-2.0.
 The wallet plug-ins of native bridge v2 (protocol 11; design in bft-core
 `docs/design/nb2-continuation-v1.1.md`) over the SDK 4.0 trust-base history (JS SDK
-`4.0.0-utb.c5840ef`, vendored; Rust `unicity-token` at `de79e6c1`). Package
+`4.0.0-rc.4152485`, vendored; Rust `unicity-token` at `de79e6c1`). Package
 publication is disabled. The protocol 6/7 bridge (lock proofs, per-part
 nullifiers, the claim step, its corpus and harnesses) was removed by
 bft-core#1106.
@@ -43,6 +43,11 @@ python3.12 -m venv .venv
 .venv/bin/python tools/check_protocol.py
 .venv/bin/python tools/vectors.py check
 ```
+
+The JavaScript build uses the npm release candidate at commit
+`4152485abd609b9fb6937289088a83f1a3ac37a6`. The SDK pins in the frozen protocol profile
+and its interop specification record the original reference builds. Changing those bytes
+would change the profile hash. The current build pins are in [SDK provenance](vendor/state-transition-sdk.provenance.json).
 
 ## Paired-lane workloads
 

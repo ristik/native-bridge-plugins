@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { RootTrustBaseV2 } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/RootTrustBaseV2.js';
 import { TrustBaseBundle } from '@unicitylabs/state-transition-sdk/lib/api/bft/trustbase/TrustBaseBundle.js';
 
-import { certificateFailure, TrustInput } from '../src/trust.js';
+import { certificateFailure, TrustInput, verifyPartitionCertificate } from '../src/trust.js';
 import { rejects } from './util.js';
 import { makeRoot, makeUc, nextEpoch, successorEntry, type Root } from './rootfixture.js';
 
@@ -80,14 +80,10 @@ test('the shared dev trust-base fixture (the same bytes as both SDKs) installs u
 });
 
 test("the SDK's own trace names the missing epoch (retryable) and, for an epoch before the genesis, the final seal epoch failure", async () => {
-  const { UnicityCertificateVerifier } = await import('@unicitylabs/state-transition-sdk/lib/api/bft/verification/UnicityCertificateVerifier.js');
-  const { UnicitySealQuorumSignaturesVerificationRule } = await import('@unicitylabs/state-transition-sdk/lib/api/bft/verification/rule/UnicitySealQuorumSignaturesVerificationRule.js');
-  const { Secp256k1SignatureVerifier } = await import('@unicitylabs/state-transition-sdk/lib/crypto/secp256k1/Secp256k1SignatureVerifier.js');
   const r2 = await makeRoot(2, 4, 10);
   const r3 = await nextEpoch(r2, 1000n, 4, 30);
   const held = await TrustInput.fromBundle(r2.bundle, r2.pin);
-  const verifier = new UnicityCertificateVerifier(new UnicitySealQuorumSignaturesVerificationRule(new Secp256k1SignatureVerifier(), undefined, { maxSignatures: 16 }));
-  const trace = async (uc: Awaited<ReturnType<typeof ucOf>>) => verifier.verifyCertificate(held.history, uc, { partitionId: uc.unicityTreeCertificate.partitionIdentifier });
+  const trace = async (uc: Awaited<ReturnType<typeof ucOf>>) => verifyPartitionCertificate(held.history, uc, uc.unicityTreeCertificate.partitionIdentifier);
   assert.equal(certificateFailure(await trace(await ucOf(r3, 3, undefined, 3n, 1500n))), 'ErrNoEntryForEpoch');
   assert.equal(certificateFailure(await trace(await ucOf(r2, 3, undefined, 1n, 200n))), 'ErrSealEpoch');
 });

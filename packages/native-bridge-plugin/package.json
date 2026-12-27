@@ -31,7 +31,7 @@
     "@noble/curves": "2.2.0",
     "@noble/hashes": "2.2.0",
     "@unicitylabs/bridge-core": "file:../../vendor/unicitylabs-bridge-core-0.1.0-bridge.2.tgz",
-    "@unicitylabs/state-transition-sdk": "file:../../vendor/unicitylabs-state-transition-sdk-4.0.0-utb.c5840ef.tgz"
+    "@unicitylabs/state-transition-sdk": "file:../../vendor/unicitylabs-state-transition-sdk-4.0.0-rc.4152485.tgz"
   },
   "devDependencies": {
     "@types/node": "22.13.14",
