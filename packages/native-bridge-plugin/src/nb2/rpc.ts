@@ -120,7 +120,7 @@ async function proofFrom<T>(readers: readonly EvmReader[], component: string, re
 
 /** The transport could not confirm a send. The transaction may still be included. */
 export class AmbiguousBroadcast extends Error {
-  public constructor(public readonly txHash: Uint8Array, detail: string) {
+  public constructor(public readonly txHash: Uint8Array, detail: string, public readonly cause?: RpcError) {
     super(`broadcast of 0x${toHex(txHash)} is ambiguous (${detail}): poll its receipt before any resubmission`);
     this.name = 'AmbiguousBroadcast';
   }
@@ -1022,7 +1022,7 @@ export class EvmReader {
         limited.cause = e;
         throw limited;
       }
-      if (e instanceof RpcError && e.code === 0 && [0, 502, 503, 504].includes(e.status)) throw new AmbiguousBroadcast(hash, e.message);
+      if (e instanceof RpcError && e.code === 0 && [0, 502, 503, 504].includes(e.status)) throw new AmbiguousBroadcast(hash, e.message, e);
       if (e instanceof RpcError && /already known|nonce too low/i.test(e.message)) return hash;
       throw e;
     }
@@ -1033,11 +1033,15 @@ export class EvmReader {
     return hash;
   }
 
-  /** Offer already journaled bytes. Only a pre-relay HTTP 429 permits a retry here. */
-  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep, onAcknowledged?: (hash: Uint8Array) => Promise<void>): Promise<Uint8Array> {
+  /** Offer the same signed bytes again only after an explicit receipt miss.
+   * Journaled sends leave ambiguous broadcasts to reconciliation. Issuer commands
+   * can opt into a longer wait for HTTP 429 and 503 while they still hold the bytes. */
+  public async sendSavedRaw(raw: Uint8Array, sleep = realSleep, onAcknowledged?: (hash: Uint8Array) => Promise<void>,
+    busyRetry?: { maxWaitMs: number; maxRetries: number }): Promise<Uint8Array> {
     const saved = Uint8Array.from(raw);
     const hash = HE(saved);
-    let remainingWaitMs = 5_000;
+    let remainingWaitMs = busyRetry?.maxWaitMs ?? 5_000;
+    const deadline = performance.now() + remainingWaitMs;
     let acknowledged = false;
     const notify = onAcknowledged && (async (hash: Uint8Array) => {
       acknowledged = true;
@@ -1047,14 +1051,28 @@ export class EvmReader {
       try {
         return await this.sendRaw(saved, notify);
       } catch (e) {
-        if (acknowledged || !(e instanceof RpcError && e.rateLimited) || attempt >= 2) throw e;
-        const delay = Math.max(0, e.retryAfterMs ?? BACKOFF_BASE_MS * 2 ** attempt);
-        if (!Number.isFinite(delay) || delay > remainingWaitMs) throw e;
-        remainingWaitMs -= delay;
-        await sleep(delay);
+        const busy = e instanceof RpcError && e.rateLimited ? e
+          : busyRetry && e instanceof AmbiguousBroadcast && e.cause?.status === 503 ? e.cause : undefined;
+        if (acknowledged || !busy) throw e;
+        const delay = Math.max(0, busy.retryAfterMs ?? Math.min(BACKOFF_STEP_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt));
+        const exhausted = attempt >= (busyRetry?.maxRetries ?? 2) || !Number.isFinite(delay) || delay > remainingWaitMs;
+        if (!busyRetry) {
+          if (exhausted) throw e;
+          await sleep(delay);
+        }
         // A throttled lookup propagates to the caller's pending-send handling. Only an explicit miss permits another offer.
         const receipt = await this.receipt(hash);
-        if (receipt === null) continue;
+        if (receipt === null) {
+          if (busyRetry) {
+            const canWait = !exhausted && performance.now() + delay <= deadline;
+            if (canWait) await sleep(delay);
+            if (!canWait || performance.now() >= deadline) {
+              throw new Error(`Gateway retry limit reached for ${hexOf(hash)}. Check the receipt before starting another transaction.`, { cause: e });
+            }
+          }
+          remainingWaitMs -= delay;
+          continue;
+        }
         if (typeof receipt?.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== hexOf(hash)) {
           refuse('ProviderFault', 'receipt names another transaction');
         }
