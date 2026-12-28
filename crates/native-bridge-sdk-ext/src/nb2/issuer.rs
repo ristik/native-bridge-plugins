@@ -33,7 +33,8 @@ use super::util::{arr, cat, hex0x, u256};
 
 /// Update this identifier when issuer recovery packet widths or planning change.
 pub const LEGACY_ISSUER_PLANNER: &str = "3444c89fc0039115bbc335ff4dfc07c439dbba2d";
-pub const ISSUER_PLANNER: &str = "80bcb180cfe310050246f84a076b44f38b52769b";
+pub const PREVIOUS_ISSUER_PLANNER: &str = "80bcb180cfe310050246f84a076b44f38b52769b";
+pub const ISSUER_PLANNER: &str = "46c9f924cf0b133ae230dbcccfd5380e7152ddb4";
 
 pub const RECEIPT_RULE_V2: &str =
     "0x2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94";

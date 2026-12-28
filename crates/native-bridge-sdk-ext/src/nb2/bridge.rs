@@ -57,7 +57,7 @@ use super::gas::{
 use super::issuer::{
     derive_issuer_admission, discover_issuer, CirculationAdmission, IssuerActivation,
     IssuerAdmission, IssuerLocators, IssuerOperation, IssuerReturnHeadroom, ISSUER_PLANNER,
-    LEGACY_ISSUER_PLANNER,
+    LEGACY_ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER,
 };
 use super::journal::*;
 use super::recovery::{
@@ -390,7 +390,7 @@ impl HolderReleaseAdmission {
                 ordinary_attempts: bounded("ordinaryAttempts", 0..=if erc20 { 1 } else { 64 })?,
                 max_run_calls: bounded("maxRunCalls", 1..=MAX_QUALIFIED_OPERATIONS as u64)?
                     as usize,
-                advance_batch: bounded("advanceBatch", if erc20 { 3..=3 } else { 1..=1024 })?
+                advance_batch: bounded("advanceBatch", if erc20 { 3..=64 } else { 1..=1024 })?
                     as usize,
                 reserve_segments: bounded("reserveSegments", 1..=1024)?,
                 settlement_retries: bounded("settlementRetries", 0..=64)?,
@@ -3073,7 +3073,12 @@ impl NativeBridgeV2 {
             .as_ref()
             .and_then(|pins| pins.issuer.as_ref())
             .is_some_and(|issuer| {
-                ![ISSUER_PLANNER, LEGACY_ISSUER_PLANNER].contains(&issuer.policy.planner.as_str())
+                ![
+                    ISSUER_PLANNER,
+                    PREVIOUS_ISSUER_PLANNER,
+                    LEGACY_ISSUER_PLANNER,
+                ]
+                .contains(&issuer.policy.planner.as_str())
             })
         {
             return fail_d(
@@ -3087,10 +3092,10 @@ impl NativeBridgeV2 {
     fn run_batch_policy(&self) -> RunBatchPolicy {
         match self.pins.erc20.as_ref() {
             Some(pins)
-                if pins
-                    .issuer
-                    .as_ref()
-                    .is_some_and(|issuer| issuer.policy.planner == ISSUER_PLANNER) =>
+                if pins.issuer.as_ref().is_some_and(|issuer| {
+                    [ISSUER_PLANNER, PREVIOUS_ISSUER_PLANNER]
+                        .contains(&issuer.policy.planner.as_str())
+                }) =>
             {
                 RunBatchPolicy::IssuerMeasured
             }

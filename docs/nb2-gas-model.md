@@ -389,8 +389,10 @@ splits, with at most 604 operations including the prospective burn. Its first
 recipient class is an account without code that has already sent a transaction.
 The SDK proves both at the certified block before the burn is signed. The
 ERC20 class requires an approved immutable token runtime and exact payout
-behavior. It uses up to 32 single-operation Runs, three-gap Advances and
-recovered settlement tails of zero through two. The SDK checks all short
+behavior. The original profile uses single-operation Runs and three-gap
+Advances. The batch profiles allow measured Runs of up to 16 operations.
+The issuer profile sets the Advance size from 3 to 64 segments. A batch of
+64 needs settlement tails of zero through 63. The SDK checks all short
 Advances and terminal tails in addition to the full batch.
 
 The release publishes one `admissionEnvelope`:
@@ -420,7 +422,7 @@ The release publishes one `admissionEnvelope`:
 | `assetClass` | `native-eoa` or `erc20-exact` | |
 | `ordinaryAttempts` | ordinary settlements priced before the recovered route | 0 to 64, 0 or 1 for ERC20 |
 | `maxRunCalls` | Run transactions | 1 to 604, at most 32 for ERC20 |
-| `advanceBatch` | segments in one Advance | 1 to 1,024, 3 for ERC20 |
+| `advanceBatch` | segments in one Advance | 1 to 1,024, 3 to 64 for ERC20 |
 | `reserveSegments` | seals priced beyond those certified at the quote | 1 to 1,024 |
 | `settlementRetries` | recovered settlements that can be mined without paying | 0 to 64 |
 | `maxCalls` | all transactions of the route | at least 1 |

@@ -14,6 +14,7 @@ import type { TrustInput } from './trust.js';
 import { verifyHeld } from './verify.js';
 
 export const B1_RECEIPT_BYTES = 26_489;
+export const MAX_ISSUER_ADVANCE_BATCH = 64;
 export const MAX_QUALIFIED_TRANSFERS = 600;
 export const MAX_QUALIFIED_SPLITS = 20;
 export const MAX_QUALIFIED_OPERATIONS = 604;
@@ -508,7 +509,9 @@ export function scheduleRecoveryRuns(operations: number, quote: (from: number, e
 /** Complete B1 schedule. A constrained cut can change page alignment at its successor. */
 export function quoteB1Recovery(evidence: Uint8Array, token: ReturnType<typeof decodeToken>, K: bigint, batch: number,
   calibration: RecoveryCalibration, limits: RecoveryLimits, erc20: boolean, maxRunCalls: number, issuerBatches = false) {
-  if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && batch !== 3)) fail('CapacityPreflight', 'unsupported recovery class');
+  if (!validRecoveryLimits(limits) || K !== 64n || (erc20 && (batch < 3 || batch > MAX_ISSUER_ADVANCE_BATCH))) {
+    fail('CapacityPreflight', 'unsupported recovery class');
+  }
   const { operations, quoted, checkWidest } = prospectiveRunQuotes(evidence, calibration, limits, erc20 && !issuerBatches, token, B1_RECEIPT_BYTES, [], !erc20);
   const run = quoteB1RunSchedule(operations, quoted, erc20, maxRunCalls, issuerBatches);
   checkWidest();
