@@ -105,6 +105,34 @@ test('default policy syncs and refuses publication after either a slow sync or s
   assert.equal(await bounded.verifyWithTrust(async () => true), true);
 });
 
+test('recovery rechecks a changed authority and refuses a refresh that itself expires', async () => {
+  const w = await setup();
+  const next = await successor(w.root, roundNow() + 1n);
+  let clock = 1;
+  let offered = w.root.trust;
+  let slow = false;
+  const wallet = await NativeBridgeV2.open({ ...w.options('recovery freshness'), trustFreshnessMs: 10, trustClock: () => clock,
+    refreshTrust: async () => {
+      if (slow) clock += 11;
+      return offered;
+    },
+  });
+  const seen: bigint[] = [];
+  const tip = await wallet.verifyRecoveryWithTrust(async (held) => {
+    const epoch = held.history.tip!.epoch;
+    seen.push(epoch);
+    if (epoch === 1n) {
+      offered = next.trust;
+      clock += 11;
+    }
+    return epoch;
+  });
+  assert.deepEqual(seen, [1n, 2n]);
+  assert.equal(tip, 2n);
+  slow = true;
+  await assert.rejects(wallet.verifyRecoveryWithTrust(async () => { clock += 11; return true; }), { reason: 'TrustSyncRequired' });
+});
+
 test('a partial sync suspends publication within the old freshness window', async () => {
   const w = await setup();
   const next = await successor(w.root, roundNow() + 1n);

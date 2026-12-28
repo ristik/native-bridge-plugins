@@ -159,7 +159,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
   writeFileSync(join(dir, 'trust-base.bundle.cbor'), root.bundle);
   writeFileSync(join(dir, 'trust-base.genesis.entryid'), hx(root.pin));
   const conn = connectionOf({ release: manifest, rpc: 'http://127.0.0.1:9' });
-  const open = (name: string, override: JsonRpc = rpc, opts: { aggregator?: Aggregator; trustSource?: ITrustBaseSource; seed?: Uint8Array; now?: () => number; } = {}) => {
+  const open = (name: string, override: JsonRpc = rpc, opts: { aggregator?: Aggregator; trustSource?: ITrustBaseSource; seed?: Uint8Array; now?: () => number; trustFreshnessMs?: number } = {}) => {
     const wallet = new Wallet(join(dir, name), opts.seed ?? key(name),
       { ...conn, releaseSha256: hx(sha256(readFileSync(manifest))).slice(2) });
     const envelope = wallet.pins.b1Admission;
@@ -167,7 +167,7 @@ async function setup(t: TestContext, includeOrdinaryRange = false, production = 
       envelope.walletRevision = 'a'.repeat(40);
       envelope.expectedBinding = b1CalibrationDigest(envelope.envelope.binding);
     }
-    return wallet.open({ lock: false, rpc: override, aggregator: opts.aggregator ?? aggregator, gas, trustSource: opts.trustSource,
+    return wallet.open({ lock: false, rpc: override, aggregator: opts.aggregator ?? aggregator, gas, trustSource: opts.trustSource, trustFreshnessMs: opts.trustFreshnessMs,
       now: opts.now ?? (production ? () => Number(chain.blocks.at(-2)!.header.timestamp) * 1000 : undefined) });
   };
   const w = await open('holder');
@@ -5395,6 +5395,7 @@ async function widen(holder: Wallet, aggregator: FakeAggregator): Promise<Uint8A
 }
 
 interface LongRoute {
+  trustFreshnessMs?: number;
   wide?: boolean; bounds?: Parameters<typeof qualified>[1]; epochsBefore?: 'plan' | 'burn' | 'certification'; limits?: Partial<PayerPolicy>; cuts?: number[];
 }
 
@@ -5402,12 +5403,12 @@ interface LongRoute {
  * A burned token whose route needs two Runs, in a wallet that hears of every new root epoch. Three epochs pass right before the step
  * `epochsBefore`, so that all proofs have to be replaced.
  */
-async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, epochsBefore, limits,
+async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, epochsBefore, limits, trustFreshnessMs,
   cuts = wide && (epochsBefore === 'plan' || epochsBefore === 'burn') ? [15, 2] : [16, 1] }: LongRoute = {}) {
   const world = isQualified ? await qualified(t, bounds) : await setup(t);
   const { open, rpc, chain, root, aggregator, dir } = world;
   const policy: PayerPolicy = { ...isQualified ? (world as Awaited<ReturnType<typeof qualified>>).policy : caps, ...limits };
-  const reopen = () => open('holder', rpc, { trustSource: followingTrust(world) });
+  const reopen = () => open('holder', rpc, { trustSource: followingTrust(world), trustFreshnessMs });
   const holder = await reopen();
   let label = 'coin';
   if (wide) holder.keep('coin', await widen(holder, aggregator), 0, { amount: '19', intent: holder.entry('coin').intent });
@@ -5450,6 +5451,40 @@ async function longRoute(t: TestContext, isQualified: boolean, { wide, bounds, e
   const progress = async (w = holder) => (await w.bridge.journal.finalizedRecoveryProgress(w.bridge.cfg.chainId, await saved(w), async () => true))?.completed;
   return { ...world, holder, reopen, policy, plan: plan!.record, rec, epochs, journal, saved, step, paid, finish, progress };
 }
+
+for (const fails of [false, true]) test(fails
+  ? 'a failed refresh during checkpoint verification leaves the return resumable'
+  : 'a saved checkpoint can cross the freshness deadline without resending the completed Run', async (t) => {
+  const window = 15 * 60_000;
+  let now = 1;
+  t.mock.method(performance, 'now', () => now);
+  const { holder, journal, step, finish, paid } = await longRoute(t, true, { trustFreshnessMs: window });
+  assert.equal((await step()).state, 'checkpoint');
+  const before = journal();
+  const sent = t.mock.method(holder.bridge.evm, 'sendRaw');
+  const refresh = t.mock.method(holder, 'refreshAuthority');
+  const create = t.mock.method(RecoverySession, 'create');
+  const verify = RecoverySession.prototype.verifyEvent;
+  t.mock.method(RecoverySession.prototype, 'verifyEvent', async function (this: RecoverySession, ...args: Parameters<typeof verify>) {
+    const receipt = await verify.apply(this, args);
+    if (now === 1) now += window + 1;
+    return receipt;
+  });
+  if (fails) {
+    refresh.mock.mockImplementationOnce(async () => { throw new Error('UTB unavailable'); });
+    await assert.rejects(step(), /UTB unavailable/);
+    assert.deepEqual(journal(), before);
+    assert.equal(sent.mock.callCount(), 0);
+  }
+  assert.equal((await step()).state, 'checkpoint');
+  assert.equal(refresh.mock.callCount(), fails ? 2 : 1);
+  assert.equal(sent.mock.callCount(), 1);
+  assert.deepEqual(journal().cuts[0], before.cuts[0]);
+  assert.equal(await finish(), 1);
+  assert.equal(create.mock.callCount(), 0, 'refreshing the same tip keeps the verified session');
+  assert.equal(sent.mock.callCount(), 2);
+  assert.equal(paid(), 1);
+});
 
 test('a session survives one epoch switch between its Runs and starts again after two', async (t) => {
   const { epochs, journal, step, paid, finish, rec, holder } = await longRoute(t, true);
