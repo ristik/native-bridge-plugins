@@ -971,13 +971,13 @@ async function openSession(w: Wallet, release: ReleaseRecovery, rec: ReturnRecor
   const generation = hx(release.generation);
   if ((rec.recovery && rec.recovery.generation !== generation) || !rec.burned) throw new WalletError('BadDeployment', 'return belongs to another generation or is uncertified');
   const cached = sessions.get(w);
-  const trust = await w.bridge.verifyWithTrust(async (trust) => trust);
+  const trust = await w.bridge.verifyRecoveryWithTrust(async (trust) => trust);
   let session = cached?.burned === rec.burned && cached.generation === generation && cached.trust === trust ? cached.session : undefined;
   if (session === undefined) {
     const authority = new RecoveryAuthority(trust, async (next) => w.persistAuthority(next));
     const burned = bytes(rec.burned);
-    const current = await w.bridge.verifyWithTrust((trust) => w.bridge.withCurrentSeals(burned, trust));
-    session = await w.bridge.verifyWithTrust<RecoverySession>(async (trust) => {
+    const current = await w.bridge.verifyRecoveryWithTrust((trust) => w.bridge.withCurrentSeals(burned, trust));
+    session = await w.bridge.verifyRecoveryWithTrust<RecoverySession>(async (trust) => {
       await authority.accept(trust, w.bridge.cfg);
       return RecoverySession.create(w.pins.gamma, evidenceOf(burned), authority, buildParams(w.pins.build), release.deployment,
         current === burned ? undefined : evidenceOf(current));
@@ -1049,7 +1049,7 @@ async function startSession(w: Wallet, rec: ReturnRecord, release: ReleaseRecove
 /** A saved receipt with an authority that counts. Undefined while its own still does. */
 async function currentReceipt(w: Wallet, saved: string): Promise<Uint8Array | undefined> {
   const proof = decodeDepositProof(bytes(saved));
-  const current = await w.bridge.verifyWithTrust((trust) => w.bridge.evm.currentReceipt(w.bridge.cfg, trust, proof));
+  const current = await w.bridge.verifyRecoveryWithTrust((trust) => w.bridge.evm.currentReceipt(w.bridge.cfg, trust, proof));
   return current === proof ? undefined : encodeDepositProof(current);
 }
 
@@ -1058,7 +1058,7 @@ async function verifyComplete(w: Wallet, s: RecoverySession, endpoint: PortableC
   const seq = uint(endpoint.seq);
   const current = await currentReceipt(w, endpoint.location.proof);
   const held = bytes(endpoint.location.proof);
-  const receipt = await w.bridge.verifyWithTrust((trust) => s.verifyComplete(trust, current ?? held, seq));
+  const receipt = await w.bridge.verifyRecoveryWithTrust((trust) => s.verifyComplete(trust, current ?? held, seq));
   if (!matches(receipt, endpoint.location)) throw new Error('Complete locator disagrees with its authenticated receipt');
   return { from: s.operationCount, prior: { seq, receipt: held, current }, gap: { seq } };
 }
@@ -1070,7 +1070,7 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
   const progressRecord = await recoveryProgressRecord(w, rec, journal);
   // Keep the verified prefix for consecutive calls in this process. A changed
   // authority, schedule or checkpoint bytes forces a replay from the beginning.
-  const trust = rec.recovery?.admission || w.bridge.cfg.erc20 ? await w.bridge.verifyWithTrust(async (held) => held) : undefined;
+  const trust = rec.recovery?.admission || w.bridge.cfg.erc20 ? await w.bridge.verifyRecoveryWithTrust(async (held) => held) : undefined;
   const scope = trust ? JSON.stringify([rec.returnId, rec.startHead, rec.recovery, rec.recoverySession, progressRecord?.recovery, journal.complete]) : '';
   const cuts = trust ? journal.cuts.map(({ location: { proof, ...location }, ...item }) =>
     ({ metadata: JSON.stringify({ ...item, location }), proof })) : [];
@@ -1092,11 +1092,11 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
     bytes(item.location.txHash, 32);
     if (uint(item.priorSeq) !== (cursor.prior?.seq ?? 0n)) throw new Error('checkpoint has the wrong preceding sequence');
     uint(item.nonce);
-    const packet = await w.bridge.verifyWithTrust((trust) => packetOf(s, trust, rec, cursor, item.cut));
+    const packet = await w.bridge.verifyRecoveryWithTrust((trust) => packetOf(s, trust, rec, cursor, item.cut));
     if (!packet.event) throw new Error('settlement is reconciled through the vault Paid receipt');
     const event = packet.event;
     const current = await currentReceipt(w, item.location.proof);
-    const receipt = await w.bridge.verifyWithTrust((trust) => s.verifyEvent(trust, current ?? bytes(item.location.proof), event));
+    const receipt = await w.bridge.verifyRecoveryWithTrust((trust) => s.verifyEvent(trust, current ?? bytes(item.location.proof), event));
     if (!matches(receipt, item.location)) throw new Error('checkpoint locator disagrees with its authenticated receipt');
     advanceCursor(cursor, packet, bytes(item.location.proof), current);
     const state = 'state' in packet && packet.state ? hx(packet.state) : undefined;
@@ -1108,7 +1108,7 @@ async function replay(w: Wallet, s: RecoverySession, rec: ReturnRecord, journal:
       await w.bridge.journal.indexRecoveryProgress(w.bridge.cfg.chainId, progressRecord, completed, receipt, gasAfter?.(completed), cursor.gap?.cursor?.next, cursor.prior!.seq);
     }
   }
-  if (trust && trust === await w.bridge.verifyWithTrust(async (held) => held)) {
+  if (trust && trust === await w.bridge.verifyRecoveryWithTrust(async (held) => held)) {
     verifiedPrefixes.set(s, {trust, scope, cuts, cursor: structuredClone(cursor), completed});
   }
   return cursor;

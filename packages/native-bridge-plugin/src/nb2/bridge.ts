@@ -1407,8 +1407,14 @@ export class NativeBridgeV2 {
       if (!await this.journal.store.putIf(key, previous, record)) refuse('JournalConflict', 'the UTB sync record changed');
       this.lastTrustSync = start;
     }
-    candidate.adoptBlockHistory(held);
-    this.opts.trust = candidate;
+    // The authenticated tip commits to the whole history. Keep the identity
+    // used by recovery's verified-prefix cache on a freshness-only refresh.
+    if (candidate.history.tip!.epoch === tip.epoch) {
+      held.adoptBlockHistory(candidate);
+    } else {
+      candidate.adoptBlockHistory(held);
+      this.opts.trust = candidate;
+    }
     this.trustSuspended = false;
   }
 
@@ -1417,8 +1423,13 @@ export class NativeBridgeV2 {
     return this.retryingTrust(verify, refreshOnMissing);
   }
 
+  /** A long recovery check can cross the freshness deadline while verifying a saved receipt. */
+  public verifyRecoveryWithTrust<T>(verify: (trust: TrustInput) => Promise<T>): Promise<T> {
+    return this.retryingTrust(verify, true, true);
+  }
+
   /** Verify one decision against a held snapshot, repeating if another decision installed its successor. */
-  private async retryingTrust<T>(f: (trust: TrustInput) => Promise<T>, refreshOnMissing = true): Promise<T> {
+  private async retryingTrust<T>(f: (trust: TrustInput) => Promise<T>, refreshOnMissing = true, refreshOnExpiry = false): Promise<T> {
     if (this.refreshingTrust) await this.refreshingTrust;
     if (this.trustStale()) await this.syncTrust();
     let refreshed = false;
@@ -1436,6 +1447,11 @@ export class NativeBridgeV2 {
         const result = await f(held);
         if (this.refreshingTrust) await this.refreshingTrust;
         if (held !== this.opts.trust) continue;
+        if (refreshOnExpiry && this.trustStale()) {
+          refreshOnExpiry = false;
+          await this.syncTrust();
+          if (held !== this.opts.trust) continue;
+        }
         if (this.trustStale()) refuse('TrustSyncRequired', 'the UTB freshness window elapsed before publication');
         return result;
       } catch (error) {
