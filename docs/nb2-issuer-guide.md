@@ -4,16 +4,20 @@ The wallet accepts `FixedSupplyToken` and `CappedMintToken` from the published [
 
 ## Set up the wallet
 
-For regen12, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Confirm the network identity, wallet revision and
-issuer profile digest against the [published pins](https://github.com/ristik/unicity-pos-demo#public-testnet).
-The example uses `https://pos.staging.unicity.network/rpc/1451541132` and the default `/aggregator` on the same origin.
-It checks the network API and the [wallet index](https://pos.staging.unicity.network/release/wallet/index.json) before setup.
-Stop if either check fails. Use new wallet directories and disposable test keys for this generation.
+For chain 435413691, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Compare the chain ID, block-zero hash,
+trust-base genesis EntryID, RPC and SHA-256 of `SHA256SUMS` with the [release announcement](https://github.com/ristik/bft-core/blob/85079f1d024ac20ba2cba47aeeacc8a4a0b9bead/docs/operations/testnet/RELEASE.md).
+The commands check the network API and release files before using the RPC. Stop on any mismatch.
+Use fresh directories and disposable test keys.
+
+The root round is 800 ms. The roots verify an append-only consistency proof for the aggregator tree each round.
+The EVM interval is 8 s. Allow about 9 s per block, plus a child block for the transaction certificate.
+A handoff can take longer.
+
 For a different deployment, use its operator’s pins and add `--aggregator URL` to `net` if the aggregator uses a different address.
 
 Use [`issuer-network.json`](https://pos.staging.unicity.network/release/issuer-network.json) for the commands below.
 The optional [`issuer-network-batches.json`](https://pos.staging.unicity.network/release/issuer-network-batches.json) profile has SHA-256
-`4f6c127eaa0ca5ba5f218d95ae683b28916b7b9efe47a0914fc2e179becc2dd5`.
+`acd40885016797c66c835b0baa63f59b5b0f4f2c3a5617ff8cdfb7ddf4800af6`.
 Keep the original file and digest with each wallet and return backup. Keep [`nb2-release.json`](nb2-wallet-guide.md#connect-the-cli-to-the-public-testnet) beside the profile.
 The current reference wallet uses its two native addresses to reconstruct the genesis table with the profile’s factory.
 The wallet verifies the table against certified state before activation or import. Keep the saved `bridge-evidence-*.json`
@@ -33,50 +37,80 @@ For a fresh installation use the following steps.
 ```bash
 set -euo pipefail
 SITE=https://pos.staging.unicity.network
-CHAIN_ID=1451541132
-GENESIS=0x750fe4c6e92e067101d428d1a753b9bf027e76dd78c556d7b3052f85e49bba4b
-TRUST_PIN=0xeccee8b870b02a78a8fb24f4e71e51a74b95cb6e55e51a39e086577485fd6d69
-WALLET_REV=72fda6d09f9b0ce74f44a1711f7091393e68c675
-RELEASE_URL="$SITE/release/"
-ISSUER_NETWORK_SHA256=782a20fe52399e848724960b4c19ebe9a255035f8c679c6f72d622b83128591c
+CHAIN_ID=435413691
+GENESIS=0x58d7005b6d9bd95513a372a4d54d9af23fb307ecd36ec3b0251bed2ccdc2e1f0
+TRUST_PIN=0xd6b4de659e58707018fb638993ebdfd5e136c41af60e19be617060cfd264cb7e
+WALLET_REV=4e5a00fd50bfe18027dbef0de3c6a07083f033f9
+RELEASE_URL="$SITE/release"
+SUMS_SHA256=197bef8eed020aab7f19f739c2a49968b360f903e83299b60a7058c94cac2e00
+RELEASE_SHA256=d44e8b2ab75b6c0da890be4ee09d609fd775b49bfd3382f43bbb52e3fb743302
+ISSUER_NETWORK_SHA256=4fc0fc428098f214f9319d62f4d7ae920bd9198fe13312817b913b85780ec70e
 
 NETWORK=$(curl -fsS "$SITE/api/network")
 RPC=$(jq -er --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg expected "$SITE/rpc/$CHAIN_ID" '
   select(.chain_id == $chain and .genesis_hash == $genesis) | .rpc_url | select(. == $expected)
 ' <<<"$NETWORK")
-curl -fsS "$SITE/release/wallet/index.json" | jq -e --arg rev "$WALLET_REV" \
-  '.revision == $rev' >/dev/null
 
 git clone https://github.com/ristik/native-bridge-plugins.git issuer-cli
 cd issuer-cli
 git checkout --detach "$WALLET_REV"
-npm ci
-mkdir -p issuer-release
-for f in issuer-network.json nb2-release.json b1-profile.json trust-base.bundle.cbor trust-base.genesis.entryid \
+mkdir issuer-release
+(
+  cd issuer-release
+  curl -fsS "$RELEASE_URL/SHA256SUMS" -o SHA256SUMS
+  printf '%s  SHA256SUMS\n' "$SUMS_SHA256" | shasum -a 256 -c -
+  for f in issuer-network.json nb2-release.json b1-profile.json trust-base.bundle.cbor trust-base.genesis.entryid \
   erc20-vault.initcode erc20-recovery.initcode; do
-  curl -fsS "${RELEASE_URL%/}/$f" -o "issuer-release/$f"
-done
-printf '%s  issuer-release/issuer-network.json\n' "$ISSUER_NETWORK_SHA256" | shasum -a 256 -c -
+    curl -fsS "$RELEASE_URL/$f" -o "$f"
+    awk -v file="$f" '$2 == file' SHA256SUMS | shasum -a 256 -c -
+  done
+  printf '%s  nb2-release.json\n' "$RELEASE_SHA256" | shasum -a 256 -c -
+  printf '%s  issuer-network.json\n' "$ISSUER_NETWORK_SHA256" | shasum -a 256 -c -
+)
 DOWNLOADED_PIN=$(cat issuer-release/trust-base.genesis.entryid)
 test "0x${DOWNLOADED_PIN#0x}" = "$TRUST_PIN"
+jq -e --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg rpc "$RPC" \
+  --arg pin "$TRUST_PIN" --arg rev "$WALLET_REV" '
+    .package.chainId == $chain and .package.rpcUrl == $rpc and
+    .package.genesisHash == $genesis and .trust.genesisEntryId == $pin and
+    .trust.bundle == "trust-base.bundle.cbor" and .realValueAuthorized == false and
+    .bridge.sources["native-bridge-plugins"] == $rev
+  ' issuer-release/nb2-release.json >/dev/null
 jq -e --arg chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg pin "$TRUST_PIN" '
   .chainId == $chain and .executionGenesis == $genesis and
   .rootGenesis == $pin and .realValueAuthorized == false
 ' issuer-release/issuer-network.json >/dev/null
+npm ci
 wallet=(node --import tsx wallet/nb2-wallet.ts)
 net=(--network ./issuer-release/issuer-network.json --network-sha256 "$ISSUER_NETWORK_SHA256" --rpc "$RPC")
 ```
 
 ## Deploy, activate, and publish
 
-Fund a testnet EVM account with test UCT from the [faucet](https://pos.staging.unicity.network/faucet/) or from another
-funded account on the same chain. With the defaults, 0.1 test UCT covers the combined fee ceilings of deployment and activation.
-Enter the funded account’s test key locally. Use `--signer-env NAME` on either signing command if you keep it in another environment variable.
-
-Set `ISSUER_HOLDER` to the EVM address that should receive the initial supply. It can be the funded issuer’s address. The example creates 1,000 whole tokens because one token is `1000000000000000000` base units. Names are 1–64 UTF-8 bytes and symbols are 1–16 UTF-8 bytes.
+Create a fresh issuer key locally outside the CLI checkout. Run this command from the checkout. It saves the key in a private file and prints only the
+EVM address. Use that address for `ISSUER_HOLDER` in the example.
 
 ```bash
-read -rsp 'Funded issuer EVM private key (32 bytes in hex): ' ISSUER_KEY; printf '\n'
+node --import tsx --input-type=module <<'JS'
+import { randomBytes } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { LocalKeySigner } from './packages/native-bridge-plugin/src/nb2/index.ts'
+const key = randomBytes(32)
+const signer = new LocalKeySigner(key)
+writeFileSync('../issuer.key', key.toString('hex') + '\n', { flag: 'wx', mode: 0o600 })
+console.log('0x' + Buffer.from(signer.address).toString('hex'))
+JS
+```
+
+Fund that account with test UCT from the [faucet](https://pos.staging.unicity.network/faucet/) or from another
+funded account on the same chain. With the defaults, 0.1 test UCT covers the combined fee ceilings of deployment and activation.
+Keep `../issuer.key` private. Use `--signer-env NAME` on either signing command if you keep it in another environment variable.
+
+Enter the funded issuer’s address as the initial holder when prompted. The example creates 1,000 whole tokens because one token is `1000000000000000000` base units. Names are 1–64 UTF-8 bytes and symbols are 1–16 UTF-8 bytes.
+
+```bash
+read -rp 'Initial holder EVM address: ' ISSUER_HOLDER
+read -r ISSUER_KEY < ../issuer.key
 export ISSUER_KEY
 "${wallet[@]}" issuer-deploy "${net[@]}" \
   --template FixedSupplyToken --name 'Example Token' --symbol EXM \
@@ -94,9 +128,10 @@ If the creation has finalized and its certificate is still pending, the CLI wait
 "${wallet[@]}" issuer-activate "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX"
 ```
 
-After activation finalizes, export the token’s public details. Export, import, and inspection wait up to one minute for an authenticated head covering the activation and verify its original certificate.
+After activation finalizes, unset the signing key and export the token’s public details. Export, import, and inspection wait up to one minute for an authenticated head covering the activation and verify its original certificate.
 
 ```bash
+unset ISSUER_KEY
 "${wallet[@]}" issuer-export "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX" > issuer-token.json
 ```
 
@@ -123,7 +158,14 @@ From the issuer’s initial holder or another funded token holder, send an ordin
 address. Use the published token contract address in your EVM wallet. For this example send at least one whole token.
 Wait for both transfers to finalize before depositing. The exact-credit deposit uses the same amount in both arguments.
 
+Save the [payer policy example](nb2-wallet-guide.md#walkthrough-on-the-public-testnet) as `payer.json` in the issuer checkout.
+For the issuer profile, allow up to 1,024 calls in the nonce ceiling. Set `maxNonce` to at least the payer’s next nonce
+after the deposit plus 1,023. Check the fee caps and budget against the live quote. Use the holder’s EVM address as the recipient.
+
 ```bash
+read -rp 'Recipient EVM address: ' RECIPIENT
+PAYER_POLICY=./payer.json
+RETURN_BACKUP=./coin.private.json
 "${wallet[@]}" --wallet ./holder deposit coin 1000000000000000000 --min-credit 1000000000000000000
 "${wallet[@]}" --wallet ./holder mint coin
 "${wallet[@]}" --wallet ./holder plan-return coin --recipient "$RECIPIENT" --return-policy "$PAYER_POLICY"
@@ -133,7 +175,7 @@ Wait for both transfers to finalize before depositing. The exact-credit deposit 
 
 Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. An issuer profile with one ordinary attempt prices the current sealed history against its measured range. The wallet also reserves the full recovery schedule. If the packet grows beyond its quote before signing, the wallet continues with the same burn through recovery. Profiles with zero ordinary attempts use recovery directly.
 
-The payer signs one Run transaction per history operation, plus any Advances and settlement. A return near the 604-operation limit takes about 600 signatures. Keep about 0.0015 test UCT available for the return after one transfer on the test network. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
+The default profile uses recovery directly. The payer signs one Run transaction per history operation, plus any Advances and settlement. At one block per Run, 600 Runs take about 80 minutes at the configured interval, plus time for certification and settlement. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
 
 After a restart, reopen the same wallet directory and run `status`, then repeat `redeem coin --recover --return-policy "$PAYER_POLICY"`. Keep the wallet journal, private backup and original operator profile. A fresh burn requires the profile’s planner identifier to match the SDK. It can still recover a return signed under the original profile. On a replacement journal, use the private return backup, the locally derived `issuer-deployment.json`, the original pinned network profile and the authorized payer. Use the restored-fee consent procedure in the [wallet guide](nb2-wallet-guide.md) when earlier payer attempts are missing.
 
