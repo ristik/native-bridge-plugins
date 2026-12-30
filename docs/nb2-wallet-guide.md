@@ -68,47 +68,56 @@ Finish pending wallet operations before updating the wallet.
 
 ### Connect the CLI to the public testnet
 
-For regen12, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Check the wallet revision, execution genesis,
-NB2 digest and trust-base genesis EntryID against the [published pins](https://github.com/ristik/unicity-pos-demo#public-testnet).
-The example checks the [network API](https://pos.staging.unicity.network/api/network) and [wallet index](https://pos.staging.unicity.network/release/wallet/index.json)
-before connecting to `https://pos.staging.unicity.network/rpc/1451541132`. Stop on any mismatch. Use a fresh directory for each generation.
+For chain 435413691, use Bash, Node.js 22 or later, Git, curl, jq and shasum. Compare the chain ID, block-zero hash,
+trust-base genesis EntryID, RPC and SHA-256 of `SHA256SUMS` with the [release announcement](https://github.com/ristik/bft-core/blob/85079f1d024ac20ba2cba47aeeacc8a4a0b9bead/docs/operations/testnet/RELEASE.md).
+The commands check the network API and release files before using the RPC. Stop on any mismatch.
+Use fresh directories and disposable test keys.
+
+The root round is 800 ms. The roots verify a consistency proof each round that the aggregator only added entries
+to its tree. The aggregator can still delay requests. The EVM interval is 8 s, so allow about 9 s per block
+and longer during a handoff. A deposit needs a child block for its certificate. Allow a few blocks for minting
+and for the seal registry to import a burn.
 
 ```bash
 set -euo pipefail
 SITE=https://pos.staging.unicity.network
-CHAIN_ID=1451541132
-GENESIS=0x750fe4c6e92e067101d428d1a753b9bf027e76dd78c556d7b3052f85e49bba4b
-TRUST_PIN=0xeccee8b870b02a78a8fb24f4e71e51a74b95cb6e55e51a39e086577485fd6d69
-WALLET_REV=72fda6d09f9b0ce74f44a1711f7091393e68c675
-GENERATION=tn-public-regen12
-RELEASE_SHA256=5a54561deae6b96f0f84cf347984e9f02faff9341632a9dfd6de8a73c653e13d
+CHAIN_ID=435413691
+GENESIS=0x58d7005b6d9bd95513a372a4d54d9af23fb307ecd36ec3b0251bed2ccdc2e1f0
+TRUST_PIN=0xd6b4de659e58707018fb638993ebdfd5e136c41af60e19be617060cfd264cb7e
+WALLET_REV=4e5a00fd50bfe18027dbef0de3c6a07083f033f9
+RELEASE_URL="$SITE/release"
+SUMS_SHA256=197bef8eed020aab7f19f739c2a49968b360f903e83299b60a7058c94cac2e00
+RELEASE_SHA256=d44e8b2ab75b6c0da890be4ee09d609fd775b49bfd3382f43bbb52e3fb743302
 
 NETWORK=$(curl -fsS "$SITE/api/network")
 RPC=$(jq -er --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg expected "$SITE/rpc/$CHAIN_ID" '
   select(.chain_id == $chain and .genesis_hash == $genesis) | .rpc_url | select(. == $expected)
 ' <<<"$NETWORK")
-curl -fsS "$SITE/release/wallet/index.json" | jq -e --arg rev "$WALLET_REV" \
-  --arg sha "$RELEASE_SHA256" '.revision == $rev and .manifestSha256 == $sha' >/dev/null
 
 git clone https://github.com/ristik/native-bridge-plugins.git wallet-cli
 cd wallet-cli
 git checkout --detach "$WALLET_REV"
-npm ci
-mkdir -p release
-for f in nb2-release.json trust-base.bundle.cbor trust-base.genesis.entryid b1-profile.json; do
-  curl -fsS "$SITE/release/$f" -o "release/$f"
-done
-printf '%s  release/nb2-release.json\n' "$RELEASE_SHA256" | shasum -a 256 -c -
+mkdir release
+(
+  cd release
+  curl -fsS "$RELEASE_URL/SHA256SUMS" -o SHA256SUMS
+  printf '%s  SHA256SUMS\n' "$SUMS_SHA256" | shasum -a 256 -c -
+  for f in nb2-release.json trust-base.bundle.cbor trust-base.genesis.entryid b1-profile.json; do
+    curl -fsS "$RELEASE_URL/$f" -o "$f"
+    awk -v file="$f" '$2 == file' SHA256SUMS | shasum -a 256 -c -
+  done
+  printf '%s  nb2-release.json\n' "$RELEASE_SHA256" | shasum -a 256 -c -
+)
 DOWNLOADED_PIN=$(cat release/trust-base.genesis.entryid)
 test "0x${DOWNLOADED_PIN#0x}" = "$TRUST_PIN"
-jq -e --arg generation "$GENERATION" --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg rpc "$RPC" \
+jq -e --argjson chain "$CHAIN_ID" --arg genesis "$GENESIS" --arg rpc "$RPC" \
   --arg pin "$TRUST_PIN" --arg rev "$WALLET_REV" '
-    .package.generation == $generation and
     .package.chainId == $chain and .package.rpcUrl == $rpc and
     .package.genesisHash == $genesis and .trust.genesisEntryId == $pin and
     .trust.bundle == "trust-base.bundle.cbor" and .realValueAuthorized == false and
     .bridge.sources["native-bridge-plugins"] == $rev
   ' release/nb2-release.json >/dev/null
+npm ci
 npx tsx wallet/nb2-wallet.ts --wallet ./testnet-wallet init \
   --release release/nb2-release.json --release-sha256 "$RELEASE_SHA256" \
   --trust-pin release/trust-base.genesis.entryid --rpc "$RPC"
@@ -117,7 +126,7 @@ npx tsx wallet/nb2-wallet.ts --wallet ./testnet-wallet init \
 Fund the printed EVM address at the [testnet faucet](https://pos.staging.unicity.network/faucet/) or send it test UCT
 from another funded account on this chain. The faucet requires a human CAPTCHA. Keep `--wallet ./testnet-wallet` on
 later commands so they use the saved pins. The release manifest also records the vault, runtime hash and operating limits.
-Keep `b1-profile.json` and both trust files beside `nb2-release.json`. Regen12 uses the test-only release with unqualified admission.
+Keep `b1-profile.json` and both trust files beside `nb2-release.json`. Chain 435413691 uses the test-only release with unqualified admission.
 The CLI uses `/aggregator` on the RPC origin and refreshes signed history from `/api/v1/trustbases`. The release sets a 15-minute freshness window.
 
 Every command is `npx tsx wallet/nb2-wallet.ts [--wallet DIR] COMMAND ...`, written `nb2-wallet` below. The wallet stores
@@ -438,12 +447,18 @@ settle the same redemption ID.
 The historical walkthrough ran on generation `tn-public-20261128` on 2026-11-26, from a clean checkout with a fresh wallet and public
 URLs. Its transaction hashes and output are recorded in [`nb2-public-testnet-transcript.md`](nb2-public-testnet-transcript.md).
 For the current network, start with [the pinned setup](#connect-the-cli-to-the-public-testnet). It runs `init` with the required release digest and saves both pins. Continue from `address` with the same wallet directory.
-The public deployment uses a production-build vault, so one thing differs from the lane transcript below:
+The public deployment uses a production-build vault with a 24,000,000 gas limit per call.
+
+In a run on chain 435413691 on 30 December 2026, the deposit took roughly 15–20 s, mint 5 s, split 10 s,
+planning 2 s, burn 5 s and redemption 29 s. These are elapsed times for individual commands, excluding
+time between commands. Allow a few blocks for a deposit or payout. If you start minting immediately, the
+wallet may need to wait for the next block before it can verify the deposit.
 
 - **`plan-return`, `burn` and `redeem` need a payer policy** (`--return-policy FILE`): the production build refuses to plan a return without
-  explicit payer limits (`CapacityPreflight: explicit payer limits are required`). Use `pins.userGasLimit`, `limits.maxEncodedTxBytes.value`
+  explicit payer limits. Use `pins.userGasLimit`, `limits.maxEncodedTxBytes.value`
   and `limits.calldataBytes.value` from your release when choosing ceilings. Check the gateway's `eth_gasPrice` when setting fee limits in
-  wei. The example below uses the limits and gas price from the recorded walkthrough.
+  wei. The wallet bids twice the base fee plus the tip. Check both against the caps before burning.
+  Save the example as `payer.json` in the CLI checkout. Its fee budget is 0.5 test UCT.
 
   ```json
   {
@@ -461,15 +476,29 @@ The public deployment uses a production-build vault, so one thing differs from t
 
 ```bash
 nb2-wallet() { npx tsx wallet/nb2-wallet.ts --wallet ./testnet-wallet "$@"; }
-nb2-wallet address                       # fund the printed EVM address with test UCT
+nb2-wallet address
+```
+
+Fund the printed EVM address with 1 test UCT for this example and wait until `address` shows the balance.
+The deposit sends a transaction from that address, so it can also receive the return.
+
+```bash
 nb2-wallet deposit coin 0.1
-nb2-wallet mint coin                     # retries CompanionUnknown until the next certificate: minutes, not seconds
+nb2-wallet mint coin                     # retries while the child certificate is pending
 nb2-wallet split coin keep=0.06 back=0.04
 nb2-wallet plan-return back --return-policy payer.json
+```
+
+Check that the plan shows 0.04 UCT, your EVM address and a passing preflight. Review the fee limits before
+running the next commands. The burn fixes the recipient. Keep `back.private.json` private.
+
+```bash
 nb2-wallet burn back --return-policy payer.json --backup back.private.json
-nb2-wallet redeem back --return-policy payer.json   # "waiting for certification ...; repeat this command": repeat until it prints "paid"
+nb2-wallet redeem back --return-policy payer.json   # repeat after a timeout until it prints "paid"
 nb2-wallet status
 ```
+
+The example paid 0.04 UCT in one transaction. Check that `status` shows `back` as paid. The `keep` part still holds 0.06 UCT.
 
 ### Earlier ordinary-only walkthrough
 
@@ -805,8 +834,8 @@ The table says what each error means and what your wallet does when it reaches y
 
 A burn is certified by the aggregator under a root round. The EVM chain's seal registry imports that round a few blocks later. Until it
 does, the deployed verifier cannot find the round's seal, and it answers `QuorumNotMet`, the same answer it gives a certificate with a bad
-quorum (bft-core#1125). The plug-in and the Go reference accept the same bytes. In the NB2-09 runs, the vault accepted them within a few
-seconds.
+quorum (bft-core#1125). The plug-in and the Go reference accept the same bytes.
+On chain 435413691, allow tens of seconds for a few blocks. Check the imported round before diagnosing a quorum failure.
 
 The plug-in reports it from `buildRedeem`'s simulation as a retryable `Nb2Error` with rule `VerifierRefused` and inner rule `QuorumNotMet`.
 It keeps the original revert argument and classifies the refusal as `retry-later`. A failed preflight spends no gas. On each retry
@@ -875,8 +904,8 @@ segments of history at 72,852 / 126,393 / 661,926 gas, and the sealing return (t
 the production build (K = 64, B = 16) beside it. A segment seals every K payments, so at K = 4 the lane can rotate segments in a few
 returns. Wallets read K from Γ; nothing in a wallet depends on which build it is.
 
-**The operating envelope.** The manifest pins the limits a wallet plans against (`pins`, with their sources under `limits`). On the package
-deployment:
+**The operating envelope.** The manifest pins the limits a wallet plans against (`pins`, with their sources under `limits`).
+These values describe the earlier lane deployment in the transcript.
 
 | Limit | Value |
 |---|---|
@@ -885,14 +914,17 @@ deployment:
 | `gasReserve`, added to every redeem's gas limit | 500,000 |
 | `returnReserveSegments`, the future history the preflight provisions for | 64 segments (256 payments on the package's K = 4 test vault; 4,096 at the production K = 64) |
 
-Gas binds before bytes: the largest unsplit return that passes the preflight carries about 430 KB of evidence, and L_max binds at
-about 310 transfers. The manifest's `envelope` gives the estimate on the lane's template: about 270 transfers in 16 certificates for an
+In that lane, gas binds before bytes: the largest unsplit return that passes the preflight carries about 430 KB of evidence, and L_max binds at
+about 310 transfers. The lane manifest's `envelope` gives the estimate on its template: about 270 transfers in 16 certificates for an
 unsplit token, and about 230 at one or two split levels when the whole history lies above the splits. For a reference part it also says
 how long a burn may wait before its history no longer fits. Consolidating a token before its plan (one or two certificates for the whole
 history) saves about 3M gas at 300 transfers against 41 certificates. In the dev-server boundary run on the current estimate
 (bft-core#1179, round 2) the preflight admitted 268 transfers in 16 certificate groups and refused 270 on a fresh generation's tree, and
 every verdict was confirmed against the chain: each admitted token was burned and paid within `userGasLimit` (49.2M gas used at 268
 transfers), and each refused token's state was shown unspent by a verified non-inclusion proof from the aggregator after the refusal.
+
+On chain 435413691, use the public release's 24,000,000 gas limit and 393,216-byte calldata cap. The vault
+requires 11 blocks between seals, about 88 s at the configured interval. Use `plan-return` for the current part.
 
 **The boundary drifts, so plan right before you burn.** A return's gas depends on the token's own history and on the aggregator's tree,
 which keeps growing: in one live session, fresh probes of the same length carried about 991 more evidence bytes each, and the boundary moved
@@ -911,7 +943,7 @@ ordinary burn, use `redeem --recover` with a fresh payer policy.
 
 **Freshness of the index.** The burn index comes from the newest seal receipt the provider serves, and the endpoint estimate from its
 `state()` view. A provider that hides newer seals can't push the index into the future; it can only anchor it lower, which means more history
-to prove. `planReturn` warns when the newest receipt is older than `maxSealAgeBlocks` (7,200 by default). Neither check guarantees redemption
+to prove. `planReturn` warns when the newest receipt is older than `maxSealAgeBlocks` (7,200 by default, about 16 hours at an 8 s interval). Neither check guarantees redemption
 against an indefinitely stale view or arbitrary later traffic.
 
 **The recipient.** The burn signs one EVM address, and only that address is paid. Use an address you control that accepts plain value
