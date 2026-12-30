@@ -87,6 +87,10 @@ net=(--network ./issuer-release/issuer-network.json --network-sha256 "$ISSUER_NE
 
 ## Deploy, activate, and publish
 
+In a run on chain 435413691 on 30 December 2026, deploying the fixed-supply example took 20 s and
+activating it took 14 s. Export and inspection took about 4 s each, and import took 6 s.
+These times exclude the pauses between commands. Allow extra time if the next certificate is pending.
+
 Create a fresh issuer key locally outside the CLI checkout. Run this command from the checkout. It saves the key in a private file and prints only the
 EVM address. Use that address for `ISSUER_HOLDER` in the example.
 
@@ -121,10 +125,12 @@ To deploy `CappedMintToken`, use that template name and pass `--cap` in base uni
 
 On HTTP 429 or 503, the issuer checks the receipt and retries the same signed transaction after the gateway’s requested delay if no receipt is available. The retry window lasts up to two minutes. If it expires, check the printed transaction hash before starting another transaction.
 
-Copy the printed `--token` address into `TOKEN` and the `--creation-tx` hash into `CREATION_TX`. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
+Enter the printed `--token` address and `--creation-tx` hash when prompted. Activation verifies the certified creation, loads both activation files from the release directory, and checks them against the network profile and the certified factory’s configured hashes.
 If the creation has finalized and its certificate is still pending, the CLI waits up to one minute for an authenticated head covering it before signing activation.
 
 ```bash
+read -rp 'Token address: ' TOKEN
+read -rp 'Creation transaction hash: ' CREATION_TX
 "${wallet[@]}" issuer-activate "${net[@]}" --token "$TOKEN" --creation-tx "$CREATION_TX"
 ```
 
@@ -156,11 +162,15 @@ Copy the `payer` EVM address printed by `issuer-import`. Use the [testnet faucet
 or a native UCT transfer from a funded EVM account on this chain to give the payer test UCT for approval, deposit and return fees.
 From the issuer’s initial holder or another funded token holder, send an ordinary ERC20 transfer of the imported token to the same payer
 address. Use the published token contract address in your EVM wallet. For this example send at least one whole token.
-Wait for both transfers to finalize before depositing. The exact-credit deposit uses the same amount in both arguments.
+Wait for both transfers to finalize before depositing. In the example, funding the payer with 0.1 test UCT
+took 11 s and transferring one EXM took another 20 s. The exact-credit deposit uses the same amount in both arguments.
+The CLI handles approval and deposit in sequence. Allow about 40 s for both. Mint took 6 s, including a retry
+while the deposit certificate was pending.
 
 Save the [payer policy example](nb2-wallet-guide.md#walkthrough-on-the-public-testnet) as `payer.json` in the issuer checkout.
-For the issuer profile, allow up to 1,024 calls in the nonce ceiling. Set `maxNonce` to at least the payer’s next nonce
-after the deposit plus 1,023. Check the fee caps and budget against the live quote. Use the holder’s EVM address as the recipient.
+For a fresh payer, change `maxNonce` to `"1026"` in the example. This covers the approval and deposit
+and leaves room for the profile's 1,024 calls. For an account with prior activity, use at least the next nonce
+after the deposit plus 1,023. Use the imported payer’s EVM address as the recipient.
 
 ```bash
 read -rp 'Recipient EVM address: ' RECIPIENT
@@ -169,13 +179,23 @@ RETURN_BACKUP=./coin.private.json
 "${wallet[@]}" --wallet ./holder deposit coin 1000000000000000000 --min-credit 1000000000000000000
 "${wallet[@]}" --wallet ./holder mint coin
 "${wallet[@]}" --wallet ./holder plan-return coin --recipient "$RECIPIENT" --return-policy "$PAYER_POLICY"
+```
+
+Review the recipient, priced calls and fee reserve before burning. Planning took about 2 s. The example
+quoted three transactions and a reserve of 0.0015262 UCT for up to 90 transactions. Use your own quote.
+
+```bash
 "${wallet[@]}" --wallet ./holder burn coin --recipient "$RECIPIENT" --return-policy "$PAYER_POLICY" --backup "$RETURN_BACKUP"
 "${wallet[@]}" --wallet ./holder redeem coin --recover --return-policy "$PAYER_POLICY"
 ```
 
-Prepare the fee and nonce caps as described in the [wallet guide](nb2-wallet-guide.md). Review the priced calls and fee reserve before accepting the burn. An issuer profile with one ordinary attempt prices the current sealed history against its measured range. The wallet also reserves the full recovery schedule. If the packet grows beyond its quote before signing, the wallet continues with the same burn through recovery. Profiles with zero ordinary attempts use recovery directly.
+The example burn took 7 s. Redemption took 89 s for two certified recovery checkpoints and the final
+payment. The CLI printed `paid` and the holder’s finalized balance showed one EXM. Allow about a minute
+and a half for this short return. Each checkpoint needs certification before the next step can proceed.
 
-The default profile uses recovery directly. The payer signs one Run transaction per history operation, plus any Advances and settlement. At one block per Run, 600 Runs take about 80 minutes at the configured interval, plus time for certification and settlement. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
+An issuer profile with one ordinary attempt prices the current sealed history against its measured range. The wallet also reserves the full recovery schedule. If the packet grows beyond its quote before signing, the wallet continues with the same burn through recovery. Profiles with zero ordinary attempts use recovery directly.
+
+The default profile uses recovery directly. The payer signs one Run transaction per history operation, plus any Advances and settlement. At the 8 s interval, 600 blocks alone take 80 minutes. Allow more time for certification, Advances and settlement. Use `plan-return` for the actual reserve, which depends on the fee cap, the history and the seals already owed.
 
 After a restart, reopen the same wallet directory and run `status`, then repeat `redeem coin --recover --return-policy "$PAYER_POLICY"`. Keep the wallet journal, private backup and original operator profile. A fresh burn requires the profile’s planner identifier to match the SDK. It can still recover a return signed under the original profile. On a replacement journal, use the private return backup, the locally derived `issuer-deployment.json`, the original pinned network profile and the authorized payer. Use the restored-fee consent procedure in the [wallet guide](nb2-wallet-guide.md) when earlier payer attempts are missing.
 

@@ -449,6 +449,11 @@ URLs. Its transaction hashes and output are recorded in [`nb2-public-testnet-tra
 For the current network, start with [the pinned setup](#connect-the-cli-to-the-public-testnet). It runs `init` with the required release digest and saves both pins. Continue from `address` with the same wallet directory.
 The public deployment uses a production-build vault with a 24,000,000 gas limit per call.
 
+In a run on chain 435413691 on 30 December 2026, the deposit took roughly 15–20 s, mint 5 s, split 10 s,
+planning 2 s, burn 5 s and redemption 29 s. These are elapsed times for individual commands, excluding
+time between commands. Allow a few blocks for a deposit or payout. If you start minting immediately, the
+wallet may need to wait for the next block before it can verify the deposit.
+
 - **`plan-return`, `burn` and `redeem` need a payer policy** (`--return-policy FILE`): the production build refuses to plan a return without
   explicit payer limits. Use `pins.userGasLimit`, `limits.maxEncodedTxBytes.value`
   and `limits.calldataBytes.value` from your release when choosing ceilings. Check the gateway's `eth_gasPrice` when setting fee limits in
@@ -482,10 +487,18 @@ nb2-wallet deposit coin 0.1
 nb2-wallet mint coin                     # retries while the child certificate is pending
 nb2-wallet split coin keep=0.06 back=0.04
 nb2-wallet plan-return back --return-policy payer.json
+```
+
+Check that the plan shows 0.04 UCT, your EVM address and a passing preflight. Review the fee limits before
+running the next commands. The burn fixes the recipient. Keep `back.private.json` private.
+
+```bash
 nb2-wallet burn back --return-policy payer.json --backup back.private.json
 nb2-wallet redeem back --return-policy payer.json   # repeat after a timeout until it prints "paid"
 nb2-wallet status
 ```
+
+The example paid 0.04 UCT in one transaction. Check that `status` shows `back` as paid. The `keep` part still holds 0.06 UCT.
 
 ### Earlier ordinary-only walkthrough
 
